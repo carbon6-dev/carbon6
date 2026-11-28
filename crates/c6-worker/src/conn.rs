@@ -23,6 +23,10 @@ use crate::link::WorkerTx;
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 /// No message from the head for this long means the connection is dead.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The whole connection, TLS included: `connect_timeout` covers only TCP,
+/// and a listener that accepts but never answers (a proxy whose backend is
+/// down, a head mid-restart) would otherwise hold a reconnect forever.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(30);
 /// Data waiting this long for credit means the data connection is stuck.
 const DATA_STALL: Duration = Duration::from_secs(60);
 /// A control round trip slower than this is logged (docs/control-plane.md §7).
@@ -138,9 +142,10 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
     };
     let channel = tokio::select! {
         _ = shutdown.cancelled() => return Ended::Shutdown,
-        r = endpoint.connect() => match r {
-            Ok(c) => c,
-            Err(e) => return Ended::Retry(anyhow::Error::new(e).context(format!("connecting to {}", identity.meta.head_url))),
+        r = tokio::time::timeout(CONNECT_DEADLINE, endpoint.connect()) => match r {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return Ended::Retry(anyhow::Error::new(e).context(format!("connecting to {}", identity.meta.head_url))),
+            Err(_) => return Ended::Retry(anyhow::anyhow!("connecting to {}: no TLS session in {}s", identity.meta.head_url, CONNECT_DEADLINE.as_secs())),
         },
     };
 
@@ -534,7 +539,10 @@ async fn control_once(
     // Its own TCP connection: never the attach's.
     let channel = tokio::select! {
         _ = stop.cancelled() => return Ok(()),
-        c = endpoint.connect() => c?,
+        c = tokio::time::timeout(CONNECT_DEADLINE, endpoint.connect()) => match c {
+            Ok(c) => c?,
+            Err(_) => anyhow::bail!("no TLS session in {}s", CONNECT_DEADLINE.as_secs()),
+        },
     };
     let client = WorkerHubClient::new(channel).max_decoding_message_size(MAX_MESSAGE).max_encoding_message_size(MAX_MESSAGE);
     let open = WorkerMsg { msg: Some(worker_msg::Msg::ControlOpen(c6_proto::ControlOpen { token: token.to_owned() })) };
