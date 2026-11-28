@@ -237,6 +237,24 @@ fn locked_settings(hooks: Option<&str>, guard_cmd: &str) -> String {
     v.to_string()
 }
 
+/// Installed only for local worker sessions. The hook uses the documented
+/// PreToolUse input-update protocol, not provider-owned Bash implementation.
+fn lease_settings(settings: Option<&str>, cli: &Path) -> String {
+    let mut value: Value =
+        settings.and_then(|s| serde_json::from_str(s).ok()).filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("c6w"));
+    let exe = exe.to_string_lossy();
+    let command =
+        format!("{} lease-hook --cli {}", shell_quote(exe.strip_suffix(" (deleted)").unwrap_or(&exe)), shell_quote(&cli.to_string_lossy()));
+    let hook = serde_json::json!({"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]});
+    match value["hooks"]["PreToolUse"].as_array_mut() {
+        Some(groups) => groups.push(hook),
+        None => value["hooks"]["PreToolUse"] = serde_json::json!([hook]),
+    }
+    value["disableAllHooks"] = Value::Bool(false);
+    value.to_string()
+}
+
 /// The hook command: this worker's `c6w claude-guard` with the tools it
 /// allows.
 fn guard_command(native: &[String]) -> String {
@@ -2540,13 +2558,17 @@ impl Process {
         if let Some(e) = &launch.effort {
             cmd.args(["--effort", e]);
         }
+        let mut settings = launch.settings.clone();
+        if observer.as_ref().is_some_and(|o| o.tools.command_defaults().iter().any(|(key, _)| key == crate::lease_bridge::SOCKET_ENV)) {
+            settings = Some(lease_settings(settings.as_deref(), bin));
+        }
         match &launch.native {
             Some(native) => {
-                let settings = locked_settings(launch.settings.as_deref(), &guard_command(native));
+                let settings = locked_settings(settings.as_deref(), &guard_command(native));
                 cmd.args(["--settings", &*no_nul(&settings)]).args(locked_args(native)).env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
             }
             None => {
-                if let Some(s) = &launch.settings {
+                if let Some(s) = &settings {
                     cmd.args(["--settings", &*no_nul(s)]);
                 }
             }
@@ -6373,10 +6395,51 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{"i
         assert!(path.parent().unwrap().is_dir());
     }
 
-    /// A process kept to some of Claude Code's own tools gets the flags for
-    /// it, the guard hook beside the head's hooks, the built-in plugins off
-    /// and claude.ai's connectors off; what its `system/init` shows beyond
-    /// that is noted once in the transcript.
+    /// Local native-tool sessions receive admission independently of whether
+    /// their tool profile restricts Claude Code's own tool set.
+    #[tokio::test]
+    async fn local_native_bash_gets_the_lease_hook_and_endpoint_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(
+            dir.path(),
+            "claude",
+            r#"#!/bin/sh
+read -r prompt
+printf '%s\n%s' "$C6_LEASE_SOCKET" "$C6_LEASE_SESSION" > lease-env.txt
+while [ $# -gt 0 ]; do [ "$1" = "--settings" ] && printf '%s' "$2" > settings.txt; shift; done
+cat <<'EOF'
+{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"result":"Done.","usage":{"input_tokens":1,"output_tokens":1}}
+EOF
+"#,
+        );
+        let tools = Arc::new(c6_tools::SessionTools::new(dir.path().to_path_buf()));
+        tools.set_command_env(vec![
+            (crate::lease_bridge::SOCKET_ENV.into(), "/worker/lease.sock".into()),
+            (crate::lease_bridge::SESSION_ENV.into(), "owner".into()),
+        ]);
+        let launch = Launch {
+            conversation: "lease-hook".into(),
+            settings: Some(r#"{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"check"}]}]}}"#.into()),
+            ..Default::default()
+        };
+        let mut process =
+            Process::spawn(&bin, launch, false, dir.path(), "opus", Arc::default(), None, Some(observer(dir.path(), tools).await)).unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(VecSink::default());
+        assert_eq!(run(&mut process, 1, &[input("c1", "hi")], &sink).await.reason, Some(TurnEndReason::Completed));
+        let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.txt")).unwrap()).unwrap();
+        let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0]["matcher"], "Read", "preserve existing hooks");
+        assert_eq!(hooks[1]["matcher"], "Bash");
+        let command = hooks[1]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.contains(" lease-hook --cli "));
+        assert!(command.ends_with(&shell_quote(&bin.to_string_lossy())));
+        assert_eq!(settings["disableAllHooks"], false);
+        assert_eq!(std::fs::read_to_string(dir.path().join("lease-env.txt")).unwrap(), "/worker/lease.sock\nowner");
+    }
+
+    /// A restricted process keeps its guard beside the head's hooks.
     #[tokio::test]
     async fn a_locked_down_process_gets_only_its_tools() {
         let dir = tempfile::tempdir().unwrap();

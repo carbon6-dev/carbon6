@@ -2418,7 +2418,14 @@ impl SessionManager {
             Arc::new(if remote { (*self.launch_pressure).clone() } else { self.launch_pressure.scoped(Path::new(&started.cwd)) });
         let session_tools = Arc::new(SessionTools::with_ssh(PathBuf::from(&started.cwd), ssh));
         if !remote {
-            session_tools.set_command_env(crate::compile_cache::session_environment(self.state_dir.clone()).await);
+            let mut env = crate::compile_cache::session_environment(self.state_dir.clone()).await;
+            env.push((
+                crate::lease_bridge::SOCKET_ENV.into(),
+                crate::lease_bridge::socket_path(&self.state_dir).to_string_lossy().into_owned(),
+            ));
+            env.push((crate::lease_bridge::SESSION_ENV.into(), session_id.into()));
+            session_tools.set_command_env(env);
+            self.build_leases.register_secrets(session_id, session_tools.secrets().clone());
             session_tools.background.set_command_scheduler(self.build_leases.scheduler(session_id));
         }
         session_tools.set_kit_admission(launch_pressure.clone());
@@ -7564,7 +7571,13 @@ impl Actor {
             }
             // Secrets for this turn's commands (values only in memory).
             if !remote_session {
-                session_tools.set_command_env(crate::compile_cache::session_environment(manager.state_dir.clone()).await);
+                let mut env = crate::compile_cache::session_environment(manager.state_dir.clone()).await;
+                env.push((
+                    crate::lease_bridge::SOCKET_ENV.into(),
+                    crate::lease_bridge::socket_path(&manager.state_dir).to_string_lossy().into_owned(),
+                ));
+                env.push((crate::lease_bridge::SESSION_ENV.into(), writer.session_id.clone()));
+                session_tools.set_command_env(env);
             }
             // Clear revoked secrets too; an empty catalog must not retain
             // the preceding turn's values in the command environment.

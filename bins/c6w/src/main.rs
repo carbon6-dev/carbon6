@@ -49,6 +49,53 @@ enum Command {
     /// Deterministic native project-capability reminder (command hook).
     #[command(hide = true)]
     ClaudeCapability { policy: String },
+    /// Run a command under this worker's build/test admission manager.
+    Lease {
+        #[command(subcommand)]
+        command: LeaseCommand,
+    },
+    /// Documented Claude Code Bash admission hook (JSON on stdin/stdout).
+    #[command(hide = true)]
+    LeaseHook {
+        #[arg(long)]
+        cli: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum LeaseCommand {
+    Run {
+        #[arg(long)]
+        namespace: Option<PathBuf>,
+        #[arg(required = true, last = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+}
+
+#[cfg(test)]
+mod lease_cli_tests {
+    use super::*;
+
+    #[test]
+    fn lease_run_preserves_argv_after_the_separator() {
+        let cli = Cli::try_parse_from([
+            "c6w",
+            "--state-dir",
+            "/worker/state",
+            "lease",
+            "run",
+            "--namespace",
+            "/workspace/output",
+            "--",
+            "/bin/bash",
+            "-c",
+            "compile-widget --all",
+        ])
+        .unwrap();
+        let Command::Lease { command: LeaseCommand::Run { namespace, command } } = cli.command else { panic!("lease run expected") };
+        assert_eq!(namespace, Some(PathBuf::from("/workspace/output")));
+        assert_eq!(command, ["/bin/bash", "-c", "compile-widget --all"].map(std::ffi::OsString::from));
+    }
 }
 
 /// Set when the worker exits to be started again (an update, or a version
@@ -79,6 +126,34 @@ async fn run() -> anyhow::Result<()> {
     }
     if let Command::ClaudeCapability { policy } = &cli.command {
         claude_capability(policy);
+    }
+    if let Command::LeaseHook { cli: backend } = &cli.command {
+        use std::io::Read;
+        let result = async {
+            let mut input = String::new();
+            std::io::stdin().take(64 * 1024).read_to_string(&mut input)?;
+            let socket = std::env::var_os(c6_worker::lease_bridge::SOCKET_ENV)
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("local worker lease endpoint is not configured"))?;
+            let session = std::env::var(c6_worker::lease_bridge::SESSION_ENV)?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                c6_worker::lease_bridge::hook(&socket, &session, backend, &std::env::current_exe()?, &input),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("lease hook timed out; command was not started"))?
+        }
+        .await;
+        match result {
+            Ok(output) => {
+                println!("{output}");
+                std::process::exit(0);
+            }
+            Err(error) => {
+                eprintln!("Build admission blocked: {error}");
+                std::process::exit(2);
+            }
+        }
     }
     tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
     let state_dir = cli.state_dir.unwrap_or_else(identity::default_state_dir);
@@ -135,6 +210,13 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::ClaudeGuard { .. } => unreachable!("handled above"),
         Command::ClaudeCapability { .. } => unreachable!("handled above"),
+        Command::LeaseHook { .. } => unreachable!("handled above"),
+        Command::Lease { command: LeaseCommand::Run { namespace, command } } => {
+            let socket =
+                std::env::var_os(c6_worker::lease_bridge::SOCKET_ENV).map(PathBuf::from).unwrap_or_else(|| state_dir.join("lease.sock"));
+            let session = std::env::var(c6_worker::lease_bridge::SESSION_ENV).unwrap_or_else(|_| "local-wrapper".into());
+            c6_worker::lease_bridge::run(&socket, &session, namespace, &command).await
+        }
         Command::Status => {
             let id = Identity::load(&state_dir)?;
             println!("worker:  {} ({})", id.meta.worker_name, id.meta.worker_id);

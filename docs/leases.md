@@ -91,6 +91,75 @@ other processes on the same partition and other work in the session can inflate
 them. Resource samples can miss short peaks. This is admission control, not an
 operating-system resource limit.
 
+## Native Bash and the exec wrapper
+
+Local worker sessions also expose the **same lease manager** over a private
+Unix socket, `lease.sock` in the worker state directory (mode `0600`, inside the
+private state directory). The endpoint is local and same-user, like the worker's
+other local execution facilities; it is not a sandbox or a remote network API.
+The worker holds its state-directory lock before replacing an old socket.
+Unix socket path-length limits apply; an overlong state path requires a shorter
+worker state directory, rather than starting a worker without this endpoint.
+
+`c6w lease run [--namespace N] -- <command…>` waits for admission, then **execs**
+the supplied argv without shell re-parsing. For example:
+
+```sh
+c6w --state-dir /worker/state lease run --namespace /workspace/output -- /workspace/compile-widget
+```
+
+Explicit wrapper invocations always request admission, even for an unclassified
+command. An omitted namespace uses its classified namespace, or otherwise its
+current working directory. The wrapper prints queue position and the learned
+ETA (or explicitly unavailable estimate) to stderr every second while waiting.
+Stopping a queued wrapper closes its connection and removes its ticket. A
+granted wrapper owns a separate process group before exec; its reservation
+survives socket loss or a worker restart, and is released by the normal sampler
+only after that whole group is absent. Reaping/release can lag command exit by
+the sampling interval. If the endpoint is unavailable, the command does not run.
+
+Worker-launched local tools inherit `C6_LEASE_SOCKET` and `C6_LEASE_SESSION`.
+Outside a session, the wrapper defaults to the selected worker's state directory
+and a `local-wrapper` owner label. That label is not an agent session and cannot
+receive reclamation notices. Known session secrets are redacted from saved
+command descriptions; do not put literal credentials in standalone wrapper argv.
+
+For local **Claude Code Bash**, carbon6 adds a command `PreToolUse` hook to the
+process's `--settings`, preserving existing hooks and leaving `~/.claude`
+untouched. The hook asks the socket endpoint to classify the original Bash
+script using current settings. Unclassified commands return empty hook output.
+Classified commands use the documented JSON output fields
+`hookSpecificOutput.hookEventName: "PreToolUse"` and
+`hookSpecificOutput.updatedInput.command` to replace the script with an exec of
+the lease wrapper followed by `/bin/bash -c` and the original, shell-quoted
+script. Other Bash input fields are retained; the hook does not grant permission
+with `permissionDecision`. The original script runs in a fresh Bash process,
+with inherited environment/cwd, not undocumented provider shell state.
+
+The documented hook interface was checked against the installed CLI
+`2.1.314` and the official Claude Code Hooks reference. A read-only, bounded
+`--version` probe permits input updates only for that version or newer. This is
+a conservative known-supported floor, **not** a claim that older versions lack
+the feature. Older, unknown or unresponsive versions are blocked (hook exit 2)
+with the exact wrapper invocation to run instead. That canonical invocation is
+recognized as a single wrapper command so broad classifiers do not recursively
+wrap it. Endpoint/protocol failures also block, with an internal hook deadline
+shorter than its configured CLI hook timeout. No paid model call is involved.
+
+Carbon6's own shell tools retain their in-process admission path; do not wrap an
+already-classified carbon6 shell-tool command a second time. Both paths share
+the worker queue, namespace locks, settings, saved holders and learned estimates.
+New lease environment defaults change the existing launch fingerprint; held
+Claude Code processes adopt the hook through the normal safe replacement
+barrier, not by changing a running CLI's settings retroactively.
+
+A remote shell can use this wrapper **only if `c6w` and a running local worker
+endpoint are installed on that target**. Select that target's state directory
+or `C6_LEASE_SOCKET`; do not forward the originating machine's socket path.
+If no target-side wrapper/worker exists, remote commands remain uncovered.
+There is no automatic target installation, SSH hook injection or cross-machine
+lease accounting in this slice.
+
 The current inventory sample exposes slots and queued/running leases on Machines,
 with command, namespace, session link and age. Session tool results expose the
 queue and completion. Lease attribution is filtered to the caller's realm, just
@@ -127,11 +196,12 @@ storage; unknown folders outside scanned/attributed scopes remain unknown.
 
 ## Boundaries and recovery
 
-This slice covers the worker's own local shell tools and their profile adapters.
-It does not intercept commands executed internally by a provider-owned runtime,
-nor does it assign this worker's leases to a remote shell target. Those execution
-paths need their own admission bridge. It does not parse arbitrary shell scripts
-to discover output-directory overrides or enforce a contract's role policy.
+This slice covers the worker's own local shell tools and their profile adapters,
+local Claude Code Bash through its documented hook, and explicit target-local
+wrapper invocations. Other provider-native execution tools are not intercepted.
+Remote commands without a target-side wrapper/worker remain uncovered. It does
+not parse arbitrary shell scripts to discover output-directory overrides or
+enforce a contract's role policy.
 
 An interrupted launch with no recorded process identity remains held, rather
 than guessing it is safe to run a second writer. Likewise, corrupt persisted
@@ -146,5 +216,8 @@ learned memory headroom, holder death and restart, disk critical/recovery,
 capacity changes, canceled waiters, opt-in classification, corrupted state,
 ownership-separated reclaim plans, orphan cleanup policy, foreign cleanup cards,
 forecasting and notice deduplication. Shell tests cover a visible cancelable
-queued task; console route tests cover authorization and forwarding. No model
-evaluation or real build is needed.
+queued task; console route tests cover authorization and forwarding. Socket
+tests cover wrapper waiting and post-release execution with a synthetic shell
+command. Stand-in Claude Code scripts cover hook installation, classified input
+rewriting, unchanged unclassified input, and unsupported-version fallback. No
+model evaluation or real build is needed.

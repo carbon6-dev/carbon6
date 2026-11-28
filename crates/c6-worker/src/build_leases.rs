@@ -178,6 +178,7 @@ struct State {
 }
 
 pub(crate) struct Manager {
+    redactors: Mutex<BTreeMap<String, c6_tools::Secrets>>,
     state: Mutex<State>,
     changed: Notify,
     directory: PathBuf,
@@ -219,6 +220,7 @@ impl Manager {
         let saved = recovered.unwrap_or_default();
         let next = saved.active.keys().next_back().copied().unwrap_or(0) + 1;
         Arc::new(Self {
+            redactors: Mutex::default(),
             state: Mutex::new(State {
                 config,
                 saved,
@@ -239,6 +241,14 @@ impl Manager {
 
     pub(crate) fn config(&self) -> Config {
         self.state.lock().unwrap().config.clone()
+    }
+
+    pub(crate) fn register_secrets(&self, session: &str, secrets: c6_tools::Secrets) {
+        self.redactors.lock().unwrap().insert(session.into(), secrets);
+    }
+
+    pub(crate) fn redact(&self, session: &str, command: &str) -> String {
+        self.redactors.lock().unwrap().get(session).map_or_else(|| command.into(), |secrets| secrets.redact(command))
     }
 
     pub(crate) fn set_worker_label(&self, label: String) {
