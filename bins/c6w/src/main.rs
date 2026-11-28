@@ -72,32 +72,6 @@ enum LeaseCommand {
     },
 }
 
-#[cfg(test)]
-mod lease_cli_tests {
-    use super::*;
-
-    #[test]
-    fn lease_run_preserves_argv_after_the_separator() {
-        let cli = Cli::try_parse_from([
-            "c6w",
-            "--state-dir",
-            "/worker/state",
-            "lease",
-            "run",
-            "--namespace",
-            "/workspace/output",
-            "--",
-            "/bin/bash",
-            "-c",
-            "compile-widget --all",
-        ])
-        .unwrap();
-        let Command::Lease { command: LeaseCommand::Run { namespace, command } } = cli.command else { panic!("lease run expected") };
-        assert_eq!(namespace, Some(PathBuf::from("/workspace/output")));
-        assert_eq!(command, ["/bin/bash", "-c", "compile-widget --all"].map(std::ffi::OsString::from));
-    }
-}
-
 /// Set when the worker exits to be started again (an update, or a version
 /// rolled back): it exits with the restart code once its runtime has shut
 /// down.
@@ -278,5 +252,31 @@ fn claude_capability(policy: &str) -> ! {
             eprintln!("carbon6 could not check the project capability reminder; this action was not run. Retry after fixing the hook.");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod lease_cli_tests {
+    use super::*;
+
+    #[test]
+    fn lease_run_preserves_argv_after_the_separator() {
+        let cli = Cli::try_parse_from([
+            "c6w",
+            "--state-dir",
+            "/worker/state",
+            "lease",
+            "run",
+            "--namespace",
+            "/workspace/output",
+            "--",
+            "/bin/bash",
+            "-c",
+            "compile-widget --all",
+        ])
+        .unwrap();
+        let Command::Lease { command: LeaseCommand::Run { namespace, command } } = cli.command else { panic!("lease run expected") };
+        assert_eq!(namespace, Some(PathBuf::from("/workspace/output")));
+        assert_eq!(command, ["/bin/bash", "-c", "compile-widget --all"].map(std::ffi::OsString::from));
     }
 }

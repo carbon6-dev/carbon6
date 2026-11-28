@@ -236,7 +236,14 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     for flag in ["--tools", "--strict-mcp-config", "--setting-sources", "claude-guard", "includeCoAuthoredBy"] {
         assert!(!last.contains(flag), "{flag} in {last}");
     }
-    assert!(last.contains(r#"--settings {"effortLevel":"high"}"#), "{last}");
+    let settings = last.split_once("--settings ").unwrap().1;
+    let settings = serde_json::Deserializer::from_str(settings).into_iter::<Value>().next().unwrap().unwrap();
+    assert_eq!(settings["effortLevel"], "high");
+    assert_eq!(settings["disableAllHooks"], false);
+    let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0]["matcher"], "Bash");
+    assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().contains(" lease-hook --cli "));
     worker.stop();
     head.shutdown().await.unwrap();
 }

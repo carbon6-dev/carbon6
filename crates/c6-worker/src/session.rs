@@ -13589,6 +13589,31 @@ trace(dict(kind='eof'))
         // when both delegation paths are disabled. Otherwise the next turn
         // correctly replaces this fixture instead of testing adoption.
         let tools = claude_code_subagent_tools(spec, &[]);
+        let session_tools = Arc::new(SessionTools::new(cwd.to_path_buf()));
+        let mut env = crate::compile_cache::session_environment(manager.state_dir.clone()).await;
+        env.push((
+            crate::lease_bridge::SOCKET_ENV.into(),
+            crate::lease_bridge::socket_path(&manager.state_dir).to_string_lossy().into_owned(),
+        ));
+        env.push((crate::lease_bridge::SESSION_ENV.into(), "s".into()));
+        session_tools.set_command_env(env);
+        let events = manager.journal.events_after("s", 0, u32::MAX).await.unwrap();
+        let started = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                Some(session_event::Kind::Started(started)) => Some(started.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let observer = Arc::new(crate::claude_code::Observer {
+            tools: session_tools,
+            journal: manager.journal.clone(),
+            link: manager.link.clone(),
+            session_id: "s".into(),
+            ownership_epoch: 0,
+            spec: spec.clone(),
+            started,
+        });
         let launch = crate::claude_code::Launch {
             conversation: conversation.into(),
             settings: Some(claude_code_settings(spec, None)),
@@ -13608,7 +13633,7 @@ trace(dict(kind='eof'))
             "opus",
             Arc::default(),
             None,
-            None,
+            Some(observer),
         )
         .unwrap();
         let held = manager.claude_dir().join("held");

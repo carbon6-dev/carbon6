@@ -382,6 +382,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn matching_capability_denial_and_lease_rewriting_remain_independent() {
+        use crate::claude_capability::{Policy, Triggers, handle};
+
+        let (dir, manager, _server, socket) = fixture();
+        let cli = stand_in(dir.path(), "2.1.314");
+        let state = dir.path().join("capability-state.json");
+        let policy = Policy {
+            capabilities: vec![Triggers {
+                name: "compile widget".into(),
+                trigger_phrases: vec![],
+                command_patterns: vec!["compile-widget".into()],
+            }],
+            reminder: "Use the {{capabilities}} capability first".into(),
+        };
+        let input = json!({"hook_event_name":"PreToolUse", "session_id":"owner", "tool_name":"Bash",
+            "cwd":dir.path(), "tool_input":{"command":"compile-widget", "timeout":1234}})
+        .to_string();
+        let denial = handle(&policy, &state, &input).unwrap().unwrap();
+        assert_eq!(denial["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(denial["hookSpecificOutput"].get("updatedInput").is_none());
+        // Independent hooks may run in either order. A lease rewrite never
+        // grants permission and therefore cannot override the capability denial.
+        let rewrite = hook(&socket, "owner", &cli, Path::new("/worker/c6w"), &input).await.unwrap();
+        assert!(rewrite["hookSpecificOutput"].get("permissionDecision").is_none());
+        assert!(rewrite["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap().contains(" lease run --namespace "));
+        assert!(handle(&policy, &state, &input).unwrap().is_none(), "the reminder is once per turn, not an approval");
+        assert_eq!(hook(&socket, "owner", &cli, Path::new("/worker/c6w"), &input).await.unwrap(), rewrite);
+        let mut observed = sample();
+        manager.observe(&mut observed).unwrap();
+        assert!(observed.build_leases.is_empty(), "preflight classification must not acquire a lease");
+    }
+
+    #[tokio::test]
     async fn unknown_cli_capabilities_block_with_an_explicit_wrapper_fallback() {
         let (dir, _manager, _server, socket) = fixture();
         let cli = stand_in(dir.path(), "1.0.0");

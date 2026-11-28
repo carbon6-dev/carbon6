@@ -287,6 +287,7 @@ impl Manager {
     fn observe_with(&self, sample: &mut MachineSample, dead: impl Fn(i32) -> bool) -> std::io::Result<Option<String>> {
         let mut state = self.state.lock().unwrap();
         let old_slots = state.slots;
+        let had_sample = state.sample.is_some();
         let capacity_changed = state.sample.as_ref().is_none_or(|old| {
             old.cpu_count != sample.cpu_count
                 || old.memory_total != sample.memory_total
@@ -331,7 +332,10 @@ impl Manager {
             .take(512)
             .collect();
         state.sample = Some(sample.clone());
-        let notice = (capacity_changed || old_slots != state.slots)
+        // The first observation establishes capacity; it is not a change.
+        // Broadcasting startup telemetry races unrelated session input and
+        // appends notices even to already archived or stopped actors.
+        let notice = (had_sample && (capacity_changed || old_slots != state.slots))
             .then(|| format!("Build capacity updated: {} slots (was {old_slots}).", state.slots));
         drop(state);
         self.changed.notify_waiters();
@@ -663,12 +667,12 @@ mod tests {
     fn capacity_changes_recompute_slots_from_cores_memory_and_disk() {
         let (_directory, manager, _clock) = fixture();
         let mut observation = sample();
-        let notice = manager.observe_with(&mut observation, |_| false).unwrap().unwrap();
+        assert!(manager.observe_with(&mut observation, |_| false).unwrap().is_none(), "initial telemetry is not a capacity change");
         assert_eq!(observation.build_slots, 4);
-        assert!(notice.contains("4 slots"));
         observation.cpu_count = 4;
-        manager.observe_with(&mut observation, |_| false).unwrap();
+        let notice = manager.observe_with(&mut observation, |_| false).unwrap().unwrap();
         assert_eq!(observation.build_slots, 2);
+        assert!(notice.contains("2 slots (was 4)"));
         observation.memory_total = 150;
         manager.observe_with(&mut observation, |_| false).unwrap();
         assert_eq!(observation.build_slots, 1);

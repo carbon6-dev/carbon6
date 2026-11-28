@@ -6406,6 +6406,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{"i
             r#"#!/bin/sh
 read -r prompt
 printf '%s\n%s' "$C6_LEASE_SOCKET" "$C6_LEASE_SESSION" > lease-env.txt
+printf '%s' "$C6_CAPABILITY_HOOK_STATE" > capability-state.txt
 while [ $# -gt 0 ]; do [ "$1" = "--settings" ] && printf '%s' "$2" > settings.txt; shift; done
 cat <<'EOF'
 {"type":"assistant","message":{"content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"},"parent_tool_use_id":null}
@@ -6418,9 +6419,14 @@ EOF
             (crate::lease_bridge::SOCKET_ENV.into(), "/worker/lease.sock".into()),
             (crate::lease_bridge::SESSION_ENV.into(), "owner".into()),
         ]);
+        let contract = serde_json::json!({"version":1,"provenance":{"by":"you","at":1},"content":{
+            "capabilities":[{"value":{"name":"compile widget","description":"compile","location":{"kind":"template","name":"compile"},
+                "inputs":{},"result_schema":{},"trigger_phrases":[],"command_patterns":["compile-widget"]}}]}});
+        let spec = c6_proto::CreateSession { project_contract_json: Some(contract.to_string()), ..Default::default() };
+        let existing = r#"{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"check"}]}]}}"#;
         let launch = Launch {
             conversation: "lease-hook".into(),
-            settings: Some(r#"{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"check"}]}]}}"#.into()),
+            settings: Some(crate::session::claude_code_settings(&spec, Some(existing))),
             ..Default::default()
         };
         let mut process =
@@ -6429,10 +6435,15 @@ EOF
         assert_eq!(run(&mut process, 1, &[input("c1", "hi")], &sink).await.reason, Some(TurnEndReason::Completed));
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.txt")).unwrap()).unwrap();
         let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks.len(), 3);
         assert_eq!(hooks[0]["matcher"], "Read", "preserve existing hooks");
-        assert_eq!(hooks[1]["matcher"], "Bash");
-        let command = hooks[1]["hooks"][0]["command"].as_str().unwrap();
+        assert!(hooks[1]["hooks"][0]["command"].as_str().unwrap().contains(" claude-capability "));
+        assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        let state = PathBuf::from(std::fs::read_to_string(dir.path().join("capability-state.txt")).unwrap());
+        assert!(state.is_absolute());
+        assert_ne!(state.parent(), Some(dir.path()));
+        assert_eq!(hooks[2]["matcher"], "Bash");
+        let command = hooks[2]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains(" lease-hook --cli "));
         assert!(command.ends_with(&shell_quote(&bin.to_string_lossy())));
         assert_eq!(settings["disableAllHooks"], false);
