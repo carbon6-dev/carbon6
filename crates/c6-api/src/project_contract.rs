@@ -101,6 +101,8 @@ pub struct IntegrationRules {
 #[serde(deny_unknown_fields)]
 pub struct ContractContent {
     #[serde(default)]
+    pub lines: Vec<ContractItem<crate::lines::Line>>,
+    #[serde(default)]
     pub build_policy: BuildPolicy,
     #[serde(default)]
     pub capabilities: Vec<ContractItem<Capability>>,

@@ -5035,6 +5035,7 @@ impl Actor {
                             description: ev.description.clone(),
                             state: state.into(),
                             exit_code: ev.exit_code.unwrap_or(0),
+                            process_exit_code: ev.exit_code,
                             elapsed_ms: ev.elapsed.as_millis() as u64,
                             notify: ev.notify,
                             pgid: ev.pgid.unwrap_or(0),

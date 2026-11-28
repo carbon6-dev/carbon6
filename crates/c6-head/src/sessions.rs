@@ -3272,6 +3272,9 @@ async fn ingest_batch(
     if st.otlp.is_some() && !ended.is_empty() {
         export_turns(st, worker_id, &batch.session_id, ended).await;
     }
+    if let Err(error) = crate::lines::sync(st, &batch.session_id, c6_core::now_ms()).await {
+        tracing::warn!(session = %batch.session_id, %error, "line ledger reconciliation failed");
+    }
     Ok(Some(ing.last_seq))
 }
 

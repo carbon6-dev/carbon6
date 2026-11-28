@@ -75,6 +75,8 @@ pub enum Concurrency {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolOutput {
+    pub exit_code: Option<i32>,
+    pub log_path: Option<String>,
     pub content: String,
     pub is_error: bool,
     pub truncated: bool,
@@ -88,17 +90,17 @@ pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: false, truncated: false, images: Vec::new() }
+        Self { content: content.into(), is_error: false, truncated: false, images: Vec::new(), exit_code: None, log_path: None }
     }
 
     pub fn err(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true, truncated: false, images: Vec::new() }
+        Self { content: content.into(), is_error: true, truncated: false, images: Vec::new(), exit_code: None, log_path: None }
     }
 
     /// Applies the inline size limit.
     pub fn limited(content: String, is_error: bool) -> Self {
         let (content, truncated) = util::truncate_middle(&content, MAX_OUTPUT_CHARS);
-        Self { content, is_error, truncated, images: Vec::new() }
+        Self { content, is_error, truncated, images: Vec::new(), exit_code: None, log_path: None }
     }
 
     /// Shell output: within [`SHELL_INLINE_CHARS`] as is; longer, its start
@@ -107,7 +109,14 @@ impl ToolOutput {
     pub fn shell(content: String, is_error: bool, saved: Option<&std::path::Path>) -> Self {
         let count = content.chars().count();
         if count <= SHELL_INLINE_CHARS {
-            return Self { content, is_error, truncated: false, images: Vec::new() };
+            return Self {
+                content,
+                is_error,
+                truncated: false,
+                images: Vec::new(),
+                exit_code: None,
+                log_path: saved.map(|p| p.display().to_string()),
+            };
         }
         let tail = SHELL_INLINE_CHARS - SHELL_INLINE_HEAD;
         let head: String = content.chars().take(SHELL_INLINE_HEAD).collect();
@@ -120,7 +129,14 @@ impl ToolOutput {
             ),
             None => format!("… [{omitted} characters omitted; rerun with grep, head or tail to see more] …"),
         };
-        Self { content: format!("{head}\n\n{note}\n\n{end}"), is_error, truncated: true, images: Vec::new() }
+        Self {
+            content: format!("{head}\n\n{note}\n\n{end}"),
+            is_error,
+            truncated: true,
+            images: Vec::new(),
+            exit_code: None,
+            log_path: saved.map(|p| p.display().to_string()),
+        }
     }
 
     /// With an image for the model to see (PNG, JPEG, GIF or WebP).

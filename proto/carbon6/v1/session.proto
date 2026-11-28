@@ -246,6 +246,8 @@ message BackgroundTask {
   // background). Empty and false from older workers.
   string native_type = 9;
   bool foreground = 10;
+  // Presence preserves the difference between exit 0 and an unknown status.
+  optional int32 process_exit_code = 11;
 }
 
 // A snapshot of the session's working directory, taken before a turn's
@@ -474,6 +476,10 @@ message ToolResult {
   // Images the tool returned for the model to see (a screenshot, an image
   // it read), shown after its output.
   repeated Attachment images = 7;
+  // Worker-recorded process status, never extracted from stdout. Absent for
+  // legacy/native results which do not expose a trustworthy process status.
+  optional int32 exit_code = 8;
+  optional string log_path = 9;
 }
 
 message Usage {

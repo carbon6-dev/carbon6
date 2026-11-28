@@ -22,6 +22,7 @@ fn revision(change: &ContractSet, previous: Option<&ProjectContract>, suggestion
     if previous.map_or(0, |c| c.version) != change.expected_version {
         return Err(bad_request("project contract changed; reload before saving"));
     }
+    crate::lines::validate(&change.contract)?;
     let mut names = std::collections::HashSet::new();
     for cap in &change.contract.capabilities {
         if cap.value.name.trim().is_empty() || !names.insert(&cap.value.name) {
@@ -53,6 +54,7 @@ fn revision(change: &ContractSet, previous: Option<&ProjectContract>, suggestion
     stamp(&mut content.integration, &old.integration, &provenance);
     stamp(&mut content.architecture_rules, &old.architecture_rules, &provenance);
     stamp(&mut content.decisions, &old.decisions, &provenance);
+    stamp(&mut content.lines, &old.lines, &provenance);
     Ok(ProjectContract { version: change.expected_version + 1, provenance, content })
 }
 
@@ -421,6 +423,7 @@ pub async fn ended(st: &HeadState, child: &str) -> anyhow::Result<()> {
     for (run, parent) in runs {
         if let Some(parent) = st.store.session(&parent).await? {
             capability_result(st, &parent, &run).await?;
+            crate::lines::sync(st, &parent.id, now_ms()).await?;
         }
     }
     Ok(())

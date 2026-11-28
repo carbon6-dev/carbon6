@@ -659,6 +659,32 @@ async fn send(st: &HeadState, parent_id: &str, id: &str, inputs: &[String], ende
     Ok(())
 }
 
+/// A gate return is feedback, not an agent's completion report.
+pub(crate) async fn line_notice(st: &HeadState, session: &str, run: &str, text: &str) -> anyhow::Result<()> {
+    let id = format!("line:{run}:notice");
+    send(
+        st,
+        session,
+        &id,
+        &[],
+        DelegationEnded {
+            child_session_id: id.clone(),
+            reason: TurnEndReason::Completed as i32,
+            task_notice: Some(c6_proto::TaskNotice {
+                kind: "line".into(),
+                title: "Stage gate returned".into(),
+                status: "returned".into(),
+                markdown: text.into(),
+                ..Default::default()
+            }),
+            report: text.into(),
+            wake: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

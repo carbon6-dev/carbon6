@@ -204,6 +204,10 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
     if captured.len() >= MAX_CAPTURE {
         text.push_str("\n[output capture limit reached]");
     }
+    let exit_code = match &end {
+        End::Exited(s) => s.code(),
+        _ => None,
+    };
     let (suffix, is_error) = match end {
         End::Exited(s) => match s.code() {
             Some(0) => (String::new(), false),
@@ -223,7 +227,9 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
         text = "(no output)".into();
     }
     let saved = (text.chars().count() > crate::SHELL_INLINE_CHARS).then(|| crate::util::save_output(&text)).flatten();
-    Ok(ToolOutput::shell(text, is_error, saved.as_deref()))
+    let mut output = ToolOutput::shell(text, is_error, saved.as_deref());
+    output.exit_code = exit_code;
+    Ok(output)
 }
 
 /// `run` on the session's SSH target: the same streaming, limits and
@@ -303,6 +309,10 @@ async fn run_remote(ctx: &ToolCtx, host: &crate::remote::SshHost, command: &str,
     if captured.len() >= MAX_CAPTURE {
         text.push_str("\n[output capture limit reached]");
     }
+    let exit_code = match &end {
+        End::Exited(s) => s.code().filter(|code| *code != 255),
+        _ => None,
+    };
     let (suffix, is_error) = match end {
         End::Exited(s) => match s.code() {
             Some(0) => (String::new(), false),
@@ -323,7 +333,9 @@ async fn run_remote(ctx: &ToolCtx, host: &crate::remote::SshHost, command: &str,
         text = "(no output)".into();
     }
     // Its files are on the other machine, so nothing is kept here.
-    Ok(ToolOutput::shell(text, is_error, None))
+    let mut output = ToolOutput::shell(text, is_error, None);
+    output.exit_code = exit_code;
+    Ok(output)
 }
 
 fn async_pipe(reader: std::io::PipeReader) -> std::io::Result<AsyncFd<std::io::PipeReader>> {
@@ -459,6 +471,7 @@ mod tests {
 
         let r = Bash.call(&ctx, json!({"command": "echo out; echo err >&2; exit 3"})).await;
         assert_eq!(r.content, "out\nerr\n[exit code 3]");
+        assert_eq!(r.exit_code, Some(3));
         assert_eq!(*streamed.lock().unwrap(), "out\nerr\n");
 
         Bash.call(&ctx, json!({"command": "cd sub"})).await;

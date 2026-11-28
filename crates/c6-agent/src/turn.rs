@@ -521,6 +521,8 @@ impl Turn<'_> {
                         is_error: output.is_error,
                         truncated: output.truncated,
                         duration_ms: elapsed,
+                        exit_code: output.exit_code,
+                        log_path: output.log_path.clone(),
                         images: output
                             .images
                             .iter()

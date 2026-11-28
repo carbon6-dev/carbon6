@@ -307,6 +307,8 @@ pub struct WorkItem {
     pub id: String,
     pub realm: String,
     pub version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_state: Option<crate::lines::WorkLineState>,
     #[serde(flatten)]
     pub fields: WorkFields,
     /// needs_you, moving, waiting, quiet, open, snoozed, done or dropped.

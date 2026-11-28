@@ -41,6 +41,7 @@ pub mod imports;
 pub mod instances;
 pub mod kitjobs;
 pub mod knowledge;
+pub mod lines;
 mod listener;
 pub mod lists;
 pub mod liveness;
@@ -438,6 +439,7 @@ async fn start_bound(
     // Reports whose child events committed before the previous head
     // stopped, but whose delivery hook did not finish.
     remote::recover(&state).await?;
+    lines::recover(&state).await?;
 
     // Scheduled automations.
     triggers::spawn_scheduler(state.clone());

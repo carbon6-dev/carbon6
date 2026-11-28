@@ -327,6 +327,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .merge(crate::docs::http::routes())
         .merge(crate::docs::archive::routes())
         .merge(crate::projects::routes())
+        .merge(crate::lines::routes())
         .merge(crate::quotas::routes())
         .merge(crate::decks::routes())
         .fallback(static_asset)
@@ -5620,13 +5621,14 @@ async fn answer_decision(
 ) -> ApiResult<Json<api::Decision>> {
     // Realm scope is not an auth origin: browsers can be in a realm,
     // while root API tokens have no realm. Auth supplies names, not secrets.
-    let is_contract: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM decisions WHERE id = ? AND ref LIKE 'contract:%')")
-        .bind(id)
-        .fetch_one(&st.store.pool)
-        .await
-        .map_err(anyhow::Error::from)?;
+    let is_contract: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM decisions WHERE id = ? AND (ref LIKE 'contract:%' OR ref LIKE 'line:%'))")
+            .bind(id)
+            .fetch_one(&st.store.pool)
+            .await
+            .map_err(anyhow::Error::from)?;
     if is_contract && !caller.human_origin(st.auth.required) {
-        return Err(crate::forbidden("only the user may accept a project contract proposal").into());
+        return Err(crate::forbidden("only the user may accept project policy or stage approvals").into());
     }
     let via = match caller.api_token_name.as_deref() {
         Some(name) => {

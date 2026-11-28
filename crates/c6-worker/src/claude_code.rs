@@ -5207,6 +5207,8 @@ fn tool_result(b: &Value) -> ToolResult {
         truncated: false,
         duration_ms: 0,
         images,
+        exit_code: None,
+        log_path: None,
     }
 }
 

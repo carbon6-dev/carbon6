@@ -336,6 +336,7 @@ pub fn ProjectPage(id: String) -> impl IntoView {
                             </div>
                         </header>
                         <ContractEditor project=p.clone() />
+                        <LinesPanel project=p.clone() />
                         {p.fields.offer.clone().filter(|_| active).map(|o| view! {
                             <div class="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm dark:border-emerald-800 dark:bg-emerald-950/30">
                                 <span class="min-w-0 flex-1">{format!("Looks done: {}", o.evidence)}</span>
@@ -542,6 +543,18 @@ fn ContractEditor(project: ProjectItem) -> impl IntoView {
             <textarea class=format!("{INPUT} min-h-[20rem] font-mono text-xs") aria-label="Project contract JSON"
                 prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev)) />
             <button class=BUTTON disabled=move || saving.get() on:click=save>"Save contract"</button>
+            <button class=BUTTON_QUIET on:click=move |_| {
+                match serde_json::from_str::<ContractContent>(&text.get_untracked()) {
+                    Ok(mut content) => {
+                        let starter = c6_api::lines::starter();
+                        if !content.lines.iter().any(|l| l.value.name == starter.name) {
+                            content.lines.push(c6_api::project_contract::ContractItem { value: starter, ..Default::default() });
+                            text.set(serde_json::to_string_pretty(&content).unwrap_or_default());
+                        }
+                    }
+                    Err(e) => error.set(Some(format!("Invalid contract: {e}"))),
+                }
+            }>"Copy starter line into draft"</button>
             <details class="mt-3">
                 <summary class="cursor-pointer">"Change history"</summary>
                 {move || history.get().into_iter().rev().map(|c| view! {
@@ -552,6 +565,96 @@ fn ContractEditor(project: ProjectItem) -> impl IntoView {
                 }).collect_view()}
             </details>
         </details>
+    }
+}
+
+#[component]
+fn LinesPanel(project: ProjectItem) -> impl IntoView {
+    let id = StoredValue::new(project.id);
+    let tick = RwSignal::new(0u32);
+    crate::decisions::reload_quietly(tick);
+    let loaded = crate::resources::local(move || {
+        tick.track();
+        api::project_lines(id.get_value())
+    });
+    let work = RwSignal::new(String::new());
+    let line = RwSignal::new(String::new());
+    let owner = RwSignal::new(String::new());
+    let priority = RwSignal::new(0i32);
+    let error = RwSignal::new(None::<String>);
+    let saving = RwSignal::new(false);
+    let enroll = move |_| {
+        let input = c6_api::lines::Enroll {
+            work: work.get_untracked(),
+            line: line.get_untracked(),
+            owner_session: owner.get_untracked(),
+            priority: priority.get_untracked(),
+        };
+        saving.set(true);
+        spawn_local(async move {
+            match api::project_line_enroll(id.get_value(), &input).await {
+                Ok(_) => {
+                    error.set(None);
+                    tick.update(|t| *t += 1);
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            saving.set(false);
+        });
+    };
+    let assign = move |_| {
+        let input = c6_api::lines::AssignOwner { work: work.get_untracked(), owner_session: owner.get_untracked() };
+        saving.set(true);
+        spawn_local(async move {
+            match api::project_line_assign(id.get_value(), &input).await {
+                Ok(_) => {
+                    error.set(None);
+                    tick.update(|t| *t += 1);
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            saving.set(false);
+        });
+    };
+    view! {
+        <section class="space-y-3 rounded-lg border p-3 text-sm" aria-label="Project lines">
+            <h2 class="font-medium">"Lines"</h2>
+            <p class="text-muted">"Adopt a line in the project contract first. Gates advance from recorded evidence, not agent reports. Stage owners are attached work sessions; assigning another owner starts a fresh run."</p>
+            {move || error.get().map(|message| view! { <ErrorBox message /> })}
+            {move || loaded.get().map(|result| match result {
+                Err(message) => view! { <ErrorBox message /> }.into_any(),
+                Ok(data) if data.columns.is_empty() => view! { <p class="text-muted">"No adopted lines. Copy the starter in the contract editor, edit it and save to adopt it."</p> }.into_any(),
+                Ok(data) => view! {
+                    <div class="flex gap-3 overflow-x-auto" data-line-columns="">
+                        {data.columns.into_iter().map(|column| view! {
+                            <section class="min-w-48 flex-1 space-y-2 rounded bg-zinc-100 p-2 dark:bg-zinc-900">
+                                <h3 class="font-medium">{format!("{} · {}", column.line, column.stage)}</h3>
+                                {column.cards.into_iter().map(|card| view! {
+                                    <article class="space-y-1 rounded border bg-white p-2 dark:bg-zinc-950" data-line-card="">
+                                        <Go to=View::Work { id: card.work.clone() } class="font-medium underline">{card.title}</Go>
+                                        <p class="text-xs text-muted">{format!("{} · {}s in stage", card.last_outcome, card.stage_ms / 1000)}</p>
+                                        <p class="break-all text-xs text-muted">{format!("Owner: {}", card.owner_session)}</p>
+                                    </article>
+                                }).collect_view()}
+                            </section>
+                        }).collect_view()}
+                    </div>
+                }.into_any(),
+            })}
+            <details>
+                <summary class="cursor-pointer">"Put work on a line / assign owner"</summary>
+                <div class="mt-2 grid gap-2">
+                    <input class=INPUT aria-label="Work item ID" placeholder="Work item ID" prop:value=move || work.get() on:input=move |ev| work.set(event_target_value(&ev)) />
+                    <input class=INPUT aria-label="Adopted line name" placeholder="Adopted line name" prop:value=move || line.get() on:input=move |ev| line.set(event_target_value(&ev)) />
+                    <input class=INPUT aria-label="Owner session ID" placeholder="Attached owner session ID" prop:value=move || owner.get() on:input=move |ev| owner.set(event_target_value(&ev)) />
+                    <input class=INPUT type="number" aria-label="Queue priority" prop:value=move || priority.get().to_string() on:input=move |ev| priority.set(event_target_value(&ev).parse().unwrap_or(0)) />
+                    <div class="flex gap-2">
+                        <button class=BUTTON disabled=move || saving.get() on:click=enroll>"Put on line"</button>
+                        <button class=BUTTON_QUIET disabled=move || saving.get() on:click=assign>"Assign owner"</button>
+                    </div>
+                </div>
+            </details>
+        </section>
     }
 }
 

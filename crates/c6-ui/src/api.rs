@@ -2064,6 +2064,18 @@ pub async fn project_contract_set(
     send_json(Request::put(&format!("/api/v1/projects/{}/contract", enc(&id))), change).await
 }
 
+pub fn project_lines(id: String) -> LocalBoxFuture<'static, Result<c6_api::lines::LineView, String>> {
+    get_json(format!("/api/v1/projects/{}/lines", enc(&id)))
+}
+
+pub async fn project_line_enroll(id: String, input: &c6_api::lines::Enroll) -> Result<c6_api::lines::LineView, String> {
+    send_json(Request::post(&format!("/api/v1/projects/{}/lines", enc(&id))), input).await
+}
+
+pub async fn project_line_assign(id: String, input: &c6_api::lines::AssignOwner) -> Result<c6_api::lines::LineView, String> {
+    send_json(Request::post(&format!("/api/v1/projects/{}/lines/owner", enc(&id))), input).await
+}
+
 pub async fn project_work(id: String, work: String, phase: String) -> Result<ProjectItem, String> {
     send_json(
         Request::post(&format!("/api/v1/projects/{}/work", enc(&id))),

@@ -151,8 +151,10 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
         priority: if d.priority == "high" { "high" } else { "normal" },
         // Policy acceptance needs the browser's authenticated origin, not
         // an actionable notification bearer link.
-        session_id: (!d.options.is_empty() && !reference.starts_with("contract:")).then(|| "dc:".to_owned()),
-        call_id: (!d.options.is_empty() && !reference.starts_with("contract:")).then(|| d.id.to_string()),
+        session_id: (!d.options.is_empty() && !reference.starts_with("contract:") && !reference.starts_with("line:"))
+            .then(|| "dc:".to_owned()),
+        call_id: (!d.options.is_empty() && !reference.starts_with("contract:") && !reference.starts_with("line:"))
+            .then(|| d.id.to_string()),
         labels: Vec::new(),
         path: None,
     });
@@ -345,6 +347,7 @@ async fn act(
         }
         (Some("docwrite"), Some(_), Some(_)) => crate::docs::session::decided(st, reference, option).await?,
         (Some("contract"), Some(_), Some(_)) => crate::project_contract::decided(st, d, option).await?,
+        (Some("line"), Some(_), Some(_)) => crate::lines::decided(st, d, option).await?,
         (Some("agentop"), Some(_), Some(_)) => crate::agent_ops::decided(st, d, option).await?,
         (Some("watch"), Some(_), Some(_)) => crate::watchers::decided(st, d, option).await?,
         (Some("workflow"), Some(run), Some(step)) => {

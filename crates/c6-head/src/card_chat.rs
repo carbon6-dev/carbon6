@@ -506,6 +506,9 @@ fn snapshot(d: &api::Decision) -> Value {
 
 fn revised(d: &api::Decision, input: &Value) -> anyhow::Result<api::Decision> {
     let obj = input.as_object().ok_or_else(|| bad_request("a revision must be an object"))?;
+    if d.source == "line" && obj.contains_key("context") {
+        return Err(bad_request("stage approval evidence is head-owned; only its wording may be revised"));
+    }
     if d.kind == "task" && !d.context.is_object() {
         return Err(bad_request("this task card has no valid object context to revise"));
     }

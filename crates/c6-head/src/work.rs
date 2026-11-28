@@ -841,6 +841,7 @@ async fn view(st: &HeadState, rows: Vec<Stored>) -> anyhow::Result<Vec<WorkItem>
 
 /// As they are at `now`.
 async fn view_at(st: &HeadState, rows: Vec<Stored>, now: i64) -> anyhow::Result<Vec<WorkItem>> {
+    let mut line_states = crate::lines::work_states(st, &rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()).await?;
     // The memex's requests, per realm, in one call each.
     let mut requests: HashMap<(String, i64), Value> = HashMap::new();
     let mut wanted: HashMap<String, Vec<i64>> = HashMap::new();
@@ -883,6 +884,7 @@ async fn view_at(st: &HeadState, rows: Vec<Stored>, now: i64) -> anyhow::Result<
             p => crate::projects::title_of(st, &r.realm, p).await.unwrap_or_default(),
         };
         out.push(WorkItem {
+            line_state: line_states.remove(&r.id),
             project_title,
             id: r.id,
             realm: r.realm,
