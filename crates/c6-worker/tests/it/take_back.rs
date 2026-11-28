@@ -161,10 +161,10 @@ fn user(command: &str) -> session_event::Kind {
     session_event::Kind::User(UserMessage { command_id: command.into(), text: "same text".into(), ..Default::default() })
 }
 
-type Inbox = tokio::sync::mpsc::Receiver<Result<c6_proto::HeadMsg, tonic::Status>>;
+type Inbox = c6_link::Receiver<Result<c6_proto::HeadMsg, tonic::Status>>;
 
 async fn attach<'a>(f: &'a Fixture, capabilities: &[&str]) -> (c6_head::registry::ConnGuard<'a>, Inbox) {
-    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let (tx, rx) = c6_head::registry::HeadTx::new();
     (f.head.state.registry.attach(f.worker, now_ms(), tx, capabilities.iter().map(|s| (*s).into()).collect(), "worker").await, rx)
 }
 

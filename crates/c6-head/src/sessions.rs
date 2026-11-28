@@ -799,11 +799,65 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
     }))
 }
 
+/// Answers a worker's question about one session's configuration
+/// (lazy_specs_v1, docs/control-plane.md §5.3): the current derived snapshot,
+/// unless the worker's digest says it already has it. A session that is not
+/// this worker's, or gets no worker refresh, is answered with nothing to
+/// change, so its turns are not held up.
+pub async fn spec_reply(st: &HeadState, worker: WorkerId, capabilities: &[String], pull: c6_proto::SpecPull) -> c6_proto::SpecReply {
+    // Read before building: a change made meanwhile has a newer revision,
+    // so the worker asks again.
+    let rev = st.registry.config_rev();
+    let mut reply = c6_proto::SpecReply {
+        request_id: pull.request_id,
+        session_id: pull.session_id.clone(),
+        ownership_epoch: pull.ownership_epoch,
+        rev,
+        ..Default::default()
+    };
+    let result: anyhow::Result<()> = async {
+        let Some(row) = st.store.session(&pull.session_id).await? else { return Ok(()) };
+        if row.worker_id != worker.to_string()
+            || row.ownership_epoch as u64 != pull.ownership_epoch
+            || !st.store.session_routable(&row.id, worker, row.ownership_epoch).await?
+        {
+            return Ok(());
+        }
+        let Some(mut command) = refresh_spec(st, &row).await? else { return Ok(()) };
+        prepare_worker_subagents(capabilities, &mut command)?;
+        let digest = spec_digest(&command);
+        if digest != pull.have_digest {
+            reply.refresh = Some(command);
+        }
+        reply.digest = digest;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        reply.error = format!("{e:#}");
+    }
+    reply
+}
+
+/// What identifies a configuration snapshot: its settings, not the command
+/// that carries them.
+fn spec_digest(command: &SessionCommand) -> String {
+    use prost::Message;
+    use sha2::Digest;
+    match &command.kind {
+        Some(session_command::Kind::RefreshSpec(spec)) => hex::encode(sha2::Sha256::digest(spec.encode_to_vec())),
+        _ => String::new(),
+    }
+}
+
 /// Publish current settings after a successful mutation, including to idle
 /// actors whose next turn may be started by worker-local background work.
 /// Root edits can affect descendants in any realm; each row resolves its
 /// own effective settings rather than inheriting the editing request's scope.
 pub async fn refresh_specs(st: &HeadState, worker: Option<WorkerId>) -> anyhow::Result<()> {
+    // Lazy workers get one notice and pull per session; the rest below are
+    // for workers that predate lazy_specs_v1.
+    st.registry.config_changed();
     let rows: Vec<SessionRow> =
         sqlx::query_as("SELECT * FROM sessions WHERE archived = 0 AND last_seq > 0").fetch_all(&st.store.pool).await?;
     for row in rows {
@@ -813,7 +867,8 @@ pub async fn refresh_specs(st: &HeadState, worker: Option<WorkerId>) -> anyhow::
                 return Ok(());
             }
             let Some(live) = st.registry.get(worker_id) else { return Ok(()) };
-            if !live.capabilities.iter().any(|c| c == c6_proto::SESSION_SPEC_REFRESH_CAPABILITY)
+            if live.capabilities.iter().any(|c| c == c6_proto::LAZY_SPECS_CAPABILITY)
+                || !live.capabilities.iter().any(|c| c == c6_proto::SESSION_SPEC_REFRESH_CAPABILITY)
                 || !st.store.session_routable(&row.id, worker_id, row.ownership_epoch).await?
             {
                 return Ok(());
@@ -2097,11 +2152,19 @@ pub async fn subagent_limits(st: &HeadState, realm: Option<&str>) -> anyhow::Res
 /// Refresh every live session, including descendants. Resolve each realm's
 /// effective setting separately so a root edit cannot overwrite an override.
 pub async fn refresh_notice_limits(st: &HeadState, worker: Option<WorkerId>) -> anyhow::Result<()> {
+    // A settings change, not one worker's attach or move: lazy workers check.
+    if worker.is_none() {
+        st.registry.config_changed();
+    }
     let sessions: Vec<SessionRow> = sqlx::query_as("SELECT * FROM sessions WHERE archived = 0").fetch_all(&st.store.pool).await?;
     for session in sessions {
         let worker_id: WorkerId = session.worker_id.parse()?;
+        // Lazy workers take notice settings with each session's pulled configuration.
         if worker.is_some_and(|id| id != worker_id)
-            || !st.registry.get(worker_id).is_some_and(|live| live.capabilities.iter().any(|c| c == "notice_settings_v1"))
+            || !st.registry.get(worker_id).is_some_and(|live| {
+                live.capabilities.iter().any(|c| c == "notice_settings_v1")
+                    && !live.capabilities.iter().any(|c| c == c6_proto::LAZY_SPECS_CAPABILITY)
+            })
         {
             continue;
         }
@@ -4421,7 +4484,7 @@ mod input_compatibility_tests {
                 .enqueue_command(&NewCommand { id, session_id: "session", worker_id: worker, data, text: Some("old text") })
                 .await
                 .unwrap();
-            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let (tx, mut rx) = crate::registry::HeadTx::new();
             let mut capabilities = vec!["queue_ops".into(), "send_now".into()];
             if capable {
                 capabilities.push("user_input_prompt_v1".into());
@@ -4497,7 +4560,7 @@ mod input_compatibility_tests {
         }
         assert_eq!(pending_of(st, "session", "take").await.unwrap().unwrap().1, input);
         assert_eq!(st.store.message_attachments("session", "take").await.unwrap(), Some(input.attachments.clone()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (tx, mut rx) = crate::registry::HeadTx::new();
         let guard = st.registry.attach(worker, now_ms(), tx, vec!["queue_ops".into()], "worker").await;
         let reply = async {
             let message = rx.recv().await.unwrap().unwrap();

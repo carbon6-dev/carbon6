@@ -210,12 +210,12 @@ async fn an_older_worker_still_gets_what_its_sessions_use() {
 }
 
 /// What the head sends a worker.
-type Inbox = tokio::sync::mpsc::Receiver<Result<c6_proto::HeadMsg, tonic::Status>>;
+type Inbox = c6_link::Receiver<Result<c6_proto::HeadMsg, tonic::Status>>;
 
 /// A live connection for a worker in the head's registry: the guard that
 /// takes its answers, and what the head sends it.
 async fn attach<'a>(st: &'a HeadState, id: WorkerId, since: i64, caps: &[&str]) -> (c6_head::registry::ConnGuard<'a>, Inbox) {
-    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let (tx, rx) = c6_head::registry::HeadTx::new();
     (st.registry.attach(id, since, tx, caps.iter().map(|c| c.to_string()).collect(), "worker").await, rx)
 }
 

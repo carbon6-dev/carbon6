@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail};
 use c6_proto::{CredentialGrant, CredentialRequest, EphemeralEvent, WorkerMsg, ephemeral_event, worker_msg};
 use futures::StreamExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 const CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// One accepted model call may bridge several reconnect attempts. Individual
@@ -19,6 +19,9 @@ const CREDENTIAL_RECOVERY: Duration = Duration::from_secs(5 * 60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Refresh credentials this long before they expire.
 const EXPIRY_MARGIN_MS: i64 = 60_000;
+
+/// What the worker sends the head (docs/control-plane.md).
+pub(crate) type WorkerTx = c6_link::Outbox<WorkerMsg>;
 
 fn is_session_model(session_id: &str, connection_id: &str) -> bool {
     !session_id.is_empty() && !connection_id.starts_with("secret:")
@@ -52,7 +55,7 @@ pub trait LocalHead: Send + Sync {
 pub struct HeadLink {
     /// Set when the head is in this process.
     local: std::sync::OnceLock<Arc<dyn LocalHead>>,
-    outbound: Mutex<Option<mpsc::Sender<WorkerMsg>>>,
+    outbound: Mutex<Option<WorkerTx>>,
     attached: tokio::sync::Notify,
     stopped: AtomicBool,
     /// Advisory from a planned head update; bounded locally even if malformed.
@@ -70,6 +73,7 @@ pub struct HeadLink {
     cache_generation: AtomicU64,
     next_request: AtomicU64,
     calls: Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>,
+    spec_pulls: Mutex<HashMap<u64, oneshot::Sender<c6_proto::SpecReply>>>,
 }
 
 struct CallRegistration<'a> {
@@ -98,7 +102,7 @@ impl HeadLink {
         link
     }
 
-    pub(crate) fn connected(&self, tx: mpsc::Sender<WorkerMsg>) {
+    pub(crate) fn connected(&self, tx: WorkerTx) {
         let mut outbound = self.outbound.lock().unwrap();
         let mut cache = self.cache.lock().unwrap();
         // Model grants bridge a transient outage, but a new attachment
@@ -115,6 +119,7 @@ impl HeadLink {
         *outbound = None;
         self.waiters.lock().unwrap().clear(); // waiters see a closed channel
         self.calls.lock().unwrap().clear();
+        self.spec_pulls.lock().unwrap().clear();
     }
 
     pub(crate) fn stop_credentials(&self) {
@@ -144,6 +149,34 @@ impl HeadLink {
             Ok(Ok(r)) => r.map_err(|e| anyhow!(e)),
             Ok(Err(_)) => bail!("head connection closed during {method}"),
             Err(_) => bail!("no answer from the head to {method} in {}s", CALL_TIMEOUT.as_secs()),
+        }
+    }
+
+    /// Asks the head for a session's current configuration, given the digest
+    /// of what it last gave (docs/control-plane.md §5.3).
+    pub(crate) async fn pull_spec(&self, session_id: &str, ownership_epoch: u64, have_digest: &str) -> anyhow::Result<c6_proto::SpecReply> {
+        let tx = self.outbound.lock().unwrap().clone().ok_or_else(|| anyhow!("not connected to the head"))?;
+        let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (done, wait) = oneshot::channel();
+        self.spec_pulls.lock().unwrap().insert(request_id, done);
+        let pull =
+            c6_proto::SpecPull { request_id, session_id: session_id.to_owned(), ownership_epoch, have_digest: have_digest.to_owned() };
+        if tx.send(WorkerMsg { msg: Some(worker_msg::Msg::SpecPull(pull)) }).await.is_err() {
+            self.spec_pulls.lock().unwrap().remove(&request_id);
+            bail!("head connection closed while checking configuration");
+        }
+        let reply = tokio::time::timeout(CALL_TIMEOUT, wait).await;
+        self.spec_pulls.lock().unwrap().remove(&request_id);
+        match reply {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => bail!("head connection closed while checking configuration"),
+            Err(_) => bail!("no configuration from the head in {}s", CALL_TIMEOUT.as_secs()),
+        }
+    }
+
+    pub(crate) fn on_spec_reply(&self, reply: c6_proto::SpecReply) {
+        if let Some(w) = self.spec_pulls.lock().unwrap().remove(&reply.request_id) {
+            let _ = w.send(reply);
         }
     }
 
@@ -179,7 +212,7 @@ impl HeadLink {
                 reason: reason.into(),
                 ownership_epoch,
             };
-            let _ = tx.try_send(WorkerMsg { msg: Some(worker_msg::Msg::Rejected(rejected)) });
+            let _ = tx.push(WorkerMsg { msg: Some(worker_msg::Msg::Rejected(rejected)) });
         }
     }
 
@@ -460,7 +493,7 @@ impl HeadLink {
         {
             let outbound = self.outbound.lock().unwrap();
             // Do not register a request after disconnect cleared the waiters.
-            if !outbound.as_ref().is_some_and(|current| current.same_channel(&tx)) {
+            if !outbound.as_ref().is_some_and(|current| current.same(&tx)) {
                 return self.credential_transport_failure(&key, generation, refresh, &tx);
             }
             self.waiters.lock().unwrap().insert(request_id, done);
@@ -485,7 +518,7 @@ impl HeadLink {
             Err(_) => return self.credential_transport_failure(&key, generation, refresh, &tx),
         };
         let outbound = self.outbound.lock().unwrap();
-        if self.stopped.load(Ordering::Relaxed) || outbound.as_ref().is_some_and(|current| !current.same_channel(&tx)) {
+        if self.stopped.load(Ordering::Relaxed) || outbound.as_ref().is_some_and(|current| !current.same(&tx)) {
             // A reply queued just before a disconnect does not authorize
             // a call once a replacement head is attached (or the link stopped).
             return Err(CredentialTransport(Some(tx.downgrade())).into());
@@ -507,7 +540,7 @@ impl HeadLink {
         key: &(String, String),
         generation: u64,
         refresh: bool,
-        tx: &mpsc::Sender<WorkerMsg>,
+        tx: &WorkerTx,
     ) -> anyhow::Result<CredentialGrant> {
         if !refresh && is_session_model(&key.0, &key.1) {
             let cache = self.cache.lock().unwrap();
@@ -553,7 +586,7 @@ impl Drop for CredentialWaiter<'_> {
 }
 
 #[derive(Debug)]
-struct CredentialTransport(Option<mpsc::WeakSender<WorkerMsg>>);
+struct CredentialTransport(Option<c6_link::WeakOutbox<WorkerMsg>>);
 
 impl std::fmt::Display for CredentialTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -785,15 +818,18 @@ mod tests {
     async fn cancelled_head_call_removes_registration_during_send_and_reply_wait() {
         for blocked_send in [true, false] {
             let link = HeadLink::default();
-            let (tx, mut rx) = mpsc::channel(1);
+            // Calls share one flow; holding one message, already full when blocked.
+            let (tx, mut rx) = WorkerTx::with_flow_limit(1);
             if blocked_send {
-                tx.try_send(WorkerMsg::default()).unwrap();
+                let filler = c6_proto::HeadCall { method: "filler".into(), ..Default::default() };
+                tx.try_send(WorkerMsg { msg: Some(worker_msg::Msg::HeadCall(filler)) }).unwrap();
             }
             link.connected(tx);
             let mut call = Box::pin(link.call("test", serde_json::Value::Null));
             assert!(futures::poll!(call.as_mut()).is_pending());
             assert_eq!(link.calls.lock().unwrap().len(), 1);
-            assert_eq!(rx.try_recv().unwrap().msg.is_none(), blocked_send);
+            let Some(worker_msg::Msg::HeadCall(first)) = rx.try_recv().unwrap().msg else { panic!("expected a call") };
+            assert_eq!(first.method == "filler", blocked_send);
             drop(call);
             assert!(link.calls.lock().unwrap().is_empty());
             assert!(rx.try_recv().is_err());
@@ -833,7 +869,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_text_is_sent_before_what_comes_next() {
         let link = HeadLink::default();
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = WorkerTx::new();
         link.connected(tx);
         link.ephemeral(text("a", 1, "Hel"));
         link.ephemeral(text("a", 1, "lo"));
@@ -890,14 +926,14 @@ mod tests {
         assert_eq!(head.calls.load(Ordering::Relaxed), 2);
     }
 
-    fn take_request(rx: &mut mpsc::Receiver<WorkerMsg>) -> CredentialRequest {
+    fn take_request(rx: &mut c6_link::Receiver<WorkerMsg>) -> CredentialRequest {
         let Some(worker_msg::Msg::CredentialRequest(req)) = rx.try_recv().unwrap().msg else { panic!("expected credential request") };
         assert!(req.supports_alias, "the worker must advertise that it won't cache alias grants");
         req
     }
 
-    fn attach(link: &HeadLink) -> mpsc::Receiver<WorkerMsg> {
-        let (tx, rx) = mpsc::channel(8);
+    fn attach(link: &HeadLink) -> c6_link::Receiver<WorkerMsg> {
+        let (tx, rx) = WorkerTx::new();
         link.connected(tx);
         rx
     }

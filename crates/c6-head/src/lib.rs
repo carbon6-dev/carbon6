@@ -66,6 +66,8 @@ pub mod push;
 pub mod quotas;
 pub mod realms;
 pub mod recent;
+/// Largest message either way on a worker link (a `Restore` carries a whole session log).
+pub(crate) const MAX_WORKER_MESSAGE: usize = 64 * 1024 * 1024;
 pub mod registry;
 pub mod remote;
 pub mod schema;
@@ -494,8 +496,8 @@ async fn start_bound(
         .add_service(EnrollmentServer::new(hub::EnrollmentSvc(state.clone())))
         .add_service(
             WorkerHubServer::new(hub::HubSvc(state.clone()))
-                .max_decoding_message_size(64 * 1024 * 1024)
-                .max_encoding_message_size(64 * 1024 * 1024),
+                .max_decoding_message_size(MAX_WORKER_MESSAGE)
+                .max_encoding_message_size(MAX_WORKER_MESSAGE),
         );
     let token = shutdown.clone();
     tasks.spawn(async move { grpc.serve_with_incoming_shutdown(incoming, token.cancelled_owned()).await.context("worker port") });

@@ -75,6 +75,40 @@ async fn enroll_attach_restart_revoke() {
 }
 
 #[tokio::test]
+async fn control_messages_travel_on_their_own_connection() {
+    let head_dir = tempfile::tempdir().unwrap();
+    let worker_dir = tempfile::tempdir().unwrap();
+    let listeners = crate::HeadListeners::new();
+    let head = listeners.start(head_config(head_dir.path())).await;
+    let enrollment = c6_head::api::new_enrollment(&head.state, Some("controlbox")).await.unwrap();
+    enroll::enroll(&enrollment.token).await.unwrap().save(worker_dir.path()).unwrap();
+    let identity = Identity::load(worker_dir.path()).unwrap();
+    let id = identity.meta.worker_id;
+    let (state_tx, mut state_rx) = watch::channel(ConnState::Connecting);
+    let stop = CancellationToken::new();
+    let worker = Worker::open(&worker_dir.path().join("state"), identity).await.unwrap();
+    let run = tokio::spawn(conn::run(worker.clone(), state_tx, stop.clone()));
+    wait_for(&mut state_rx, |s| matches!(s, ConnState::Attached { .. })).await;
+
+    // After Welcome the worker opens a second connection for control
+    // (docs/control-plane.md §3); the head binds the attach's control lane to it.
+    c6_testkit::eventually("the worker's control connection", async || head.state.registry.control_connected(id).then_some(())).await;
+    // Pings and pongs now cross it: the head keeps hearing from the worker.
+    let before = head.state.registry.get(id).unwrap().last_seen;
+    c6_testkit::eventually("a heartbeat over the control connection", async || {
+        (head.state.registry.get(id)?.last_seen > before).then_some(())
+    })
+    .await;
+    // A head call answered on the control plane round-trips.
+    let status = worker.link.call("update.status", serde_json::json!({"state": "idle"})).await;
+    assert!(status.is_ok() || status.as_ref().is_err_and(|e| !e.to_string().contains("no answer")), "{status:?}");
+
+    stop.cancel();
+    c6_testkit::within("the worker to stop", run).await.unwrap().unwrap();
+    head.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn wrong_ca_fingerprint_is_rejected() {
     let head_dir = tempfile::tempdir().unwrap();
     let head = c6_head::start(head_config(head_dir.path())).await.unwrap();

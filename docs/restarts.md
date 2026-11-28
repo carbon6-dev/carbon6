@@ -25,7 +25,10 @@ retryable transport failure. A provider's 401 refresh uses the same transport
 recovery without ever reusing the refused token.
 
 The head answers credentials from a connection-scoped control lane, not behind
-ordered event upload, spec refresh or replayed commands. Authorization uses the
+ordered event upload, spec refresh or replayed commands. Until 2026-11-28 the
+replies still shared one outbound queue with all of that; docs/control-plane.md
+separates them for real, in their own queue and, with `control_plane_v1`, on
+their own connection. Authorization uses the
 durable session row (the root row for local children), not registration on a
 particular stream. This matters for sessions created immediately before an
 update. Grant logging identifies both the requested session and its root;

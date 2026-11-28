@@ -17,6 +17,21 @@ pub const SESSION_MOVE_CAPABILITY: &str = "session_move_v1";
 pub const SESSION_MOVE_TARGET_CAPABILITY: &str = "session_move_target_v1";
 /// The worker journals derived configuration and applies it between turns.
 pub const SESSION_SPEC_REFRESH_CAPABILITY: &str = "session_spec_refresh_v1";
+/// A second connection for control messages only (docs/control-plane.md §3).
+pub const CONTROL_PLANE_CAPABILITY: &str = "control_plane_v1";
+/// The data stream is chunked and credit-controlled (docs/control-plane.md §4).
+pub const DATA_PLANE_CAPABILITY: &str = "data_plane_v1";
+/// Sessions pull revisioned configuration before a turn instead of receiving
+/// every session's snapshot on attach (docs/control-plane.md §5).
+pub const LAZY_SPECS_CAPABILITY: &str = "lazy_specs_v1";
+/// Pings carry liveness changes rather than every session (docs/control-plane.md §6).
+pub const LIVENESS_DELTA_CAPABILITY: &str = "liveness_delta_v1";
+
+/// Head calls answered on the control plane: small, and needed while
+/// session traffic is backed up (docs/control-plane.md §3.1).
+pub fn is_control_call(method: &str) -> bool {
+    matches!(method, "update.status" | "disk.pressure" | "session.guard" | "session.recovery_status")
+}
 
 impl CreateSession {
     /// Deliberate allowlist: a configuration refresh cannot change identity,

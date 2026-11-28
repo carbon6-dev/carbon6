@@ -584,7 +584,7 @@ mod tests {
             .execute(st.store.pool())
             .await
             .unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let (tx, _rx) = crate::registry::HeadTx::new();
         let live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
         let health = |epoch, next| SessionLivenessReport {
             sessions: vec![c6_proto::SessionLiveness {
@@ -594,6 +594,7 @@ mod tests {
                 keep_warm_next_ms: next,
                 ..Default::default()
             }],
+            ..Default::default()
         };
         let mut rows = vec![crate::convert::session(&st.store.session("session").await.unwrap().unwrap(), None)];
         report(st, worker, live.conn_id, health(3, 123_000)).await;
@@ -619,7 +620,7 @@ mod tests {
         assert_eq!(rows[0].keep_warm_next_ms, None, "ownership transfer invalidates the old deadline");
         sqlx::query("UPDATE sessions SET ownership_epoch = 3 WHERE id = 'session'").execute(st.store.pool()).await.unwrap();
 
-        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let (tx, _rx) = crate::registry::HeadTx::new();
         let replacement = st.registry.attach(worker, 1, tx, vec![], "worker").await;
         hydrate_sessions(st, &mut rows).await.unwrap();
         assert!(rows[0].waiting_on.is_empty(), "reconnection invalidates previous connection evidence");
@@ -645,7 +646,7 @@ mod tests {
             .execute(st.store.pool())
             .await
             .unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = crate::registry::HeadTx::new();
         let live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
         report(
             st,
@@ -659,6 +660,7 @@ mod tests {
                     reason: "waiting for disk space".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         )
         .await;
@@ -710,7 +712,7 @@ mod tests {
             .await
             .unwrap();
         let now = now_ms();
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = crate::registry::HeadTx::new();
         let live = st.registry.attach(worker, now, tx, vec![], "worker").await;
         drop(live);
         sqlx::query("INSERT INTO update_machines (machine, version, state, started_at, updated_at) VALUES (?, 'test', 'installing', ?, ?)")
@@ -929,7 +931,7 @@ mod tests {
                     .execute(st.store.pool()).await.unwrap();
             }
             st.store.add_remote_delegation("input", "child", "parent", "call").await.unwrap();
-            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let (tx, _rx) = crate::registry::HeadTx::new();
             let live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
             let health = |alive| SessionLivenessReport {
                 sessions: vec![
@@ -954,6 +956,7 @@ mod tests {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             };
             report(st, worker, live.conn_id, health(true)).await;
             let now = now_ms() + 3_600_000;
@@ -1000,7 +1003,7 @@ mod tests {
         // Both processes were observed on this head, then genuinely vanished;
         // this is ordinary disconnect grace, not startup reattachment.
         for worker in [parent, child] {
-            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let (tx, _rx) = crate::registry::HeadTx::new();
             drop(st.registry.attach(worker, now_ms(), tx, vec![], "worker").await);
         }
         let now = now_ms();
@@ -1066,12 +1069,13 @@ mod tests {
         }
         sqlx::query("INSERT INTO goals (session_id, text, state, max_turns, deadline, created_at, updated_at) VALUES ('child:one', '', 'active', 3, 0, 0, 0)")
             .execute(pool).await.unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = crate::registry::HeadTx::new();
         let first = st.registry.attach(worker, 1, tx.clone(), vec![], "worker").await;
         let original = st.store.session("child:one").await.unwrap().unwrap();
         let stamp = st.registry.connection_stamp(worker);
         let health = |state| SessionLivenessReport {
             sessions: vec![SessionLiveness { session_id: original.id.clone(), actor_state: state as i32, ..Default::default() }],
+            ..Default::default()
         };
         let cause = "session actor stopped: test";
         report(st, worker, first.conn_id, health(SessionActorState::Stopped)).await;

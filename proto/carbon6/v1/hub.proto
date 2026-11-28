@@ -31,6 +31,13 @@ message EnrollResponse {
 service WorkerHub {
   rpc Attach(stream WorkerMsg) returns (stream HeadMsg);
 
+  // The control plane (docs/control-plane.md §3): a second connection that
+  // carries only small control messages, so session traffic queued on the
+  // Attach connection (in sockets, proxies or HTTP/2 windows) never delays
+  // pings, credentials or configuration notices. The first message is
+  // ControlOpen naming the Attach it belongs to.
+  rpc Control(stream WorkerMsg) returns (stream HeadMsg);
+
   // A terminal's byte stream. Opened by the worker when the head asks it to
   // (RpcRequest "pty.attach"), so terminal traffic gets its own HTTP/2
   // stream and never delays the control stream.
@@ -100,7 +107,42 @@ message WorkerMsg {
     RpcResponse rpc_response = 7;
     HeadCall head_call = 8;
     MachineSample machine_sample = 9;
+    // Data plane (docs/control-plane.md §4): part of a larger message.
+    LinkChunk chunk = 10;
+    // Control plane: bytes received on the peer's data stream so far.
+    DataCredit credit = 11;
+    // First message on a Control stream.
+    ControlOpen control_open = 12;
+    // A session's current derived configuration, if it changed (§5.3).
+    SpecPull spec_pull = 13;
   }
+}
+
+// One piece of an encoded WorkerMsg or HeadMsg too large to send whole.
+// Pieces of one stream_id arrive in order; the last one completes it.
+message LinkChunk {
+  uint64 stream_id = 1;
+  bool last = 2;
+  bytes data = 3;
+}
+
+// Flow control for the data plane: the receiver's running total of data
+// bytes read from the stream. The sender keeps at most a window in flight.
+message DataCredit {
+  uint64 received_bytes = 1;
+}
+
+message ControlOpen {
+  // Welcome.control_token of the Attach this control stream belongs to.
+  string token = 1;
+}
+
+message SpecPull {
+  uint64 request_id = 1;
+  string session_id = 2;
+  uint64 ownership_epoch = 3;
+  // Digest of the derived configuration the worker has installed; empty if none.
+  string have_digest = 4;
 }
 
 // Observational, best-effort telemetry; JSON c6_api::machines::MachineSample.
@@ -119,7 +161,29 @@ message HeadMsg {
     RpcRequest rpc_request = 6;
     HeadCallReply head_call_reply = 7;
     RestartExpected restart_expected = 8;
+    LinkChunk chunk = 9;
+    DataCredit credit = 10;
+    // Configuration changed on the head: sessions revalidate before their next turn.
+    ConfigChanged config_changed = 11;
+    SpecReply spec_reply = 12;
   }
+}
+
+message ConfigChanged {
+  uint64 rev = 1;
+}
+
+message SpecReply {
+  uint64 request_id = 1;
+  string session_id = 2;
+  uint64 ownership_epoch = 3;
+  uint64 rev = 4;
+  // Digest of the current derived configuration.
+  string digest = 5;
+  // Absent when the worker's digest is current.
+  SessionCommand refresh = 6;
+  // Set when the head cannot give this session's configuration.
+  string error = 7;
 }
 
 // Advisory only: never interrupts actors or authorizes cached credentials.
@@ -152,6 +216,14 @@ message Welcome {
   optional double machine_disk_warn_percent = 8;
   // The ordered command stream ends its initial config batch with SpecsReady.
   bool session_spec_refresh = 9;
+  // Present when the head accepts a Control stream for this attach.
+  string control_token = 10;
+  // Head capabilities (control_plane_v1, data_plane_v1, lazy_specs_v1, ...).
+  repeated string capabilities = 11;
+  // The head's configuration revision (lazy_specs_v1).
+  uint64 config_rev = 12;
+  // Data plane: bytes the worker may have in flight before credit arrives.
+  uint64 data_window = 13;
 }
 
 message Ping {
@@ -164,6 +236,13 @@ message Ping {
 
 message SessionLivenessReport {
   repeated SessionLiveness sessions = 1;
+  // liveness_delta_v1: when set, sessions holds only entries changed since
+  // report `base`; entries in `gone` left. A head missing `base` asks for a
+  // full report with Pong.want_full_liveness.
+  bool delta = 2;
+  uint64 seq = 3;
+  uint64 base = 4;
+  repeated string gone = 5;
 }
 
 message SessionLiveness {
@@ -218,4 +297,6 @@ enum HeldProcessState {
 
 message Pong {
   uint64 nonce = 1;
+  // The head lost track of liveness deltas; the next ping carries everything.
+  bool want_full_liveness = 2;
 }

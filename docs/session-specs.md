@@ -75,6 +75,20 @@ to refresh those settings independently.
 
 ## Delivery and compatibility
 
+Workers and heads that both advertise `lazy_specs_v1` use a different path
+(docs/control-plane.md §5):
+- The head sends no snapshots on attach and none on settings edits. Instead
+  it raises a configuration revision and sends one `ConfigChanged` per
+  worker.
+- Before a session's next turn, the session asks for its own snapshot with
+  `SpecPull`, giving the digest of the last one it got. The head answers
+  with the current snapshot or "unchanged".
+- Only that session waits. Live sessions also check after a change; dormant
+  ones are never loaded for it.
+- `Create` and `Restore` still carry a whole, current spec.
+
+The rest of this section describes workers and heads without it.
+
 Workers advertise `session_spec_refresh_v1`. On attach the head sends each
 owned journal's current derived snapshot on the exact attaching connection,
 fenced by ownership epoch, before replaying durable commands. A worker-wide

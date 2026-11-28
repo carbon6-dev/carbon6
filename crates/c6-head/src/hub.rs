@@ -10,23 +10,32 @@ use c6_proto::{
     pty_frame, worker_hub_server::WorkerHub, worker_msg,
 };
 use futures::Stream;
+use prost::Message as _;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{info, warn};
 
+use crate::registry::HeadTx;
 use crate::store::NewWorker;
 use crate::{HeadState, sessions};
 
 /// How long a worker may stay silent before the head drops it. Workers ping
 /// every 10s.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const OUTBOUND_CAPACITY: usize = 1024;
-// Event batches can be large. Bound the amount buffered ahead of the ordered
-// persistence task; saturation backpressures the gRPC reader.
-const WORK_CAPACITY: usize = 4;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// What this head's worker link supports (docs/control-plane.md).
+const LINK_CAPABILITIES: &[&str] = &[
+    c6_proto::CONTROL_PLANE_CAPABILITY,
+    c6_proto::DATA_PLANE_CAPABILITY,
+    c6_proto::LAZY_SPECS_CAPABILITY,
+    c6_proto::LIVENESS_DELTA_CAPABILITY,
+];
+
+fn has(capabilities: &[String], capability: &str) -> bool {
+    capabilities.iter().any(|c| c == capability)
+}
 
 pub(crate) fn sqlite_busy(error: &anyhow::Error) -> bool {
     error.downcast_ref::<sqlx::Error>().is_some_and(|e| {
@@ -105,7 +114,58 @@ type PtyStream = Pin<Box<dyn Stream<Item = Result<PtyFrame, Status>> + Send>>;
 #[tonic::async_trait]
 impl WorkerHub for HubSvc {
     type AttachStream = HeadStream;
+    type ControlStream = HeadStream;
     type PtyStream = PtyStream;
+
+    /// A worker's control connection (docs/control-plane.md §3): it carries
+    /// the attach's control lane, and its messages go to the attach's reader.
+    async fn control(&self, req: Request<Streaming<WorkerMsg>>) -> Result<Response<HeadStream>, Status> {
+        use futures::StreamExt;
+        let st = self.0.clone();
+        let certs = req.peer_certs().ok_or_else(|| Status::unauthenticated("client certificate required"))?;
+        let (worker_id, _) = certs
+            .first()
+            .and_then(|c| crate::pki::worker_identity(c))
+            .ok_or_else(|| Status::unauthenticated("certificate has no worker identity"))?;
+        let mut inbound = req.into_inner();
+        let token = match tokio::time::timeout(HELLO_TIMEOUT, inbound.message()).await {
+            Ok(Ok(Some(WorkerMsg { msg: Some(worker_msg::Msg::ControlOpen(open)) }))) => open.token,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(Status::deadline_exceeded("no ControlOpen")),
+            _ => return Err(Status::invalid_argument("first message must be ControlOpen")),
+        };
+        let offer = st.registry.claim_control(&token, worker_id, HELLO_TIMEOUT).await.ok_or_else(|| Status::not_found("no such attach"))?;
+        let done = CancellationToken::new();
+        if let Some(previous) = offer.current.lock().unwrap().replace(done.clone()) {
+            previous.cancel();
+        }
+        let stream = offer.rx.clone().control_stream(offer.rx.bind_control());
+        let reader = done.clone();
+        tokio::spawn(async move {
+            let mut deadline = Instant::now() + IDLE_TIMEOUT;
+            loop {
+                tokio::select! {
+                    _ = offer.cancel.cancelled() => break,
+                    _ = reader.cancelled() => break,
+                    _ = tokio::time::sleep_until(deadline.into()) => {
+                        warn!(worker = %worker_id, "control connection silent; control goes back over the attach");
+                        break;
+                    }
+                    m = inbound.message() => match m {
+                        Ok(Some(msg)) => {
+                            deadline = Instant::now() + IDLE_TIMEOUT;
+                            if offer.inbox.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    },
+                }
+            }
+            reader.cancel();
+        });
+        Ok(Response::new(Box::pin(stream.take_until(done.cancelled_owned()))))
+    }
 
     /// A worker answering a terminal attach: hand the stream to the waiting
     /// browser connection identified by the attach token.
@@ -181,7 +241,9 @@ impl WorkerHub for HubSvc {
         retry_sqlite_busy(|| st.store.worker_attached(worker_id, hostname, os, arch, version, now_ms())).await.map_err(attach_error)?;
 
         let acks = retry_sqlite_busy(|| st.store.session_positions_for_epochs(worker_id, &hello.sessions)).await.map_err(attach_error)?;
-        let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        let (tx, rx) = crate::registry::HeadTx::new();
+        let control = hello.capabilities.iter().any(|c| c == c6_proto::CONTROL_PLANE_CAPABILITY);
+        let control_token = if control { uuid::Uuid::new_v4().to_string() } else { String::new() };
         let welcome = Welcome {
             protocol_version: c6_core::PROTOCOL_VERSION,
             head_version: c6_core::build().into(),
@@ -192,27 +254,49 @@ impl WorkerHub for HubSvc {
             machine_disk_hold_percent: Some(st.machines.config.disk_hold_percent),
             machine_disk_warn_percent: Some(st.machines.config.disk_warn_percent),
             session_spec_refresh: hello.capabilities.iter().any(|c| c == c6_proto::SESSION_SPEC_REFRESH_CAPABILITY),
+            control_token: control_token.clone(),
+            capabilities: LINK_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
+            config_rev: st.registry.config_rev(),
+            ..Default::default()
         };
-        tx.send(Ok(head(head_msg::Msg::Welcome(welcome)))).await.ok();
+        let _ = tx.push(Ok(head(head_msg::Msg::Welcome(welcome))));
+        let (control_tx, control_inbox) = mpsc::unbounded_channel();
+        let control_rx = rx.clone();
 
         tokio::spawn(async move {
             let guard = st.registry.attach(worker_id, now_ms(), tx.clone(), hello.capabilities.clone(), &role).await;
+            if control {
+                let offer = crate::registry::ControlOffer {
+                    worker_id,
+                    rx: control_rx,
+                    inbox: control_tx,
+                    cancel: guard.cancel.clone(),
+                    current: Arc::default(),
+                };
+                st.registry.offer_control(control_token.clone(), offer);
+            } else {
+                drop((control_rx, control_tx));
+            }
             if role == "memex" {
                 st.memex_feed.wake();
             }
             info!(worker = %worker_id, name = %row.name, version = %hello.version, "worker attached");
-            let settings = st.clone();
-            tokio::spawn(async move {
-                if let Err(e) = crate::sessions::refresh_notice_limits(&settings, Some(worker_id)).await {
-                    tracing::warn!(worker = %worker_id, "refreshing session settings after reconnect: {e:#}");
-                }
-            });
-            let reason = serve_worker(&st, &guard, &mut inbound, &tx, &hello).await;
+            // A lazy worker's sessions pull settings when they next run.
+            if !has(&hello.capabilities, c6_proto::LAZY_SPECS_CAPABILITY) {
+                let settings = st.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::sessions::refresh_notice_limits(&settings, Some(worker_id)).await {
+                        tracing::warn!(worker = %worker_id, "refreshing session settings after reconnect: {e:#}");
+                    }
+                });
+            }
+            let reason = serve_worker(&st, &guard, &mut inbound, control_inbox, &tx, &hello).await;
+            st.registry.withdraw_control(&control_token);
             st.store.touch_worker(worker_id, now_ms()).await.ok();
             info!(worker = %worker_id, %reason, "worker detached");
         });
 
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        Ok(Response::new(Box::pin(rx.into_stream())))
     }
 }
 
@@ -220,11 +304,33 @@ async fn serve_worker(
     st: &Arc<HeadState>,
     guard: &crate::registry::ConnGuard<'_>,
     inbound: &mut Streaming<WorkerMsg>,
-    tx: &mpsc::Sender<Result<HeadMsg, Status>>,
+    mut control_inbox: mpsc::UnboundedReceiver<WorkerMsg>,
+    tx: &HeadTx,
     hello: &Hello,
 ) -> String {
     let worker_id = guard.worker_id;
-    let (work, pending) = mpsc::channel(WORK_CAPACITY);
+    // Unbounded: the reader must never wait for the ordered lane, or pings
+    // and credential requests behind an upload go unread. The worker sends
+    // each unacknowledged batch once per connection, which bounds it.
+    let (work, pending) = mpsc::unbounded_channel();
+    // Liveness is applied by its own task, newest report first, so a busy
+    // liveness lock never stalls this reader either.
+    let (liveness, mut reports) = tokio::sync::watch::channel(None::<c6_proto::SessionLivenessReport>);
+    {
+        let (st, conn_id, stop) = (st.clone(), guard.conn_id, guard.cancel.child_token());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    changed = reports.changed() => if changed.is_err() { return },
+                }
+                let report = reports.borrow_and_update().clone();
+                if let Some(report) = report {
+                    crate::liveness::report(&st, worker_id, conn_id, report).await;
+                }
+            }
+        });
+    }
     let stop = guard.cancel.child_token();
     let _stop = stop.clone().drop_guard();
     let mut lane = tokio::spawn(ordered_work(st.clone(), worker_id, tx.clone(), hello.clone(), guard.deliver.clone(), stop, pending));
@@ -233,11 +339,21 @@ async fn serve_worker(
     // (which can themselves wait for a worker RPC). Replies belong to this
     // stream, not whichever connection the registry happens to hold later.
     let mut credentials = tokio::task::JoinSet::new();
+    // The data plane (docs/control-plane.md §4): chunked, credit-controlled.
+    let data_plane = has(&hello.capabilities, c6_proto::DATA_PLANE_CAPABILITY);
+    if data_plane {
+        tx.set_chunking(Some(c6_link::CHUNK_BYTES));
+        tx.set_window(Some(c6_link::Window::new().bytes()));
+    }
+    let mut window = c6_link::Window::new();
+    let mut reassembler = c6_link::Reassembler::new(4 * crate::MAX_WORKER_MESSAGE);
+    let mut received = 0u64;
+    let mut liveness_book = LivenessBook::default();
     let mut deadline = Instant::now() + IDLE_TIMEOUT;
     loop {
-        let msg = tokio::select! {
+        let (msg, data) = tokio::select! {
             _ = guard.cancel.cancelled() => {
-                let _ = tx.try_send(Err(Status::aborted("connection replaced or revoked")));
+                let _ = tx.push(Err(Status::aborted("connection replaced or revoked")));
                 return "cancelled".into();
             }
             _ = tokio::time::sleep_until(deadline.into()) => return "idle timeout".into(),
@@ -250,33 +366,80 @@ async fn serve_worker(
                 }
                 continue;
             }
-            r = inbound.message() => r,
+            r = inbound.message() => (r, true),
+            // The control connection's messages, when the worker has one.
+            Some(m) = control_inbox.recv() => (Ok(Some(m)), false),
         };
         deadline = Instant::now() + IDLE_TIMEOUT;
-        let m = match msg {
+        let (m, len) = match msg {
             Err(e) => return format!("stream error: {}", e.message()),
             Ok(None) => return "closed by worker".into(),
             Ok(Some(WorkerMsg { msg: None })) => continue, // unknown message from a newer worker
-            Ok(Some(WorkerMsg { msg: Some(m) })) => m,
+            Ok(Some(wm)) => {
+                // Only data counts toward credit: control can share this
+                // stream while no control connection is bound.
+                let len = if c6_link::Message::class(&wm) == c6_link::Class::Control { 0 } else { wm.encoded_len() as u64 };
+                (wm.msg.expect("matched above"), len)
+            }
+        };
+        if data && data_plane && len > 0 {
+            // Credit for what the worker sent on the data stream (§4.3).
+            received += len;
+            let _ = tx.push_coalesced("credit", Ok(head(head_msg::Msg::Credit(c6_proto::DataCredit { received_bytes: received }))));
+        }
+        let m = match m {
+            worker_msg::Msg::Chunk(chunk) => match reassembler.push(chunk) {
+                Ok(None) => continue,
+                Ok(Some(bytes)) => match WorkerMsg::decode(bytes.as_slice()) {
+                    Ok(WorkerMsg { msg: Some(m) }) => m,
+                    Ok(WorkerMsg { msg: None }) => continue,
+                    Err(e) => return format!("a chunked message did not decode: {e}"),
+                },
+                Err(e) => return e.to_string(),
+            },
+            m => m,
         };
         match m {
             worker_msg::Msg::Ping(p) => {
+                let mut want_full = false;
                 if let Some(report) = p.liveness {
-                    crate::liveness::report(st, worker_id, guard.conn_id, report).await;
+                    match liveness_book.apply(report) {
+                        Some(full) => {
+                            liveness.send_replace(Some(full));
+                        }
+                        None => want_full = true,
+                    }
                 }
                 let rtt = (p.last_rtt_us > 0).then_some(p.last_rtt_us);
+                if let Some(us) = rtt {
+                    window.rtt(Duration::from_micros(us.into()));
+                }
                 st.registry.heartbeat(worker_id, guard.conn_id, now_ms(), rtt);
-                // Never block on control replies: losing a pong is harmless.
-                let _ = tx.try_send(Ok(head(head_msg::Msg::Pong(Pong { nonce: p.nonce }))));
+                // The control lane: ahead of every queued session message.
+                let _ = tx.push(Ok(head(head_msg::Msg::Pong(Pong { nonce: p.nonce, want_full_liveness: want_full }))));
             }
             worker_msg::Msg::Hello(_) => warn!(worker = %worker_id, "duplicate Hello ignored"),
+            worker_msg::Msg::ControlOpen(_) => warn!(worker = %worker_id, "ControlOpen on the attach stream ignored"),
+            worker_msg::Msg::Chunk(_) => warn!(worker = %worker_id, "a chunk inside a chunked message ignored"),
+            worker_msg::Msg::Credit(credit) => {
+                tx.acknowledge(credit.received_bytes);
+                window.acked(std::time::Instant::now(), credit.received_bytes);
+                tx.set_window(Some(window.bytes()));
+            }
+            worker_msg::Msg::SpecPull(pull) => {
+                let (st, tx, capabilities) = (st.clone(), tx.clone(), hello.capabilities.clone());
+                tokio::spawn(async move {
+                    let reply = sessions::spec_reply(&st, worker_id, &capabilities, pull).await;
+                    let _ = tx.send(Ok(head(head_msg::Msg::SpecReply(reply)))).await;
+                });
+            }
             worker_msg::Msg::CredentialRequest(req) => {
                 tracing::debug!(worker = %worker_id, session = %req.session_id, request_id = req.request_id,
                     connection = %req.connection_id, "credential request received on control lane");
                 // Bound independent tasks. Closing the stream makes every
                 // unanswered request retryable instead of silently dropping it.
                 if credentials.len() >= 64 {
-                    let _ = tx.try_send(Err(Status::unavailable("credential lane busy; reconnect to retry")));
+                    let _ = tx.push(Err(Status::unavailable("credential lane busy; reconnect to retry")));
                     return "credential lane busy".into();
                 }
                 let (st, tx) = (st.clone(), tx.clone());
@@ -299,6 +462,7 @@ async fn serve_worker(
                 // Off the read loop: a relayed call waits on another node.
                 let st = st.clone();
                 tokio::spawn(async move {
+                    let control = c6_proto::is_control_call(&call.method);
                     let params = serde_json::from_slice(&call.params_json).unwrap_or(serde_json::Value::Null);
                     let reply = match crate::fabric::handle(&st, worker_id, &call.method, params).await {
                         Ok(v) => c6_proto::HeadCallReply {
@@ -308,29 +472,51 @@ async fn serve_worker(
                         },
                         Err(e) => c6_proto::HeadCallReply { id: call.id, result_json: Vec::new(), error: format!("{e:#}") },
                     };
-                    st.registry.reply(worker_id, reply).await;
+                    st.registry.reply(worker_id, reply, control).await;
                 });
             }
             m => {
                 // Keep messages which may depend on earlier durable events in
-                // order, without holding up pongs while the lane has room.
-                tokio::select! {
-                    _ = guard.cancel.cancelled() => {
-                        let _ = tx.try_send(Err(Status::aborted("connection replaced or revoked")));
-                        return "cancelled".into();
-                    }
-                    _ = tx.closed() => return "response stream closed".into(),
-                    r = &mut lane => return ordered_work_ended(tx, r),
-                    result = work.send(m) => if result.is_err() {
-                        return ordered_work_ended(tx, lane.await);
-                    },
+                // order, without ever waiting here.
+                if work.send(m).is_err() {
+                    return ordered_work_ended(tx, lane.await);
                 }
             }
         }
     }
 }
 
-fn ordered_work_ended(tx: &mpsc::Sender<Result<HeadMsg, Status>>, result: Result<Result<(), Status>, tokio::task::JoinError>) -> String {
+/// A connection's liveness picture, built from full reports and deltas
+/// (liveness_delta_v1, docs/control-plane.md §6.2).
+#[derive(Default)]
+struct LivenessBook {
+    sessions: std::collections::BTreeMap<String, c6_proto::SessionLiveness>,
+    seq: Option<u64>,
+}
+
+impl LivenessBook {
+    /// The full report after applying `report`, or `None` when a delta
+    /// builds on a report this head never saw (ask for a full one).
+    fn apply(&mut self, report: c6_proto::SessionLivenessReport) -> Option<c6_proto::SessionLivenessReport> {
+        if !report.delta {
+            self.sessions = report.sessions.into_iter().map(|s| (s.session_id.clone(), s)).collect();
+        } else if self.seq == Some(report.base) {
+            for gone in &report.gone {
+                self.sessions.remove(gone);
+            }
+            for s in report.sessions {
+                self.sessions.insert(s.session_id.clone(), s);
+            }
+        } else {
+            self.seq = None;
+            return None;
+        }
+        self.seq = Some(report.seq);
+        Some(c6_proto::SessionLivenessReport { sessions: self.sessions.values().cloned().collect(), ..Default::default() })
+    }
+}
+
+fn ordered_work_ended(tx: &HeadTx, result: Result<Result<(), Status>, tokio::task::JoinError>) -> String {
     let err = match result {
         Ok(Ok(())) => return "ordered worker task closed".into(),
         Ok(Err(err)) => err,
@@ -340,18 +526,18 @@ fn ordered_work_ended(tx: &mpsc::Sender<Result<HeadMsg, Status>>, result: Result
         }
     };
     let reason = err.message().to_owned();
-    let _ = tx.try_send(Err(err));
+    let _ = tx.push(Err(err));
     reason
 }
 
 async fn ordered_work(
     st: Arc<HeadState>,
     worker_id: WorkerId,
-    tx: mpsc::Sender<Result<HeadMsg, Status>>,
+    tx: HeadTx,
     hello: Hello,
     deliver: Arc<tokio::sync::Notify>,
     stop: CancellationToken,
-    mut pending: mpsc::Receiver<worker_msg::Msg>,
+    mut pending: mpsc::UnboundedReceiver<worker_msg::Msg>,
 ) -> Result<(), Status> {
     let Hello { capabilities, sessions: cursors, .. } = hello;
     // Still ordered before replay, but not before the control reader starts.
@@ -408,8 +594,7 @@ async fn ordered_work(
                 // publication, notifications, and triggers run only afterward.
                 match retry_sqlite_busy(|| ingest_batch(&st, worker_id, &batch)).await {
                     Ok(Some(seq)) => {
-                        let _ =
-                            tx.try_send(Ok(head(head_msg::Msg::Ack(EventAck { session_id, seq, ownership_epoch: batch.ownership_epoch }))));
+                        let _ = tx.push(Ok(head(head_msg::Msg::Ack(EventAck { session_id, seq, ownership_epoch: batch.ownership_epoch }))));
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -461,11 +646,12 @@ fn command_read_error(e: anyhow::Error) -> anyhow::Error {
 async fn refresh_attached_specs(
     st: &HeadState,
     worker_id: WorkerId,
-    tx: &mpsc::Sender<Result<HeadMsg, Status>>,
+    tx: &HeadTx,
     capabilities: &[String],
     cursors: &[c6_proto::SessionCursor],
 ) -> anyhow::Result<()> {
-    if !capabilities.iter().any(|c| c == c6_proto::SESSION_SPEC_REFRESH_CAPABILITY) {
+    // A lazy worker asks per session, before each needs it (§5.3).
+    if !capabilities.iter().any(|c| c == c6_proto::SESSION_SPEC_REFRESH_CAPABILITY) || has(capabilities, c6_proto::LAZY_SPECS_CAPABILITY) {
         return Ok(());
     }
     let rows: Vec<crate::store::SessionRow> = sqlx::query_as("SELECT * FROM sessions WHERE worker_id = ? AND archived = 0")
@@ -502,7 +688,7 @@ async fn deliver_pending(
     st: &HeadState,
     worker_id: WorkerId,
     delivered: &mut i64,
-    tx: &mpsc::Sender<Result<HeadMsg, Status>>,
+    tx: &HeadTx,
     capabilities: &[String],
 ) -> anyhow::Result<bool> {
     loop {
@@ -528,18 +714,20 @@ async fn deliver_pending(
             // Durable inputs (including remote notices) all pass this lane.
             // Rebuild settings at delivery, not enqueue time, so an idle
             // session's next turn sees edits made while it was waiting.
+            // A lazy worker checks before the turn these start; Create and
+            // Restore still carry a whole, current spec.
+            let lazy = has(capabilities, c6_proto::LAZY_SPECS_CAPABILITY);
             let mut refresh = None;
             if capabilities.iter().any(|c| c == c6_proto::SESSION_SPEC_REFRESH_CAPABILITY)
-                && matches!(
-                    cmd.kind,
+                && match cmd.kind {
+                    Some(c6_proto::session_command::Kind::Create(_) | c6_proto::session_command::Kind::Restore(_)) => true,
                     Some(
-                        c6_proto::session_command::Kind::Create(_)
-                            | c6_proto::session_command::Kind::Restore(_)
-                            | c6_proto::session_command::Kind::Input(_)
-                            | c6_proto::session_command::Kind::DelegationEnded(_)
-                            | c6_proto::session_command::Kind::ReleaseNotices(_)
-                    )
-                )
+                        c6_proto::session_command::Kind::Input(_)
+                        | c6_proto::session_command::Kind::DelegationEnded(_)
+                        | c6_proto::session_command::Kind::ReleaseNotices(_),
+                    ) => !lazy,
+                    _ => false,
+                }
                 && let Some(session) = st.store.session(&cmd.session_id).await.map_err(command_read_error)?
                 && let Some(fresh) = sessions::refresh_spec(st, &session).await.map_err(command_read_error)?
             {
@@ -626,6 +814,29 @@ fn attach_error(e: anyhow::Error) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live(id: &str, state: i32) -> c6_proto::SessionLiveness {
+        c6_proto::SessionLiveness { session_id: id.into(), actor_state: state, ..Default::default() }
+    }
+
+    #[test]
+    fn liveness_deltas_rebuild_the_full_picture_and_a_gap_asks_for_everything() {
+        let mut book = LivenessBook::default();
+        let full = |sessions, seq| c6_proto::SessionLivenessReport { sessions, seq, ..Default::default() };
+        let delta = |sessions, gone: Vec<&str>, base, seq| c6_proto::SessionLivenessReport {
+            sessions,
+            gone: gone.into_iter().map(Into::into).collect(),
+            delta: true,
+            base,
+            seq,
+        };
+        let ids = |r: c6_proto::SessionLivenessReport| r.sessions.into_iter().map(|s| (s.session_id, s.actor_state)).collect::<Vec<_>>();
+        assert_eq!(ids(book.apply(full(vec![live("a", 1), live("b", 1)], 1)).unwrap()), [("a".into(), 1), ("b".into(), 1)]);
+        assert_eq!(ids(book.apply(delta(vec![live("b", 2), live("c", 1)], vec!["a"], 1, 2)).unwrap()), [("b".into(), 2), ("c".into(), 1)]);
+        assert!(book.apply(delta(vec![live("d", 1)], vec![], 7, 8)).is_none(), "a delta on a report never seen asks for a full one");
+        assert!(book.apply(delta(vec![], vec![], 8, 9)).is_none(), "and keeps asking until it comes");
+        assert_eq!(ids(book.apply(full(vec![live("d", 1)], 10)).unwrap()), [("d".into(), 1)]);
+    }
     use c6_proto::{UserInput, session_command};
     use prost::Message;
 
@@ -723,7 +934,7 @@ mod tests {
         c6_testkit::within("control replies while the ordered event writer is held", async {
             while !pong || !credential {
                 match inbound.message().await.unwrap().unwrap().msg {
-                    Some(head_msg::Msg::Pong(Pong { nonce: 42 })) => pong = true,
+                    Some(head_msg::Msg::Pong(Pong { nonce: 42, .. })) => pong = true,
                     Some(head_msg::Msg::Credential(grant)) => {
                         assert_eq!(grant.request_id, 123);
                         assert!(grant.error.is_empty(), "{grant:?}");
@@ -779,7 +990,7 @@ mod tests {
             if capable {
                 capabilities.push("claude_code_subagents_v1".into());
             }
-            let (tx, mut rx) = mpsc::channel(8);
+            let (tx, mut rx) = crate::registry::HeadTx::new();
             // An unrelated/replacement capable worker is not evidence that
             // the receiving connection implements Claude Code subagents.
             let replacement = if capable { vec!["claude_code".into()] } else { vec!["claude_code_subagents_v1".into()] };
@@ -857,7 +1068,7 @@ mod tests {
                     .encode_to_vec();
             st.store.enqueue_command(&crate::store::NewCommand { id, session_id: "session", worker_id: worker, data, text }).await.unwrap();
         }
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = crate::registry::HeadTx::new();
         let mut delivered = 0;
         assert!(deliver_pending(st, worker, &mut delivered, &tx, &["claude_code".into()]).await.unwrap());
         assert!(rx.try_recv().is_err(), "neither the target nor a later input may run in the wrong runtime");
@@ -985,7 +1196,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let (tx, mut rx) = mpsc::channel(8);
+            let (tx, mut rx) = crate::registry::HeadTx::new();
             // A replacing connection must not cause a prompt to be sent to
             // the old connection whose own Hello did not advertise it.
             let guard = st.registry.attach(worker, now_ms(), tx.clone(), vec!["user_input_prompt_v1".into()], "worker").await;

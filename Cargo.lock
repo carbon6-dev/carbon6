@@ -644,6 +644,7 @@ dependencies = [
  "c6-agent",
  "c6-api",
  "c6-core",
+ "c6-link",
  "c6-llm",
  "c6-mcp",
  "c6-memex",
@@ -699,6 +700,18 @@ dependencies = [
  "uuid",
  "x25519-dalek",
  "x509-parser",
+]
+
+[[package]]
+name = "c6-link"
+version = "0.3.11"
+dependencies = [
+ "c6-proto",
+ "futures",
+ "prost",
+ "tokio",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]
@@ -870,6 +883,7 @@ dependencies = [
  "c6-api",
  "c6-core",
  "c6-head",
+ "c6-link",
  "c6-llm",
  "c6-mcp",
  "c6-proto",

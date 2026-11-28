@@ -17,6 +17,7 @@ c6-core = { workspace = true, features = ["update"] }
 c6-llm.workspace = true
 c6-mcp.workspace = true
 c6-proto.workspace = true
+c6-link.workspace = true
 c6-tools.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 dirs = "7.0.0"
@@ -50,6 +51,7 @@ xml5ever = "0.38.0"
 zip = { version = "9.0.1", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+c6-link.workspace = true
 async-trait = "0.1.92"
 lopdf = { version = "0.42.0", default-features = false }
 base64 = "0.23"

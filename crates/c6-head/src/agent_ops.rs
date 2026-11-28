@@ -1429,7 +1429,7 @@ mod tests {
             .execute(&st.store.pool)
             .await
             .unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let (tx, _rx) = crate::registry::HeadTx::new();
         let _guard = st.registry.attach(worker, now_ms(), tx, vec!["same_worker_placement_v1".into()], "worker").await;
 
         let op = catalog::find(CHANGE_PLACE).unwrap();

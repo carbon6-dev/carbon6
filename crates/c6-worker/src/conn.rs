@@ -11,7 +11,6 @@ use c6_proto::{
 };
 use prost::Message;
 use tokio::sync::{mpsc, watch};
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::Code;
 use tonic::transport::Endpoint;
@@ -19,10 +18,15 @@ use tracing::{info, warn};
 
 use crate::Worker;
 use crate::journal::Journal;
+use crate::link::WorkerTx;
 
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 /// No message from the head for this long means the connection is dead.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Data waiting this long for credit means the data connection is stuck.
+const DATA_STALL: Duration = Duration::from_secs(60);
+/// A control round trip slower than this is logged (docs/control-plane.md §7).
+const CONTROL_RTT_WARNING: Duration = Duration::from_secs(2);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A connection that lasted this long resets the backoff.
@@ -30,7 +34,16 @@ const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// Events per upload message.
 const UPLOAD_BATCH: u32 = 256;
 /// Encoded bytes per upload message, including the `WorkerMsg` envelope.
-const UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+/// Small enough that a batch never occupies the link for long; the outbox
+/// interleaves sessions between batches (docs/control-plane.md §4).
+const UPLOAD_BYTES: usize = 1024 * 1024;
+/// What this worker's link supports (docs/control-plane.md).
+const LINK_CAPABILITIES: &[&str] = &[
+    c6_proto::CONTROL_PLANE_CAPABILITY,
+    c6_proto::DATA_PLANE_CAPABILITY,
+    c6_proto::LAZY_SPECS_CAPABILITY,
+    c6_proto::LIVENESS_DELTA_CAPABILITY,
+];
 /// Largest message either way (a `Restore` carries a whole session log).
 pub(crate) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
@@ -131,7 +144,8 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
         },
     };
 
-    let (tx, rx) = mpsc::channel::<WorkerMsg>(64);
+    let (tx, rx) = WorkerTx::new();
+    let control_rx = rx.clone();
     // It runs kit jobs for the head (docs/knowledge.md §6.2), unless told not to.
     let offers_kits = worker.runs_kit_jobs();
     let kits = offers_kits && c6_tools::kits::runtime().await.is_some();
@@ -140,6 +154,10 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
     capabilities.push(c6_proto::SESSION_MOVE_TARGET_CAPABILITY.into());
     capabilities.push("notice_settings_v1".into());
     capabilities.push(c6_proto::SESSION_SPEC_REFRESH_CAPABILITY.into());
+    // docs/control-plane.md: control connection, scheduled data, lazy configuration.
+    for capability in LINK_CAPABILITIES {
+        capabilities.push((*capability).into());
+    }
     let hello = Hello {
         protocol_version: c6_core::PROTOCOL_VERSION,
         version: c6_core::build().into(),
@@ -155,15 +173,15 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
     // Fence queued automatic work on reconnect too, not just Worker::open.
     // Active turns/native work continue; new dispatch waits for this attach.
     let spec_generation = worker.sessions.await_initial_specs();
-    tx.send(WorkerMsg { msg: Some(worker_msg::Msg::Hello(hello)) }).await.ok();
+    let _ = tx.push(WorkerMsg { msg: Some(worker_msg::Msg::Hello(hello)) });
 
     let client = WorkerHubClient::new(channel.clone()).max_decoding_message_size(MAX_MESSAGE).max_encoding_message_size(MAX_MESSAGE);
-    let mut inbound = match client.clone().attach(ReceiverStream::new(rx)).await {
+    let mut inbound = match client.clone().attach(rx.into_stream()).await {
         Ok(r) => r.into_inner(),
         Err(s) => return classify(s),
     };
 
-    match tokio::time::timeout(READ_TIMEOUT, inbound.message()).await {
+    let (head_caps, control_token, config_rev) = match tokio::time::timeout(READ_TIMEOUT, inbound.message()).await {
         Ok(Ok(Some(HeadMsg { msg: Some(head_msg::Msg::Welcome(w)) }))) => {
             info!(worker = %w.worker_id, name = %w.worker_name, head = %w.head_version, "attached to head");
             worker.machine_sample_secs.store(w.machine_sample_secs.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
@@ -173,19 +191,23 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
             if !w.session_spec_refresh {
                 worker.sessions.specs_ready_for(spec_generation);
             }
-            for ack in &w.acks {
-                if let Err(e) = worker.journal.set_acked_owned(&ack.session_id, ack.seq, ack.ownership_epoch).await {
-                    return Ended::Retry(e.context("recording acks"));
-                }
+            // One transaction for every session's position, before the
+            // uploader reads what the head still lacks.
+            let acks: Vec<_> = w.acks.iter().map(|a| (a.session_id.clone(), a.seq, a.ownership_epoch)).collect();
+            if let Err(e) = worker.journal.set_acked_batch(&acks).await {
+                return Ended::Retry(e.context("recording acks"));
             }
             state.send_replace(ConnState::Attached { worker_name: w.worker_name, head_version: w.head_version });
+            (w.capabilities, w.control_token, w.config_rev)
         }
         Ok(Err(s)) => return classify(s),
         Err(_) => return Ended::Retry(anyhow::anyhow!("timed out waiting for Welcome")),
         _ => return Ended::Retry(anyhow::anyhow!("expected Welcome from head")),
-    }
+    };
 
     worker.link.connected(tx.clone());
+    // After connecting: the sessions this wakes pull their configuration now.
+    worker.sessions.configure_lazy(head_caps.iter().any(|c| c == c6_proto::LAZY_SPECS_CAPABILITY), config_rev);
     worker.set_channel(Some(channel));
     crate::update::attached(worker);
     let _clear_channel = ClearChannel(worker.clone());
@@ -195,86 +217,33 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
     tokio::spawn(upload(worker.journal.clone(), tx.clone(), uploads.clone()));
     tokio::spawn(crate::machines::run(worker.clone(), tx.clone(), uploads.clone()));
     let requests = dispatch_rpcs(worker.clone(), tx.clone(), uploads.clone());
+    let acks = record_acks(worker.journal.clone(), uploads.clone());
     // Commands are applied in order by their own task, so the read loop
     // keeps going while one waits on the head (e.g. for a credential, whose
-    // reply arrives on this very stream).
-    let (commands, mut queue) = mpsc::unbounded_channel::<c6_proto::SessionCommand>();
-    {
-        let (worker, tx, stop) = (worker.clone(), tx.clone(), uploads.clone());
-        tokio::spawn(async move {
-            loop {
-                let cmd = tokio::select! {
-                    _ = stop.cancelled() => return,
-                    c = queue.recv() => match c {
-                        Some(c) => c,
-                        None => return,
-                    },
-                };
-                let (command_id, session_id) = (cmd.command_id.clone(), cmd.session_id.clone());
-                let ownership_epoch = cmd.ownership_epoch;
-                // The manager can recover a lost cache via Restore before checking
-                // ownership. No other command can install a new incarnation.
-                if !matches!(&cmd.kind, Some(session_command::Kind::Restore(_) | session_command::Kind::SpecsReady(_)))
-                    && let Err(reason) = worker.journal.check_ownership(&session_id, ownership_epoch).await
-                {
-                    // A lost cache has neither an ownership row nor a session.
-                    // Let the head recover its current owner as for legacy cache loss.
-                    let reason = if ownership_epoch != 0
-                        && matches!(&cmd.kind, Some(session_command::Kind::Input(_)))
-                        && matches!(worker.journal.ownership(&session_id).await, Ok((0, false, _)))
-                        && matches!(worker.journal.has_session(&session_id).await, Ok(false))
-                    {
-                        "unknown session on this worker".into()
-                    } else {
-                        format!("{reason:#}")
-                    };
-                    if reject_command(&tx, command_id, session_id, ownership_epoch, reason).await.is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                let result = match cmd.kind {
-                    Some(session_command::Kind::RefreshSpec(spec)) => {
-                        worker.sessions.refresh_spec_for(&session_id, spec, spec_generation).await
-                    }
-                    Some(session_command::Kind::SpecsReady(_)) => {
-                        // An old connection's command task cannot release a
-                        // newer attach's generation while it is shutting down.
-                        worker.sessions.specs_ready_for(spec_generation);
-                        Ok(())
-                    }
-                    Some(session_command::Kind::ChangePlace(place)) => {
-                        // Put the move in the mailbox before dispatching the next command,
-                        // but let the actor finish slow workspace preparation on its own.
-                        match worker.sessions.enqueue_change_place(&session_id, &command_id, place).await {
-                            Ok(Some(result)) => {
-                                let (tx, stop) = (tx.clone(), stop.clone());
-                                tokio::spawn(async move {
-                                    tokio::select! {
-                                        _ = stop.cancelled() => {},
-                                        _ = async {
-                                            if let Err(reason) = result.await {
-                                                let _ = reject_command(&tx, command_id, session_id, ownership_epoch, reason).await;
-                                            }
-                                        } => {},
-                                    }
-                                });
-                                continue;
-                            }
-                            Ok(None) => continue, // already applied; the journal event is its ack
-                            Err(reason) => Err(reason),
-                        }
-                    }
-                    _ => worker.sessions.handle(cmd).await,
-                };
-                if let Err(reason) = result
-                    && reject_command(&tx, command_id, session_id, ownership_epoch, reason).await.is_err()
-                {
-                    return;
-                }
-            }
-        });
+    // reply arrives on this very stream). A head that sends no worker-wide
+    // SpecsReady marker (lazy_specs_v1) lets each session's commands go on
+    // their own, so one session's slow restore never holds up another's
+    // input (docs/control-plane.md §4.2).
+    let per_session = head_caps.iter().any(|c| c == c6_proto::LAZY_SPECS_CAPABILITY);
+    let commands = dispatch_commands(worker.clone(), tx.clone(), uploads.clone(), spec_generation, per_session);
+    // The control connection, when the head offers one.
+    let (control_to_reader, mut from_control) = mpsc::unbounded_channel::<HeadMsg>();
+    if !control_token.is_empty() && head_caps.iter().any(|c| c == c6_proto::CONTROL_PLANE_CAPABILITY) {
+        tokio::spawn(control_loop(endpoint.clone(), control_token.clone(), control_rx, control_to_reader, uploads.clone()));
+    } else {
+        drop((control_rx, control_to_reader));
     }
+    let data_plane = head_caps.iter().any(|c| c == c6_proto::DATA_PLANE_CAPABILITY);
+    if data_plane {
+        tx.set_chunking(Some(c6_link::CHUNK_BYTES));
+        tx.set_window(Some(c6_link::Window::new().bytes()));
+    }
+    let mut window = c6_link::Window::new();
+    let mut reassembler = c6_link::Reassembler::new(4 * MAX_MESSAGE);
+    let mut received = 0u64;
+    let mut last_progress = Instant::now();
+    let liveness_delta = head_caps.iter().any(|c| c == c6_proto::LIVENESS_DELTA_CAPABILITY);
+    worker.sessions.liveness_full_next();
 
     let mut pings = tokio::time::interval(PING_INTERVAL);
     // Docker or Podman started after we attached: attach again, saying so.
@@ -286,13 +255,14 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
     let mut deadline = Instant::now() + READ_TIMEOUT;
 
     loop {
-        tokio::select! {
+        let (msg, data) = tokio::select! {
             _ = shutdown.cancelled() => return Ended::Shutdown,
             _ = tokio::time::sleep_until(deadline.into()) => return Ended::Retry(anyhow::anyhow!("head unresponsive")),
             _ = look_for_kits.tick(), if offers_kits && !kits => {
                 if c6_tools::kits::runtime().await.is_some() {
                     return Ended::Retry(anyhow::anyhow!("a container runtime is here now: attaching again to say so"));
                 }
+                continue;
             }
             _ = pings.tick() => {
                 worker.sessions.report_disk_pressure();
@@ -302,45 +272,305 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
                 in_flight.retain(|n, _| nonce - n < 16);
                 // Never block the read loop on a ping; the read deadline
                 // catches a dead connection.
-                let liveness = Some(worker.sessions.liveness_report());
-                if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(WorkerMsg { msg: Some(worker_msg::Msg::Ping(Ping { nonce, last_rtt_us, liveness })) }) {
-                    return Ended::Retry(anyhow::anyhow!("outbound stream closed"));
-                }
-            }
-            msg = inbound.message() => match msg {
-                Ok(Some(HeadMsg { msg: Some(m) })) => {
-                    deadline = Instant::now() + READ_TIMEOUT;
-                    match m {
-                        head_msg::Msg::RestartExpected(restart) => worker.link.expect_restart(restart.until_ms),
-                        head_msg::Msg::Pong(p) => {
-                            if let Some(sent) = in_flight.remove(&p.nonce) {
-                                last_rtt_us = sent.elapsed().as_micros().min(u32::MAX as u128) as u32;
-                            }
-                        }
-                        head_msg::Msg::Welcome(_) => warn!("unexpected second Welcome"),
-                        head_msg::Msg::Ack(a) => {
-                            if let Err(e) = worker.journal.set_acked_owned(&a.session_id, a.seq, a.ownership_epoch).await {
-                                warn!("recording ack: {e:#}");
-                            }
-                        }
-                        head_msg::Msg::Command(cmd) => {
-                            if commands.send(cmd).is_err() {
-                                return Ended::Retry(anyhow::anyhow!("command queue closed"));
-                            }
-                        }
-                        head_msg::Msg::Credential(grant) => worker.link.on_grant(grant),
-                        head_msg::Msg::HeadCallReply(reply) => worker.link.on_call_reply(reply),
-                        head_msg::Msg::RpcRequest(req) => {
-                            if requests.send(req).is_err() {
-                                return Ended::Retry(anyhow::anyhow!("RPC queue closed"));
-                            }
-                        }
+                let liveness = Some(worker.sessions.liveness_ping(liveness_delta));
+                // The data-plane watchdog (§6.3): data waiting for credit
+                // that never comes means the data connection is stuck.
+                if data_plane {
+                    if tx.stats().in_flight == 0 {
+                        last_progress = Instant::now();
+                    } else if last_progress.elapsed() > DATA_STALL {
+                        return Ended::Retry(anyhow::anyhow!("data stream stalled: no credit from the head for {}s", DATA_STALL.as_secs()));
                     }
                 }
-                Ok(Some(HeadMsg { msg: None })) => deadline = Instant::now() + READ_TIMEOUT, // newer head
-                Ok(None) => return Ended::Retry(anyhow::anyhow!("head closed the connection")),
-                Err(s) => return classify(s),
+                if tx.push(WorkerMsg { msg: Some(worker_msg::Msg::Ping(Ping { nonce, last_rtt_us, liveness })) }).is_err() {
+                    return Ended::Retry(anyhow::anyhow!("outbound stream closed"));
+                }
+                continue;
+            }
+            msg = inbound.message() => (msg, true),
+            Some(m) = from_control.recv() => (Ok(Some(m)), false),
+        };
+        let (m, len) = match msg {
+            Ok(Some(HeadMsg { msg: None })) => {
+                deadline = Instant::now() + READ_TIMEOUT; // newer head
+                continue;
+            }
+            Ok(Some(hm)) => {
+                // Only data counts toward credit: control can share this
+                // stream while no control connection is bound.
+                let control = c6_link::head_msg_class(&hm) == c6_link::Class::Control;
+                let len = if control { 0 } else { hm.encoded_len() as u64 };
+                (hm.msg.expect("matched above"), len)
+            }
+            Ok(None) => return Ended::Retry(anyhow::anyhow!("head closed the connection")),
+            Err(s) => return classify(s),
+        };
+        deadline = Instant::now() + READ_TIMEOUT;
+        if data && data_plane && len > 0 {
+            // Credit for what the head sent on the data stream (§4.3).
+            received += len;
+            let _ = tx.push_coalesced(
+                "credit",
+                WorkerMsg { msg: Some(worker_msg::Msg::Credit(c6_proto::DataCredit { received_bytes: received })) },
+            );
+        }
+        let m = match m {
+            head_msg::Msg::Chunk(chunk) => match reassembler.push(chunk) {
+                Ok(None) => continue,
+                Ok(Some(bytes)) => match HeadMsg::decode(bytes.as_slice()) {
+                    Ok(HeadMsg { msg: Some(m) }) => m,
+                    Ok(HeadMsg { msg: None }) => continue,
+                    Err(e) => return Ended::Retry(anyhow::anyhow!("a chunked message from the head did not decode: {e}")),
+                },
+                Err(e) => return Ended::Retry(anyhow::Error::new(e)),
             },
+            m => m,
+        };
+        match m {
+            head_msg::Msg::RestartExpected(restart) => worker.link.expect_restart(restart.until_ms),
+            head_msg::Msg::Pong(p) => {
+                if let Some(sent) = in_flight.remove(&p.nonce) {
+                    let rtt = sent.elapsed();
+                    last_rtt_us = rtt.as_micros().min(u32::MAX as u128) as u32;
+                    window.rtt(rtt);
+                    if rtt > CONTROL_RTT_WARNING {
+                        warn!(rtt_ms = rtt.as_millis() as u64, "slow control round trip to the head");
+                    }
+                }
+                if p.want_full_liveness {
+                    worker.sessions.liveness_full_next();
+                }
+            }
+            head_msg::Msg::Welcome(_) => warn!("unexpected second Welcome"),
+            // Never touch the journal here: its connection may be
+            // busy, and this loop must keep reading (docs/control-plane.md §5.4).
+            head_msg::Msg::Ack(a) => {
+                if acks.send(a).is_err() {
+                    return Ended::Retry(anyhow::anyhow!("ack recorder stopped"));
+                }
+            }
+            head_msg::Msg::Command(cmd) => {
+                if commands.send(cmd).is_err() {
+                    return Ended::Retry(anyhow::anyhow!("command queue closed"));
+                }
+            }
+            head_msg::Msg::Credential(grant) => worker.link.on_grant(grant),
+            head_msg::Msg::HeadCallReply(reply) => worker.link.on_call_reply(reply),
+            head_msg::Msg::RpcRequest(req) => {
+                if requests.send(req).is_err() {
+                    return Ended::Retry(anyhow::anyhow!("RPC queue closed"));
+                }
+            }
+            head_msg::Msg::Credit(credit) => {
+                last_progress = Instant::now();
+                tx.acknowledge(credit.received_bytes);
+                window.acked(Instant::now(), credit.received_bytes);
+                tx.set_window(Some(window.bytes()));
+            }
+            head_msg::Msg::ConfigChanged(changed) => worker.sessions.config_changed(changed.rev),
+            head_msg::Msg::SpecReply(reply) => worker.link.on_spec_reply(reply),
+            head_msg::Msg::Chunk(_) => warn!("a chunk inside a chunked message ignored"),
+        }
+    }
+}
+
+/// Applies the head's commands: in arrival order, one task for all, or
+/// (`per_session`) in arrival order per session, each session on its own.
+fn dispatch_commands(
+    worker: Arc<Worker>,
+    tx: WorkerTx,
+    stop: CancellationToken,
+    spec_generation: u64,
+    per_session: bool,
+) -> mpsc::UnboundedSender<c6_proto::SessionCommand> {
+    let (commands, mut queue) = mpsc::unbounded_channel::<c6_proto::SessionCommand>();
+    tokio::spawn(async move {
+        let mut sessions: HashMap<String, mpsc::UnboundedSender<c6_proto::SessionCommand>> = HashMap::new();
+        loop {
+            let cmd = tokio::select! {
+                _ = stop.cancelled() => return,
+                c = queue.recv() => match c {
+                    Some(c) => c,
+                    None => return,
+                },
+            };
+            if !per_session {
+                if !apply_command(&worker, &tx, &stop, cmd, spec_generation).await {
+                    return;
+                }
+                continue;
+            }
+            let lane = sessions.entry(cmd.session_id.clone()).or_insert_with(|| {
+                let (lane, mut mine) = mpsc::unbounded_channel::<c6_proto::SessionCommand>();
+                let (worker, tx, stop) = (worker.clone(), tx.clone(), stop.clone());
+                tokio::spawn(async move {
+                    while let Some(cmd) = tokio::select! {
+                        _ = stop.cancelled() => None,
+                        c = mine.recv() => c,
+                    } {
+                        if !apply_command(&worker, &tx, &stop, cmd, spec_generation).await {
+                            return;
+                        }
+                    }
+                });
+                lane
+            });
+            if lane.send(cmd).is_err() {
+                return;
+            }
+        }
+    });
+    commands
+}
+
+/// Applies one command; false once the connection is gone.
+async fn apply_command(
+    worker: &Arc<Worker>,
+    tx: &WorkerTx,
+    stop: &CancellationToken,
+    cmd: c6_proto::SessionCommand,
+    spec_generation: u64,
+) -> bool {
+    let (command_id, session_id) = (cmd.command_id.clone(), cmd.session_id.clone());
+    let ownership_epoch = cmd.ownership_epoch;
+    // The manager can recover a lost cache via Restore before checking
+    // ownership. No other command can install a new incarnation.
+    if !matches!(&cmd.kind, Some(session_command::Kind::Restore(_) | session_command::Kind::SpecsReady(_)))
+        && let Err(reason) = worker.journal.check_ownership(&session_id, ownership_epoch).await
+    {
+        // A lost cache has neither an ownership row nor a session.
+        // Let the head recover its current owner as for legacy cache loss.
+        let reason = if ownership_epoch != 0
+            && matches!(&cmd.kind, Some(session_command::Kind::Input(_)))
+            && matches!(worker.journal.ownership(&session_id).await, Ok((0, false, _)))
+            && matches!(worker.journal.has_session(&session_id).await, Ok(false))
+        {
+            "unknown session on this worker".into()
+        } else {
+            format!("{reason:#}")
+        };
+        return reject_command(tx, command_id, session_id, ownership_epoch, reason).await.is_ok();
+    }
+    let result = match cmd.kind {
+        Some(session_command::Kind::RefreshSpec(spec)) => worker.sessions.refresh_spec_for(&session_id, spec, spec_generation).await,
+        Some(session_command::Kind::SpecsReady(_)) => {
+            // An old connection's command task cannot release a
+            // newer attach's generation while it is shutting down.
+            worker.sessions.specs_ready_for(spec_generation);
+            Ok(())
+        }
+        Some(session_command::Kind::ChangePlace(place)) => {
+            // Put the move in the mailbox before dispatching the next command,
+            // but let the actor finish slow workspace preparation on its own.
+            match worker.sessions.enqueue_change_place(&session_id, &command_id, place).await {
+                Ok(Some(result)) => {
+                    let (tx, stop) = (tx.clone(), stop.clone());
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = stop.cancelled() => {},
+                            _ = async {
+                                if let Err(reason) = result.await {
+                                    let _ = reject_command(&tx, command_id, session_id, ownership_epoch, reason).await;
+                                }
+                            } => {},
+                        }
+                    });
+                    return true;
+                }
+                Ok(None) => return true, // already applied; the journal event is its ack
+                Err(reason) => Err(reason),
+            }
+        }
+        _ => worker.sessions.handle(cmd).await,
+    };
+    match result {
+        Err(reason) => reject_command(tx, command_id, session_id, ownership_epoch, reason).await.is_ok(),
+        Ok(()) => true,
+    }
+}
+
+/// The control connection (docs/control-plane.md §3): a second TCP
+/// connection that carries the outbox's control lane, so session traffic
+/// queued on the attach connection (in sockets, proxies or HTTP/2 windows)
+/// never delays pings, credentials or notices. Reconnects while the attach
+/// lasts; meanwhile control goes over the attach. What the head sends on it
+/// goes to the read loop.
+async fn control_loop(
+    endpoint: Endpoint,
+    token: String,
+    rx: c6_link::Receiver<WorkerMsg>,
+    to_reader: mpsc::UnboundedSender<HeadMsg>,
+    stop: CancellationToken,
+) {
+    let mut backoff = MIN_BACKOFF;
+    loop {
+        let started = Instant::now();
+        let ended = control_once(&endpoint, &token, &rx, &to_reader, &stop).await;
+        if stop.is_cancelled() || to_reader.is_closed() {
+            return;
+        }
+        if let Err(e) = ended {
+            warn!(error = %format!("{e:#}"), "control connection ended; control goes over the attach meanwhile");
+        }
+        if started.elapsed() >= STABLE_AFTER {
+            backoff = MIN_BACKOFF;
+        }
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(jitter(backoff)) => {}
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn control_once(
+    endpoint: &Endpoint,
+    token: &str,
+    rx: &c6_link::Receiver<WorkerMsg>,
+    to_reader: &mpsc::UnboundedSender<HeadMsg>,
+    stop: &CancellationToken,
+) -> anyhow::Result<()> {
+    use futures::StreamExt;
+    // Its own TCP connection: never the attach's.
+    let channel = tokio::select! {
+        _ = stop.cancelled() => return Ok(()),
+        c = endpoint.connect() => c?,
+    };
+    let client = WorkerHubClient::new(channel).max_decoding_message_size(MAX_MESSAGE).max_encoding_message_size(MAX_MESSAGE);
+    let open = WorkerMsg { msg: Some(worker_msg::Msg::ControlOpen(c6_proto::ControlOpen { token: token.to_owned() })) };
+    // Control moves here only once the head has taken the stream: what it
+    // refuses must not swallow control messages meanwhile.
+    let (accepted, on_accept) = tokio::sync::oneshot::channel::<()>();
+    let ended = CancellationToken::new();
+    let lane = rx.clone();
+    let items = futures::stream::once(async move { open }).chain(
+        futures::stream::once(async move {
+            let accepted = on_accept.await.is_ok();
+            (lane.clone(), accepted.then(|| lane.bind_control()))
+        })
+        .flat_map(|(lane, binding)| match binding {
+            Some(binding) => lane.control_stream(binding).left_stream(),
+            None => futures::stream::empty().right_stream(),
+        })
+        .take_until(ended.clone().cancelled_owned()),
+    );
+    let _end = ended.drop_guard();
+    let mut inbound = client.clone().control(items).await?.into_inner();
+    let _ = accepted.send(());
+    loop {
+        let m = tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            m = tokio::time::timeout(READ_TIMEOUT, inbound.message()) => m,
+        };
+        match m {
+            Ok(Ok(Some(m))) => {
+                if to_reader.send(m).is_err() {
+                    return Ok(());
+                }
+            }
+            Ok(Ok(None)) => anyhow::bail!("the head closed the control connection"),
+            Ok(Err(s)) => anyhow::bail!("{}: {}", s.code(), s.message()),
+            Err(_) => anyhow::bail!("control connection silent for {}s", READ_TIMEOUT.as_secs()),
         }
     }
 }
@@ -348,7 +578,7 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
 /// Prepare in wire order, off the ACK read loop (JSON inputs can be large).
 /// Kit registration must precede a following cancellation, even before its
 /// independently running execution future is first polled.
-fn dispatch_rpcs(worker: Arc<Worker>, tx: mpsc::Sender<WorkerMsg>, stop: CancellationToken) -> mpsc::UnboundedSender<c6_proto::RpcRequest> {
+fn dispatch_rpcs(worker: Arc<Worker>, tx: WorkerTx, stop: CancellationToken) -> mpsc::UnboundedSender<c6_proto::RpcRequest> {
     let (requests, mut queue) = mpsc::unbounded_channel::<c6_proto::RpcRequest>();
     tokio::spawn(async move {
         loop {
@@ -383,12 +613,12 @@ fn dispatch_rpcs(worker: Arc<Worker>, tx: mpsc::Sender<WorkerMsg>, stop: Cancell
 }
 
 async fn reject_command(
-    tx: &mpsc::Sender<WorkerMsg>,
+    tx: &WorkerTx,
     command_id: String,
     session_id: String,
     ownership_epoch: u64,
     reason: String,
-) -> Result<(), mpsc::error::SendError<WorkerMsg>> {
+) -> Result<(), c6_link::Closed<WorkerMsg>> {
     warn!(session = %session_id, %reason, "command rejected");
     let rejected = CommandRejected { command_id, session_id, reason, ownership_epoch };
     tx.send(WorkerMsg { msg: Some(worker_msg::Msg::Rejected(rejected)) }).await
@@ -396,7 +626,44 @@ async fn reject_command(
 
 /// Streams journaled events the head has not acknowledged, in seq order per
 /// session, starting from the head's acked position.
-async fn upload(journal: Arc<Journal>, tx: mpsc::Sender<WorkerMsg>, stop: CancellationToken) {
+/// Records the head's acknowledgments off the read loop: whatever has
+/// arrived, newest per session, in one transaction.
+fn record_acks(journal: Arc<Journal>, stop: CancellationToken) -> mpsc::UnboundedSender<c6_proto::EventAck> {
+    let (acks, mut queue) = mpsc::unbounded_channel::<c6_proto::EventAck>();
+    tokio::spawn(async move {
+        loop {
+            let first = tokio::select! {
+                _ = stop.cancelled() => return,
+                a = queue.recv() => match a {
+                    Some(a) => a,
+                    None => return,
+                },
+            };
+            let mut newest: HashMap<String, (u64, u64)> = HashMap::new(); // session: (epoch, seq)
+            let mut add = |a: c6_proto::EventAck| {
+                let e = newest.entry(a.session_id).or_insert((a.ownership_epoch, a.seq));
+                if e.0 == a.ownership_epoch {
+                    e.1 = e.1.max(a.seq);
+                } else {
+                    *e = (a.ownership_epoch, a.seq);
+                }
+            };
+            add(first);
+            while let Ok(a) = queue.try_recv() {
+                add(a);
+            }
+            let batch: Vec<_> = newest.into_iter().map(|(session, (epoch, seq))| (session, seq, epoch)).collect();
+            match journal.set_acked_batch(&batch).await {
+                Ok(0) => {}
+                Ok(skipped) => warn!(skipped, "acknowledgments for another ownership epoch ignored"),
+                Err(e) => warn!("recording acks: {e:#}"),
+            }
+        }
+    });
+    acks
+}
+
+async fn upload(journal: Arc<Journal>, tx: WorkerTx, stop: CancellationToken) {
     let mut sent: HashMap<String, (u64, u64)> = HashMap::new(); // (epoch, seq)
     loop {
         let mut progressed = false;

@@ -50,6 +50,61 @@ pub struct SessionManager {
     remote_waits: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<c6_proto::DelegationEnded>>>>,
     config_ready: Arc<std::sync::atomic::AtomicBool>,
     config_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Configuration for sessions without a live actor, handed to the actor
+    /// when something loads it. Never load a dormant session's whole journal
+    /// just to give it settings (docs/control-plane.md §5.3).
+    held_config: Arc<Mutex<HashMap<String, HeldConfig>>>,
+    /// The head sends no configuration on attach; each session pulls its own
+    /// before its next turn (docs/control-plane.md §5).
+    lazy: Arc<std::sync::atomic::AtomicBool>,
+    /// The newest configuration revision the head has announced.
+    config_rev: Arc<std::sync::atomic::AtomicU64>,
+    /// Bounds concurrent configuration pulls, so a settings edit with many
+    /// live sessions trickles rather than floods.
+    pulls: Arc<tokio::sync::Semaphore>,
+    /// What the last ping's liveness said, for sending only changes.
+    liveness_sent: Arc<Mutex<LivenessSent>>,
+}
+
+/// liveness_delta_v1 (docs/control-plane.md §6.2).
+#[derive(Default)]
+struct LivenessSent {
+    seq: u64,
+    last: HashMap<String, c6_proto::SessionLiveness>,
+    /// The head lost track: the next report is a full one.
+    full_next: bool,
+}
+
+/// Concurrent configuration pulls per worker.
+const CONCURRENT_PULLS: usize = 4;
+/// How soon a failed configuration pull is retried.
+const SPEC_PULL_RETRY: Duration = Duration::from_secs(5);
+
+/// The notice settings in a configuration snapshot, applied at once rather
+/// than at the next quiet boundary.
+fn notice_limits_of(spec: &CreateSession) -> c6_proto::NoticeLimits {
+    c6_proto::NoticeLimits {
+        notice_quiet_seconds: spec.notice_quiet_seconds,
+        notice_max_wait_seconds: spec.notice_max_wait_seconds,
+        notice_no_progress_limit: spec.notice_no_progress_limit,
+        notice_failure_relaunch_limit: spec.notice_failure_relaunch_limit,
+        notice_tokens_per_hour: spec.notice_tokens_per_hour,
+        notice_loop_backoff_rounds: spec.notice_loop_backoff_rounds,
+        notice_loop_backoff_max_seconds: spec.notice_loop_backoff_max_seconds,
+        max_subagent_depth: Some(spec.max_subagent_depth),
+        max_running_subagents: Some(spec.max_running_subagents),
+        claude_code_trim_enabled: spec.claude_code_trim_enabled,
+        claude_code_trim_at: Some(spec.claude_code_trim_at),
+        keep_warm_json: spec.keep_warm_json.clone(),
+    }
+}
+
+/// Settings that arrived for a session while no actor ran it.
+#[derive(Default)]
+struct HeldConfig {
+    /// The newest snapshot, with the attach generation it belongs to.
+    spec: Option<(u64, Box<CreateSession>)>,
+    limits: Option<c6_proto::NoticeLimits>,
 }
 
 /// One delegation counted against its tree's limit until dropped.
@@ -308,6 +363,12 @@ pub(crate) enum ActorMsg {
     /// Latest head-derived settings; coalesced until a quiet turn boundary.
     RefreshSpec(Box<CreateSession>),
     SpecsReady(u64),
+    /// The head's configuration changed or a new attach began: check this
+    /// session's configuration before its next turn (lazy_specs_v1).
+    Revalidate,
+    /// What the head said about this session's configuration, for the
+    /// attach generation that asked.
+    SpecPulled(u64, Box<Result<c6_proto::SpecReply, String>>),
     /// Its turn `.0` was cut short by a worker restart: it goes on
     /// (docs/restarts.md §4).
     Resume(u64),
@@ -814,6 +875,11 @@ impl SessionManager {
             remote_waits: Arc::default(),
             config_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             config_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            held_config: Arc::default(),
+            lazy: Arc::default(),
+            config_rev: Arc::default(),
+            pulls: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_PULLS)),
+            liveness_sent: Arc::default(),
         }
     }
 
@@ -823,6 +889,32 @@ impl SessionManager {
         let _actors = self.actors.lock().unwrap();
         self.config_ready.store(false, std::sync::atomic::Ordering::SeqCst);
         self.config_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// After Welcome: whether the head is lazy, and its configuration revision.
+    /// A lazy head sends no SpecsReady; actors validate one by one instead.
+    pub(crate) fn configure_lazy(&self, lazy: bool, rev: u64) {
+        self.lazy.store(lazy, std::sync::atomic::Ordering::SeqCst);
+        if !lazy {
+            return;
+        }
+        self.config_rev.fetch_max(rev, std::sync::atomic::Ordering::SeqCst);
+        let actors = self.actors.lock().unwrap();
+        self.config_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        for actor in actors.values() {
+            let _ = actor.tx.send(ActorMsg::Revalidate);
+        }
+    }
+
+    /// The head's configuration changed: live sessions check theirs.
+    pub(crate) fn config_changed(&self, rev: u64) {
+        let previous = self.config_rev.fetch_max(rev, std::sync::atomic::Ordering::SeqCst);
+        if rev <= previous {
+            return;
+        }
+        for actor in self.actors.lock().unwrap().values() {
+            let _ = actor.tx.send(ActorMsg::Revalidate);
+        }
     }
 
     pub(crate) fn specs_ready(&self) {
@@ -844,14 +936,18 @@ impl SessionManager {
         if generation != self.config_generation.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
-        let actor = self.actor(session_id).await.map_err(|e| format!("worker error: {e:#}"))?;
-        // Loading can await I/O. Fence the final enqueue against a replacement
-        // attach so an old stream cannot overwrite its fresh snapshots.
-        let _actors = self.actors.lock().unwrap();
-        if generation == self.config_generation.load(std::sync::atomic::Ordering::SeqCst)
-            && let Some(actor) = actor
-        {
-            actor.send(ActorMsg::RefreshSpec(Box::new(spec))).map_err(|_| "session stopped before refreshing configuration")?;
+        // Under the lock that registers actors, so a concurrent load either
+        // sees the held snapshot or is already registered here. The fence
+        // also stops an old stream overwriting a replacement attach's snapshot.
+        let actors = self.actors.lock().unwrap();
+        if generation != self.config_generation.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        match actors.get(session_id).filter(|a| !a.tx.is_closed()) {
+            Some(actor) => {
+                actor.tx.send(ActorMsg::RefreshSpec(Box::new(spec))).map_err(|_| "session stopped before refreshing configuration")?;
+            }
+            None => self.held_config.lock().unwrap().entry(session_id.to_owned()).or_default().spec = Some((generation, Box::new(spec))),
         }
         Ok(())
     }
@@ -1004,6 +1100,35 @@ impl SessionManager {
 
     /// Snapshot the worker's actors without waiting on the journal or actor
     /// mailboxes. A nonblocking mailbox probe detects a stuck run loop.
+    /// The liveness for a ping: with `delta` (a liveness_delta_v1 head),
+    /// only sessions that changed since the last ping and those gone, unless
+    /// the head asked for everything.
+    pub(crate) fn liveness_ping(&self, delta: bool) -> c6_proto::SessionLivenessReport {
+        let full = self.liveness_report();
+        if !delta {
+            return full;
+        }
+        let mut sent = self.liveness_sent.lock().unwrap();
+        let base = sent.seq;
+        sent.seq += 1;
+        let now: HashMap<String, c6_proto::SessionLiveness> = full.sessions.iter().map(|s| (s.session_id.clone(), s.clone())).collect();
+        let report = if base == 0 || sent.full_next {
+            sent.full_next = false;
+            c6_proto::SessionLivenessReport { sessions: full.sessions, seq: sent.seq, ..Default::default() }
+        } else {
+            let changed = full.sessions.into_iter().filter(|s| sent.last.get(&s.session_id) != Some(s)).collect();
+            let gone = sent.last.keys().filter(|id| !now.contains_key(*id)).cloned().collect();
+            c6_proto::SessionLivenessReport { sessions: changed, delta: true, seq: sent.seq, base, gone }
+        };
+        sent.last = now;
+        report
+    }
+
+    /// The head asked for a full liveness report next.
+    pub(crate) fn liveness_full_next(&self) {
+        self.liveness_sent.lock().unwrap().full_next = true;
+    }
+
     pub(crate) fn liveness_report(&self) -> c6_proto::SessionLivenessReport {
         use c6_proto::{SessionActorState, SessionLiveness};
 
@@ -1066,7 +1191,7 @@ impl SessionManager {
                 }
             })
             .collect();
-        c6_proto::SessionLivenessReport { sessions }
+        c6_proto::SessionLivenessReport { sessions, ..Default::default() }
     }
 
     /// Whether the session's actor is running a turn.
@@ -1660,8 +1785,13 @@ impl SessionManager {
                 // spec. Rejecting this ephemeral command as unknown would
                 // consume the head's restore cooldown before a queued input
                 // can trigger the actual restoration.
-                if let Some(actor) = self.actor(&cmd.session_id).await.map_err(internal)? {
-                    actor.send(ActorMsg::NoticeLimits(limits)).map_err(|_| "session stopped before refreshing settings")?;
+                let actors = self.actors.lock().unwrap();
+                match actors.get(&cmd.session_id).filter(|a| !a.tx.is_closed()) {
+                    Some(actor) => {
+                        actor.tx.send(ActorMsg::NoticeLimits(limits)).map_err(|_| "session stopped before refreshing settings")?
+                    }
+                    // Applied when something next loads it.
+                    None => self.held_config.lock().unwrap().entry(cmd.session_id.clone()).or_default().limits = Some(limits),
                 }
                 Ok(())
             }
@@ -2386,6 +2516,9 @@ impl SessionManager {
         let mut actor = Actor {
             config_ready: self.config_ready.load(std::sync::atomic::Ordering::SeqCst),
             config_generation: self.config_generation.load(std::sync::atomic::Ordering::SeqCst),
+            validated: None,
+            validating: false,
+            snapshot_digest: String::new(),
             needs_config_rebuild,
             spec,
             launch_pressure,
@@ -2452,6 +2585,16 @@ impl SessionManager {
         let mut actors = self.actors.lock().unwrap();
         actor.config_ready = self.config_ready.load(std::sync::atomic::Ordering::SeqCst);
         actor.config_generation = self.config_generation.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(held) = self.held_config.lock().unwrap().remove(session_id) {
+            if let Some((generation, spec)) = held.spec
+                && generation == actor.config_generation
+            {
+                let _ = handle.tx.send(ActorMsg::RefreshSpec(spec));
+            }
+            if let Some(limits) = held.limits {
+                let _ = handle.tx.send(ActorMsg::NoticeLimits(limits));
+            }
+        }
         tokio::spawn(actor.supervise(rx, recovery));
         actors.insert(session_id.to_owned(), handle.clone());
         Ok(handle)
@@ -3603,6 +3746,13 @@ impl EventSink for TurnSink {
 struct Actor {
     config_ready: bool,
     config_generation: u64,
+    /// lazy_specs_v1: (attach generation, revision) this session's
+    /// configuration was last checked against, and whether a check is out.
+    validated: Option<(u64, u64)>,
+    validating: bool,
+    /// Digest of the last snapshot the head gave, so an unchanged one
+    /// costs no transfer.
+    snapshot_digest: String,
     needs_config_rebuild: bool,
     spec: CreateSession,
     launch_pressure: Arc<crate::resource_pressure::Gate>,
@@ -3886,9 +4036,36 @@ fn recover_rewind_queue(
 
 impl Actor {
     fn spec_ready(&self) -> bool {
+        if self.manager.lazy.load(std::sync::atomic::Ordering::SeqCst) {
+            let generation = self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst);
+            let rev = self.manager.config_rev.load(std::sync::atomic::Ordering::SeqCst);
+            return self.validated.is_some_and(|(g, r)| g == generation && r >= rev);
+        }
         self.config_ready
             && self.manager.config_ready.load(std::sync::atomic::Ordering::SeqCst)
             && self.config_generation == self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// lazy_specs_v1: asks the head for this session's configuration if it
+    /// has not been checked against the current attach and revision. The
+    /// answer comes back as `SpecPulled`; only this session waits for it.
+    fn pull_spec_if_stale(&mut self) {
+        if !self.manager.lazy.load(std::sync::atomic::Ordering::SeqCst) || self.validating || self.spec_ready() {
+            return;
+        }
+        let Some(me) = self.manager.live(&self.writer.session_id) else { return };
+        if !self.manager.link.is_connected() {
+            return; // the next attach sends Revalidate
+        }
+        self.validating = true;
+        let generation = self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst);
+        let (link, pulls) = (self.manager.link.clone(), self.manager.pulls.clone());
+        let (session, epoch, digest) = (self.writer.session_id.clone(), self.writer.ownership_epoch, self.snapshot_digest.clone());
+        tokio::spawn(async move {
+            let _permit = pulls.acquire_owned().await;
+            let reply = link.pull_spec(&session, epoch, &digest).await.map_err(|e| format!("{e:#}"));
+            let _ = me.send(ActorMsg::SpecPulled(generation, Box::new(reply)));
+        });
     }
 
     fn cache_warm_candidate(&self) -> Option<(CacheWarmKey, String, CacheObservation)> {
@@ -4279,6 +4456,7 @@ impl Actor {
         let mut pending_resumes = VecDeque::new();
         self.rewinds = recover_rewind_queue(self.runs_claude_code(), std::mem::take(&mut self.rewinds), reset);
         loop {
+            self.pull_spec_if_stale();
             // Do not replace tools/hooks under an active loop, maintenance
             // slot or Claude's native background work. Reading the final
             // native-task notification will bring us back to this boundary.
@@ -4705,6 +4883,44 @@ impl Actor {
                     Some(ActorMsg::SpecsReady(generation)) => {
                         self.config_ready = true;
                         self.config_generation = generation;
+                    }
+                    // The top of the loop pulls if this leaves it stale.
+                    Some(ActorMsg::Revalidate) => {}
+                    Some(ActorMsg::SpecPulled(generation, reply)) => {
+                        self.validating = false;
+                        if generation != self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst) {
+                            continue; // an older attach asked; the top of the loop asks again
+                        }
+                        match *reply {
+                            Ok(reply) if reply.error.is_empty() => {
+                                if let Some(c6_proto::SessionCommand { kind: Some(session_command::Kind::RefreshSpec(spec)), .. }) = reply.refresh {
+                                    let candidate = self.refreshed_spec(&spec);
+                                    if self.needs_config_rebuild || candidate.derived() != self.spec.derived() {
+                                        // Notice settings apply at once, as an explicit refresh does.
+                                        if let Some(me) = self.manager.live(&self.writer.session_id) {
+                                            let _ = me.send(ActorMsg::NoticeLimits(notice_limits_of(&spec)));
+                                        }
+                                        pending_spec = Some(Box::new(spec));
+                                    }
+                                }
+                                self.snapshot_digest = reply.digest;
+                                self.validated = Some((generation, reply.rev));
+                            }
+                            failed => {
+                                let why = match failed {
+                                    Ok(reply) => reply.error,
+                                    Err(e) => e,
+                                };
+                                warn!(session = %self.writer.session_id, "checking session configuration: {why}");
+                                // Ask again shortly; turns wait meanwhile.
+                                if let Some(me) = self.manager.live(&self.writer.session_id) {
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(SPEC_PULL_RETRY).await;
+                                        let _ = me.send(ActorMsg::Revalidate);
+                                    });
+                                }
+                            }
+                        }
                     }
                     Some(ActorMsg::NoticeLimits(limits)) => {
                         let previous = crate::subagent::LaunchLimits::of(&self.spec);
@@ -11220,6 +11436,52 @@ mod notice_tests {
     // Tokio rounds timer deadlines up to the next clock tick.
     const TICK: std::time::Duration = std::time::Duration::from_millis(1);
 
+    #[tokio::test]
+    async fn configuration_for_a_dormant_session_waits_for_its_actor_instead_of_loading_it() {
+        let (_dir, manager, _mock) = idle_session().await;
+        assert!(manager.live("held").is_none());
+        let generation = manager.config_generation.load(std::sync::atomic::Ordering::SeqCst);
+        let spec = CreateSession { base_prompt: "HELD-NEW".into(), ..Default::default() };
+        manager.refresh_spec_for("held", spec, generation).await.unwrap();
+        manager
+            .handle(c6_proto::SessionCommand {
+                command_id: "limits".into(),
+                session_id: "held".into(),
+                kind: Some(session_command::Kind::UpdateNoticeLimits(c6_proto::NoticeLimits {
+                    notice_quiet_seconds: 9,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(manager.live("held").is_none(), "settings alone never load a session's journal");
+        {
+            let held = manager.held_config.lock().unwrap();
+            let held = held.get("held").expect("held for its actor");
+            assert!(held.spec.as_ref().is_some_and(|(g, s)| *g == generation && s.base_prompt == "HELD-NEW"));
+            assert_eq!(held.limits.as_ref().unwrap().notice_quiet_seconds, 9);
+        }
+        manager.actor("held").await.unwrap().unwrap();
+        assert!(!manager.held_config.lock().unwrap().contains_key("held"), "handed over when something loaded it");
+    }
+
+    #[test]
+    fn liveness_pings_send_changes_after_one_full_report() {
+        // No actors: the report itself is empty, but the framing still shows.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (_dir, manager, _mock) = idle_session().await;
+            let first = manager.liveness_ping(true);
+            assert!(!first.delta && first.seq == 1, "the first is full");
+            let second = manager.liveness_ping(true);
+            assert!(second.delta && second.base == 1 && second.seq == 2 && second.sessions.is_empty());
+            manager.liveness_full_next();
+            assert!(!manager.liveness_ping(true).delta, "the head asked for everything");
+            assert!(!manager.liveness_ping(false).delta, "a head without deltas always gets full reports");
+        });
+    }
+
     async fn idle_session() -> (tempfile::TempDir, SessionManager, c6_testkit::MockLlm) {
         let dir = tempfile::tempdir().unwrap();
         let mock = c6_testkit::MockLlm::start().await;
@@ -11923,10 +12185,12 @@ mod notice_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn recovery_report_clear_deadline_cancels_blocked_outbound_send() {
+    async fn recovery_report_skips_full_data_flows_and_stops_at_its_clear_deadline() {
         let link = Arc::new(HeadLink::default());
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.try_send(c6_proto::WorkerMsg::default()).unwrap();
+        // Session calls share one data flow, here holding one message and full.
+        let (tx, mut rx) = crate::link::WorkerTx::with_flow_limit(1);
+        let filler = c6_proto::HeadCall { method: "memex.search".into(), ..Default::default() };
+        tx.try_send(c6_proto::WorkerMsg { msg: Some(c6_proto::worker_msg::Msg::HeadCall(filler)) }).unwrap();
         link.connected(tx);
         let reason = "worker journal unavailable".to_owned();
         let (changes, state) = tokio::sync::watch::channel(Some(reason.clone()));
@@ -11939,9 +12203,12 @@ mod notice_tests {
         tokio::time::advance(Duration::from_secs(59)).await;
         assert!(futures::poll!(report.as_mut()).is_pending(), "keep trying within the cleanup budget");
         tokio::time::advance(SECOND + TICK).await;
-        tokio::time::timeout(SECOND, report).await.expect("reporter must stop despite the full outbound queue");
-        assert!(rx.try_recv().unwrap().msg.is_none());
-        assert!(rx.try_recv().is_err(), "cancelling the send must not enqueue the warning later");
+        tokio::time::timeout(SECOND, report).await.expect("reporter must stop at its clear deadline");
+        let Some(c6_proto::worker_msg::Msg::HeadCall(first)) = rx.try_recv().unwrap().msg else { panic!("expected a call") };
+        assert_eq!(first.method, "session.recovery_status", "the warning is a control call: ahead of the full data flow");
+        while rx.try_recv().is_ok() {}
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(rx.try_recv().is_err(), "nothing is sent after the reporter stops");
     }
 
     #[tokio::test(start_paused = true)]
@@ -12880,7 +13147,7 @@ mod notice_tests {
         assert_waiting(&manager, &mock, 2).await;
 
         mock.push(c6_testkit::Reply::Text("Saw them once connected.".into()));
-        let (tx, mut rx) = mpsc::channel::<c6_proto::WorkerMsg>(32);
+        let (tx, mut rx) = crate::link::WorkerTx::new();
         let link = manager.link.clone();
         link.connected(tx);
         let _head = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -14330,7 +14597,7 @@ for line in sys.stdin:
         ];
         manager.journal.import("root", &CreateSession::default(), &events).await.unwrap();
         manager.journal.import("child", &CreateSession::default(), &rewind_child_events()).await.unwrap();
-        let (outbound, mut messages) = mpsc::channel(128);
+        let (outbound, mut messages) = crate::link::WorkerTx::new();
         manager.link.connected(outbound);
         manager
             .handle(SessionCommand {
@@ -15175,7 +15442,7 @@ mod writer_tests {
         let started = SessionEvent { seq: 1, ts_ms: 0, kind: Some(session_event::Kind::Started(SessionStarted::default())) };
         journal.create_session("s", &CreateSession::default(), &started).await.unwrap();
         let link = Arc::new(HeadLink::default());
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = crate::link::WorkerTx::new();
         link.connected(tx);
         let writer = Writer::new("s".into(), journal, link.clone(), 2);
         let text = |t: &str| ephemeral_event::Kind::Text(TextDelta { turn: 1, text: t.into(), ..Default::default() });

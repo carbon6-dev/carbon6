@@ -696,8 +696,8 @@ mod tests {
             .await
             .unwrap();
         }
-        let (src_tx, _src_rx) = tokio::sync::mpsc::channel(8);
-        let (dst_tx, _dst_rx) = tokio::sync::mpsc::channel(8);
+        let (src_tx, _src_rx) = crate::registry::HeadTx::new();
+        let (dst_tx, _dst_rx) = crate::registry::HeadTx::new();
         let capabilities = vec![c6_proto::SESSION_MOVE_CAPABILITY.to_owned()];
         let source_conn = st.registry.attach(source, now_ms(), src_tx, capabilities.clone(), "worker").await;
         let target_conn = st.registry.attach(target, now_ms(), dst_tx, capabilities, "worker").await;
@@ -821,7 +821,7 @@ mod tests {
 
         let head = crate::start(config).await.unwrap();
         let st = &head.state;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (tx, mut rx) = crate::registry::HeadTx::new();
         let capabilities = vec![c6_proto::SESSION_MOVE_CAPABILITY.to_owned(), "notice_settings_v1".to_owned()];
         let live = st.registry.attach(target, now_ms(), tx, capabilities, "worker").await;
         let message = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap().unwrap();
@@ -833,7 +833,7 @@ mod tests {
         let configured = c6_api::SubagentLimits { notice_quiet_seconds: 7, max_running: 12, ..Default::default() };
         st.store.set_setting(crate::sessions::SUBAGENT_LIMITS, &configured.to_stored_json().unwrap()).await.unwrap();
         crate::sessions::refresh_notice_limits(st, None).await.unwrap();
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)), "settings must be gated during activation");
+        assert!(rx.try_recv().is_err(), "settings must be gated during activation");
 
         live.rpc_response(c6_proto::RpcResponse { id: rpc.id, result_json: b"{}".to_vec(), error: String::new() });
         tokio::time::timeout(Duration::from_secs(5), live.deliver.notified()).await.unwrap();
@@ -853,7 +853,7 @@ mod tests {
         assert_eq!((owner, epoch, seq), (target.to_string(), 3, 2));
         assert_eq!(st.store.events_after("session", 0, 10).await.unwrap(), vec![placed]);
 
-        let (source_tx, mut source_rx) = tokio::sync::mpsc::channel(8);
+        let (source_tx, mut source_rx) = crate::registry::HeadTx::new();
         let source_live =
             st.registry.attach(source, now_ms(), source_tx, vec![c6_proto::SESSION_MOVE_CAPABILITY.to_owned()], "worker").await;
         let message = tokio::time::timeout(Duration::from_secs(6), source_rx.recv()).await.unwrap().unwrap().unwrap();

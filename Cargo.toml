@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "bins/*"]
 # The website is a workspace of its own (see site/Cargo.toml).
 exclude = ["site"]
-default-members = ["crates/c6-proto", "crates/c6-core", "crates/c6-api", "crates/c6-llm", "crates/c6-agent", "crates/c6-tools", "crates/c6-mcp", "crates/c6-testkit", "crates/c6-head", "crates/c6-worker", "crates/c6-memex", "bins/c6h", "bins/c6w", "bins/c6"]
+default-members = ["crates/c6-proto", "crates/c6-link", "crates/c6-core", "crates/c6-api", "crates/c6-llm", "crates/c6-agent", "crates/c6-tools", "crates/c6-mcp", "crates/c6-testkit", "crates/c6-head", "crates/c6-worker", "crates/c6-memex", "bins/c6h", "bins/c6w", "bins/c6"]
 
 [workspace.package]
 version = "0.3.11"
@@ -23,6 +23,7 @@ c6-agent = { path = "crates/c6-agent" }
 c6-tools = { path = "crates/c6-tools" }
 c6-mcp = { path = "crates/c6-mcp" }
 c6-testkit = { path = "crates/c6-testkit" }
+c6-link = { path = "crates/c6-link" }
 
 # Dependencies without debug info: much smaller test binaries, which link
 # faster and (on macOS) are scanned faster before their first launch. Our

@@ -222,12 +222,9 @@ async fn task_lists_exactly_the_realms_named_connections_after_legacy_attach() {
     assert_eq!(local.trim(i64::MAX, &[]).await.unwrap(), 1, "only the acknowledged idle fixture is replaced");
     local.import(&s.id, &old, &events).await.unwrap();
     drop(local);
+    // The catalog comes back with the configuration the session checks
+    // before its next turn (docs/control-plane.md §5.3).
     let running = env.worker().await;
-    eventually("attach to restore the named realm catalog", async || {
-        let (spec, _) = journal(&running, &s.id).await;
-        (!spec.subagent_connections_json.is_empty()).then_some(())
-    })
-    .await;
     env.mock.push(Reply::Text("second".into()));
     env.say(&s.id, "list the current tools").await;
     env.ended(&s.id, 2).await;
@@ -261,7 +258,7 @@ async fn task_lists_exactly_the_realms_named_connections_after_legacy_attach() {
 }
 
 #[tokio::test]
-async fn attaching_refreshes_an_old_journal_without_recreating_the_conversation() {
+async fn an_idle_journal_gets_current_settings_before_its_next_turn_without_recreating_the_conversation() {
     let env = Env::new().await;
     env.prompt("SPEC-OLD: original instructions.").await;
     let running = env.worker().await;
@@ -283,12 +280,14 @@ async fn attaching_refreshes_an_old_journal_without_recreating_the_conversation(
     env.prompt("SPEC-NEW: updated instructions.").await;
     env.skills(json!([{"name": "fresh-skill", "description": "SPEC-FRESH-SKILL", "body": "new skill body"}])).await;
     let running = env.worker().await;
-    eventually("attach to refresh the idle journal before any input", async || {
-        let (spec, events) = journal(&running, &s.id).await;
-        (spec.base_prompt.contains("SPEC-NEW") && refreshes(&events).len() == 1).then_some(())
-    })
-    .await;
+    // Attaching sends nothing per session (docs/control-plane.md §5): the
+    // session checks its settings when its next turn is about to start.
+    env.mock.push(Reply::Text("I remember forty-two.".into()));
+    env.say(&s.id, "SPEC-SECOND: what was our answer?").await;
+    env.ended(&s.id, 2).await;
     let (fresh, events) = journal(&running, &s.id).await;
+    assert!(fresh.base_prompt.contains("SPEC-NEW"));
+    assert_eq!(refreshes(&events).len(), 1);
     assert_eq!(fresh.model, old.model, "refresh is not model switching");
     assert_eq!(fresh.cwd, old.cwd);
     assert_eq!(fresh.worktree, old.worktree);
@@ -298,11 +297,7 @@ async fn attaching_refreshes_an_old_journal_without_recreating_the_conversation(
     let Some(session_event::Kind::SpecRefreshed(snapshot)) = &refreshes(&events)[0].kind else { unreachable!() };
     assert!(snapshot.system_prompt.contains("SPEC-NEW") && !snapshot.system_prompt.contains("SPEC-OLD"));
     assert!(snapshot.tools.iter().any(|n| n == "load_skill"));
-    assert_eq!(env.mock.requests().len(), 1, "refresh itself must not run a turn");
-
-    env.mock.push(Reply::Text("I remember forty-two.".into()));
-    env.say(&s.id, "SPEC-SECOND: what was our answer?").await;
-    env.ended(&s.id, 2).await;
+    assert_eq!(env.mock.requests().len(), 2, "refresh itself runs no turn of its own");
     let requests = env.mock.requests();
     let req = &requests[1];
     assert_eq!(req["model"], "original-model");
@@ -483,8 +478,10 @@ async fn a_worker_without_the_capability_receives_neither_attach_nor_pre_input_r
     let Some(head_msg::Msg::Welcome(welcome)) = welcome.msg else { panic!("not a Welcome: {welcome:?}") };
     assert!(!welcome.session_spec_refresh, "an older worker does not participate in the attach barrier");
 
-    // A Pong is an ordering barrier, not a wall-clock assertion that no
-    // configuration commands happened to arrive during a short sleep.
+    // A Pong overtakes queued session data (docs/control-plane.md), so it
+    // shows only that the attach finished. The ordering check is the input
+    // below: every command for this session shares its flow, so an attach or
+    // pre-input refresh would arrive before the Input does.
     tx.send(WorkerMsg { msg: Some(worker_msg::Msg::Ping(Ping { nonce: 17, ..Default::default() })) }).await.unwrap();
     within("the old worker's attach barrier", async {
         loop {

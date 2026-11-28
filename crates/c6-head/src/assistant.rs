@@ -75,7 +75,7 @@ pub async fn start(st: Arc<HeadState>, router: axum::Router) -> anyhow::Result<(
         warn!("recovering assistant turns after head restart: {e:#}");
     }
     tokio::spawn(async move {
-        let (tx, mut rx) = mpsc::channel::<Result<HeadMsg, tonic::Status>>(256);
+        let (tx, mut rx) = crate::registry::HeadTx::new();
         let guard = st.registry.attach(id, now_ms(), tx, vec!["assistant".into()], "head").await;
         let mut delivered: i64 = 0;
         guard.deliver.notify_one();

@@ -1317,6 +1317,30 @@ impl Journal {
         Ok(())
     }
 
+    /// Records many acknowledgments in one transaction: (session, seq, epoch).
+    /// An ack for another ownership epoch is skipped, as `set_acked_owned`
+    /// would refuse it; the count of skipped ones is returned.
+    pub async fn set_acked_batch(&self, acks: &[(String, u64, u64)]) -> anyhow::Result<usize> {
+        if acks.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_write().await?;
+        let mut skipped = 0;
+        for (session_id, seq, epoch) in acks {
+            if ownership_in(&mut tx, session_id).await?.0 != *epoch {
+                skipped += 1;
+                continue;
+            }
+            sqlx::query("UPDATE sessions SET acked_seq = MAX(acked_seq, MIN(?, last_seq)) WHERE id = ?")
+                .bind(i64::try_from(*seq).context("acknowledgment sequence exceeds SQLite INTEGER range")?)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(skipped)
+    }
+
     /// Imports a session from the head's log (see `Restore`). Everything is
     /// already acknowledged.
     pub async fn import(&self, session_id: &str, spec: &CreateSession, events: &[SessionEvent]) -> anyhow::Result<()> {

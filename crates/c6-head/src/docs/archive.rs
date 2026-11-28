@@ -638,7 +638,7 @@ mod tests {
         super::super::delete(st, "home", &gone, "you").await.unwrap();
         super::super::set_archived(st, "home", &stale, true).await.unwrap();
         st.store.set_archived("cleanup", true).await.unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (tx, mut rx) = crate::registry::HeadTx::new();
         let connection = st.registry.attach("00000000-0000-0000-0000-000000000001".parse().unwrap(), 0, tx, Vec::new(), "worker").await;
 
         let answered = answer(st, &asked, "Allow").await;
@@ -669,7 +669,7 @@ mod tests {
             sqlx::query_scalar("SELECT count(*) FROM commands WHERE session_id = 'cleanup'").fetch_one(&st.store.pool).await.unwrap();
         assert_eq!(queued, 0, "the saved report must not enqueue input for an archived session");
         assert!(connection.deliver.notified().now_or_never().is_none(), "no worker delivery wake");
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)), "no direct worker command");
+        assert!(rx.try_recv().is_err(), "no direct worker command");
         drop(connection);
         head.shutdown().await.unwrap();
     }
@@ -681,7 +681,7 @@ mod tests {
         let id = doc(st, "Execution cannot start", "you").await;
         let asked = batch(st, std::slice::from_ref(&id)).await;
         st.store.set_archived("cleanup", true).await.unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (tx, mut rx) = crate::registry::HeadTx::new();
         let connection = st.registry.attach("00000000-0000-0000-0000-000000000001".parse().unwrap(), 0, tx, Vec::new(), "worker").await;
         // Make the approved realm temporarily unavailable so dispatch
         // fails before archive_many can return any per-document result.
@@ -710,7 +710,7 @@ mod tests {
             sqlx::query_scalar("SELECT count(*) FROM commands WHERE session_id = 'cleanup'").fetch_one(&st.store.pool).await.unwrap();
         assert_eq!(queued, 0, "failure reporting must not enqueue input for an archived session");
         assert!(connection.deliver.notified().now_or_never().is_none(), "no worker delivery wake");
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)), "no direct worker command");
+        assert!(rx.try_recv().is_err(), "no direct worker command");
         drop(connection);
         head.shutdown().await.unwrap();
     }

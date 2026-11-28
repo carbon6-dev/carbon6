@@ -5672,7 +5672,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (tx, mut rx) = crate::registry::HeadTx::new();
         let connection = head.state.registry.attach(worker, 0, tx, vec![], "worker").await;
         let config =
             json!({"enabled": false, "directory": null, "max_bytes": null, "rust": true, "c_cpp": false, "archived_grace_days": 3});
@@ -5969,7 +5969,7 @@ mod tests {
         .execute(&st.store.pool)
         .await
         .unwrap();
-        let (tx, mut requests) = tokio::sync::mpsc::channel(1);
+        let (tx, mut requests) = crate::registry::HeadTx::new();
         let conn = st.registry.attach(worker, now_ms(), tx, vec![], "worker").await;
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
         let url = format!("http://{}/api/v1", head.ui_addrs[0]);

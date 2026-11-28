@@ -501,7 +501,7 @@ mod cancellation_tests {
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
-    async fn request(rx: &mut mpsc::Receiver<Result<c6_proto::HeadMsg, tonic::Status>>) -> c6_proto::RpcRequest {
+    async fn request(rx: &mut c6_link::Receiver<Result<c6_proto::HeadMsg, tonic::Status>>) -> c6_proto::RpcRequest {
         let message = rx.recv().await.unwrap().unwrap();
         let Some(c6_proto::head_msg::Msg::RpcRequest(request)) = message.msg else { panic!("expected RPC") };
         request
@@ -519,8 +519,10 @@ mod cancellation_tests {
     async fn caller_drop_while_outbound_full_does_not_send_the_job_later() {
         let registry = Arc::new(crate::registry::Registry::new(tokio_util::sync::CancellationToken::new()));
         let worker = c6_core::WorkerId::new();
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.send(Ok(c6_proto::HeadMsg::default())).await.unwrap();
+        // A flow that holds one message, already holding one: the job's send waits.
+        let (tx, mut rx) = crate::registry::HeadTx::with_flow_limit(1);
+        let filler = c6_proto::head_msg::Msg::RpcRequest(c6_proto::RpcRequest::default());
+        tx.send(Ok(c6_proto::HeadMsg { msg: Some(filler) })).await.unwrap();
         let connection = registry.attach(worker, 1, tx, vec!["kits".into()], "worker").await;
         let mut work = Box::pin(remote_job(
             &registry,
@@ -545,7 +547,7 @@ mod cancellation_tests {
         for abandon in [true, false] {
             let registry = Arc::new(crate::registry::Registry::new(tokio_util::sync::CancellationToken::new()));
             let worker = c6_core::WorkerId::new();
-            let (tx, mut rx) = mpsc::channel(8);
+            let (tx, mut rx) = crate::registry::HeadTx::new();
             let connection = registry.attach(worker, 1, tx, vec!["kits".into()], "worker").await;
             let work = tokio::spawn({
                 let registry = registry.clone();
@@ -591,7 +593,7 @@ mod cancellation_tests {
     async fn queued_status_is_visible_once_and_success_disarms_cancellation() {
         let registry = Arc::new(crate::registry::Registry::new(tokio_util::sync::CancellationToken::new()));
         let worker = c6_core::WorkerId::new();
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = crate::registry::HeadTx::new();
         let connection = registry.attach(worker, 1, tx, vec!["kits".into()], "worker").await;
         let (notice, mut notices) = mpsc::unbounded_channel();
         let work = tokio::spawn({

@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use c6_api::machines::MachineSample;
 use c6_proto::{WorkerMsg, worker_msg};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::Worker;
@@ -40,7 +39,7 @@ fn interval(worker: &Worker) -> Duration {
         .max(Duration::from_millis(10))
 }
 
-pub(crate) async fn run(worker: Arc<Worker>, tx: mpsc::Sender<WorkerMsg>, stop: CancellationToken) {
+pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: CancellationToken) {
     let mut tick = tokio::time::interval(interval(&worker));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_cleanup = None;
@@ -96,7 +95,7 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: mpsc::Sender<WorkerMsg>, stop: 
     }
 }
 
-fn send_sample(tx: &mpsc::Sender<WorkerMsg>, sample: &MachineSample) {
+fn send_sample(tx: &crate::link::WorkerTx, sample: &MachineSample) {
     if let Ok(sample_json) = serde_json::to_vec(sample) {
         let _ = tx.try_send(WorkerMsg { msg: Some(worker_msg::Msg::MachineSample(c6_proto::MachineSample { sample_json })) });
     }
@@ -645,7 +644,7 @@ mod tests {
                 MachineSample::default()
             }
         });
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = crate::link::WorkerTx::with_flow_limit(1);
         let stop = CancellationToken::new();
         let first = tokio::spawn(run(worker.clone(), tx.clone(), stop.clone()));
         c6_testkit::within("the first telemetry probe to enter the fake OS call", started).await.unwrap();
@@ -677,7 +676,7 @@ mod tests {
 
     #[tokio::test]
     async fn telemetry_never_waits_on_capacity_and_keeps_sample_timestamp() {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = crate::link::WorkerTx::with_flow_limit(1);
         let sample = MachineSample { at_ms: 1234, cpu_percent: 42.0, ..Default::default() };
         send_sample(&tx, &sample);
         // Saturation drops telemetry, not durable events or acks.

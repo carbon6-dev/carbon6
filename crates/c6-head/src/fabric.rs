@@ -443,7 +443,7 @@ mod tests {
             .await
             .unwrap();
         assert!(handle(st, worker, "build_folders.context", params.clone()).await.is_err());
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = crate::registry::HeadTx::new();
         let _live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
         sqlx::query("UPDATE sessions SET worker_id = ?, archived = 1, archived_at_ms = 123 WHERE id = 'session'")
             .bind(worker.to_string())
@@ -513,7 +513,7 @@ mod tests {
             .await
             .unwrap();
         assert!(handle(st, worker, "disk.pressure", params.clone()).await.is_err(), "offline workers cannot report");
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = crate::registry::HeadTx::new();
         let _live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let hook = axum::Router::new().route(

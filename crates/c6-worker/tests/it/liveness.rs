@@ -108,6 +108,7 @@ impl SyntheticPeer {
                     reason: reason.into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }),
         )
         .await;
@@ -546,7 +547,7 @@ async fn orphan_running_needs_affirmative_actor_stop_evidence() {
     sweep(&env, stale).await;
     assert_no_incident(&env, &id).await;
 
-    peer.ping(2, Some(SessionLivenessReport { sessions: Vec::new() })).await;
+    peer.ping(2, Some(SessionLivenessReport { sessions: Vec::new(), ..Default::default() })).await;
     sweep(&env, stale).await;
     assert_no_incident(&env, &id).await;
 

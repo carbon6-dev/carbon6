@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use c6_core::WorkerId;
 use c6_proto::{HeadMsg, SessionCommand, head_msg};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-pub type HeadTx = mpsc::Sender<Result<HeadMsg, tonic::Status>>;
+/// What the head sends a worker: control first, session data scheduled
+/// fairly behind it (docs/control-plane.md).
+pub type HeadTx = c6_link::Outbox<Result<HeadMsg, tonic::Status>>;
 type RpcWaiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>>;
 
 struct PendingRpc(RpcWaiters, u64);
@@ -37,8 +39,29 @@ pub struct LiveWorker {
     deliver: Arc<Notify>,
 }
 
+/// A worker's control stream, offered in `Welcome` and waiting for the
+/// worker to open it (docs/control-plane.md §3).
+#[derive(Clone)]
+pub struct ControlOffer {
+    pub worker_id: WorkerId,
+    /// The attach's outbox, whose control lane the stream carries.
+    pub rx: c6_link::Receiver<Result<HeadMsg, tonic::Status>>,
+    /// Where the control stream's messages go: the attach's reader.
+    pub inbox: tokio::sync::mpsc::UnboundedSender<c6_proto::WorkerMsg>,
+    /// The attach's lifetime.
+    pub cancel: CancellationToken,
+    /// The stream serving this offer now; a reconnected one replaces it.
+    pub current: Arc<Mutex<Option<CancellationToken>>>,
+}
+
 pub struct Registry {
     conns: Mutex<HashMap<WorkerId, LiveWorker>>,
+    /// Configuration revision (lazy_specs_v1): rises with every change that
+    /// would have refreshed sessions. Starts at the boot time in ms, so a
+    /// restarted head never goes back below what workers have seen.
+    config_rev: AtomicU64,
+    control_offers: Mutex<HashMap<String, ControlOffer>>,
+    offered: Notify,
     last_attach: Mutex<HashMap<WorkerId, u64>>,
     /// Orders a loss commit against publication of replacement connections.
     pub(crate) liveness_commit: tokio::sync::Mutex<()>,
@@ -104,6 +127,9 @@ impl Registry {
     pub fn new(shutdown: CancellationToken) -> Self {
         Self {
             conns: Mutex::default(),
+            config_rev: AtomicU64::new(c6_core::now_ms().max(0) as u64),
+            control_offers: Mutex::default(),
+            offered: Notify::new(),
             last_attach: Mutex::default(),
             liveness_commit: tokio::sync::Mutex::new(()),
             next_conn: AtomicU64::new(1),
@@ -157,8 +183,8 @@ impl Registry {
         for live in self.conns.lock().unwrap().values() {
             let msg = HeadMsg { msg: Some(head_msg::Msg::RestartExpected(c6_proto::RestartExpected { until_ms })) };
             // Advisory, not a prerequisite for survival: workers use bounded
-            // reconnect recovery even when this queue is full or the head dies.
-            let _ = live.tx.try_send(Ok(msg));
+            // reconnect recovery even if the head dies first.
+            let _ = live.tx.push(Ok(msg));
         }
     }
 
@@ -299,11 +325,69 @@ impl Registry {
         self.conns.lock().unwrap().iter().find(|(_, c)| c.role == "memex").map(|(id, _)| *id)
     }
 
-    /// Replies to a node's call to the head.
-    pub async fn reply(&self, worker_id: WorkerId, reply: c6_proto::HeadCallReply) {
+    /// Answers a head call. `control`: it came on the control plane, so
+    /// the answer goes there too (docs/control-plane.md §3.1).
+    pub async fn reply(&self, worker_id: WorkerId, reply: c6_proto::HeadCallReply, control: bool) {
         let tx = self.conns.lock().unwrap().get(&worker_id).map(|c| c.tx.clone());
         if let Some(tx) = tx {
-            let _ = tx.send(Ok(HeadMsg { msg: Some(head_msg::Msg::HeadCallReply(reply)) })).await;
+            let msg = Ok(HeadMsg { msg: Some(head_msg::Msg::HeadCallReply(reply)) });
+            let _ = if control { tx.push_control(msg) } else { tx.send(msg).await };
+        }
+    }
+
+    pub fn config_rev(&self) -> u64 {
+        self.config_rev.load(Ordering::SeqCst)
+    }
+
+    /// A configuration change: a new revision, announced to every lazy
+    /// worker in one small control message (docs/control-plane.md §5.2).
+    pub fn config_changed(&self) -> u64 {
+        let rev = self.config_rev.fetch_add(1, Ordering::SeqCst) + 1;
+        for live in self.conns.lock().unwrap().values() {
+            if live.capabilities.iter().any(|c| c == c6_proto::LAZY_SPECS_CAPABILITY) {
+                let msg = HeadMsg { msg: Some(head_msg::Msg::ConfigChanged(c6_proto::ConfigChanged { rev })) };
+                let _ = live.tx.push_coalesced("config", Ok(msg));
+            }
+        }
+        rev
+    }
+
+    pub fn offer_control(&self, token: String, offer: ControlOffer) {
+        self.control_offers.lock().unwrap().insert(token, offer);
+        self.offered.notify_waiters();
+    }
+
+    /// Whether `worker`'s control lane currently runs on its own connection.
+    pub fn control_connected(&self, worker: WorkerId) -> bool {
+        self.control_offers
+            .lock()
+            .unwrap()
+            .values()
+            .any(|o| o.worker_id == worker && o.current.lock().unwrap().as_ref().is_some_and(|c| !c.is_cancelled()))
+    }
+
+    pub fn withdraw_control(&self, token: &str) {
+        if let Some(offer) = self.control_offers.lock().unwrap().remove(token)
+            && let Some(current) = offer.current.lock().unwrap().take()
+        {
+            current.cancel();
+        }
+    }
+
+    /// The offer for `token`, waiting up to `wait` for the attach that
+    /// makes it. Only the worker it was made for may claim it.
+    pub async fn claim_control(&self, token: &str, worker_id: WorkerId, wait: std::time::Duration) -> Option<ControlOffer> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let offered = self.offered.notified();
+            tokio::pin!(offered);
+            offered.as_mut().enable();
+            if let Some(offer) = self.control_offers.lock().unwrap().get(token) {
+                return (offer.worker_id == worker_id).then(|| offer.clone());
+            }
+            if tokio::time::timeout_at(deadline, offered).await.is_err() {
+                return None;
+            }
         }
     }
 
@@ -324,7 +408,7 @@ mod tests {
     async fn newer_connection_wins() {
         let reg = Registry::new(CancellationToken::new());
         let id = WorkerId::new();
-        let tx = mpsc::channel(1).0;
+        let tx = crate::registry::HeadTx::new().0;
         let first = reg.attach(id, 1, tx.clone(), vec![], "worker").await;
         let second = reg.attach(id, 2, tx, vec![], "worker").await;
         assert!(first.cancel.is_cancelled());
@@ -338,7 +422,8 @@ mod tests {
     async fn settings_wait_for_space_instead_of_dropping_the_update() {
         let reg = Registry::new(CancellationToken::new());
         let id = WorkerId::new();
-        let (tx, mut rx) = mpsc::channel(1);
+        // A session's flow holding one message: the second waits for the first.
+        let (tx, mut rx) = crate::registry::HeadTx::with_flow_limit(1);
         let _connection = reg.attach(id, 1, tx, vec!["notice_settings_v1".into()], "worker").await;
         assert!(reg.send_command(id, SessionCommand { command_id: "first".into(), ..Default::default() }));
         let update = reg.send_settings(id, SessionCommand { command_id: "update".into(), ..Default::default() });
@@ -365,8 +450,8 @@ mod tests {
         for capable in [false, true] {
             let reg = Registry::new(CancellationToken::new());
             let id = WorkerId::new();
-            let (selected_tx, mut selected_rx) = mpsc::channel(1);
-            let (replacement_tx, mut replacement_rx) = mpsc::channel(1);
+            let (selected_tx, mut selected_rx) = crate::registry::HeadTx::new();
+            let (replacement_tx, mut replacement_rx) = crate::registry::HeadTx::new();
             let capabilities = if capable { vec!["user_input_prompt_v1".into()] } else { vec![] };
             let selected = reg.attach(id, 1, selected_tx, capabilities, "worker").await;
             let replacement = Mutex::new(None);
@@ -425,8 +510,8 @@ mod tests {
             for capable in [false, true] {
                 let reg = Registry::new(CancellationToken::new());
                 let id = WorkerId::new();
-                let (selected_tx, mut selected_rx) = mpsc::channel(1);
-                let (replacement_tx, mut replacement_rx) = mpsc::channel(1);
+                let (selected_tx, mut selected_rx) = crate::registry::HeadTx::new();
+                let (replacement_tx, mut replacement_rx) = crate::registry::HeadTx::new();
                 let capabilities = |target| {
                     let mut capabilities = vec![c6_proto::SESSION_MOVE_CAPABILITY.into()];
                     if target {
@@ -478,7 +563,7 @@ mod tests {
         for method in ["move.preflight", "move.write", "move.prepare", "move.activate", "move.abort", "move.retire"] {
             let reg = Registry::new(CancellationToken::new());
             let id = WorkerId::new();
-            let (tx, mut rx) = mpsc::channel(1);
+            let (tx, mut rx) = crate::registry::HeadTx::new();
             let connection = reg.attach(id, 1, tx, vec![c6_proto::SESSION_MOVE_CAPABILITY.into()], "worker").await;
             let params = if matches!(method, "move.activate" | "move.abort" | "move.retire") {
                 serde_json::json!({"request": {"cwd": "/selected/checkout"}})
