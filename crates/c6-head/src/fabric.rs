@@ -124,6 +124,7 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         "disk.pressure" => return disk_pressure(st, from, &params).await,
         "build_folders.context" => return build_folder_context(st, from, &params).await,
         "build_folders.cleaned" => return build_folders_cleaned(st, from, &params).await,
+        "build_folders.cleanup_card" => return build_folder_cleanup_card(st, from, &params).await,
         "quotas.codex.config" => return crate::quotas::codex_config(st, from).await,
         "quotas.codex.report" => {
             crate::quotas::from_codex(st, from, serde_json::from_value(params)?).await?;
@@ -348,6 +349,33 @@ async fn build_folders_cleaned(st: &HeadState, from: WorkerId, params: &Value) -
         ..Default::default()
     });
     Ok(Value::Null)
+}
+
+async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Value) -> anyhow::Result<Value> {
+    let worker = require_build_folder_worker(st, from).await?;
+    let folders: Vec<c6_api::machines::MachineBuildFolder> = serde_json::from_value(params["folders"].clone())?;
+    if folders.is_empty() || folders.len() > 256 || serde_json::to_vec(&folders)?.len() > 64 * 1024 {
+        return Err(bad_request("invalid cleanup inventory"));
+    }
+    let document = format!(
+        "Unattributed or external build output needs review. Nothing listed here was automatically deleted. Check ownership and live processes before removing anything.\n\n{}",
+        folders
+            .iter()
+            .map(|f| format!("- {}: {} bytes; last used {:?}", serde_json::to_string(&f.path).unwrap_or_default(), f.bytes, f.last_used_ms))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let decision = c6_api::DecisionIn {
+        kind: "follow_up".into(),
+        title: format!("Review worker storage: {}", worker.name),
+        document,
+        source: "resource guardian".into(),
+        group: format!("worker-cleanup:{from}"),
+        context: json!({"worker_id": from.to_string(), "folders": folders}),
+        ..Default::default()
+    };
+    let card = crate::decisions::open(st, &decision, crate::realms::ROOT, "").await?;
+    Ok(json!({"id": card.id}))
 }
 
 /// The scope a read grant allows: its kinds, else what the session may see.

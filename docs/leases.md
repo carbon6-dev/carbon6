@@ -1,0 +1,150 @@
+# Worker build leases and resource guardian
+
+Build admission is opt-in: there are **no built-in command patterns**. A worker
+without configured patterns runs its tools as before. The scheduler and guardian
+are deterministic; neither calls a model. A reclaim notice can ask an existing
+owning session to act through its ordinary notice-delivery policy.
+
+## Classification and settings
+
+Console-only `GET /api/v1/machines/{id}/build_slots` returns `{ "config": ... }`;
+`PUT` to the same path replaces the configuration. Both use the same console
+authorization as build-folder administration; agents cannot change admission
+settings. Settings live in the worker's `build-slots.json`.
+
+A minimal, synthetic configuration is:
+
+```json
+{
+  "patterns": [
+    {"command": "^compile-widget$", "namespace": "/workspace/output"},
+    {"command": "^validate-widget$", "namespace": "/workspace/output"}
+  ]
+}
+```
+
+Patterns are regular expressions over the **whole shell script supplied to the
+tool**, not a parsed executable name. They are not a security sandbox: configure
+them to cover the project's actual scripts, wrappers and compound commands.
+The default namespace, when omitted, is the session working directory. Explicitly
+configure a shared output/cache directory when commands in different working
+directories use the same storage. This slice locks one namespace per command;
+choose a common containing namespace when several directories must be serialized.
+
+Namespace paths must be absolute. Existing ancestors are canonicalized so aliases
+share a lock; not-yet-created output directories retain the canonical ancestor's
+identity. Unresolvable identities wait rather than getting independent locks.
+Nested namespaces also exclude one another. Classification has a separate
+explicit-namespace hook for project contracts; contract interpretation is not
+implemented here.
+
+Other settings (all have defaults):
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `cores_per_slot` | 2 | CPU capacity per simultaneous command |
+| `memory_per_slot` | 4294967296 | Initial memory estimate in bytes |
+| `disk_per_slot` | 8589934592 | Initial disk-growth estimate in bytes |
+| `memory_reserve` | 2147483648 | Memory headroom not available to new leases |
+| `disk_reserve` | 2147483648 | Disk headroom not available to new leases |
+| `warning_percent` | 15 | Forecast free-disk percentage warning |
+| `warning_bytes` | 32212254720 | Forecast absolute free-disk warning |
+| `critical_percent` | 5 | Observed free-disk admission floor |
+| `forecast_secs` | 120 | Linear forecast horizon, maximum 3600 seconds |
+
+Unknown fields, invalid patterns, relative namespaces, zero slot budgets and
+invalid thresholds are rejected. A malformed settings file holds shell admission
+until repaired; unreadable saved lease state is never overwritten as empty.
+
+## Queue and lifetime
+
+A classified local shell command returns a background task immediately, even
+when the caller requested foreground execution. Its streamed tool output and
+retained task output explain that it is queued, show its position and give an
+approximate wait when prior duration measurements exist. Otherwise the estimate
+is explicitly unavailable. The agent can continue other work. The task can be
+stopped through the ordinary background-task controls. `notify: false` retains
+normal inspection without an automatic completion notice. Foreground timeout
+settings do not time out a queued build; use its background task to stop it.
+
+Admission is FIFO, including resource waits, to avoid starving a large command.
+Worker slots are the minimum of CPU, total-memory and available-disk budgets.
+The relevant namespace's partition must also have sufficient headroom. Active
+leases retain their full estimated memory and disk-growth reservations until
+their process groups disappear; shared session/partition observations are not
+credited against individual reservations. This deliberately double-counts some
+current usage rather than under-reserving concurrent work. No namespace can
+have overlapping holders. Missing telemetry holds admission. Returning
+headroom or a released holder wakes waiters without model polling.
+
+Leases record command, namespace, owning session, start time and process group
+in `build-leases.json`. The sampler releases a launched lease **only when the
+entire process group is positively absent**, not when its leader exits or the
+tool result returns. Permission and unknown-liveness errors retain ownership.
+Detached shell processes retain their leases across worker restarts. A launch
+that fails before creating a process releases its reservation.
+
+The saved state also stores bounded estimates (up to 4096 exact command/namespace
+pairs): maximum observed session resident memory, partition growth and elapsed
+duration. These are conservative signals, not exclusive per-command accounting;
+other processes on the same partition and other work in the session can inflate
+them. Resource samples can miss short peaks. This is admission control, not an
+operating-system resource limit.
+
+The current inventory sample exposes slots and queued/running leases on Machines,
+with command, namespace, session link and age. Session tool results expose the
+queue and completion. Lease attribution is filtered to the caller's realm, just
+like attributed process usage; compacted history retains the latest lease
+snapshot, not a synthetic peak combination. Capacity changes produce a quiet
+session notice and recompute slots.
+
+## Guardian and cleanup
+
+The guardian forecasts disk and memory from successive samples. It independently
+tracks build-folder growth during the existing bounded maintenance scan. Forecasts
+warn; observed critical disk or memory headroom holds new leases and new
+subagents. Existing work and existing subagent continuations are not canceled.
+Unrelated sampled partitions are excluded from worker-wide guardian admission.
+
+At warning level, each attributed session receives **only its own folders**,
+sorted by last use and size, including sizes, last-use timestamps and active or
+partial flags. Shared folders appear for each owner. The editable `machine.reclaim`
+prompt asks the session to check what is still live and delete only what it no
+longer needs. Delivery is once per session per pressure episode and uses normal
+automatic-notice guards, not a bypass of spending or loop protection.
+
+Managed, unattributed output is considered only inside the worker's own storage,
+under the existing cleanup policy: a complete scan, worker-wide quiescence,
+fresh attribution and the configured archive grace remain mandatory. Recognized
+unreferenced managed output starts that grace at its observed last modification.
+No source directory, active output, partial inventory or symlink is authorized
+for automatic deletion. External or uncertain unowned folders become a grouped
+cleanup follow-up card in the console. A card is not permission to delete.
+
+Maintenance retains its existing five-minute cadence and bounded scanner. It
+does not recursively investigate the user's entire home or arbitrary foreign
+storage; unknown folders outside scanned/attributed scopes remain unknown.
+
+## Boundaries and recovery
+
+This slice covers the worker's own local shell tools and their profile adapters.
+It does not intercept commands executed internally by a provider-owned runtime,
+nor does it assign this worker's leases to a remote shell target. Those execution
+paths need their own admission bridge. It does not parse arbitrary shell scripts
+to discover output-directory overrides or enforce a contract's role policy.
+
+An interrupted launch with no recorded process identity remains held, rather
+than guessing it is safe to run a second writer. Likewise, corrupt persisted
+lease data requires operator review. Verify held-process/journal ownership before
+repairing state; never discard a lease merely to clear a queue. Queued tasks
+whose worker dies before launch are not automatically replayed; the owning
+session's existing task-loss recovery reports their loss.
+
+Tests use synthetic command strings, fake samples, injected clocks and injected
+process-group liveness. They cover namespace exclusion and visible waiting,
+learned memory headroom, holder death and restart, disk critical/recovery,
+capacity changes, canceled waiters, opt-in classification, corrupted state,
+ownership-separated reclaim plans, orphan cleanup policy, foreign cleanup cards,
+forecasting and notice deduplication. Shell tests cover a visible cancelable
+queued task; console route tests cover authorization and forwarding. No model
+evaluation or real build is needed.

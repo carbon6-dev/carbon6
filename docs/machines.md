@@ -1,5 +1,14 @@
 # Machines
 
+Worker build slots, queued/running leases and the deterministic resource guardian
+are described in [leases.md](leases.md). The current inventory sample includes
+each visible lease's command, namespace, owning session and start time. Build
+admission is opt-in through console-only per-worker settings; no command patterns
+are built in. Lease/session attribution is realm-filtered. Capacity changes are
+announced quietly, while warning-level reclamation goes to each owning session
+with its own attributed folders only. Unowned external or uncertain output needs
+a user cleanup card; the guardian never treats a warning as deletion authority.
+
 ## Purpose and layout
 
 Machines replaces the Workers navigation destination; `/workers` remains an

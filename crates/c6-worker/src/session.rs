@@ -41,6 +41,7 @@ pub struct SessionManager {
     /// Delegations running per top-level session (for its limit).
     working: Arc<Mutex<HashMap<String, usize>>>,
     pub(crate) launch_pressure: Arc<crate::resource_pressure::Gate>,
+    pub(crate) build_leases: Arc<crate::build_leases::Manager>,
     pub(crate) disk: Arc<crate::disk::Monitor>,
     /// The MCP server that gives Claude Code sessions carbon6's subagents
     /// (started on first use; `None` if it could not start).
@@ -330,6 +331,8 @@ pub(crate) enum ActorMsg {
     },
     /// The agent sent you a notification.
     Notice(c6_tools::Notice),
+    MachineCapacity(String),
+    MachineReclaim(String),
     /// A tool call held for approval, or what became of it.
     Approval(crate::policy::ApprovalEvent),
     /// Your answer for a held tool call.
@@ -864,6 +867,7 @@ impl SessionManager {
             journal,
             link,
             worktrees,
+            build_leases: crate::build_leases::Manager::open(&state_dir),
             state_dir,
             actors: Arc::default(),
             loads: Arc::default(),
@@ -1222,6 +1226,18 @@ impl SessionManager {
             }
         }
         anyhow::bail!("cleanup notice has no retained local session")
+    }
+
+    pub(crate) async fn machine_capacity_notice(&self, message: String) {
+        for handle in self.actors.lock().unwrap().values() {
+            let _ = handle.tx.send(ActorMsg::MachineCapacity(message.clone()));
+        }
+    }
+
+    pub(crate) async fn machine_reclaim_notice(&self, session: &str, folders: &str) -> anyhow::Result<()> {
+        let actor = self.actor(session).await?.ok_or_else(|| anyhow::anyhow!("session unavailable for reclaim notice"))?;
+        actor.send(ActorMsg::MachineReclaim(folders.into())).map_err(|_| anyhow::anyhow!("session stopped before reclaim notice"))?;
+        Ok(())
     }
 
     /// The session's actor, started from the journal if needed (boxed: an
@@ -2403,6 +2419,7 @@ impl SessionManager {
         let session_tools = Arc::new(SessionTools::with_ssh(PathBuf::from(&started.cwd), ssh));
         if !remote {
             session_tools.set_command_env(crate::compile_cache::session_environment(self.state_dir.clone()).await);
+            session_tools.background.set_command_scheduler(self.build_leases.scheduler(session_id));
         }
         session_tools.set_kit_admission(launch_pressure.clone());
         session_tools.background.set_shell_owner(self.journal.shell_owner(session_id, &on_behalf_of));
@@ -5161,6 +5178,22 @@ impl Actor {
                         if let Err(e) = self.writer.append(session_event::Kind::Notice(notice)).await {
                             error!(session = %self.writer.session_id, "recording a notice: {e:#}");
                             return;
+                        }
+                    }
+                    Some(ActorMsg::MachineCapacity(message)) => {
+                        let notice = c6_proto::Notice { title: "Worker capacity changed".into(), message, priority: "low".into(), quiet: true };
+                        if let Err(error) = self.writer.append(session_event::Kind::Notice(notice)).await {
+                            error!(%error, "recording worker capacity change");
+                        }
+                    }
+                    Some(ActorMsg::MachineReclaim(folders)) => {
+                        let prompt = spec_prompt(&self.spec, "machine.reclaim", c6_api::prompts::MACHINE_RECLAIM).replace("{{folders}}", &folders);
+                        let input = PendingInput {
+                            command_id: format!("machine-reclaim:{}", c6_core::now_ms()),
+                            text: prompt, command: "machine-reclaim".into(), ..Default::default()
+                        };
+                        if let Err(error) = self.notice(input, turn_running, true).await {
+                            error!(%error, "delivering resource reclamation notice");
                         }
                     }
                     Some(ActorMsg::Published(p)) => {

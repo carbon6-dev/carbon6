@@ -12,6 +12,8 @@ pub fn fill(text: &str, values: &[(&str, &str)]) -> String {
     out
 }
 
+pub const MACHINE_RECLAIM: &str = "This worker is approaching its resource limits. Review only your own build folders below, in last-use order. Remove output you no longer need using the normal tools, after checking it is not live. Do not delete another session's output or any source files. If nothing is safe to reclaim, say so.\n\n{{folders}}";
+
 /// The system prompt of the memex's reading tasks.
 pub const UNDERSTAND_SYSTEM: &str = "You read a person's records (email threads, work sessions, documents, research papers) for their \
 private knowledge base. Answer with one JSON object only, no prose. Be faithful to the text: do not guess, and leave \

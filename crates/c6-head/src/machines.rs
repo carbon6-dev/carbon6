@@ -147,6 +147,8 @@ impl Machines {
         // latest/history. The small mailbox and payload caps also bound memory.
         if sample.at_ms.abs_diff(received_ms) > 5 * 60 * 1000
             || sample.sessions.len() > 512
+            || sample.build_leases.len() > 512
+            || sample.build_leases.iter().any(|l| l.session_id.len() > 128 || l.command.len() > 8192 || l.namespace.len() > 4096)
             || sample.disks.len() > 128
             || sample.pressure.len() > 32
             || sample.sessions.iter().any(|s| s.session_id.len() > 128)
@@ -403,6 +405,8 @@ fn merge_peak(old: &mut MachineSample, new: &MachineSample) {
     old.oom_kills = old.oom_kills.max(new.oom_kills);
     if newer {
         old.pressure = new.pressure.clone();
+        old.build_slots = new.build_slots;
+        old.build_leases = new.build_leases.clone();
     }
     while old.pressure.len() > 32 {
         old.pressure.pop_last();
@@ -616,12 +620,16 @@ pub async fn inventory(st: &HeadState, caller: &crate::realms::Caller) -> anyhow
         });
     }
     if let Some(realm) = caller.realm.as_deref() {
-        let ids =
-            result.iter().filter_map(|m| m.last_sample.as_ref()).flat_map(|s| s.sessions.iter().map(|s| s.session_id.clone())).collect();
+        let ids = result
+            .iter()
+            .filter_map(|m| m.last_sample.as_ref())
+            .flat_map(|s| s.sessions.iter().map(|s| s.session_id.clone()).chain(s.build_leases.iter().map(|l| l.session_id.clone())))
+            .collect();
         let allowed = visible_sessions(st.store.pool(), realm, ids).await?;
         for machine in &mut result {
             if let Some(sample) = &mut machine.last_sample {
                 sample.sessions.retain(|s| allowed.contains(&s.session_id));
+                sample.build_leases.retain(|l| allowed.contains(&l.session_id));
             }
         }
     }
@@ -807,10 +815,14 @@ pub async fn filter_samples(st: &HeadState, caller: &crate::realms::Caller, samp
     let Some(realm) = caller.realm.as_deref() else {
         return Ok(());
     };
-    let ids = samples.iter().flat_map(|s| s.sessions.iter().map(|s| s.session_id.clone())).collect();
+    let ids = samples
+        .iter()
+        .flat_map(|s| s.sessions.iter().map(|s| s.session_id.clone()).chain(s.build_leases.iter().map(|l| l.session_id.clone())))
+        .collect();
     let allowed = visible_sessions(st.store.pool(), realm, ids).await?;
     for sample in samples {
         sample.sessions.retain(|s| allowed.contains(&s.session_id));
+        sample.build_leases.retain(|l| allowed.contains(&l.session_id));
     }
     Ok(())
 }

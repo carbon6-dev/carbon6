@@ -418,6 +418,15 @@ fn History(mut samples: Vec<MachineSample>, current: Option<MachineSample>, star
             <div class="space-y-3 text-xs">
                 <p class="text-muted">{format!("Current inventory sample: {}. This snapshot, partitions and session usage are independent of the history range.", crate::when::ago(now_ms() - s.at_ms))}</p>
                 <p class="text-muted">{format!("{} cores · load {:.2} / {:.2} / {:.2} · memory {} used, {} available / {} · swap {} / {} · OOM kills {}", s.cpu_count, s.load[0], s.load[1], s.load[2], bytes(s.memory_used), bytes(s.memory_available), bytes(s.memory_total), bytes(s.swap_used), bytes(s.swap_total), s.oom_kills.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into()))}</p>
+                <h3 class="font-medium">{format!("Build leases · {} slots", s.build_slots)}</h3>
+                <div class="space-y-2">{s.build_leases.into_iter().map(|lease| view! {
+                    <div class="rounded border border-zinc-200 p-2 dark:border-zinc-800">
+                        <Go to=View::session(&lease.session_id) class="text-sky-700 hover:underline dark:text-sky-400">{lease.session_id.clone()}</Go>
+                        <span class="ml-2 text-muted">{if lease.queued { format!("queued · position {}", lease.position) } else { "running".into() }}</span>
+                        <span class="ml-2 text-muted">{format!("since {}", crate::when::ago(now_ms() - lease.since_ms))}</span>
+                        <p class="break-all font-mono">{lease.command}</p><p class="break-all text-muted">{lease.namespace}</p>
+                    </div>
+                }).collect_view()}</div>
                 <h3 class="font-medium">"Current partitions"</h3>
                 <div class="overflow-x-auto"><table class="w-full text-left"><thead class="text-muted"><tr><th class="py-1 pr-3">"Mount / filesystem"</th><th class="pr-3">"Used / total"</th><th class="pr-3">"Used %"</th><th class="pr-3">"Available"</th><th>"Inodes used"</th></tr></thead><tbody>{s.disks.into_iter().map(|d| view! {
                     <tr class="border-t border-zinc-200 dark:border-zinc-800"><td class="py-2 pr-3 font-mono">{d.mount}<span class="block text-muted">{d.filesystem}</span></td><td class="whitespace-nowrap pr-3">{format!("{} / {}", bytes(d.used), bytes(d.total))}</td><td class="pr-3">{if d.total > 0 { format!("{:.1}%", percent(d.used, d.total)) } else { "unknown".into() }}</td><td class="whitespace-nowrap pr-3">{bytes(d.available)}</td><td>{d.inodes_used.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())}</td></tr>

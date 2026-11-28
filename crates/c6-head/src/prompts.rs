@@ -29,6 +29,11 @@ look at files and run read-only commands as needed, but do not change files unle
 
 pub const DEFAULTS: &[Prompt] = &[
     Prompt {
+        name: "machine.reclaim",
+        description: "Asks an owning session to reclaim unused build output before worker limits. Substitution: {{folders}}.",
+        default: text::MACHINE_RECLAIM,
+    },
+    Prompt {
         name: "voice.tidy",
         description: "Tidies composer dictation. The raw transcript is the user message; return only the edited text.",
         default: "Rewrite this dictation without adding content. Preserve its meaning and technical words, identifiers and paths. Remove fillers and false starts, and fix punctuation. Return only the edited text, without commentary.",

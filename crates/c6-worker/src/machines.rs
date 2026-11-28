@@ -67,26 +67,41 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
             return;
         }
         let sampler = worker.machine_sampler.clone();
+        let leases = worker.sessions.build_leases.clone();
         // Hold the permit inside the closure, including while queued on the
         // blocking pool. Cancelling this async wait cannot abort a blocking
         // syscall, but reconnects cannot enqueue more probes behind it.
         let sample = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            (sampler.lock().unwrap())(&roots)
+            let mut sample = (sampler.lock().unwrap())(&roots);
+            let capacity_notice = match leases.observe(&mut sample) {
+                Ok(notice) => notice,
+                Err(error) => {
+                    tracing::warn!(%error, "observing build leases");
+                    None
+                }
+            };
+            (sample, capacity_notice)
         });
         let sample = tokio::select! {
             biased;
             _ = stop.cancelled() => return,
             sample = sample => sample,
         };
-        if let Ok(sample) = sample {
+        if let Ok((sample, capacity_notice)) = sample {
+            let scoped = worker.sessions.build_leases.scoped_sample(&sample);
+            let forecast = worker.resource_guardian.lock().unwrap().sample(&scoped, &worker.sessions.build_leases.config());
+            worker.sessions.launch_pressure.guardian_hold(forecast.critical);
+            if let Some(notice) = capacity_notice {
+                worker.sessions.machine_capacity_notice(notice).await;
+            }
             send_sample(&tx, &sample);
             if last_cleanup.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(300)) {
                 last_cleanup = Some(tokio::time::Instant::now());
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return,
-                    result = maintain_build_folders(&worker, &sample) => {
+                    result = maintain_build_folders(&worker, &scoped, forecast.warning) => {
                         if let Err(error) = result { tracing::debug!(%error, "build folder maintenance skipped"); }
                     }
                 }
@@ -255,7 +270,7 @@ pub(crate) async fn remove_build_folders(worker: &Worker, params: serde_json::Va
     Ok(serde_json::to_value(result)?)
 }
 
-async fn maintain_build_folders(worker: &Worker, _sample: &MachineSample) -> anyhow::Result<()> {
+async fn maintain_build_folders(worker: &Worker, sample: &MachineSample, forecast_warning: bool) -> anyhow::Result<()> {
     // Archive state belongs to the head, not the worker event stream. Refresh
     // before lifecycle exclusion so a slow head cannot block session starts.
     // A disconnected worker must not trust an old archive after an unarchive.
@@ -276,21 +291,52 @@ async fn maintain_build_folders(worker: &Worker, _sample: &MachineSample) -> any
         worker.journal.build_folder_lifecycle.clone().try_write_owned().map_err(|_| anyhow::anyhow!("session lifecycle is active"))?;
     let permit = worker.disk_scan.clone().try_acquire_owned().map_err(|_| anyhow::anyhow!("disk scan is busy"))?;
     let (references, partial) = build_context(worker).await?;
-    anyhow::ensure!(!partial, "build folder attribution is partial");
     let state = worker.state_dir.clone();
     let warning_percent = worker.disk_warning_percent();
+    let config = worker.sessions.build_leases.config();
+    let sample = sample.clone();
     let result = tokio::task::spawn_blocking(move || {
         let (_permit, _lifecycle) = (permit, lifecycle);
         let grace = crate::compile_cache::load(&state).map(|c| Duration::from_secs(u64::from(c.archived_grace_days) * 86_400))?;
         let (references, preparation_partial) = build_folders::prepare_references(&state, references);
-        anyhow::ensure!(!preparation_partial, "cannot resolve complete build-folder attribution");
-        let scan = build_folders::discover(&[], &references, &[], build_folders::Limits::default());
-        let (planned, pressure) = maintenance_plan(scan.folders, warning_percent, c6_core::now_ms(), grace, crate::disk::sample);
+        // Scan only managed storage and attributed session scopes. Unrelated
+        // home directories are never traversed by automatic maintenance.
+        let roots: Vec<_> = [state.join("worktrees"), state.join("scratch")].into_iter().filter_map(|p| p.canonicalize().ok()).collect();
+        let mut scan = build_folders::discover(&roots, &references, &[], build_folders::Limits::default());
+        for folder in &mut scan.folders {
+            folder.partial |= partial || preparation_partial;
+            if folder.session_ids.is_empty() && roots.iter().any(|root| std::path::Path::new(&folder.path).starts_with(root)) {
+                folder.carbon6_owned = true;
+                // A retained modification time starts the ordinary archive
+                // grace for unreferenced managed output, never immediate deletion.
+                folder.archived_at_ms = folder.modified_ms;
+            }
+        }
+        let reclaim = crate::resource_guardian::plan(&scan.folders);
+        let mut guardian = crate::resource_guardian::Guardian::default();
+        let warning = guardian.sample(&sample, &config).warning;
+        let (planned, pressure) = maintenance_plan(scan.folders.clone(), warning_percent, c6_core::now_ms(), grace, crate::disk::sample);
         let notice_sessions: Vec<_> = planned.iter().flat_map(|f| f.session_ids.clone()).collect();
         let result = build_folders::cleanup_with(&planned, pressure, |_| false, build_folders::remove_local);
-        Ok::<_, anyhow::Error>((result, notice_sessions))
+        Ok::<_, anyhow::Error>((result, notice_sessions, reclaim, warning, scan.folders))
     })
     .await??;
+    let available = worker.sessions.build_leases.available_disk();
+    let growth_warning =
+        worker.resource_guardian.lock().unwrap().folders(c6_core::now_ms(), &result.4, available, &worker.sessions.build_leases.config());
+    if forecast_warning || result.3 || growth_warning {
+        for (session, folders) in &result.2.sessions {
+            if worker.resource_guardian.lock().unwrap().needs_notice(session) {
+                match worker.sessions.machine_reclaim_notice(session, &crate::resource_guardian::listing(folders)).await {
+                    Ok(()) => worker.resource_guardian.lock().unwrap().noticed(session),
+                    Err(error) => tracing::debug!(%error, %session, "reclaim notice deferred"),
+                }
+            }
+        }
+        if !result.2.foreign.is_empty() {
+            let _ = worker.link.call("build_folders.cleanup_card", serde_json::json!({"folders": result.2.foreign})).await;
+        }
+    }
     if let Some(notice) = result.0.notice {
         tracing::warn!(%notice, "automatic build folder cleanup");
         if worker.link.call("build_folders.cleaned", serde_json::json!({"message": notice})).await.is_err() {

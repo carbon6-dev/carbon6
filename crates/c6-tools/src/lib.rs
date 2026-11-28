@@ -39,7 +39,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 pub use agents::{AgentDef, ConnectionInfo, ModelChoice, SendMessage, Skill, SkillTool, Subagents, Task, TaskGroup, TemplateInfo};
-pub use background::{Background, BashOutput, KillShell, ShellOwner, TaskEvent, TaskInfo, TaskKind, TaskSink, TaskState};
+pub use background::{
+    Background, BashOutput, CommandLease, CommandScheduler, CommandTicket, KillShell, ShellOwner, TaskEvent, TaskInfo, TaskKind, TaskSink,
+    TaskState,
+};
 pub use bash::Bash;
 pub use files::{Edit, Read, Write};
 pub use hooks::Hooks;

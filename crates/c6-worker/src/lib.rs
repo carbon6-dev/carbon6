@@ -2,6 +2,7 @@
 //! runs agent sessions on this machine.
 
 mod attachments;
+mod build_leases;
 pub mod checkpoint;
 mod checkpoint_process;
 pub mod claude_capability;
@@ -30,6 +31,7 @@ mod notice_guard;
 mod place_files;
 pub mod policy;
 pub mod pty;
+mod resource_guardian;
 mod resource_pressure;
 pub use resource_pressure::Measurement as ResourceMeasurement;
 pub mod rpc;
@@ -90,6 +92,7 @@ pub struct Overrides {
 
 /// Everything a running worker shares between its connection and sessions.
 pub struct Worker {
+    resource_guardian: Mutex<resource_guardian::Guardian>,
     machine_sampler: Arc<Mutex<machines::SampleFn>>,
     machine_sampling: Arc<tokio::sync::Semaphore>,
     machine_sample_secs: std::sync::atomic::AtomicU64,
@@ -150,6 +153,7 @@ impl Worker {
         c6_tools::kits::set_owner(&identity.meta.worker_id.to_string());
         let link = Arc::new(link::HeadLink::default());
         let mut sessions = session::SessionManager::new(journal.clone(), link.clone(), state_dir.join("worktrees"));
+        sessions.build_leases.set_worker_label(identity.meta.worker_id.to_string());
         sessions.launch_pressure = Arc::new(gate);
         sessions.await_initial_specs();
         sessions.recover().await?;
@@ -167,6 +171,7 @@ impl Worker {
             tracing::warn!(?error, "could not clean up evicted sessions' attachments");
         }
         Ok(Arc::new(Self {
+            resource_guardian: Mutex::default(),
             machine_sampler: Arc::new(Mutex::new(machines::sampler())),
             machine_sampling: Arc::new(tokio::sync::Semaphore::new(1)),
             machine_sample_secs: std::sync::atomic::AtomicU64::new(0),

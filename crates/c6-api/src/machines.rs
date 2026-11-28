@@ -24,6 +24,21 @@ pub struct MachineSample {
     pub disks: Vec<MachineDisk>,
     #[serde(default)]
     pub sessions: Vec<MachineSessionUsage>,
+    #[serde(default)]
+    pub build_slots: usize,
+    #[serde(default)]
+    pub build_leases: Vec<MachineBuildLease>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MachineBuildLease {
+    pub session_id: String,
+    pub command: String,
+    pub namespace: String,
+    pub since_ms: i64,
+    pub queued: bool,
+    pub position: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

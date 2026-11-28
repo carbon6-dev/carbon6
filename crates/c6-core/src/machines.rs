@@ -79,6 +79,8 @@ impl Sampler {
             pressure,
             disks,
             sessions,
+            build_slots: 0,
+            build_leases: Vec::new(),
         }
     }
 
