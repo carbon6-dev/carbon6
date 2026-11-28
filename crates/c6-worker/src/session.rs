@@ -369,6 +369,9 @@ pub(crate) enum ActorMsg {
     /// What the head said about this session's configuration, for the
     /// attach generation that asked.
     SpecPulled(u64, Box<Result<c6_proto::SpecReply, String>>),
+    /// Queued after a pulled snapshot's messages: the session is checked
+    /// against (generation, revision), with this snapshot digest.
+    SpecValidated(u64, u64, String),
     /// Its turn `.0` was cut short by a worker restart: it goes on
     /// (docs/restarts.md §4).
     Resume(u64),
@@ -4886,27 +4889,36 @@ impl Actor {
                     }
                     // The top of the loop pulls if this leaves it stale.
                     Some(ActorMsg::Revalidate) => {}
-                    Some(ActorMsg::SpecPulled(generation, reply)) => {
+                    Some(ActorMsg::SpecValidated(generation, rev, digest)) => {
                         self.validating = false;
+                        self.snapshot_digest = digest;
+                        self.validated = Some((generation, rev));
+                    }
+                    Some(ActorMsg::SpecPulled(generation, reply)) => {
                         if generation != self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst) {
+                            self.validating = false;
                             continue; // an older attach asked; the top of the loop asks again
                         }
                         match *reply {
                             Ok(reply) if reply.error.is_empty() => {
-                                if let Some(c6_proto::SessionCommand { kind: Some(session_command::Kind::RefreshSpec(spec)), .. }) = reply.refresh
-                                    && let Some(me) = self.manager.live(&self.writer.session_id)
-                                {
-                                    // Through the mailbox, in this order: notice settings
-                                    // apply at once and re-check held notices, as an
-                                    // explicit refresh does, before the snapshot (which
-                                    // carries the same settings) waits for a quiet boundary.
+                                let Some(me) = self.manager.live(&self.writer.session_id) else {
+                                    self.validating = false;
+                                    continue;
+                                };
+                                // Through the mailbox, in this order: notice settings
+                                // apply at once and re-check held notices, as an
+                                // explicit refresh does; then the snapshot (which
+                                // carries the same settings) is queued; only then
+                                // does the session count as checked, so no turn
+                                // starts on the old configuration.
+                                if let Some(c6_proto::SessionCommand { kind: Some(session_command::Kind::RefreshSpec(spec)), .. }) = reply.refresh {
                                     let _ = me.send(ActorMsg::NoticeLimits(notice_limits_of(&spec)));
                                     let _ = me.send(ActorMsg::RefreshSpec(Box::new(spec)));
                                 }
-                                self.snapshot_digest = reply.digest;
-                                self.validated = Some((generation, reply.rev));
+                                let _ = me.send(ActorMsg::SpecValidated(generation, reply.rev, reply.digest));
                             }
                             failed => {
+                                self.validating = false;
                                 let why = match failed {
                                     Ok(reply) => reply.error,
                                     Err(e) => e,
