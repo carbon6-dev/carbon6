@@ -23,7 +23,7 @@ impl Tool for Capability {
             name: if self.claude { "Capability" } else { "capability" }.into(),
             description: "Runs a capability declared by the session's project by launching its configured template as a subagent. Pass \
                           its name and any input it requires. Use action 'list' to discover declared capabilities. The run may be queued; \
-                          use its run_id to check status when needed rather than repeatedly polling or starting it again."
+                          use wait_for with its run_id as capability_run to receive phase or completion notices without polling."
                 .into(),
             parameters: json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The declared capability to run; required when starting a run"},
@@ -42,8 +42,18 @@ impl Tool for Capability {
         let Some(head) = ctx.session.head() else {
             return ToolOutput::err("The head is not reachable from here");
         };
-        match head.call("session.capability", input).await {
-            Ok(v) => ToolOutput::ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
+        match head.call("session.capability", input.clone()).await {
+            Ok(v) => {
+                if let Some(run) = v["details"]["run_id"].as_str() {
+                    ctx.session.background.observe_capability_result(
+                        run,
+                        input["name"].as_str().unwrap_or("Project capability"),
+                        v["status"].as_str().unwrap_or("unknown"),
+                        &v["details"].to_string(),
+                    );
+                }
+                ToolOutput::ok(serde_json::to_string_pretty(&v).unwrap_or_default())
+            }
             Err(e) => ToolOutput::err(e),
         }
     }
@@ -77,6 +87,41 @@ mod tests {
         assert_eq!(claude.name, "Capability");
         assert!(crate::tool_allowed(&[generic.name], &claude.name));
         assert_eq!(generic.parameters, claude.parameters);
+    }
+
+    #[tokio::test]
+    async fn capability_tool_registers_a_run_and_structured_changes_wake_each_wait_once() {
+        let session = Arc::new(SessionTools::new(".".into()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        session.background.set_sink(Some(tx));
+        let ctx = ToolCtx {
+            session,
+            cancel: CancellationToken::new(),
+            output: Arc::new(|_| {}),
+            call_id: "start".into(),
+        };
+        let input = json!({"name":"widget","input":{}});
+        ctx.session.set_head(Some(Arc::new(ExpectedCall(input.clone(), Ok(json!({
+            "status":"queued","details":{"run_id":"run-a","sessions":["child-a"]}
+        }))))));
+        assert!(!Capability::new(false).call(&ctx, input).await.is_error);
+        assert_eq!(ctx.session.background.subscription_target("capability:run-a").unwrap(), "capability:run-a");
+        while rx.try_recv().is_ok() {}
+        let wait = crate::subscriptions::WaitFor::default();
+        assert!(!wait.call(&ctx, json!({"capability_run":"run-a","until":"phase:running","timeout":60})).await.is_error);
+        ctx.session.background.observe_capability_result("run-a", "widget", "running", "{}");
+        let changes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(changes.iter().filter(|e| e.notify).count(), 1);
+        assert!(changes.iter().any(|e| e.state == crate::TaskState::Subscription && e.output.contains("phase:running")));
+        assert!(!wait.call(&ctx, json!({"capability_run":"run-a","until":"failure","timeout":60})).await.is_error);
+        ctx.session.background.observe_capability_result("run-a", "widget", "product-failed", "Schema-validated failure");
+        let changes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(changes.iter().filter(|e| e.notify).count(), 1, "terminal phase must not add a second wake");
+        assert!(changes.iter().any(|e| e.state == crate::TaskState::Failed && e.exit_code.is_none()));
+        assert!(changes.iter().any(|e| e.state == crate::TaskState::Subscription && e.output.contains("Schema-validated failure")));
+        ctx.session.background.observe_capability_result("run-a", "widget", "product-failed", "Schema-validated failure");
+        ctx.session.background.observe_capability_result("run-a", "widget", "queued", "Late start response");
+        assert!(rx.try_recv().is_err(), "redelivery and delayed starts cannot reopen or wake a terminal run");
     }
 
     #[tokio::test]

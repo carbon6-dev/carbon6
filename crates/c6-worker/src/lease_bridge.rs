@@ -382,11 +382,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn matching_capability_denial_and_lease_rewriting_remain_independent() {
+    async fn matching_capability_denial_lease_polling_and_successful_wait_remain_independent() {
         use crate::claude_capability::{Policy, Triggers, handle};
 
         let (dir, manager, _server, socket) = fixture();
         let cli = stand_in(dir.path(), "2.1.314");
+        manager.configure(Config {
+            patterns: vec![Pattern { command: "compile-widget".into(), namespace: None }],
+            ..Default::default()
+        }).unwrap();
+        std::fs::write(dir.path().join("polling-note"), "Subscribe instead of polling.").unwrap();
         let state = dir.path().join("capability-state.json");
         let policy = Policy {
             capabilities: vec![Triggers {
@@ -397,18 +402,26 @@ mod tests {
             reminder: "Use the {{capabilities}} capability first".into(),
         };
         let input = json!({"hook_event_name":"PreToolUse", "session_id":"owner", "tool_name":"Bash",
-            "cwd":dir.path(), "tool_input":{"command":"compile-widget", "timeout":1234}})
+            "cwd":dir.path(), "tool_input":{"command":"until compile-widget status; do sleep 30; done", "timeout":1234}})
         .to_string();
         let denial = handle(&policy, &state, &input).unwrap().unwrap();
         assert_eq!(denial["hookSpecificOutput"]["permissionDecision"], "deny");
         assert!(denial["hookSpecificOutput"].get("updatedInput").is_none());
+        assert_eq!(crate::claude_code::polling_guard(dir.path(), &input).unwrap_err(), "Subscribe instead of polling.");
         // Independent hooks may run in either order. A lease rewrite never
         // grants permission and therefore cannot override the capability denial.
         let rewrite = hook(&socket, "owner", &cli, Path::new("/worker/c6w"), &input).await.unwrap();
         assert!(rewrite["hookSpecificOutput"].get("permissionDecision").is_none());
         assert!(rewrite["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap().contains(" lease run --namespace "));
         assert!(handle(&policy, &state, &input).unwrap().is_none(), "the reminder is once per turn, not an approval");
+        assert!(crate::claude_code::polling_guard(dir.path(), &input).is_ok(), "polling feedback is independently once per turn");
         assert_eq!(hook(&socket, "owner", &cli, Path::new("/worker/c6w"), &input).await.unwrap(), rewrite);
+        let response = json!({"hook_event_name":"PostToolUse", "tool_name":"mcp__carbon6__wait_for",
+            "tool_response":{"isError":false,"content":[{"type":"text","text":c6_tools::subscriptions::WAIT_ACCEPTED}]}});
+        assert_eq!(crate::claude_code::wait_hook(&response.to_string())["continue"], false);
+        let mut failed = response;
+        failed["tool_response"]["isError"] = json!(true);
+        assert!(crate::claude_code::wait_hook(&failed.to_string()).get("continue").is_none());
         let mut observed = sample();
         manager.observe(&mut observed).unwrap();
         assert!(observed.build_leases.is_empty(), "preflight classification must not acquire a lease");

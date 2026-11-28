@@ -523,6 +523,7 @@ async fn create_assistant_with_origin(
         }),
         base_prompt: crate::assistant::prompt(st, &req.context, &realm).await,
         keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
+        background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
         labels,
         notice_quiet_seconds: limits.notice_quiet_seconds,
         notice_max_wait_seconds: limits.notice_max_wait_seconds,
@@ -767,6 +768,7 @@ async fn session_config(st: &HeadState, row: &SessionRow) -> anyhow::Result<Crea
         claude_code_trim_enabled: Some(limits.claude_code_trim_enabled),
         claude_code_trim_at: limits.claude_code_trim_at,
         keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
+        background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
         session_recovery_seconds: limits.session_recovery_seconds,
         disk_recovery_initial_seconds: limits.disk_recovery_initial_seconds,
         disk_recovery_max_seconds: limits.disk_recovery_max_seconds,
@@ -2186,6 +2188,7 @@ pub async fn refresh_notice_limits(st: &HeadState, worker: Option<WorkerId>) -> 
                 claude_code_trim_enabled: Some(limits.claude_code_trim_enabled),
                 claude_code_trim_at: Some(limits.claude_code_trim_at),
                 keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
+                background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
             })),
         };
         // Offline sessions receive the latest settings when restored. Do not
@@ -2994,6 +2997,7 @@ pub async fn release_notices(st: &HeadState, session_id: &str) -> anyhow::Result
                 claude_code_trim_enabled: Some(limits.claude_code_trim_enabled),
                 claude_code_trim_at: Some(limits.claude_code_trim_at),
                 keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
+                background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
             }),
         })),
     };
@@ -3245,6 +3249,9 @@ async fn ingest_batch(
     crate::starts::on_events(st, &batch.session_id, &ing.events).await;
     // How a run's session went: its first turn's end.
     for ev in &ing.events {
+        if matches!(ev.kind, Some(c6_proto::session_event::Kind::TurnStarted(_))) {
+            crate::project_contract::ended(st, &batch.session_id).await?;
+        }
         if let Some(c6_proto::session_event::Kind::TurnEnded(t)) = &ev.kind {
             let outcome = match c6_proto::TurnEndReason::try_from(t.reason) {
                 Ok(c6_proto::TurnEndReason::Completed) => "ok",

@@ -2264,6 +2264,10 @@ impl Default for KeepWarmSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SubagentLimits {
+    /// Background observation settings: phases [{pattern, phase}] and
+    /// stall_seconds (zero disables silence notices). Null uses the defaults.
+    #[serde(default)]
+    pub background_progress: serde_json::Value,
     #[serde(default)]
     pub keep_warm: KeepWarmSettings,
     /// How deep subagents nest: 1 lets a session start subagents that start
@@ -2486,6 +2490,7 @@ fn default_running_subagents() -> u32 {
 impl Default for SubagentLimits {
     fn default() -> Self {
         Self {
+            background_progress: serde_json::Value::Null,
             keep_warm: KeepWarmSettings::default(),
             max_depth: DEFAULT_SUBAGENT_DEPTH,
             max_running: DEFAULT_RUNNING_SUBAGENTS,

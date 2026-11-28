@@ -4,6 +4,13 @@ Status: built (2026-10-31), steps 1–4; §9 lists what each leaves to later. S3
 
 The main agent stays free to talk while its work runs in the background. A background task that ends always reaches its session, whether the session is mid-turn, idle or reloaded after a restart. Sessions can also message each other within a realm, across workers, fire and forget.
 
+Background output also supports configurable phase and silence observations.
+Use `wait_for` to end the current turn until a task or structured capability
+condition holds, instead of tailing logs or running a shell sleep loop. Its
+one-shot outcome uses the same notice scheduler; keep-warm treats the
+subscription as a background wait. See [Subscriptions](subscriptions.md) for
+settings, native hooks, observer recovery and the generic capability adapter.
+
 ## 1. Where things stand
 
 - **Claude Code ran one process per turn** (before step 1). carbon6 started `claude -p`, wrote the prompt to stdin and closed it. The CLI does not exit at its first `result`. It waits for its background tasks, takes each `task_notification` and starts a turn of its own on it. It exits when none are left, or when `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` runs out (default 10 minutes), killing the tasks still running. carbon6 read until the process exited, so one carbon6 turn stayed running for as long as any background task did. As a result:

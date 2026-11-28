@@ -7,6 +7,15 @@ from the first arrival. Both windows are configurable in Agents → Limits.
 Delivery is event-driven; tests advance Tokio's paused clock or use Deliver now,
 never sleep to assert that a window elapsed.
 
+Background phase changes, stall observations and `wait_for` results use this
+same path, not an independent wake scheduler. Progress is observational and
+does not change a task's lifecycle record. An active wait makes other updates
+for its target non-waking and publishes one condition or timeout result; a
+timeout does not stop the task. Successful waits leave concurrent inputs for
+the next turn. Their call-based notice identity also prevents recovery from
+replacing an already queued or consumed result. A lost observer is reported as
+unavailable, never as successful completion. See [Subscriptions](subscriptions.md).
+
 ## Fan-in
 
 Task accepts `group` and `wake` (`all`, the default, `count:N`, or `any`). A group

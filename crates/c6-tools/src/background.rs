@@ -34,6 +34,7 @@ const TAIL_BYTES: usize = 4000;
 pub enum TaskKind {
     Shell,
     Agent,
+    Capability,
     /// Observed, not executed or individually stoppable by carbon6.
     ClaudeCode,
 }
@@ -43,6 +44,7 @@ impl TaskKind {
         match self {
             TaskKind::Shell => "shell",
             TaskKind::Agent => "agent",
+            TaskKind::Capability => "capability",
             TaskKind::ClaudeCode => "claude_code",
         }
     }
@@ -51,6 +53,11 @@ impl TaskKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskState {
     Started,
+    /// Observation only: never replaces the task's lifecycle in the journal.
+    Progress,
+    Stalled,
+    /// A one-shot wait result, not a task lifecycle event.
+    Subscription,
     /// Ended by itself (exit code in `exit_code`).
     Finished,
     /// Upstream reported failure without a process exit code.
@@ -161,6 +168,7 @@ pub struct BackgroundProc {
     eof: AtomicUsize,
     /// On an SSH target: where it recorded its process group there.
     remote: Option<(Arc<crate::remote::SshHost>, String)>,
+    progress: Mutex<Option<(String, Arc<crate::subscriptions::Subscriptions>)>>,
 }
 
 #[derive(Default)]
@@ -209,6 +217,7 @@ impl BackgroundProc {
             stopped: Mutex::new(None),
             eof: AtomicUsize::new(0),
             remote: None,
+            progress: Mutex::default(),
         }
     }
 
@@ -219,6 +228,10 @@ impl BackgroundProc {
             out.stderr.push(bytes);
         } else {
             out.stdout.push(bytes);
+        }
+        drop(out);
+        if let Some((id, events)) = self.progress.lock().unwrap().as_ref() {
+            events.output(id, &String::from_utf8_lossy(bytes));
         }
     }
 
@@ -245,7 +258,7 @@ pub struct Background {
     procs: Mutex<HashMap<String, Arc<BackgroundProc>>>,
     native: Mutex<NativeTasks>,
     next: std::sync::atomic::AtomicU64,
-    sink: Arc<Mutex<Option<TaskSink>>>,
+    sink: Arc<crate::subscriptions::Subscriptions>,
     shell_owner: Mutex<Option<Arc<dyn ShellOwner>>>,
     scheduler: Mutex<Option<Arc<dyn CommandScheduler>>>,
     shell_contexts: Mutex<Vec<CancellationToken>>,
@@ -335,10 +348,12 @@ pub struct TaskInfo {
     pub notify: bool,
 }
 
-fn emit(sink: &Mutex<Option<TaskSink>>, secrets: &crate::Secrets, id: &str, p: &BackgroundProc, state: TaskState) {
-    let Some(tx) = sink.lock().unwrap().clone() else { return };
+fn emit(sink: &Arc<crate::subscriptions::Subscriptions>, secrets: &crate::Secrets, id: &str, p: &BackgroundProc, state: TaskState) {
+    if state == TaskState::Started && p.kind == TaskKind::Shell {
+        *p.progress.lock().unwrap() = Some((id.to_owned(), sink.clone()));
+    }
     let output = if state == TaskState::Started { String::new() } else { p.tail(secrets) };
-    let _ = tx.send(TaskEvent {
+    sink.send(TaskEvent {
         id: id.to_owned(),
         kind: p.kind,
         description: secrets.redact(&p.command),
@@ -351,6 +366,10 @@ fn emit(sink: &Mutex<Option<TaskSink>>, secrets: &crate::Secrets, id: &str, p: &
         native_type: String::new(),
         foreground: false,
     });
+    if state == TaskState::Started {
+        let out = p.out.lock().unwrap();
+        sink.output(id, &String::from_utf8_lossy(&out.combined.data));
+    }
 }
 
 impl Background {
@@ -391,6 +410,7 @@ impl Background {
         };
         let pgid = (meta.pgid > 0).then(|| Pid::from_raw(meta.pgid));
         let proc = Arc::new(BackgroundProc::new(&meta.command, TaskKind::Shell, meta.notify, pgid, None));
+        emit(&self.sink, &self.secrets, id, &proc, TaskState::Started);
         let code = dir.join("code");
         follow(dir.join("out"), code.clone(), pgid, proc.clone(), false);
         follow(dir.join("err"), code.clone(), pgid, proc.clone(), true);
@@ -423,7 +443,73 @@ impl Background {
 
     /// Where task starts and ends are reported.
     pub fn set_sink(&self, sink: Option<TaskSink>) {
-        *self.sink.lock().unwrap() = sink;
+        self.sink.set_sink(sink);
+    }
+
+    pub fn subscriptions(&self) -> &Arc<crate::subscriptions::Subscriptions> {
+        &self.sink
+    }
+
+    /// Native tool results name the upstream task, not our scope/run-qualified
+    /// UI id. Resolve only an unambiguous current run; never guess between two
+    /// live native tasks with the same upstream id.
+    pub fn subscription_target(&self, supplied: &str) -> Result<String, String> {
+        if self.sink.contains(supplied) {
+            return Ok(supplied.into());
+        }
+        let native = self.native.lock().unwrap();
+        let mut candidates: Vec<_> = native
+            .tasks
+            .iter()
+            .filter(|(id, task)| task.task_id == supplied && native.latest.get(&(task.scope.clone(), task.task_id.clone())) == Some(*id))
+            .collect();
+        if candidates.iter().any(|(_, task)| task.state == TaskState::Started) {
+            candidates.retain(|(_, task)| task.state == TaskState::Started);
+        }
+        match candidates.as_slice() {
+            [(id, _)] => Ok(id.to_string()),
+            [] => Err("Observer unavailable: no such task or capability run is being observed in this session.".into()),
+            _ => Err("Ambiguous native task id: use its fully qualified background task id.".into()),
+        }
+    }
+
+    /// Generic adapter for a structured capability observer. The capability
+    /// runner owns observation and calls this only on changes, never on polls.
+    pub fn observe_capability_result(&self, run: &str, description: &str, status: &str, summary: &str) {
+        let (state, exit_code) = match status {
+            "queued" | "running" => (TaskState::Started, None),
+            "succeeded" => (TaskState::Finished, Some(0)),
+            "product-failed" | "infrastructure-failed" => (TaskState::Failed, None),
+            "skipped" | "unknown" => (TaskState::Finished, None),
+            _ => return,
+        };
+        self.observe_capability(run, description, state, Some(status), exit_code, summary);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_capability(
+        &self,
+        run: &str,
+        description: &str,
+        state: TaskState,
+        phase: Option<&str>,
+        exit_code: Option<i32>,
+        summary: &str,
+    ) {
+        let id = format!("capability:{run}");
+        self.sink.send_observed(TaskEvent {
+            id: id.clone(),
+            kind: TaskKind::Capability,
+            description: self.secrets.redact(description),
+            state,
+            notify: true,
+            exit_code,
+            elapsed: Duration::ZERO,
+            output: self.secrets.redact(summary),
+            pgid: None,
+            native_type: String::new(),
+            foreground: false,
+        }, phase.map(|phase| self.secrets.redact(phase)).as_deref());
     }
 
     pub fn set_shell_owner(&self, owner: Arc<dyn ShellOwner>) {
@@ -499,8 +585,8 @@ impl Background {
         };
         let Some(task) = native.tasks.get_mut(&id).filter(|t| t.state == TaskState::Started && t.foreground) else { return false };
         task.foreground = false;
-        if let Some(tx) = self.sink.lock().unwrap().clone() {
-            let _ = tx.send(TaskEvent {
+        {
+            self.sink.send(TaskEvent {
                 id,
                 kind: TaskKind::ClaudeCode,
                 description: self.secrets.redact(&task.description),
@@ -583,7 +669,7 @@ impl Background {
             task.state = state;
             task.elapsed = Some(task.elapsed.unwrap_or_else(|| task.started.elapsed()));
         }
-        if let Some(tx) = self.sink.lock().unwrap().clone() {
+        {
             let event = |state| TaskEvent {
                 id: id.clone(),
                 kind: TaskKind::ClaudeCode,
@@ -602,10 +688,13 @@ impl Background {
                 foreground: task.foreground,
             };
             if is_new {
-                let _ = tx.send(event(TaskState::Started));
+                self.sink.send(event(TaskState::Started));
+            }
+            if let Some(summary) = summary {
+                self.sink.output(&id, summary);
             }
             if finished {
-                let _ = tx.send(event(state));
+                self.sink.send(event(state));
             }
         }
         id
@@ -625,13 +714,13 @@ impl Background {
     pub fn close_native(&self, scope: &str, state: TaskState) {
         assert!(matches!(state, TaskState::Lost | TaskState::Stopped));
         let mut native = self.native.lock().unwrap();
-        let sink = self.sink.lock().unwrap().clone();
+        let sink = self.sink.clone();
         for (id, task) in native.tasks.iter_mut().filter(|(_, t)| t.scope == scope && t.state == TaskState::Started) {
             task.state = state;
             let elapsed = task.elapsed.unwrap_or_else(|| task.started.elapsed());
             task.elapsed = Some(elapsed);
-            if let Some(tx) = &sink {
-                let _ = tx.send(TaskEvent {
+            {
+                sink.send(TaskEvent {
                     id: id.clone(),
                     kind: TaskKind::ClaudeCode,
                     description: self.secrets.redact(&task.description),
@@ -655,6 +744,28 @@ impl Background {
     pub fn capture_native_output(&self, id: &str, root: &std::path::Path, path: &std::path::Path, task_id: &str) {
         let captured = self.read_native_output(root, path, task_id);
         if let Some(task) = self.native.lock().unwrap().tasks.get_mut(id) {
+            if let Ok(stream) = &captured {
+                if task.combined.as_ref() != Some(stream) {
+                    let fresh = task.combined.as_ref().map_or(stream.text.as_str(), |previous| {
+                        if let Some(suffix) = stream.text.strip_prefix(&previous.text) {
+                            return suffix;
+                        }
+                        // Bounded native log tails rotate. Align their retained
+                        // suffix instead of replaying old phase lines as new.
+                        let mut start = previous.text.len().saturating_sub(256);
+                        while !previous.text.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        let anchor = &previous.text[start..];
+                        stream
+                            .text
+                            .rfind(anchor)
+                            .filter(|_| !anchor.is_empty())
+                            .map_or(stream.text.as_str(), |at| &stream.text[at + anchor.len()..])
+                    });
+                    self.sink.output(id, fresh);
+                }
+            }
             task.combined = Some(match captured {
                 Ok(stream) => stream,
                 Err(e) => {
@@ -1047,10 +1158,9 @@ impl Background {
         *p.finished_elapsed.lock().unwrap() = Some(p.started.elapsed());
         *p.status.lock().unwrap() = Some(code);
         let state = p.stopped.lock().unwrap().unwrap_or(TaskState::Finished);
-        let Some(tx) = self.sink.lock().unwrap().clone() else { return };
         // A report goes to the agent whole (up to the inline limit), not
         // just its end.
-        let _ = tx.send(TaskEvent {
+        self.sink.send(TaskEvent {
             id: id.to_owned(),
             kind: p.kind,
             description: self.secrets.redact(&p.command),
@@ -1093,7 +1203,7 @@ impl Background {
                 "Completed subagent report; not process stdout.",
                 "Subagent errors; not process stderr.",
             ),
-            TaskKind::ClaudeCode => unreachable!("native tasks are stored separately"),
+            TaskKind::ClaudeCode | TaskKind::Capability => unreachable!("observed tasks are stored separately"),
         };
         Some(TaskSnapshot {
             task_id: id.to_owned(),
@@ -1184,6 +1294,7 @@ impl Background {
             running: t.state == TaskState::Started && !t.foreground,
             notify: true,
         }));
+        v.extend(self.sink.capabilities());
         v
     }
 }

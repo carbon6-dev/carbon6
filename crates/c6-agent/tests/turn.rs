@@ -11,6 +11,45 @@ use c6_tools::{SessionTools, Tool, default_tools};
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
+#[tokio::test]
+async fn wait_for_records_its_tool_result_and_ends_without_an_extra_model_call() {
+    let mock = MockLlm::start().await;
+    mock.push(Reply::ToolCalls(vec![("wait_for".into(), r#"{"task":"bg1","until":"finished","timeout":60}"#.into())]));
+    mock.push(Reply::Text("This should remain queued until the notice.".into()));
+    let client = OpenAiChat::new(&mock.base_url(), "test-key", HashMap::new()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let session = Arc::new(SessionTools::new(dir.path().to_owned()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    session.background.set_sink(Some(tx));
+    let (task, _) = session.background.start_agent("widget validation", true);
+    assert_eq!(task, "bg1");
+    rx.try_recv().unwrap();
+    let journal = Arc::new(VecSink::default());
+    let sink: Arc<dyn EventSink> = journal.clone();
+    let mut conv = Conversation { history: vec![Message::user_text("Wait for validation.")], context_tokens: 0 };
+    let reason = run_turn(
+        1,
+        &cfg(),
+        &client,
+        &default_tools(),
+        &session,
+        &sink,
+        &mut conv,
+        &mut || panic!("a wait must not consume a concurrent notice before ending its turn"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reason, TurnEndReason::Completed);
+    assert_eq!(mock.requests().len(), 1);
+    assert!(journal.events.lock().unwrap().iter().any(|e| matches!(&e.kind,
+        Some(session_event::Kind::ToolResult(r)) if r.tool == "wait_for" && !r.is_error)));
+    session.background.finish_agent(&task, Ok("Validation passed.".into()));
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert_eq!(events.iter().filter(|e| e.notify).count(), 1);
+    assert_eq!(events.iter().find(|e| e.notify).unwrap().state, c6_tools::TaskState::Subscription);
+}
+
 #[derive(Default)]
 struct VecSink {
     events: Mutex<Vec<SessionEvent>>,

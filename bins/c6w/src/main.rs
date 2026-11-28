@@ -46,6 +46,12 @@ enum Command {
     /// the reason on stderr; docs/background.md §4).
     #[command(hide = true)]
     ClaudeGuard { allowed: Vec<String> },
+    /// Advisory polling feedback, independent of the permission hook.
+    #[command(hide = true)]
+    ClaudePolling { root: PathBuf },
+    /// End the native loop after a successful wait subscription.
+    #[command(hide = true)]
+    ClaudeWait,
     /// Deterministic native project-capability reminder (command hook).
     #[command(hide = true)]
     ClaudeCapability { policy: String },
@@ -129,6 +135,23 @@ async fn run() -> anyhow::Result<()> {
             }
         }
     }
+    if let Command::ClaudePolling { root } = &cli.command {
+        use std::io::Read;
+        let mut input = String::new();
+        let _ = std::io::stdin().read_to_string(&mut input);
+        if let Err(note) = c6_worker::claude_code::polling_guard(root, &input) {
+            eprintln!("{note}");
+            std::process::exit(2);
+        }
+        std::process::exit(0);
+    }
+    if let Command::ClaudeWait = &cli.command {
+        use std::io::Read;
+        let mut input = String::new();
+        let _ = std::io::stdin().read_to_string(&mut input);
+        println!("{}", c6_worker::claude_code::wait_hook(&input));
+        std::process::exit(0);
+    }
     tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
     let state_dir = cli.state_dir.unwrap_or_else(identity::default_state_dir);
 
@@ -191,6 +214,7 @@ async fn run() -> anyhow::Result<()> {
             let session = std::env::var(c6_worker::lease_bridge::SESSION_ENV).unwrap_or_else(|_| "local-wrapper".into());
             c6_worker::lease_bridge::run(&socket, &session, namespace, &command).await
         }
+        Command::ClaudePolling { .. } | Command::ClaudeWait => unreachable!("handled above"),
         Command::Status => {
             let id = Identity::load(&state_dir)?;
             println!("worker:  {} ({})", id.meta.worker_name, id.meta.worker_id);

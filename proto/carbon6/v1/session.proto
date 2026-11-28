@@ -631,10 +631,19 @@ message SessionCommand {
     CreateSession refresh_spec = 24;
     // Worker-wide attach barrier, no session or ownership epoch.
     SessionSpecsReady specs_ready = 25;
+    CapabilityObservation capability_observation = 26;
   }
 }
 
 message SessionSpecsReady {}
+
+// Structured project-run changes, never inferred from assistant prose.
+message CapabilityObservation {
+  string run_id = 1;
+  string description = 2;
+  string status = 3;
+  string summary = 4;
+}
 
 message ChangePlace {
   // Optimistic concurrency token: Started or the latest PlaceChanged seq.
@@ -693,6 +702,8 @@ message NoticeLimits {
   optional uint64 claude_code_trim_at = 12;
   // JSON c6_api::KeepWarmSettings. Absent from older heads: preserve the current policy.
   optional string keep_warm_json = 10;
+  // JSON background observation settings. Absent: preserve the current policy.
+  optional string background_progress_json = 15;
 }
 
 // Sets the session's default for its subagents (unset `model`: the
@@ -864,6 +875,7 @@ message CreateSession {
   optional string project_contract_json = 54;
   // Rendered section, applied separately so named-agent overrides preserve it.
   optional string project_contract_prompt = 55;
+  optional string background_progress_json = 60;
 }
 
 // How a new git worktree is made: the branch ({{id}} is the session's

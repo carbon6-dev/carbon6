@@ -17,6 +17,8 @@ pub const SESSION_MOVE_CAPABILITY: &str = "session_move_v1";
 pub const SESSION_MOVE_TARGET_CAPABILITY: &str = "session_move_target_v1";
 /// The worker journals derived configuration and applies it between turns.
 pub const SESSION_SPEC_REFRESH_CAPABILITY: &str = "session_spec_refresh_v1";
+/// The worker accepts structured capability observations for one-shot waits.
+pub const BACKGROUND_SUBSCRIPTIONS_CAPABILITY: &str = "background_subscriptions_v1";
 /// A second connection for control messages only (docs/control-plane.md §3).
 pub const CONTROL_PLANE_CAPABILITY: &str = "control_plane_v1";
 /// The data stream is chunked and credit-controlled (docs/control-plane.md §4).
@@ -83,6 +85,7 @@ impl CreateSession {
             claude_code_trim_enabled,
             claude_code_trim_at,
             keep_warm_json,
+            background_progress_json,
         );
         // Old creation specs can carry a model-only explicit choice without
         // the newer provenance bit or a subsequent choice event.
@@ -296,6 +299,7 @@ mod tests {
                 claude_code_trim_enabled: Some(false),
                 claude_code_trim_at: Some(10_000_000_000),
                 keep_warm_json: Some(r#"{"enabled":false}"#.into()),
+                background_progress_json: Some("null".into()),
             }),
         };
         assert_eq!(ReleaseNotices::decode(release.encode_to_vec().as_slice()).unwrap(), release);

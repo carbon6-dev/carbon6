@@ -65,6 +65,16 @@ pub const DEFAULTS: &[Prompt] = &[
         default: "Use the declared capability for covered tasks: {{capabilities}}. A covered tool failure prompted this clarification.",
     },
     Prompt {
+        name: "session.background_wait",
+        description: "Guidance on subscribing to background tasks instead of polling, shared by native and bridged sessions.",
+        default: c6_tools::subscriptions::WAIT_GUIDANCE,
+    },
+    Prompt {
+        name: "session.polling_detected",
+        description: "One-time feedback when a shell command looks like a polling loop or an adjacent repeated read-only status command.",
+        default: c6_tools::subscriptions::POLLING_NOTE,
+    },
+    Prompt {
         name: "session.place_changed",
         description: "Told to the agent after a placement change. Substitutions: {{from}}, {{to}}.",
         default: "The session's working directory moved from {{from}} to {{to}}. Continue the same conversation in the new directory.",

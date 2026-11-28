@@ -71,6 +71,9 @@ impl Tool for Bash {
             Ok(i) => i,
             Err(e) => return e,
         };
+        if ctx.session.polling.lock().unwrap().check(&input.command) {
+            return ToolOutput::err(ctx.session.polling_note());
+        }
         // A scheduled command always returns a background handle, including
         // while queued. Waiting must never occupy the agent's tool turn.
         if let Some(scheduler) = ctx.session.background.command_scheduler()
@@ -105,7 +108,7 @@ impl Tool for Bash {
             return match ctx.session.background.spawn(&input.command, &ctx.session.cwd(), input.notify, &ctx.cancel).await {
                 Ok(id) => ToolOutput::ok(if input.notify {
                     format!(
-                        "Started in the background as {id}. You will be told when it finishes (with the end of its output); meanwhile, read its output with the output tool or stop it with the kill tool."
+                        "Started in the background as {id}. Progress and completion arrive as notices; continue independent work, or use wait_for to end this turn until a condition holds. Do not poll just to wait. Stop it with the kill tool."
                     )
                 } else {
                     format!("Started in the background as {id}. Read its output with the output tool and stop it with the kill tool.")

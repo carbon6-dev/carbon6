@@ -13,7 +13,7 @@ use crate::{
 };
 
 pub fn tools_for(profile: ToolProfile) -> Vec<Arc<dyn Tool>> {
-    match profile {
+    let mut tools: Vec<Arc<dyn Tool>> = match profile {
         ToolProfile::Generic => vec![
             Arc::new(Read),
             Arc::new(Write),
@@ -39,7 +39,9 @@ pub fn tools_for(profile: ToolProfile) -> Vec<Arc<dyn Tool>> {
             Arc::new(Task::generic()),
             Arc::new(SendMessage::generic()),
         ],
-    }
+    };
+    tools.push(Arc::new(crate::WaitFor::default()));
+    tools
 }
 
 /// Wraps a tool under another name and schema, translating inputs.
@@ -408,6 +410,9 @@ mod tests {
         assert_eq!(r.content, "it's\n");
 
         let names: Vec<String> = tools_for(ToolProfile::Codex).iter().map(|t| t.spec().name).collect();
-        assert_eq!(names, ["shell", "apply_patch", "update_plan", "web_fetch", "bash_output", "kill_shell", "task", "send_message"]);
+        assert_eq!(
+            names,
+            ["shell", "apply_patch", "update_plan", "web_fetch", "bash_output", "kill_shell", "task", "send_message", "wait_for"]
+        );
     }
 }

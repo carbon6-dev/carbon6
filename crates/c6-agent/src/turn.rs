@@ -159,6 +159,8 @@ pub async fn run_turn_with_tool_reminders(
     cancel: &CancellationToken,
     reminders: Option<&ToolReminders<'_>>,
 ) -> anyhow::Result<TurnEndReason> {
+    session_tools.polling.lock().unwrap().turn_started();
+    session_tools.background.subscriptions().take_yield();
     sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window })).await?;
     let t = Turn { turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
     let reason = t.run(tools, session_tools, conv, pending, reminders).await?;
@@ -544,7 +546,7 @@ impl Turn<'_> {
 
             // Interrupted: what was sent meanwhile starts the next turn rather
             // than going into this one, which ends here (Send now relies on it).
-            if !self.cancel.is_cancelled() {
+            if !self.cancel.is_cancelled() && !session_tools.background.subscriptions().yielding() {
                 for input in pending() {
                     self.sink.append(input.event()).await?;
                     user_blocks.extend(input.blocks());
@@ -567,6 +569,9 @@ impl Turn<'_> {
             }
             conv.history.push(Message { role: Role::User, blocks: user_blocks });
             crate::history::forget_old_tool_images(&mut conv.history);
+            if session_tools.background.subscriptions().take_yield() {
+                return Ok(TurnEndReason::Completed);
+            }
         }
         self.fail(format!("stopped after {MAX_STEPS} model calls in one turn")).await
     }
@@ -1011,6 +1016,14 @@ async fn run_tools(
     let deferrals = if cancel.is_cancelled() { Vec::new() } else { sink.defer_tools(calls, &|name| by_name.contains_key(name)) };
     let mut i = 0;
     while i < calls.len() {
+        if session_tools.background.subscriptions().yielding() {
+            out.extend(calls[i..].iter().map(|_| ToolRun {
+                output: ToolOutput::err("Not run: wait_for ended this turn. Continue after the subscription notice."),
+                elapsed: 0,
+                failure_output_len: None,
+            }));
+            break;
+        }
         let shared = |c: &(String, String, String)| by_name.get(&c.1).is_some_and(|t| t.concurrency() == Concurrency::Shared);
         let end = if shared(&calls[i]) { i + calls[i..].iter().take_while(|c| shared(c)).count() } else { i + 1 };
         let batch = calls[i..end].iter().enumerate().map(|(offset, (id, name, input))| {

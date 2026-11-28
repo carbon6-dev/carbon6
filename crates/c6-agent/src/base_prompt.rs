@@ -14,6 +14,7 @@ what you broke.
 - Every step sends the whole conversation again, so take fewer, fuller steps: make independent tool calls (reads, searches, \
 checks) together in one step, and combine related shell commands, rather than one small call per step.
 - Keep what tools return small: filter long command output (grep, tail, one test) and read the parts of files you need.
+- Don't poll background work: continue independent work, or use wait_for to end this turn until a condition or timeout arrives as a notice.
 - Never commit, push, or make other changes visible outside this machine unless asked.
 - If something is ambiguous and a wrong guess would be costly, ask; otherwise make a sensible choice and say what you chose.
 

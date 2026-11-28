@@ -48,6 +48,7 @@ impl LaunchLimits {
                 claude_code_trim_enabled: spec.claude_code_trim_enabled,
                 claude_code_trim_at: Some(spec.claude_code_trim_at),
                 keep_warm_json: spec.keep_warm_json.clone(),
+                background_progress_json: spec.background_progress_json.clone(),
             },
         }
     }
@@ -70,6 +71,9 @@ impl LaunchLimits {
         spec.notice_loop_backoff_max_seconds = limits.notice_loop_backoff_max_seconds;
         if let Some(settings) = &limits.keep_warm_json {
             spec.keep_warm_json = Some(settings.clone());
+        }
+        if let Some(settings) = &limits.background_progress_json {
+            spec.background_progress_json = Some(settings.clone());
         }
         if let Some(depth) = limits.max_subagent_depth {
             spec.max_subagent_depth = depth;
@@ -1688,6 +1692,7 @@ mod tests {
             claude_code_trim_enabled: Some(false),
             claude_code_trim_at: Some(123_456),
             keep_warm_json: Some(r#"{"enabled":false}"#.into()),
+            background_progress_json: Some("null".into()),
         };
         LaunchLimits::apply_notice_limits(&mut edited, &update);
         *limits.lock().unwrap() = LaunchLimits::of(&edited);

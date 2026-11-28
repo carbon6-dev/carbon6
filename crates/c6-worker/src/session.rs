@@ -332,6 +332,7 @@ pub(crate) enum ActorMsg {
     /// The agent sent you a notification.
     Notice(c6_tools::Notice),
     MachineCapacity(String),
+    CapabilityObservation(c6_proto::CapabilityObservation),
     MachineReclaim(String),
     /// A tool call held for approval, or what became of it.
     Approval(crate::policy::ApprovalEvent),
@@ -1512,7 +1513,7 @@ impl SessionManager {
         // recently active sessions; dormant notices wait for explicit use.
         for session_id in self.journal.recent_unblocked_session_ids(c6_core::now_ms() - NOTICE_RECOVERY_WINDOW_MS).await? {
             let events = self.journal.events_after(&session_id, 0, u32::MAX).await?;
-            if notices_of(&events).2.iter().any(|(_, wake)| *wake)
+            if (notices_of(&events).2.iter().any(|(_, wake)| *wake) || !unavailable_subscriptions(&events).is_empty())
                 && let Err(e) = self.actor(&session_id).await
             {
                 warn!(session = %session_id, "resuming for held notices: {e:#}");
@@ -1795,6 +1796,10 @@ impl SessionManager {
             Some(session_command::Kind::SpecsReady(_)) => {
                 self.specs_ready();
                 Ok(())
+            }
+            Some(session_command::Kind::CapabilityObservation(observation)) => {
+                let actor = self.actor(&cmd.session_id).await.map_err(internal)?.ok_or("unknown session on this worker")?;
+                actor.send(ActorMsg::CapabilityObservation(observation)).map_err(|_| "session stopped before observing capability".into())
             }
             Some(session_command::Kind::RefreshSpec(spec)) => {
                 self.refresh_spec_for(&cmd.session_id, spec, self.config_generation.load(std::sync::atomic::Ordering::SeqCst)).await
@@ -2259,7 +2264,8 @@ impl SessionManager {
         }
         let _ = tx.send(ActorMsg::Reserve(highest));
         // Notices no turn took are delivered again.
-        let (_, noticed, pending) = notices_of(&events);
+        let (_, noticed, mut pending) = notices_of(&events);
+        pending.extend(unavailable_subscriptions(&events));
         let _ = tx.send(ActorMsg::Reloaded { noticed, pending });
         if local_child && !pending_local_reports(session_id, &events).is_empty() {
             let _ = tx.send(ActorMsg::RecoverReport);
@@ -2429,6 +2435,7 @@ impl SessionManager {
             session_tools.background.set_command_scheduler(self.build_leases.scheduler(session_id));
         }
         session_tools.set_kit_admission(launch_pressure.clone());
+        configure_subscriptions(&session_tools, &spec);
         session_tools.background.set_shell_owner(self.journal.shell_owner(session_id, &on_behalf_of));
         // Unlogged starts still own IDs. Reserve before exposing tools, not
         // through the asynchronous reload mailbox after launches can begin.
@@ -2997,6 +3004,36 @@ fn rewind_child_history_stopped(id: &str, events: &[SessionEvent], registry: &[c
         }
     }
     Ok(())
+}
+
+/// A recovered session must not silently forget an accepted one-shot wait.
+/// Publication uses the original call identity, also used by live completion,
+/// so a queued or consumed result is never replaced by a recovery report.
+fn unavailable_subscriptions(events: &[SessionEvent]) -> Vec<(PendingInput, bool)> {
+    let events = c6_agent::effective_events(events);
+    let known: HashSet<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            Some(session_event::Kind::NoticeQueued(n)) => Some(n.command_id.as_str()),
+            Some(session_event::Kind::User(u)) => Some(u.command_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    events.iter().filter_map(|event| {
+        let Some(session_event::Kind::ToolResult(result)) = &event.kind else { return None };
+        if !matches!(result.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for") || result.is_error
+            || !result.output.contains(c6_tools::subscriptions::WAIT_ACCEPTED) { return None; }
+        let command_id = format!("subscription:{}", result.call_id);
+        if known.contains(command_id.as_str()) { return None; }
+        let text = "Observer unavailable after worker recovery. The wait's in-memory observer could not be restored. Reattach to the task or capability observer and register wait_for again; do not start a polling loop. This is not a claim that the task failed.".to_owned();
+        Some((PendingInput {
+            command_id, command: "task-notification".into(), text: text.clone(),
+            task_notice: Some(c6_proto::TaskNotice {
+                kind: "task".into(), title: "Subscription observer unavailable".into(),
+                status: "observer_unavailable".into(), markdown: text, ..Default::default()
+            }), ..Default::default()
+        }, true))
+    }).collect()
 }
 
 /// What a log says about its notices (docs/background.md §5): when notices
@@ -4106,11 +4143,14 @@ impl Actor {
         if settings.disabled_connections.contains(&model.connection_id) {
             return None;
         }
-        let waiting = crate::keep_warm::waiting_on(
+        let mut waiting = crate::keep_warm::waiting_on(
             &self.session_tools.background.list(),
             self.claude.as_ref().is_some_and(|process| process.tasks_running()),
             self.running_flag.load(Ordering::Acquire),
         );
+        if waiting == crate::keep_warm::WaitingOn::User && self.session_tools.background.subscriptions().waiting() {
+            waiting = crate::keep_warm::WaitingOn::Background;
+        }
         let idle_compact = waiting == crate::keep_warm::WaitingOn::User && settings.idle_compact_enabled;
         if (!idle_compact && (!settings.enabled || waiting != crate::keep_warm::WaitingOn::Background))
             || (idle_compact && self.claude.as_ref().is_some_and(|process| !process.trim_quiet()))
@@ -4338,6 +4378,7 @@ impl Actor {
         self.conv = Some(conversation_from_log(&mut spec, &events));
         self.spec = spec;
         self.writer.set_keep_warm_capture(&self.spec);
+        configure_subscriptions(&self.session_tools, &self.spec);
         *self.launch_limits.lock().unwrap() = crate::subagent::LaunchLimits::of(&self.spec);
         if let Some(started) = events.iter().find_map(|e| match &e.kind {
             Some(session_event::Kind::Started(s)) => Some(s.clone()),
@@ -4899,6 +4940,11 @@ impl Actor {
                             error!(session = %self.writer.session_id, "recovering a subagent's report: {e:#}");
                         }
                     }
+                    Some(ActorMsg::CapabilityObservation(observation)) => {
+                        self.session_tools.background.observe_capability_result(
+                            &observation.run_id, &observation.description, &observation.status, &observation.summary,
+                        );
+                    }
                     Some(ActorMsg::RefreshSpec(spec)) => {
                         let candidate = self.refreshed_spec(&spec);
                         // Input delivery sends snapshots too. An equivalent
@@ -4961,6 +5007,7 @@ impl Actor {
                     Some(ActorMsg::NoticeLimits(limits)) => {
                         let previous = crate::subagent::LaunchLimits::of(&self.spec);
                         crate::subagent::LaunchLimits::apply_notice_limits(&mut self.spec, &limits);
+                        configure_subscriptions(&self.session_tools, &self.spec);
                         self.writer.set_keep_warm_capture(&self.spec);
                         if previous == crate::subagent::LaunchLimits::of(&self.spec) {
                             continue;
@@ -5021,6 +5068,30 @@ impl Actor {
                         let _ = ack.send(());
                     }
                     Some(ActorMsg::Task(ev)) => {
+                        if matches!(ev.state, c6_tools::TaskState::Progress | c6_tools::TaskState::Stalled | c6_tools::TaskState::Subscription) {
+                            if ev.notify {
+                                let input = PendingInput {
+                                    command_id: if ev.state == c6_tools::TaskState::Subscription { ev.id.clone() } else { Uuid::now_v7().to_string() },
+                                    command: "task-notification".into(),
+                                    text: format!("Background observation for {}: {}\n{}", ev.id, ev.description, ev.output),
+                                    task_notice: Some(c6_proto::TaskNotice {
+                                        kind: "task".into(), title: ev.description.clone(),
+                                        status: match ev.state {
+                                            c6_tools::TaskState::Progress => "progress",
+                                            c6_tools::TaskState::Stalled => "stalled",
+                                            _ => "finished",
+                                        }.into(), markdown: ev.output,
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                };
+                                if let Err(e) = self.notice(input, turn_running, true).await {
+                                    error!("delivering a background observation: {e:#}");
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
                         let state = match ev.state {
                             c6_tools::TaskState::Started => "started",
                             c6_tools::TaskState::Finished => "finished",
@@ -5028,6 +5099,7 @@ impl Actor {
                             c6_tools::TaskState::Lost => "lost",
                             c6_tools::TaskState::Stopped => "stopped",
                             c6_tools::TaskState::StoppedByUser => "stopped_by_user",
+                            _ => unreachable!("observation handled above"),
                         };
                         let record = BackgroundTask {
                             task_id: ev.id.clone(),
@@ -7186,6 +7258,7 @@ impl Actor {
         self.started.tools = names;
         self.tools = tools;
         self.writer.set_keep_warm_capture(&self.spec);
+        configure_subscriptions(&self.session_tools, &self.spec);
         self.manager.disk.configure(&self.spec);
         *self.subagent_default.lock().unwrap() = crate::subagent::SubagentDefault::of(&self.spec);
         *self.launch_limits.lock().unwrap() = crate::subagent::LaunchLimits::of(&self.spec);
@@ -8610,6 +8683,12 @@ fn templates_intro(spec: &CreateSession) -> String {
 }
 
 /// Built-in tools, before MCP discovery and the session's tool list.
+fn configure_subscriptions(tools: &SessionTools, spec: &CreateSession) {
+    let settings = spec.background_progress_json.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    tools.background.subscriptions().configure(settings);
+    tools.set_polling_note(spec_prompt(spec, "session.polling_detected", c6_tools::subscriptions::POLLING_NOTE));
+}
+
 fn builtin_tools(
     spec: &CreateSession,
     profile: ToolProfile,
@@ -8617,6 +8696,8 @@ fn builtin_tools(
     chrome: Option<PathBuf>,
 ) -> (Vec<Arc<dyn Tool>>, Vec<Skill>) {
     let mut tools = c6_tools::tools_for(profile);
+    tools.retain(|t| t.spec().name != "wait_for");
+    tools.push(Arc::new(c6_tools::WaitFor(spec_prompt(spec, "session.background_wait", c6_tools::subscriptions::WAIT_GUIDANCE))));
     // Deliverables for the Outputs panel; memory across sessions.
     tools.push(Arc::new(c6_tools::Publish::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::Remember::new(profile == ToolProfile::Claude)));
@@ -8747,13 +8828,14 @@ fn builtin_tools(
 /// carbon6's tools a Claude Code session gets over its MCP bridge unless
 /// Settings → Agents says otherwise (docs/background.md §4): its subagents,
 /// documents and session messages.
-pub const CLAUDE_CODE_DEFAULT_TOOLS: &[&str] = &["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions"];
+pub const CLAUDE_CODE_DEFAULT_TOOLS: &[&str] =
+    &["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions", "wait_for"];
 
 /// carbon6's tools loaded into Claude Code's prompt up front unless
 /// Settings → Agents says otherwise; the rest wait behind its tool search:
 /// subagents, documents, the work it serves, memory and task cards.
 pub const CLAUDE_CODE_CORE_TOOLS: &[&str] =
-    &["Task", "SendMessage", "doc", "Work", "Carbon6", "Remember", "Forget", "TaskPropose", "TaskWithdraw"];
+    &["Task", "SendMessage", "doc", "Work", "Carbon6", "Remember", "Forget", "TaskPropose", "TaskWithdraw", "wait_for"];
 
 /// The tools chosen for the session's Claude Code: `None` for every one the
 /// session has (automatic), else those named (from an older head that
@@ -8843,6 +8925,7 @@ fn claude_code_extras(spec: &CreateSession, labels: &[String], chrome: Option<Pa
     tools
         .into_iter()
         .filter(|t| match t.spec().name.as_str() {
+            "wait_for" => true,
             "WebFetch" => web,
             "WebSearch" => web && search(),
             "Skill" | "Doc" => false,
@@ -8949,6 +9032,10 @@ fn claude_code_system_prompt(spec: &CreateSession, labels: &[String], tools: &[A
     let note = spec_prompt(spec, "session.claude_code", c6_agent::CLAUDE_CODE_NOTE);
     let guidance = claude_code_guidance(spec, labels, tools);
     let mut prompt = format!("{}\n\n{}", note.trim(), guidance.trim());
+    if tools.iter().any(|t| t.spec().name == "wait_for") {
+        prompt.push_str("\n\n");
+        prompt.push_str(&spec_prompt(spec, "session.background_wait", c6_tools::subscriptions::WAIT_GUIDANCE));
+    }
     if let Some(reason) = claude_code_delegation_unavailable(spec, tools) {
         prompt.push_str("\n\n# Subagents unavailable\n\n");
         prompt.push_str(&reason);
@@ -10735,7 +10822,7 @@ mod claude_code_tools_tests {
         let names: Vec<String> = claude_code_tool_names().into_iter().map(|(n, _)| n).collect();
         assert_eq!(
             &names[..CLAUDE_CODE_DEFAULT_TOOLS.len()],
-            ["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions"]
+            ["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions", "wait_for"]
         );
         for offered in
             ["PublishFile", "Remember", "Forget", "TodoAdd", "TaskPropose", "TaskWithdraw", "MemexSearch", "MailSend", "WebFetch"]
@@ -11405,6 +11492,33 @@ mod notice_tests {
         assert_eq!(background_task_notice(&lost, "").kind, "subagent");
     }
 
+    #[test]
+    fn recovery_reports_an_unavailable_wait_observer_only_if_no_result_was_queued_or_taken() {
+        let accepted = ev(
+            1,
+            1,
+            session_event::Kind::ToolResult(c6_proto::ToolResult {
+                call_id: "wait-a".into(),
+                tool: "wait_for".into(),
+                output: c6_tools::subscriptions::WAIT_ACCEPTED.into(),
+                ..Default::default()
+            }),
+        );
+        let pending = unavailable_subscriptions(std::slice::from_ref(&accepted));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0.command_id, "subscription:wait-a");
+        assert!(pending[0].0.text.contains("Observer unavailable"));
+        let queued = ev(
+            2,
+            2,
+            session_event::Kind::NoticeQueued(c6_proto::NoticeQueued { command_id: "subscription:wait-a".into(), ..Default::default() }),
+        );
+        assert!(unavailable_subscriptions(&[accepted.clone(), queued]).is_empty());
+        let taken =
+            ev(3, 3, session_event::Kind::User(c6_proto::UserMessage { command_id: "subscription:wait-a".into(), ..Default::default() }));
+        assert!(unavailable_subscriptions(&[accepted, taken]).is_empty());
+    }
+
     struct Head(String);
 
     #[async_trait]
@@ -11564,6 +11678,39 @@ mod notice_tests {
         let manager =
             SessionManager::new(journal, Arc::new(HeadLink::local(Arc::new(Head(mock.base_url())))), dir.path().join("worktrees"));
         (dir, manager, mock)
+    }
+
+    #[tokio::test]
+    async fn background_phases_share_the_notice_merge_window_without_changing_task_lifecycle() {
+        let (_dir, manager, mock) = idle_session().await;
+        let actor = manager.actor("held").await.unwrap().unwrap();
+        let clock = pause_clock();
+        mock.push(c6_testkit::Reply::Text("Observed validation progress.".into()));
+        for phase in ["compile", "test"] {
+            actor
+                .send(ActorMsg::Task(c6_tools::TaskEvent {
+                    id: "bg1".into(),
+                    kind: c6_tools::TaskKind::Shell,
+                    description: "widget validation".into(),
+                    state: c6_tools::TaskState::Progress,
+                    notify: true,
+                    exit_code: None,
+                    elapsed: std::time::Duration::ZERO,
+                    output: format!("Phase: {phase}"),
+                    pgid: None,
+                    native_type: String::new(),
+                    foreground: false,
+                }))
+                .unwrap();
+        }
+        barrier(&manager, "progress-received").await;
+        assert_waiting(&manager, &mock, 2).await;
+        tokio::time::advance(QUIET + TICK).await;
+        let (events, request) = completed_batch(&manager, &mock).await;
+        drop(clock);
+        assert!(request.contains("Phase: compile"));
+        assert!(request.contains("Phase: test"));
+        assert!(!events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::BackgroundTask(_)))));
     }
 
     #[tokio::test]

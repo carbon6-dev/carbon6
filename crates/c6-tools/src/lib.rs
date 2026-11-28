@@ -24,6 +24,7 @@ pub mod publish;
 pub mod records;
 pub mod remote;
 mod search;
+pub mod subscriptions;
 pub mod templates;
 mod util;
 mod web;
@@ -54,6 +55,7 @@ pub use plan::Plan;
 pub use profiles::tools_for;
 pub use publish::{Publish, PublishSink, Published};
 pub use search::{Glob, Grep};
+pub use subscriptions::WaitFor;
 pub use web::{SearchConfig, WebFetch, WebSearch};
 
 /// Output kept inline for the model; the rest is elided from the middle.
@@ -188,6 +190,8 @@ pub trait HeadCaller: Send + Sync {
 
 /// State shared by every tool call in a session.
 pub struct SessionTools {
+    pub polling: Mutex<subscriptions::PollingDetector>,
+    polling_note: Mutex<String>,
     kit_admission: Mutex<Option<Arc<dyn kits::Admission>>>,
     cwd: Mutex<PathBuf>,
     pub background: Background,
@@ -225,6 +229,8 @@ impl SessionTools {
     pub fn with_ssh(cwd: PathBuf, ssh: Option<Arc<remote::SshHost>>) -> Self {
         let secrets = Secrets::default();
         Self {
+            polling: Mutex::default(),
+            polling_note: Mutex::new(subscriptions::POLLING_NOTE.into()),
             kit_admission: Mutex::default(),
             cwd: Mutex::new(cwd),
             seen: Mutex::default(),
@@ -244,6 +250,14 @@ impl SessionTools {
 
     pub fn set_memory(&self, m: Option<MemorySink>) {
         *self.memory.lock().unwrap() = m;
+    }
+
+    pub fn set_polling_note(&self, note: String) {
+        *self.polling_note.lock().unwrap() = note;
+    }
+
+    pub fn polling_note(&self) -> String {
+        self.polling_note.lock().unwrap().clone()
     }
 
     pub fn set_kit_admission(&self, admission: Arc<dyn kits::Admission>) {

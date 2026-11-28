@@ -391,6 +391,8 @@ carbon6.v1.UserInput 18 bool human_origin
 carbon6.v1.UserMessage 17 uint32 generated_attachment_count
 # Durable notice scheduling and explicit refresh on Continue.
 carbon6.v1.CreateSession 37 uint32 notice_quiet_seconds
+carbon6.v1.CreateSession 60 optional:string background_progress_json
+carbon6.v1.NoticeLimits 15 optional:string background_progress_json
 carbon6.v1.CreateSession 38 uint32 notice_max_wait_seconds
 carbon6.v1.CreateSession 39 uint32 notice_no_progress_limit
 carbon6.v1.CreateSession 40 uint32 notice_failure_relaunch_limit
@@ -455,3 +457,8 @@ carbon6.v1.CreateSession 55 optional:string project_contract_prompt
 carbon6.v1.BackgroundTask 11 optional:int32 process_exit_code
 carbon6.v1.ToolResult 8 optional:int32 exit_code
 carbon6.v1.ToolResult 9 optional:string log_path
+carbon6.v1.SessionCommand 26 CapabilityObservation capability_observation
+carbon6.v1.CapabilityObservation 1 string run_id
+carbon6.v1.CapabilityObservation 2 string description
+carbon6.v1.CapabilityObservation 3 string status
+carbon6.v1.CapabilityObservation 4 string summary

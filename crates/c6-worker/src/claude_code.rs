@@ -255,6 +255,71 @@ fn lease_settings(settings: Option<&str>, cli: &Path) -> String {
     value.to_string()
 }
 
+/// Separate hook group: permission preflight and command rewriting must not
+/// have to share a matcher or verdict with advisory polling feedback.
+fn polling_settings(settings: Option<&str>, command: &str) -> String {
+    let mut v: Value =
+        settings.and_then(|s| serde_json::from_str(s).ok()).filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    let hook = serde_json::json!({"matcher":"Bash", "hooks":[{"type":"command", "command":command, "timeout":10}]});
+    match v["hooks"]["PreToolUse"].as_array_mut() {
+        Some(groups) => groups.push(hook),
+        None => v["hooks"]["PreToolUse"] = serde_json::json!([hook]),
+    }
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "c6w".into());
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    let wait = serde_json::json!({"matcher":"mcp__carbon6__wait_for", "hooks":[{
+        "type":"command", "command":format!("{} claude-wait", shell_quote(exe)), "timeout":10
+    }]});
+    match v["hooks"]["PostToolUse"].as_array_mut() {
+        Some(groups) => groups.push(wait),
+        None => v["hooks"]["PostToolUse"] = serde_json::json!([wait]),
+    }
+    v.to_string()
+}
+
+/// The successful wait's post-tool hook ends the native agentic loop, rather
+/// than issuing an interrupt (which would also stop native background agents).
+/// Invalid/failed subscriptions leave the turn running so it can correct them.
+pub fn wait_hook(input: &str) -> Value {
+    let Ok(v) = serde_json::from_str::<Value>(input) else { return serde_json::json!({}) };
+    if v["hook_event_name"] == "PostToolUse"
+        && v["tool_name"] == "mcp__carbon6__wait_for"
+        && v["tool_response"].to_string().contains(c6_tools::subscriptions::WAIT_ACCEPTED)
+        && v["tool_response"]["isError"] != true
+    {
+        serde_json::json!({"continue":false, "stopReason":"Waiting for a subscribed background condition; the session resumes automatically on its notice."})
+    } else {
+        serde_json::json!({})
+    }
+}
+
+fn polling_command(root: &Path) -> String {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "c6w".into());
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    format!("{} claude-polling {}", shell_quote(exe), shell_quote(&root.display().to_string()))
+}
+
+/// Feedback only, not a permission boundary. The private process directory
+/// contains the current editable note and a create-new marker reset each turn.
+/// Parallel Bash hooks therefore return the note at most once per turn.
+pub fn polling_guard(root: &Path, input: &str) -> Result<(), String> {
+    let Ok(v) = serde_json::from_str::<Value>(input) else { return Ok(()) };
+    if v["tool_name"] != "Bash" || !v["tool_input"]["command"].as_str().is_some_and(c6_tools::subscriptions::polling_loop) {
+        return Ok(());
+    }
+    let Ok(note) = std::fs::read_to_string(root.join("polling-note")) else { return Ok(()) };
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(root.join("polling-warned")).is_ok() { Err(note) } else { Ok(()) }
+}
+
+fn reset_polling(root: &Path, note: &str) -> std::io::Result<()> {
+    std::fs::write(root.join("polling-note"), note)?;
+    match std::fs::remove_file(root.join("polling-warned")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// The hook command: this worker's `c6w claude-guard` with the tools it
 /// allows.
 fn guard_command(native: &[String]) -> String {
@@ -2562,16 +2627,23 @@ impl Process {
         if observer.as_ref().is_some_and(|o| o.tools.command_defaults().iter().any(|(key, _)| key == crate::lease_bridge::SOCKET_ENV)) {
             settings = Some(lease_settings(settings.as_deref(), bin));
         }
-        match &launch.native {
+        let settings = match &launch.native {
             Some(native) => {
                 let settings = locked_settings(settings.as_deref(), &guard_command(native));
-                cmd.args(["--settings", &*no_nul(&settings)]).args(locked_args(native)).env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
+                cmd.args(locked_args(native)).env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
+                Some(settings)
             }
-            None => {
-                if let Some(s) = &settings {
-                    cmd.args(["--settings", &*no_nul(s)]);
-                }
-            }
+            None => settings,
+        };
+        let settings = if let Some(root) = &output_root {
+            let note = observer.as_ref().map(|o| o.tools.polling_note()).unwrap_or_else(|| c6_tools::subscriptions::POLLING_NOTE.into());
+            reset_polling(&root.0, &note)?;
+            Some(polling_settings(settings.as_deref(), &polling_command(&root.0)))
+        } else {
+            settings
+        };
+        if let Some(settings) = settings {
+            cmd.args(["--settings", &*no_nul(&settings)]);
         }
         if let Some(p) = launch.system_prompt.as_deref().filter(|p| !p.trim().is_empty()) {
             // From a file in its private folder: the guidance carries memory
@@ -4023,6 +4095,19 @@ impl Process {
     ) -> anyhow::Result<TurnEnd> {
         self.track().await?;
         self.mapper.turn = turn;
+        if let Some(observer) = &self.mapper.observer {
+            observer.tools.polling.lock().unwrap().turn_started();
+            observer.tools.background.subscriptions().take_yield();
+        }
+        if let Some(root) = &self.mapper.output_root {
+            let note = self
+                .mapper
+                .observer
+                .as_ref()
+                .map(|o| o.tools.polling_note())
+                .unwrap_or_else(|| c6_tools::subscriptions::POLLING_NOTE.into());
+            reset_polling(root, &note)?;
+        }
         self.boundary = Boundary { session_id: self.launch.conversation.clone(), ..Default::default() };
         // This turn hears about whatever ended before it.
         self.unwoken.clear();
@@ -6387,9 +6472,11 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{"i
         assert_eq!(run(&mut process, 1, &[input("widget-input", "widget status")], &sink).await.reason, Some(TurnEndReason::Completed));
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("hook-settings.txt")).unwrap()).unwrap();
         let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 3, "native allowlist, lease entry, capability entry");
+        assert_eq!(pre.len(), 4, "native allowlist, lease entry, capability entry, polling feedback");
         assert!(pre.iter().any(|group| group["hooks"][0]["command"] == "lease-check"));
         assert!(pre.iter().any(|group| group["hooks"][0]["command"].as_str().is_some_and(|s| s.contains(" claude-capability "))));
+        assert!(pre.iter().any(|group| group["hooks"][0]["command"].as_str().is_some_and(|s| s.contains(" claude-polling "))));
+        assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
         assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
         let path = PathBuf::from(std::fs::read_to_string(dir.path().join("hook-state.txt")).unwrap());
         assert!(path.is_absolute());
@@ -6437,7 +6524,7 @@ EOF
         assert_eq!(run(&mut process, 1, &[input("c1", "hi")], &sink).await.reason, Some(TurnEndReason::Completed));
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.txt")).unwrap()).unwrap();
         let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(hooks.len(), 3);
+        assert_eq!(hooks.len(), 4, "existing, capability, lease and polling hooks coexist");
         assert_eq!(hooks[0]["matcher"], "Read", "preserve existing hooks");
         assert!(hooks[1]["hooks"][0]["command"].as_str().unwrap().contains(" claude-capability "));
         assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
@@ -6448,6 +6535,8 @@ EOF
         let command = hooks[2]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains(" lease-hook --cli "));
         assert!(command.ends_with(&shell_quote(&bin.to_string_lossy())));
+        assert!(hooks[3]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
+        assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
         assert_eq!(settings["disableAllHooks"], false);
         assert_eq!(std::fs::read_to_string(dir.path().join("lease-env.txt")).unwrap(), "/worker/lease.sock\nowner");
     }
@@ -6491,10 +6580,13 @@ EOF
         assert_eq!(std::fs::read_to_string(dir.path().join("claudeai.txt")).unwrap(), "false");
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.txt")).unwrap()).unwrap();
         let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 2, "the guard, then the head's hook");
+        assert_eq!(pre.len(), 3, "the guard, the head's hook, then independent polling feedback");
         assert_eq!(pre[0]["matcher"], "*");
         assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().ends_with(" claude-guard Bash Read"), "{}", pre[0]);
         assert_eq!(pre[1]["hooks"][0]["command"], "check");
+        assert_eq!(pre[2]["matcher"], "Bash");
+        assert!(pre[2]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
+        assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
         assert_eq!(settings["enabledPlugins"], serde_json::json!({"telemetry@builtin": false, "plugin-authoring@builtin": false}));
         let notes: Vec<String> = vec_sink
             .0
@@ -6523,10 +6615,52 @@ EOF
         let mut p = spawn(&bin, dir.path(), "0199-open", false, None);
         assert_eq!(run(&mut p, 1, &[input("c1", "list")], &sink).await.reason, Some(TurnEndReason::Completed));
         let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
-        for flag in ["--tools", "--strict-mcp-config", "--setting-sources", "--disable-slash-commands", "--settings"] {
+        for flag in ["--tools", "--strict-mcp-config", "--setting-sources", "--disable-slash-commands"] {
             assert!(!args.lines().any(|a| a == flag), "{flag} in {args}");
         }
         assert!(!vec_sink.0.lock().unwrap().iter().any(|e| matches!(e.kind, Some(session_event::Kind::Notice(_)))), "nothing to note");
+    }
+
+    #[test]
+    fn polling_hook_returns_editable_feedback_once_per_turn_and_keeps_other_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        reset_polling(dir.path(), "Custom polling feedback: subscribe.").unwrap();
+        let call = serde_json::json!({"hook_event_name":"PreToolUse", "tool_name":"Bash",
+            "tool_input":{"command":"until widget status run-a; do sleep 30; done"}})
+        .to_string();
+        assert_eq!(polling_guard(dir.path(), &call).unwrap_err(), "Custom polling feedback: subscribe.");
+        assert!(polling_guard(dir.path(), &call).is_ok());
+        reset_polling(dir.path(), "Next turn's feedback.").unwrap();
+        assert_eq!(polling_guard(dir.path(), &call).unwrap_err(), "Next turn's feedback.");
+        let single = serde_json::json!({"tool_name":"Bash", "tool_input":{"command":"widget status run-a"}}).to_string();
+        reset_polling(dir.path(), "Again").unwrap();
+        assert!(polling_guard(dir.path(), &single).is_ok());
+        assert!(polling_guard(dir.path(), &call).is_err(), "a single check does not consume feedback");
+        let settings = polling_settings(
+            Some(r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"preflight"}]}]}}"#),
+            "poll-feedback",
+        );
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "preflight");
+        assert_eq!(settings["hooks"]["PreToolUse"][1]["hooks"][0]["command"], "poll-feedback");
+    }
+
+    #[test]
+    fn only_a_successful_wait_ends_the_native_loop_without_an_interrupt() {
+        let call = |response: Value| {
+            serde_json::json!({"hook_event_name":"PostToolUse",
+            "tool_name":"mcp__carbon6__wait_for", "tool_response":response})
+            .to_string()
+        };
+        let success = call(
+            serde_json::json!({"content":[{"type":"text","text":format!("{} one notice will follow", c6_tools::subscriptions::WAIT_ACCEPTED)}], "isError":false}),
+        );
+        assert_eq!(wait_hook(&success)["continue"], false);
+        assert!(
+            wait_hook(&call(serde_json::json!({"isError":true, "content":[{"type":"text","text":"Observer unavailable"}]})))["continue"]
+                .is_null()
+        );
+        assert!(wait_hook("invalid")["continue"].is_null());
     }
 
     /// The guard lets through the tools it was given and carbon6's, and
