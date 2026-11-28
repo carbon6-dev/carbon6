@@ -227,8 +227,15 @@ async fn spending_pause(refresh_only: bool) {
 
     if refresh_only {
         let after = env.idle(&id, 3).await;
+        let refreshed: Vec<_> = after[held.len()..]
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::Notice { title, .. } if title == "Notice settings refreshed"))
+            .collect();
+        assert_eq!(refreshed.len(), 1, "a pulled settings edit must durably apply notice limits once");
         for cid in HELD {
             assert_eq!(taken(&after, cid), 1, "the settings edit releases the held report automatically");
+            let delivered = after.iter().find(|e| matches!(&e.kind, EventKind::User { command_id, .. } if command_id == cid)).unwrap();
+            assert!(refreshed[0].seq < delivered.seq, "persist the raised limits before delivering the held report");
         }
         assert_eq!(env.mock.requests().len(), calls_before_continue + 1);
         assert!(
