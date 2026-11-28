@@ -4893,15 +4893,15 @@ impl Actor {
                         }
                         match *reply {
                             Ok(reply) if reply.error.is_empty() => {
-                                if let Some(c6_proto::SessionCommand { kind: Some(session_command::Kind::RefreshSpec(spec)), .. }) = reply.refresh {
-                                    let candidate = self.refreshed_spec(&spec);
-                                    if self.needs_config_rebuild || candidate.derived() != self.spec.derived() {
-                                        // Notice settings apply at once, as an explicit refresh does.
-                                        if let Some(me) = self.manager.live(&self.writer.session_id) {
-                                            let _ = me.send(ActorMsg::NoticeLimits(notice_limits_of(&spec)));
-                                        }
-                                        pending_spec = Some(Box::new(spec));
-                                    }
+                                if let Some(c6_proto::SessionCommand { kind: Some(session_command::Kind::RefreshSpec(spec)), .. }) = reply.refresh
+                                    && let Some(me) = self.manager.live(&self.writer.session_id)
+                                {
+                                    // Through the mailbox, in this order: notice settings
+                                    // apply at once and re-check held notices, as an
+                                    // explicit refresh does, before the snapshot (which
+                                    // carries the same settings) waits for a quiet boundary.
+                                    let _ = me.send(ActorMsg::NoticeLimits(notice_limits_of(&spec)));
+                                    let _ = me.send(ActorMsg::RefreshSpec(Box::new(spec)));
                                 }
                                 self.snapshot_digest = reply.digest;
                                 self.validated = Some((generation, reply.rev));
