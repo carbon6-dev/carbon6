@@ -2082,6 +2082,10 @@ pub async fn topology(realm: &str, id: &str) -> Result<Topology, String> {
     get_json(topology_url(realm, &format!("/{}", enc(id)))).await
 }
 
+pub async fn topology_proposals(realm: &str, id: &str) -> Result<Vec<c6_api::Decision>, String> {
+    get_json(topology_url(realm, &format!("/{}/proposals", enc(id)))).await
+}
+
 pub async fn topology_save(realm: &str, topology: &Topology) -> Result<Topology, String> {
     let request = if topology.id.is_empty() {
         Request::post(&topology_url(realm, ""))

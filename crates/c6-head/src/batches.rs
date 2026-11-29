@@ -390,7 +390,7 @@ fn intervals(batch: &Batch, as_of: i64) -> impl Iterator<Item = (BatchState, i64
     })
 }
 
-fn batch_detail(batch: Batch, as_of: i64) -> BatchDetail {
+pub(crate) fn batch_detail(batch: Batch, as_of: i64) -> BatchDetail {
     let mut duration_ms_by_state = BTreeMap::<_, u64>::new();
     for (state, start, end) in intervals(&batch, as_of) {
         let duration = duration_ms_by_state.entry(state).or_default();
@@ -409,7 +409,7 @@ fn batch_detail(batch: Batch, as_of: i64) -> BatchDetail {
     }
 }
 
-fn batch_stats(id: &str, revision: u64, realm: &str, batches: &[Batch], as_of: i64) -> TopologyBatchStats {
+pub(crate) fn batch_stats(id: &str, revision: u64, realm: &str, batches: &[Batch], as_of: i64) -> TopologyBatchStats {
     let mut stats = TopologyBatchStats {
         topology_id: id.into(),
         topology_revision: revision,

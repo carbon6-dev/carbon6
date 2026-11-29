@@ -69,6 +69,7 @@ pub mod quotas;
 pub mod realms;
 pub mod recent;
 pub mod topologies;
+pub mod throughput;
 /// Largest message either way on a worker link (a `Restore` carries a whole session log).
 pub(crate) const MAX_WORKER_MESSAGE: usize = 64 * 1024 * 1024;
 pub mod registry;

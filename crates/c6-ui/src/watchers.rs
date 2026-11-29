@@ -112,6 +112,13 @@ fn Row(w: Watcher, save: Callback<WatcherDef>, reset: Callback<String>, run: Cal
                 )}
             </p>
             <div class="flex flex-wrap items-center gap-3 text-xs">
+                {(w.def.name == "throughput").then(|| view! {
+                    <label class="flex items-center gap-1">
+                        "Completed batches between looks"
+                        <input type="number" min="1" class=format!("{INPUT} w-20! py-0.5") prop:value=w.def.threshold.to_string()
+                            on:change=move |ev| { if let Ok(n) = event_target_value(&ev).trim().parse::<u32>() { with(&|d| d.threshold = n.max(1)) } } />
+                    </label>
+                })}
                 <label class="flex items-center gap-1">
                     "Tokens a day"
                     <input type="number" min="0" class=format!("{INPUT} w-28! py-0.5") prop:value=w.def.daily_tokens.to_string()

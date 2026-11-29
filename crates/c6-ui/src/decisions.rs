@@ -269,7 +269,7 @@ pub(crate) fn card_id(id: i64) -> String {
 }
 
 #[component]
-fn DecisionCard(
+pub(crate) fn DecisionCard(
     d: Decision,
     refresh: Callback<()>,
     discussions: RwSignal<std::collections::BTreeSet<i64>>,

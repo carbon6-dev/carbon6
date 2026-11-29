@@ -44,6 +44,29 @@ mod guard_tests {
     use super::*;
 
     #[tokio::test]
+    async fn topology_discussion_cannot_replace_the_diff_or_accepted_edit() {
+        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
+        let d = crate::decisions::open(
+            &head.state,
+            &api::DecisionIn {
+                title: "Review the widget playbook".into(),
+                document: "Measured evidence and exact diff".into(),
+                source: "topology-throughput".into(),
+                context: json!({"topology_proposal": {"after": {"playbook": "Review waiting work first."}}}),
+                ..Default::default()
+            },
+            crate::realms::HOME,
+            "topology:widget:proposal",
+        ).await.unwrap();
+        assert!(revised(&d, &json!({"context": {}})).is_err());
+        assert!(revised(&d, &json!({"document": "A different edit"})).is_err());
+        let next = revised(&d, &json!({"title": "Discuss the widget review queue"})).unwrap();
+        assert_eq!(next.context, d.context);
+        assert_eq!(next.document, d.document);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn card_actions_wait_for_the_guard_and_read_state_after_acquiring_it() {
         let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
         let state = head.state.clone();
@@ -506,6 +529,9 @@ fn snapshot(d: &api::Decision) -> Value {
 
 fn revised(d: &api::Decision, input: &Value) -> anyhow::Result<api::Decision> {
     let obj = input.as_object().ok_or_else(|| bad_request("a revision must be an object"))?;
+    if d.source == "topology-throughput" && (obj.contains_key("context") || obj.contains_key("document")) {
+        return Err(bad_request("the topology diff and batch evidence are head-owned; discuss the proposal or change its title, not its edit"));
+    }
     if d.source == "line" && obj.contains_key("context") {
         return Err(bad_request("stage approval evidence is head-owned; only its wording may be revised"));
     }

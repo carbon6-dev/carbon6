@@ -92,6 +92,16 @@ pub async fn list(st: &HeadState, realm: &str) -> anyhow::Result<Vec<Topology>> 
 
 /// Human-only edits retain the generic record's history and stable identity.
 pub async fn save(st: &HeadState, realm: &str, id: Option<&str>, topology: &Topology, caller: &Caller) -> anyhow::Result<Topology> {
+    save_inner(st, realm, id, topology, caller, None).await
+}
+
+/// Acceptance uses exactly the human edit path. Tagging the original card and
+/// recording the edit share a transaction, so a crash cannot lose attribution.
+pub(crate) async fn accept_proposal(st: &HeadState, realm: &str, topology: &Topology, caller: &Caller, decision: i64) -> anyhow::Result<Topology> {
+    save_inner(st, realm, Some(&topology.id), topology, caller, Some(decision)).await
+}
+
+async fn save_inner(st: &HeadState, realm: &str, id: Option<&str>, topology: &Topology, caller: &Caller, decision: Option<i64>) -> anyhow::Result<Topology> {
     if !caller.human_origin(st.auth.required) || !caller.sees(realm) {
         return Err(forbidden("only the user may edit topology playbooks"));
     }
@@ -135,6 +145,13 @@ pub async fn save(st: &HeadState, realm: &str, id: Option<&str>, topology: &Topo
         topology.id = uuid::Uuid::now_v7().to_string();
         topology.revision = 1;
         insert(&mut tx, realm, &topology, "you").await?;
+    }
+    if let Some(decision) = decision {
+        let changed = sqlx::query("UPDATE decisions SET context=json_set(context,'$.topology_proposal.applied_revision',?), updated_at=? WHERE id=? AND realm=? AND state IN ('open','snoozed') AND json_extract(context,'$.topology_proposal.applied_revision') IS NULL")
+            .bind(topology.revision as i64).bind(now_ms()).bind(decision).bind(realm).execute(&mut *tx).await?.rows_affected();
+        if changed != 1 {
+            return Err(conflict("this topology proposal has already been applied or closed"));
+        }
     }
     tx.commit().await?;
     st.registry.bump();
@@ -181,6 +198,18 @@ pub fn routes() -> Router<Arc<HeadState>> {
     Router::new()
         .route("/api/v1/topologies", routing::get(get_list).post(create))
         .route("/api/v1/topologies/{id}", routing::get(get_one).put(edit))
+        .route("/api/v1/topologies/{id}/proposals", routing::get(get_proposals))
+}
+
+async fn get_proposals(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<TopologyQuery>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<c6_api::Decision>>> {
+    let realm = realm(&st, &caller, &query).await?;
+    get(&st, &realm, &id).await?;
+    Ok(Json(crate::throughput::proposals(&st, &realm, &id).await?))
 }
 
 async fn get_list(

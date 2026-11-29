@@ -31,6 +31,33 @@ API and catalog operations:
 - `POST /api/v1/topologies` (`topologies.create`) with a complete topology;
 - `PUT /api/v1/topologies/{id}` (`topologies.edit`) with edited data.
 
+## Throughput proposals
+
+The **Topology throughput** watcher checks topologies in use after a lead
+completes five new batches, or daily on a quiet board. Its watcher threshold
+setting changes that batch count. Checks for accepted work without active
+integration, a submitted review queue, low first-pass green, repeated review
+rounds, and implementers waiting on findings are deterministic: healthy boards
+make no model call. Queue waits must reach ten minutes; quality checks need at
+least three samples. Only a triggered check makes one wording call, using the
+editable `topology.throughput` prompt.
+
+The resulting ordinary decision card includes evidence, an exact playbook/role
+diff and the expected effect. Use Discuss to question its reasoning. Only a
+human browser acceptance applies the edit through the normal topology history
+and stale-revision checks. Running sessions receive it through spec refresh.
+Agents and notification action links cannot accept topology edits.
+
+After the accepted revision completes the configured number of batches, a
+model-free comparison posts **improved**, **no change**, or **worse**, with
+before/after numbers on the original card's discussion and document. The same
+metrics are compared with a 10% noise band; any material regression wins over
+an improvement elsewhere. Missing samples are neutral, not evidence of a gain.
+A worse outcome offers a separate revert card, never an automatic revert; a
+later human edit prevents proposing a stale revert. Settings → Topologies shows
+open and past cards with their measured outcomes. Proposals and measurements
+live on existing decisions, not in a trial store. No spending evaluation runs.
+
 ## Starter playbook
 
 **Supervised batch development** (kind `development`) is seeded as JSON data

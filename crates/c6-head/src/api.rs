@@ -5645,7 +5645,7 @@ async fn answer_decision(
         }
         None => "carbon6",
     };
-    Ok(Json(crate::decisions::answer(&st, id, &a, via).await?))
+    Ok(Json(crate::decisions::answer_as(&st, id, &a, via, Some(&caller)).await?))
 }
 
 /// Starts a session that helps you settle the decision.

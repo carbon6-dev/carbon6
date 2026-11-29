@@ -29,7 +29,7 @@ pub struct WatcherDef {
     pub applies_to: Vec<String>,
     /// What wakes it: `turn_end`, `correction`, `commit`, `edits`,
     /// `tool_failures`, `loop`, `session_end`, `signals`, `hourly`,
-    /// `daily`, `weekly`.
+    /// `daily`, `weekly`, `batches` (topology throughput).
     #[serde(default)]
     pub wakes: Vec<String>,
     /// What it may do: `note` (to the watched agent), `mark` (on the
@@ -55,6 +55,8 @@ pub struct WatcherDef {
     /// run. The improvement watcher: how many times a signal must happen.
     #[serde(default)]
     pub pattern: String,
+    /// Improvement watcher signal count; throughput watcher completed batches
+    /// between looks (shipped default 5).
     #[serde(default)]
     pub threshold: u32,
     #[serde(default)]
@@ -206,7 +208,21 @@ pub fn preinstalled() -> Vec<WatcherDef> {
         false,
     );
     improve.threshold = 3;
+    let mut throughput = def(
+        "throughput",
+        "Topology throughput",
+        "Checks active batch boards without a model; proposes playbook or role edits only when a bottleneck is measured. Threshold is completed batches between looks (default 5).",
+        "session",
+        &[],
+        &["batches", "daily"],
+        &["change"],
+        100_000,
+        true,
+    );
+    throughput.threshold = 5;
+    throughput.agenda = "topology.throughput".into();
     vec![
+        throughput,
         def(
             "stuck",
             "Stuck detection",

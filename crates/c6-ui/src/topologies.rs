@@ -61,12 +61,49 @@ pub fn TopologySettings(realm: String) -> impl IntoView {
                 }.into_any(),
             }}
             {move || match loaded.get().flatten().filter(|(id, _)| selected.get().as_ref() == Some(id)) {
-                Some((_, Ok(topology))) => view! { <TopologyEditor topology realm selected refresh /> }.into_any(),
+                Some((_, Ok(topology))) => {
+                    let topology_id = topology.id.clone();
+                    view! {
+                        <TopologyEditor topology realm selected refresh />
+                        <TopologyProposals topology_id realm />
+                    }.into_any()
+                },
                 Some((_, Err(e))) => view! { <ErrorBox message=e /> }.into_any(),
                 _ => ().into_any(),
             }}
             <p class="text-sm text-muted">"The shared lead and role rendering prompts are separate from this definition."</p>
             <crate::workspace::Go to=crate::workspace::View::Settings { note: None, section: "prompts".into() } class=BUTTON_QUIET>"Edit shared prompts"</crate::workspace::Go>
+        </section>
+    }
+}
+
+#[component]
+fn TopologyProposals(topology_id: String, realm: StoredValue<String>) -> impl IntoView {
+    let id = StoredValue::new(topology_id);
+    let revision = RwSignal::new(0u32);
+    let discussions = RwSignal::new(std::collections::BTreeSet::<i64>::new());
+    let discussion_errors = RwSignal::new(std::collections::BTreeMap::<i64, String>::new());
+    let refresh = Callback::new(move |()| revision.update(|r| *r += 1));
+    let cards = LocalResource::new(move || {
+        revision.track();
+        async move {
+            if id.get_value().is_empty() { return Ok(Vec::new()); }
+            api::topology_proposals(&realm.get_value(), &id.get_value()).await
+        }
+    });
+    view! {
+        <section class=PANEL aria-label="Topology throughput proposals">
+            <h3 class="font-medium">"Throughput proposals and outcomes"</h3>
+            <p class="text-muted">"Proposals never edit a topology until you accept. Outcomes appear after enough completed batches on the accepted revision."</p>
+            <button class=BUTTON_QUIET on:click=move |_| refresh.run(())>"Refresh proposals"</button>
+            {move || match cards.get() {
+                None => ().into_any(),
+                Some(Err(e)) => view! { <ErrorBox message=e /> }.into_any(),
+                Some(Ok(items)) if items.is_empty() => view! { <p class="text-muted">"No proposals yet."</p> }.into_any(),
+                Some(Ok(items)) => items.into_iter().map(|d| view! {
+                    <crate::decisions::DecisionCard d refresh discussions discussion_errors />
+                }).collect_view().into_any(),
+            }}
         </section>
     }
 }

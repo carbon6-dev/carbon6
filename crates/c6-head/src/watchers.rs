@@ -176,7 +176,7 @@ fn today() -> String {
     format!("{}", secs / 86_400)
 }
 
-async fn spent(st: &HeadState, watcher: &str) -> i64 {
+pub(crate) async fn spent(st: &HeadState, watcher: &str) -> i64 {
     sqlx::query_scalar("SELECT tokens FROM watcher_spend WHERE watcher = ? AND day = ?")
         .bind(watcher)
         .bind(today())
@@ -187,7 +187,7 @@ async fn spent(st: &HeadState, watcher: &str) -> i64 {
         .unwrap_or(0)
 }
 
-async fn spend(st: &HeadState, watcher: &str, tokens: i64) {
+pub(crate) async fn spend(st: &HeadState, watcher: &str, tokens: i64) {
     let _ = sqlx::query(
         "INSERT INTO watcher_spend (watcher, day, tokens) VALUES (?, ?, ?) ON CONFLICT(watcher, day) DO UPDATE SET tokens = tokens + excluded.tokens",
     )
@@ -240,7 +240,7 @@ pub fn is_watcher(row: &SessionRow) -> bool {
 /// The connection and model a watcher uses: a routing rule for
 /// `task:watch:<name>`, else the watched session's (if the head can ask
 /// it), else the assistant's.
-async fn model_for(st: &HeadState, d: &WatcherDef, realm: &str, watched: Option<&SessionRow>) -> anyhow::Result<(String, String)> {
+pub(crate) async fn model_for(st: &HeadState, d: &WatcherDef, realm: &str, watched: Option<&SessionRow>) -> anyhow::Result<(String, String)> {
     let mut fallback = None;
     if let Some(w) = watched
         && crate::pools::cannot_answer(st, &w.connection_id).await.is_none()
@@ -658,6 +658,12 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     }
     let watched = if key == "*" { None } else { st.store.session(key).await? };
     if key != "*" && watched.is_none() {
+        return Ok(());
+    }
+    if name == "throughput" {
+        if let Some(watched) = &watched {
+            crate::throughput::run(st, &d, watched, now_ms()).await?;
+        }
         return Ok(());
     }
     let realm = match &watched {
@@ -1830,6 +1836,16 @@ pub fn spawn(st: std::sync::Arc<HeadState>) {
                 _ = tick.tick() => {}
             }
             take_logged(&st).await;
+            if def(&st, "throughput").await.is_some_and(|d| d.enabled) {
+                // Cadence and deterministic gates live in throughput::run. The
+                // ordinary watcher queue serializes a board's concurrent wakes.
+                let leads: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT b.lead FROM topology_batches b JOIN sessions s ON s.id=b.lead WHERE s.archived=0",
+                ).fetch_all(&st.store.pool).await.unwrap_or_default();
+                for lead in leads {
+                    poke(&st, "throughput", &lead, vec!["batches".into()], None);
+                }
+            }
             for d in defs(&st).await {
                 if !d.enabled || d.scope != "all" {
                     continue;
