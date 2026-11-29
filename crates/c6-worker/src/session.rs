@@ -97,6 +97,7 @@ fn notice_limits_of(spec: &CreateSession) -> c6_proto::NoticeLimits {
         claude_code_trim_enabled: spec.claude_code_trim_enabled,
         claude_code_trim_at: Some(spec.claude_code_trim_at),
         keep_warm_json: spec.keep_warm_json.clone(),
+        background_progress_json: spec.background_progress_json.clone(),
     }
 }
 

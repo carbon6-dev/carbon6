@@ -234,7 +234,7 @@ async fn capability_run_transitions_publish_schema_validated_observations_to_the
     st.store.ingest(worker, "capability-child", &[started]).await.unwrap().unwrap();
     let (old_tx, mut old_rx) = crate::registry::HeadTx::new();
     let _old = st.registry.attach(worker, 1, old_tx, vec![], "worker").await;
-    contract::ended(st, "capability-child").await.unwrap();
+    contract::observe(st, "capability-child").await.unwrap();
     assert!(old_rx.try_recv().is_err(), "old workers must not receive an unknown command");
     let (tx, mut rx) = crate::registry::HeadTx::new();
     let _live = st
@@ -247,7 +247,7 @@ async fn capability_run_transitions_publish_schema_validated_observations_to_the
             "worker",
         )
         .await;
-    contract::ended(st, "capability-child").await.unwrap();
+    contract::observe(st, "capability-child").await.unwrap();
     let command = c6_testkit::within("running capability observation", rx.recv()).await.unwrap().unwrap();
     let Some(head_msg::Msg::Command(command)) = command.msg else { panic!("expected observation command") };
     assert_eq!(command.session_id, "session");
@@ -272,7 +272,7 @@ async fn capability_run_transitions_publish_schema_validated_observations_to_the
         },
     ];
     st.store.ingest(worker, "capability-child", &events).await.unwrap().unwrap();
-    contract::ended(st, "capability-child").await.unwrap();
+    contract::observe(st, "capability-child").await.unwrap();
     let command = c6_testkit::within("terminal capability observation", rx.recv()).await.unwrap().unwrap();
     let Some(head_msg::Msg::Command(command)) = command.msg else { panic!("expected observation command") };
     let Some(session_command::Kind::CapabilityObservation(observation)) = command.kind else { panic!("expected capability observation") };

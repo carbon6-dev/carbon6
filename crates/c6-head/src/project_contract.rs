@@ -414,7 +414,7 @@ async fn capability_result(st: &HeadState, parent: &crate::store::SessionRow, ru
 
 /// Capture results at the durable end hook, before later messages can change
 /// the child's latest reply. Status reads recover an interrupted hook too.
-pub async fn ended(st: &HeadState, child: &str) -> anyhow::Result<()> {
+pub async fn observe(st: &HeadState, child: &str) -> anyhow::Result<()> {
     let runs: Vec<(String, String)> = sqlx::query_as("SELECT id, parent_id FROM project_capability_runs WHERE child_id = ?")
         .bind(child)
         .fetch_all(&st.store.pool)

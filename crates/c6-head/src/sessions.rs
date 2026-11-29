@@ -3250,7 +3250,7 @@ async fn ingest_batch(
     // How a run's session went: its first turn's end.
     for ev in &ing.events {
         if matches!(ev.kind, Some(c6_proto::session_event::Kind::TurnStarted(_))) {
-            crate::project_contract::ended(st, &batch.session_id).await?;
+            crate::project_contract::observe(st, &batch.session_id).await?;
         }
         if let Some(c6_proto::session_event::Kind::TurnEnded(t)) = &ev.kind {
             let outcome = match c6_proto::TurnEndReason::try_from(t.reason) {
