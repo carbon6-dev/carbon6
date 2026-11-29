@@ -68,6 +68,18 @@ and saved routing constraints. **Mixed** has explicit provenance.
 | 51 | `claude_code_trim_enabled` | Derived: native context maintenance. |
 | 52 | `claude_code_trim_at` | Derived: native context maintenance threshold. |
 | 53 | `subagent_target_explicit` | State: provenance of an explicit session choice; old choice events reconstruct it. Clearing the choice follows current defaults. |
+| 61 | `topology_json` | Derived: the latest accepted definition and revision of the session's chosen topology. The choice itself is session state. |
+| 62 | `topology_role_json` | Derived: instructions and permissions for the assigned role. A refresh cannot change the assigned role or remove its restrictions by omitting it. |
+| 63 | `topology_prompt` | Derived: rendered lead or role instructions and playbook for either runtime. |
+
+Topology changes use the normal quiet-boundary refresh. The worker journals
+`SpecRefreshed` with the revision before installing the new permissions. Native
+Claude Code restarts its idle process to apply the new prompt and tool guards.
+If an assigned role is removed, that session keeps its last applied policy
+and does not acknowledge the newer topology revision. Edits to `own_worktree`
+apply to new Tasks; they do not relocate existing sessions.
+Lost-journal recovery uses the last recorded acknowledgement, then the
+initial assignment from `Started` or the head's durable Create command.
 
 Worker command environment and compile-cache configuration are not
 `CreateSession` fields. Existing command-environment and launch checks continue
@@ -112,7 +124,7 @@ The head also refreshes before durable input, delegation completion and notice
 release, and refreshes pending create/restore specs inline. Successful relevant
 HTTP mutations broadcast new snapshots: settings, prompts, secrets, connection
 availability, memories, app lifecycle, realms/grants, labels and backing
-configuration/memory collections. The builder runs in each session's own realm,
+configuration/memory collections, as well as topology creates and edits. The builder runs in each session's own realm,
 not the mutation request's realm. A failed delivery does not undo a committed
 settings mutation; subsequent attach/input recomputes it.
 
@@ -142,6 +154,16 @@ cached spec equals the head's snapshot, since historical `Started` may have an
 older prompt. Equivalent snapshots produce neither another event nor a notice.
 Changed snapshots add one quiet “Session configuration refreshed” notice; the
 snapshot event itself is not a transcript message.
+
+Topology refreshes resolve the selected ID, never the project's current
+default. Local Tasks refresh their own assigned role in that same definition.
+If the role disappears, its worker keeps the last applied assignment instead
+of becoming unrestricted. Permissions and playbook text change together at
+the quiet boundary. Delegations can regain tools that read-only previously
+hid, but only from the delegation's original authorized tool inventory. An
+edit to `own_worktree` does not move an existing session. Restore carries the
+last worker-acknowledged assignment (or the initial one if none was applied),
+not an edit that was merely saved on the head.
 
 ## Claude Code
 
@@ -175,7 +197,8 @@ native process merely because it attached.
   offline settings edits; queued mid-turn refresh and tool-continuation boundary;
   skill/agent revocation; named Task choices exactly match the realm catalog,
   including aliases and local Claude Code eligibility; legacy peer compatibility
-  over mTLS.
+  over mTLS; a topology edit waits for active lead and reviewer turns, then
+  both acknowledge the new revision and use the revised shell and tool policy.
 - Worker unit tests: pre-catalog Claude Code journals gain current delegation
   guidance without changing native conversation identity; authoritative empty
   connection catalogs revoke legacy fallbacks; import boundaries and rewind

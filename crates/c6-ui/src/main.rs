@@ -63,6 +63,7 @@ mod settings;
 mod tasks;
 mod term;
 mod timeline;
+mod topologies;
 mod understanding;
 mod usage;
 mod util;

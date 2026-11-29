@@ -2068,6 +2068,38 @@ pub fn project_lines(id: String) -> LocalBoxFuture<'static, Result<c6_api::lines
     get_json(format!("/api/v1/projects/{}/lines", enc(&id)))
 }
 
+use c6_api::topology::{Batch, Topology};
+
+fn topology_url(realm: &str, path: &str) -> String {
+    format!("/api/v1/topologies{path}?realm={}", enc(realm))
+}
+
+pub async fn topologies(realm: &str) -> Result<Vec<Topology>, String> {
+    get_json(topology_url(realm, "")).await
+}
+
+pub async fn topology(realm: &str, id: &str) -> Result<Topology, String> {
+    get_json(topology_url(realm, &format!("/{}", enc(id)))).await
+}
+
+pub async fn topology_save(realm: &str, topology: &Topology) -> Result<Topology, String> {
+    let request = if topology.id.is_empty() {
+        Request::post(&topology_url(realm, ""))
+    } else {
+        Request::put(&topology_url(realm, &format!("/{}", enc(&topology.id))))
+    };
+    send_json(request, topology).await
+}
+
+pub async fn session_batches(id: &str) -> Result<Option<Vec<Batch>>, String> {
+    let response = Request::get(&format!("/api/v1/sessions/{}/batches", enc(id))).send().await;
+    // The head returns 403 when the session does not participate in a board.
+    if response.as_ref().is_ok_and(|r| r.status() == 403) {
+        return Ok(None);
+    }
+    json(response).await.map(Some)
+}
+
 pub async fn project_line_enroll(id: String, input: &c6_api::lines::Enroll) -> Result<c6_api::lines::LineView, String> {
     send_json(Request::post(&format!("/api/v1/projects/{}/lines", enc(&id))), input).await
 }

@@ -12,6 +12,14 @@ pub async fn history(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Resul
     Ok(p.fields.contract_history)
 }
 
+/// Keep the contract readable by workers which reject unknown fields. The
+/// head uses the default topology; the selected snapshot travels separately.
+pub(crate) fn worker_json(contract: &ProjectContract) -> anyhow::Result<String> {
+    let mut worker_contract = contract.clone();
+    worker_contract.content.default_topology = None;
+    Ok(serde_json::to_string(&worker_contract)?)
+}
+
 fn stamp<T: PartialEq>(items: &mut [ContractItem<T>], old: &[ContractItem<T>], provenance: &Provenance) {
     for item in items {
         item.provenance = old.iter().find(|o| o.value == item.value).map(|o| &o.provenance).unwrap_or(provenance).clone();
@@ -118,6 +126,10 @@ fn check_capability_schema(schema: &Value) -> anyhow::Result<()> {
 }
 
 async fn accept(st: &HeadState, id: &str, change: &ContractSet, suggestion: Option<&str>) -> anyhow::Result<ProjectContract> {
+    let project = crate::projects::load(st, id).await?.ok_or_else(|| not_found("no project"))?;
+    if let Some(id) = &change.contract.default_topology {
+        crate::topologies::get(st, &project.realm, id).await?;
+    }
     let mut accepted = None;
     crate::projects::modify(st, id, "you", None, |fields| {
         let next = revision(change, fields.contract_history.last(), suggestion)?;
@@ -472,6 +484,31 @@ fn parse_result(text: &str, schema: &Value) -> CapabilityResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_projection_omits_topology_default_but_preserves_contract() {
+        let mut contract = ProjectContract { version: 3, ..Default::default() };
+        contract.provenance.by = "you".into();
+        contract.content.capabilities.push(ContractItem {
+            value: Capability {
+                name: "check-widget".into(),
+                description: "Check the widget labels".into(),
+                location: CapabilityLocation::Template { name: "widget-check".into() },
+                inputs: json!({"type": "object"}),
+                result_schema: json!({"type": "object"}),
+                trigger_phrases: vec!["check the labels".into()],
+                command_patterns: Vec::new(),
+            },
+            provenance: contract.provenance.clone(),
+        });
+        let expected = serde_json::to_value(&contract).unwrap();
+        assert!(expected["content"].get("default_topology").is_none());
+
+        contract.content.default_topology = Some("widget-review".into());
+        let worker: Value = serde_json::from_str(&worker_json(&contract).unwrap()).unwrap();
+        assert_eq!(worker, expected);
+        assert!(serde_json::to_value(&contract).unwrap()["content"].get("default_topology").is_some());
+    }
 
     #[test]
     fn structured_results_do_not_infer_success_from_completion() {

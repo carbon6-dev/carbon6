@@ -180,6 +180,7 @@ struct State {
 
 pub(crate) struct Manager {
     redactors: Mutex<BTreeMap<String, c6_tools::Secrets>>,
+    roles: Mutex<BTreeMap<String, c6_api::topology::Role>>,
     state: Mutex<State>,
     changed: Notify,
     directory: PathBuf,
@@ -222,6 +223,7 @@ impl Manager {
         let next = saved.active.keys().next_back().copied().unwrap_or(0) + 1;
         Arc::new(Self {
             redactors: Mutex::default(),
+            roles: Mutex::default(),
             state: Mutex::new(State {
                 config,
                 saved,
@@ -246,6 +248,12 @@ impl Manager {
 
     pub(crate) fn register_secrets(&self, session: &str, secrets: c6_tools::Secrets) {
         self.redactors.lock().unwrap().insert(session.into(), secrets);
+    }
+
+    /// Replace policy in place. Existing Bash schedulers and native hook
+    /// requests look this up per command, not when the actor/process starts.
+    pub(crate) fn register_role(&self, session: &str, role: c6_api::topology::Role) {
+        self.roles.lock().unwrap().insert(session.into(), role);
     }
 
     pub(crate) fn redact(&self, session: &str, command: &str) -> String {
@@ -276,7 +284,11 @@ impl Manager {
     }
 
     pub(crate) fn scheduler(self: &Arc<Self>, session_id: &str) -> Arc<dyn CommandScheduler> {
-        Arc::new(Scheduler { manager: self.clone(), session_id: session_id.into() })
+        Arc::new(Scheduler { manager: self.clone(), session_id: session_id.into(), leases: true })
+    }
+
+    pub(crate) fn remote_role_guard(self: &Arc<Self>, session_id: &str) -> Arc<dyn CommandScheduler> {
+        Arc::new(Scheduler { manager: self.clone(), session_id: session_id.into(), leases: false })
     }
 
     /// Called on the sampler's blocking pool. Unknown/permission errors are
@@ -391,17 +403,52 @@ fn capacity(state: &mut State, sample: &MachineSample, directory: &Path) {
 struct Scheduler {
     manager: Arc<Manager>,
     session_id: String,
+    leases: bool,
 }
 
 impl CommandScheduler for Scheduler {
+    fn refusal(&self, command: &str, cwd: &Path) -> Option<String> {
+        let role = self.manager.roles.lock().unwrap().get(&self.session_id).cloned()?;
+        if !role.capabilities.may_build && self.classified(command, cwd).is_some() {
+            return Some(format!("Topology role {:?} may not run classified build commands.", role.name));
+        }
+        // Best effort, not shell sandboxing: catch direct pushes and common
+        // mutations without banning read-only shell inspection.
+        static PUSH: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|[\s;&|()])(?:\S*/)?git\s+(?:-[^\s]+\s+)*push(?:\s|$)").unwrap());
+        static MUTATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"(?:^|[\s;&|()])(?:\S*/)?(?:rm|mv|cp|mkdir|rmdir|touch|truncate|tee|chmod|chown)(?:\s|$)|(?:^|[^0-9&])>{1,2}",
+            )
+            .unwrap()
+        });
+        if (!role.capabilities.may_push || role.capabilities.read_only) && PUSH.is_match(command) {
+            return Some(format!("Topology role {:?} may not push.", role.name));
+        }
+        if role.capabilities.read_only && MUTATION.is_match(command) {
+            return Some(format!("Topology role {:?} is read-only.", role.name));
+        }
+        None
+    }
+
     fn namespace(&self, command: &str, cwd: &Path) -> Option<String> {
+        self.leases.then(|| self.classified(command, cwd)).flatten()
+    }
+
+    fn enqueue(&self, command: &str, namespace: String) -> Box<dyn CommandTicket> {
+        self.enqueue_local(command, namespace)
+    }
+}
+
+impl Scheduler {
+    fn classified(&self, command: &str, cwd: &Path) -> Option<String> {
         if self.manager.state.lock().unwrap().config_fault {
             return Some("unresolved namespace".into());
         }
         classify(command, cwd, &self.manager.config(), None)
     }
 
-    fn enqueue(&self, command: &str, namespace: String) -> Box<dyn CommandTicket> {
+    fn enqueue_local(&self, command: &str, namespace: String) -> Box<dyn CommandTicket> {
         let mut state = self.manager.state.lock().unwrap();
         let id = state.next;
         state.next += 1;
@@ -750,6 +797,36 @@ mod tests {
         assert!(futures::poll!(wait.as_mut()).is_pending());
         manager.observe_with(&mut sample(), |_| false).unwrap();
         let _lease = c6_testkit::within("space recovery to wake queued builds", wait).await.unwrap();
+    }
+
+    #[test]
+    fn an_existing_shell_scheduler_uses_the_replaced_role_policy() {
+        let (dir, manager, _clock) = fixture();
+        manager
+            .configure(Config { patterns: vec![Pattern { command: "^compile-widget$".into(), namespace: None }], ..Default::default() })
+            .unwrap();
+        let local = manager.scheduler("widget-role");
+        let remote = manager.remote_role_guard("widget-role");
+        let mut role = c6_api::topology::Role {
+            name: "writer".into(),
+            count: 1,
+            prompt: "Check widget labels".into(),
+            capabilities: c6_api::topology::RoleCapabilities { may_build: true, may_push: true, ..Default::default() },
+        };
+        manager.register_role("widget-role", role.clone());
+        for guard in [&local, &remote] {
+            assert!(guard.refusal("compile-widget", dir.path()).is_none());
+            assert!(guard.refusal("git push --dry-run", dir.path()).is_none());
+        }
+        role.capabilities = c6_api::topology::RoleCapabilities { read_only: true, ..Default::default() };
+        manager.register_role("widget-role", role);
+        for guard in [&local, &remote] {
+            assert!(guard.refusal("compile-widget", dir.path()).unwrap().contains("classified build"));
+            assert!(guard.refusal("git push --dry-run", dir.path()).unwrap().contains("may not push"));
+            assert!(guard.refusal("touch widget", dir.path()).unwrap().contains("read-only"));
+        }
+        assert!(local.namespace("compile-widget", dir.path()).is_some());
+        assert!(remote.namespace("compile-widget", dir.path()).is_none());
     }
 
     #[test]

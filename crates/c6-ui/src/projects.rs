@@ -335,7 +335,7 @@ pub fn ProjectPage(id: String) -> impl IntoView {
                                 <span class="text-zinc-600 dark:text-zinc-400">{p.why.clone()}</span>
                             </div>
                         </header>
-                        <ContractEditor project=p.clone() />
+                        <ProjectContractPanels project=p.clone() />
                         <LinesPanel project=p.clone() />
                         {p.fields.offer.clone().filter(|_| active).map(|o| view! {
                             <div class="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm dark:border-emerald-800 dark:bg-emerald-950/30">
@@ -500,17 +500,43 @@ fn contract_edit(text: &str, expected_version: u64) -> Result<c6_api::project_co
     Ok(c6_api::project_contract::ContractSet { expected_version, contract })
 }
 
+#[component]
+fn ProjectContractPanels(project: ProjectItem) -> impl IntoView {
+    use c6_api::project_contract::ProjectContract;
+    let history = RwSignal::new(project.fields.contract_history);
+    let current = Signal::derive(move || history.with(|h| h.last().cloned().unwrap_or_default()));
+    let changed = Callback::new(move |contract: ProjectContract| {
+        history.try_update(|h| h.push(contract));
+    });
+    view! {
+        <ContractEditor id=project.id.clone() history current changed />
+        <crate::topologies::ProjectDefaultTopology id=project.id realm=project.realm current changed />
+    }
+}
+
 /// Structured JSON keeps the full schema editable without hiding fields.
 #[component]
-fn ContractEditor(project: ProjectItem) -> impl IntoView {
+fn ContractEditor(
+    id: String,
+    history: RwSignal<Vec<c6_api::project_contract::ProjectContract>>,
+    current: Signal<c6_api::project_contract::ProjectContract>,
+    changed: Callback<c6_api::project_contract::ProjectContract>,
+) -> impl IntoView {
     use c6_api::project_contract::ContractContent;
-    let id = StoredValue::new(project.id);
-    let history = RwSignal::new(project.fields.contract_history);
-    let current = history.get_untracked().last().cloned();
-    let version = RwSignal::new(current.as_ref().map_or(0, |c| c.version));
-    let text = RwSignal::new(
-        serde_json::to_string_pretty(&current.map(|c| c.content).unwrap_or_else(ContractContent::default)).unwrap_or_default(),
-    );
+    let id = StoredValue::new(id);
+    let first = current.get_untracked();
+    let version = RwSignal::new(first.version);
+    let baseline = RwSignal::new(serde_json::to_string_pretty(&first.content).unwrap_or_default());
+    let text = RwSignal::new(baseline.get_untracked());
+    Effect::new(move |_| {
+        let newer = current.get();
+        if text.get_untracked() == baseline.get_untracked() {
+            let json = serde_json::to_string_pretty(&newer.content).unwrap_or_default();
+            version.set(newer.version);
+            text.set(json.clone());
+            baseline.set(json);
+        }
+    });
     let error = RwSignal::new(None::<String>);
     let saving = RwSignal::new(false);
     let save = move |_| {
@@ -527,8 +553,10 @@ fn ContractEditor(project: ProjectItem) -> impl IntoView {
             match api::project_contract_set(id.get_value(), &change).await {
                 Ok(contract) => {
                     version.set(contract.version);
-                    text.set(serde_json::to_string_pretty(&contract.content).unwrap_or_default());
-                    history.update(|h| h.push(contract));
+                    let json = serde_json::to_string_pretty(&contract.content).unwrap_or_default();
+                    text.set(json.clone());
+                    baseline.set(json);
+                    changed.run(contract);
                 }
                 Err(e) => error.set(Some(e)),
             }

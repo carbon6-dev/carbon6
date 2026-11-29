@@ -33,7 +33,7 @@ use crate::link::HeadLink;
 pub struct SessionManager {
     journal: Arc<Journal>,
     pub(crate) link: Arc<HeadLink>,
-    worktrees: PathBuf,
+    pub(crate) worktrees: PathBuf,
     /// The worker's state directory (checkpoint repositories live here).
     state_dir: PathBuf,
     actors: Arc<Mutex<HashMap<String, Handle>>>,
@@ -2025,6 +2025,8 @@ impl SessionManager {
             system,
             // A remote subagent's place in its tree.
             depth: spec.depth,
+            topology_role: crate::subagent::saved_role(&spec).map(|role| role.name).unwrap_or_default(),
+            topology_assignment: spec.topology_assignment(),
             ..Default::default()
         };
         let ev = SessionEvent { seq: 1, ts_ms: c6_core::now_ms(), kind: Some(session_event::Kind::Started(started.clone())) };
@@ -2424,6 +2426,11 @@ impl SessionManager {
         let launch_pressure =
             Arc::new(if remote { (*self.launch_pressure).clone() } else { self.launch_pressure.scoped(Path::new(&started.cwd)) });
         let session_tools = Arc::new(SessionTools::with_ssh(PathBuf::from(&started.cwd), ssh));
+        configure_batch_topology(&session_tools, &spec);
+        let role = crate::subagent::saved_role(&spec);
+        if let Some(role) = role {
+            self.build_leases.register_role(session_id, role);
+        }
         if !remote {
             let mut env = crate::compile_cache::session_environment(self.state_dir.clone()).await;
             env.push((
@@ -2434,6 +2441,8 @@ impl SessionManager {
             session_tools.set_command_env(env);
             self.build_leases.register_secrets(session_id, session_tools.secrets().clone());
             session_tools.background.set_command_scheduler(self.build_leases.scheduler(session_id));
+        } else if spec.topology_json.is_some() {
+            session_tools.background.set_command_scheduler(self.build_leases.remote_role_guard(session_id));
         }
         session_tools.set_kit_admission(launch_pressure.clone());
         configure_subscriptions(&session_tools, &spec);
@@ -2477,9 +2486,21 @@ impl SessionManager {
             session_tools.set_publisher(parent.publisher());
             session_tools.set_memory(parent.memory());
             session_tools.set_notices(parent.notices());
-            session_tools.set_head(parent.head());
+            session_tools.set_head(parent.head().map(|inherited| {
+                Arc::new(SessionHead {
+                    link: self.link.clone(),
+                    session_id: session_id.to_owned(),
+                    on_behalf_of: on_behalf_of.clone(),
+                    inherited: Some(inherited),
+                }) as Arc<dyn c6_tools::HeadCaller>
+            }));
         } else {
-            session_tools.set_head(Some(Arc::new(SessionHead { link: self.link.clone(), session_id: on_behalf_of.clone() })));
+            session_tools.set_head(Some(Arc::new(SessionHead {
+                link: self.link.clone(),
+                session_id: session_id.to_owned(),
+                on_behalf_of: on_behalf_of.clone(),
+                inherited: None,
+            })));
         }
         if parent.is_none() || parent_claude_code || started.tool_profile == crate::claude_code::PROFILE {
             hooks = crate::hooks::HookRunner::new(session_id, &local, &spec.hooks_json, &labels).map(Arc::new);
@@ -7169,6 +7190,11 @@ impl Actor {
     fn refreshed_spec(&self, fresh: &CreateSession) -> CreateSession {
         let mut spec = self.spec.clone();
         spec.apply_derived(fresh);
+        if fresh.topology_json.is_some() && !topology_refresh_allowed(&self.spec, fresh) {
+            spec.topology_json.clone_from(&self.spec.topology_json);
+            spec.topology_role_json.clone_from(&self.spec.topology_role_json);
+            spec.topology_prompt.clone_from(&self.spec.topology_prompt);
+        }
         if spec.delegation.is_some() {
             // These are worker-owned parts of a local delegation, not head
             // settings. Use the same effective snapshot for change detection
@@ -7206,8 +7232,14 @@ impl Actor {
         );
         let (prompt, tools, errors) = if self.runs_claude_code() {
             let built = self.manager.session_tool_set(&sid, &spec, &self.started, ToolProfile::Claude).await;
-            let tools = built.tools.into_iter().filter(|tool| tool.spec().name.starts_with("mcp__")).collect();
-            (self.started.system_prompt.clone(), tools, built.errors)
+            let tools: Vec<_> = built.tools.into_iter().filter(|tool| tool.spec().name.starts_with("mcp__")).collect();
+            let prompt = if self.spec.topology_assignment() != spec.topology_assignment() {
+                let bridge: Vec<_> = claude_code_subagent_tools(&spec, &labels).into_iter().chain(tools.iter().cloned()).collect();
+                claude_code_system_prompt(&spec, &labels, &bridge)
+            } else {
+                self.started.system_prompt.clone()
+            };
+            (prompt, tools, built.errors)
         } else {
             let date = time::OffsetDateTime::now_utc().date().to_string();
             // Named-agent instructions belong to this child, not to the
@@ -7216,11 +7248,10 @@ impl Actor {
             let events = if spec.delegation.is_some() { self.journal.events_after(&sid, 0, u32::MAX).await? } else { Vec::new() };
             let instructions = named_child_instructions(&spec, &events);
             let base = build_system_prompt(instructions.as_deref().unwrap_or(&spec.base_prompt), &cwd, &date);
-            let mut runtime_spec = spec.clone();
-            if spec.delegation.is_some() {
-                runtime_spec.tools = crate::subagent::saved_tools(&self.spec, &self.started).into_iter().collect();
-            }
-            let built = own_runtime(&self.link, &self.on_behalf_of, &runtime_spec, &local, &labels, base, "refresh").await;
+            let saved = spec.delegation.as_ref().map(|_| crate::subagent::saved_tools(&self.spec, &self.started));
+            let built =
+                own_runtime_with_tool_ceiling(&self.link, &self.on_behalf_of, &spec, &local, &labels, base, "refresh", saved.as_deref())
+                    .await;
             (built.prompt, built.tools, built.errors)
         };
         let names = if self.runs_claude_code() {
@@ -7245,6 +7276,14 @@ impl Actor {
             Some(title) => (title, String::new()),
             None => ("Session configuration refreshed".into(), message),
         };
+        let topology_changed = self.spec.topology_assignment() != spec.topology_assignment();
+        if topology_changed && let Some(mut process) = self.claude.take() {
+            // Native prompt and restrictions are process launch settings.
+            // The existing quiet check rules out in-flight tool calls;
+            // confirm the old group is gone before proceeding under new policy.
+            self.inbox.lock().unwrap().requeue(process.take_unsent());
+            process.close_for_replacement().await?;
+        }
         // Commit before publishing the runtime. Replay sees exactly this
         // prompt and allowlist even if a later diagnostic write fails.
         self.writer
@@ -7255,6 +7294,10 @@ impl Actor {
             }))
             .await?;
         self.spec = spec;
+        configure_batch_topology(&self.session_tools, &self.spec);
+        if topology_changed && let Some(role) = crate::subagent::saved_role(&self.spec) {
+            self.manager.build_leases.register_role(&sid, role);
+        }
         self.started.system_prompt = prompt;
         self.started.tools = names;
         self.tools = tools;
@@ -8469,13 +8512,34 @@ pub(crate) async fn own_runtime(
     system_prompt: String,
     source: &str,
 ) -> OwnRuntime {
+    own_runtime_with_tool_ceiling(link, session_id, spec, local, labels, system_prompt, source, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn own_runtime_with_tool_ceiling(
+    link: &HeadLink,
+    session_id: &str,
+    spec: &CreateSession,
+    local: &Path,
+    labels: &[String],
+    system_prompt: String,
+    source: &str,
+    ceiling: Option<&[String]>,
+) -> OwnRuntime {
     let model = spec.model.clone().unwrap_or_default();
     let provider = Provider::from_kind(&model.connection_kind).unwrap_or(Provider::OpenAiChat);
     let profile = model_info(provider, &model.model).tool_profile;
     // Secrets go into MCP servers' configs (and, per turn, commands).
     let names: Vec<String> = applicable_secrets(spec, labels).into_iter().map(|(n, _)| n).collect();
     let (secret_values, _) = fetch_secrets(link, session_id, &names).await;
-    let built = build_tools(spec, local, profile, labels, &secret_values).await;
+    let mut built = build_tools(spec, local, profile, labels, &secret_values).await;
+    if let Some(ceiling) = ceiling {
+        // Unlike a route list, an empty delegation ceiling authorizes nothing.
+        built.tools.retain(|tool| !ceiling.is_empty() && c6_tools::tool_allowed(ceiling, &tool.spec().name));
+        if !has_tool(&built.tools, SkillTool::tool_name(profile == ToolProfile::Claude)) {
+            built.skills.clear();
+        }
+    }
     let mut prompt = prompt_for_tools(spec, &system_prompt, &built.tools, profile);
     if let Some(h) = crate::hooks::HookRunner::new(session_id, local, &spec.hooks_json, labels)
         && let Some(context) = h.run("SessionStart", None, serde_json::json!({"source": source})).await.context
@@ -8716,6 +8780,9 @@ fn builtin_tools(
     tools.push(Arc::new(c6_tools::kits::KitRun::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::kits::KitShell::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::templates::TemplateStart::new(profile == ToolProfile::Claude)));
+    if spec.topology_json.is_some() || spec.topology_role_json.is_some() {
+        tools.push(Arc::new(c6_tools::batches::Batches(profile == ToolProfile::Claude)));
+    }
     if spec.project_contract_json.is_some() {
         tools.push(Arc::new(c6_tools::capabilities::Capability::new(profile == ToolProfile::Claude)));
     }
@@ -8823,6 +8890,8 @@ fn builtin_tools(
         tools.push(Arc::new(c6_tools::WebSearch::new(profile == ToolProfile::Claude, search)));
     }
 
+    let role = crate::subagent::saved_role(spec);
+    tools.retain(|tool| crate::subagent::role_allows_tool(role.as_ref(), &tool.spec().name));
     (tools, skills)
 }
 
@@ -8863,13 +8932,15 @@ pub const CLAUDE_CODE_NATIVE_TOOLS: &[&str] = &["Bash", "Read", "Write", "Edit",
 pub(crate) fn claude_code_native(spec: &CreateSession) -> Option<Vec<String>> {
     // A subagent's named agent keeps it to its list (and so to these).
     let agent = crate::subagent::agent_tools(spec);
-    if agent.is_none() && spec.claude_code.as_ref().is_some_and(|c| c.native_all) {
+    let role = crate::subagent::saved_role(spec);
+    if agent.is_none() && role.is_none() && spec.topology_json.is_none() && spec.claude_code.as_ref().is_some_and(|c| c.native_all) {
         return None;
     }
     let agent = agent.unwrap_or_default();
     Some(
         CLAUDE_CODE_NATIVE_TOOLS
             .iter()
+            .filter(|t| crate::subagent::role_allows_tool(role.as_ref(), t))
             .filter(|t| **t == "ToolSearch" || (c6_tools::tool_allowed(&spec.tools, t) && c6_tools::tool_allowed(&agent, t)))
             .map(|t| (*t).to_owned())
             .collect(),
@@ -8970,7 +9041,11 @@ fn claude_code_subagent_tools(spec: &CreateSession, labels: &[String]) -> Vec<Ar
     tools.extend(claude_code_extras(spec, labels, c6_tools::browser::find_chrome()));
     tools.retain(|t| {
         let name = t.spec().name;
-        chosen(&name) && (name == "doc" || c6_tools::tool_allowed(&spec.tools, &name))
+        if name == "Batches" {
+            c6_tools::tool_allowed(&agent, &name) && c6_tools::tool_allowed(&spec.tools, &name)
+        } else {
+            chosen(&name) && (name == "doc" || c6_tools::tool_allowed(&spec.tools, &name))
+        }
     });
     let connections = task_connections(spec);
     let templates = task_templates(spec);
@@ -9484,15 +9559,27 @@ fn task_notice(t: &BackgroundTask, output: &str, cause: Option<&str>) -> String 
 struct SessionHead {
     link: Arc<HeadLink>,
     session_id: String,
+    on_behalf_of: String,
+    inherited: Option<Arc<dyn c6_tools::HeadCaller>>,
 }
 
 #[async_trait::async_trait]
 impl c6_tools::HeadCaller for SessionHead {
     async fn call(&self, method: &str, mut params: serde_json::Value) -> Result<serde_json::Value, String> {
+        // Permission-sensitive calls use the actual subagent, not the lead
+        // on whose behalf realm-wide helpers normally act.
+        let caller = if matches!(method, "session.batches" | "session.template_start") {
+            &self.session_id
+        } else {
+            if let Some(parent) = &self.inherited {
+                return parent.call(method, params).await;
+            }
+            &self.on_behalf_of
+        };
         if !params.is_object() {
             params = serde_json::json!({});
         }
-        params["session_id"] = serde_json::json!(self.session_id);
+        params["session_id"] = serde_json::json!(caller);
         self.link.call(method, params).await.map_err(|e| format!("{e:#}"))
     }
 }
@@ -9589,9 +9676,35 @@ pub(crate) fn prompt_for_tools(spec: &CreateSession, prompt: &str, tools: &[Arc<
     c6_agent::base_prompt_for_tools(prompt, &tools.iter().map(|t| t.spec().name).collect::<Vec<_>>(), profile)
 }
 
+/// The batch tool's provenance comes from the applied spec, never tool input.
+fn configure_batch_topology(tools: &SessionTools, spec: &CreateSession) {
+    let topology = spec.topology_json.as_deref().and_then(|json| serde_json::from_str::<c6_api::topology::Topology>(json).ok());
+    tools.set_batch_topology(topology.map(|topology| (topology.id, topology.revision)));
+}
+
+fn topology_refresh_allowed(current: &CreateSession, fresh: &CreateSession) -> bool {
+    fn topology(spec: &CreateSession) -> Option<c6_api::topology::Topology> {
+        serde_json::from_str(spec.topology_json.as_deref()?).ok()
+    }
+    let (Some(old), Some(new)) = (topology(current), topology(fresh)) else { return false };
+    if old.id != new.id || old.revision > new.revision {
+        return false;
+    }
+    match (crate::subagent::saved_role(current), crate::subagent::saved_role(fresh)) {
+        (Some(old), Some(new)) => old.name == new.name,
+        (Some(_), None) => false,
+        (None, Some(new)) => current.delegation.is_none() && new.name == "lead",
+        (None, None) => true,
+    }
+}
+
 /// Appended last so children can remove the inherited copy before applying
 /// their own prompt and tool adjustments.
 pub(crate) fn append_project_contract_prompt(prompt: &mut String, spec: &CreateSession) {
+    if let Some(section) = spec.topology_prompt.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        prompt.push_str("\n\n");
+        prompt.push_str(section);
+    }
     if let Some(section) = spec.project_contract_prompt.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
         prompt.push_str("\n\n");
         prompt.push_str(section);
@@ -9599,12 +9712,12 @@ pub(crate) fn append_project_contract_prompt(prompt: &mut String, spec: &CreateS
 }
 
 pub(crate) fn without_project_contract_prompt<'a>(prompt: &'a str, spec: &CreateSession) -> &'a str {
-    spec.project_contract_prompt
-        .as_deref()
+    [spec.project_contract_prompt.as_deref(), spec.topology_prompt.as_deref()]
+        .into_iter()
+        .flatten()
         .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .and_then(|section| prompt.strip_suffix(section)?.strip_suffix("\n\n"))
-        .unwrap_or(prompt)
+        .filter(|section| !section.is_empty())
+        .fold(prompt, |prompt, section| prompt.strip_suffix(section).and_then(|p| p.strip_suffix("\n\n")).unwrap_or(prompt))
 }
 
 /// Local named agents replace the inherited system prompt at creation. The
@@ -9978,6 +10091,75 @@ mod route_tool_tests {
         assert!(claude_code_system_prompt(&new, &[], &[]).ends_with("Widget contract version 2"));
         new.tools.push("read".into());
         assert!(contract_only_refresh_notice(&old, &new).is_none());
+    }
+
+    #[tokio::test]
+    async fn topology_refresh_journals_revision_and_updates_running_role_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+        let manager = SessionManager::new(journal.clone(), Arc::new(HeadLink::default()), dir.path().join("worktrees"));
+        manager
+            .build_leases
+            .configure(crate::build_leases::Config {
+                patterns: vec![crate::build_leases::Pattern { command: "^compile-widget$".into(), namespace: None }],
+                ..Default::default()
+            })
+            .unwrap();
+        let assignment = |revision, may_build, read_only| {
+            let role = serde_json::json!({"name":"reviewer", "count":1, "prompt":"Review widgets", "capabilities":{"may_build":may_build,"read_only":read_only}});
+            c6_proto::TopologyAssignment {
+                topology_json: serde_json::json!({"id":"widget","revision":revision,"name":"Widget","kind":"review","playbook":format!("Playbook {revision}"),"roles":[&role]}).to_string(),
+                role_json: Some(role.to_string()),
+                prompt: Some(format!("Playbook {revision}")),
+            }
+        };
+        let cwd = dir.path().display().to_string();
+        let mut spec = CreateSession {
+            cwd: cwd.clone(),
+            model: Some(ModelSpec { connection_kind: "anthropic".into(), model: "claude-sonnet-5-5".into(), ..Default::default() }),
+            tools: vec!["Read".into(), "Write".into(), "Bash".into()],
+            ..Default::default()
+        };
+        spec.set_topology_assignment(assignment(1u64, true, false));
+        let started = SessionStarted {
+            cwd,
+            model: spec.model.clone(),
+            tool_profile: ToolProfile::Claude.as_str().into(),
+            tools: spec.tools.clone(),
+            ..Default::default()
+        };
+        journal
+            .create_session(
+                "reviewer",
+                &spec,
+                &SessionEvent { seq: 1, kind: Some(session_event::Kind::Started(started)), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        manager.actor("reviewer").await.unwrap().unwrap();
+        let guard = manager.build_leases.scheduler("reviewer");
+        assert!(guard.refusal("compile-widget", dir.path()).is_none());
+        spec.set_topology_assignment(assignment(2u64, false, true));
+        manager
+            .handle(SessionCommand {
+                session_id: "reviewer".into(),
+                kind: Some(session_command::Kind::RefreshSpec(spec.derived())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        c6_testkit::eventually("role guard installed", async || guard.refusal("compile-widget", dir.path()).map(|_| ())).await;
+        let (_, events) = journal.load_session("reviewer").await.unwrap().unwrap();
+        let applied = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                Some(session_event::Kind::SpecRefreshed(applied)) => Some(applied),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(applied.spec.as_ref().unwrap().topology_assignment(), spec.topology_assignment());
+        assert!(applied.system_prompt.contains("Playbook 2"));
+        assert!(!applied.tools.iter().any(|name| name == "Write"));
     }
 
     #[tokio::test]
@@ -10897,6 +11079,33 @@ mod claude_code_tools_tests {
             ..Default::default()
         };
         assert_eq!(claude_code_native(&reader).unwrap(), ["Read", "ToolSearch"]);
+    }
+
+    #[test]
+    fn refreshed_topology_controls_native_tools_even_with_unrestricted_settings() {
+        let topology: c6_api::topology::Topology = serde_json::from_value(serde_json::json!({
+            "id":"widget", "revision":1, "name":"Widget", "kind":"review", "playbook":"Before the edit",
+            "roles":[{"name":"lead", "count":1, "prompt":"Lead the check", "capabilities":{}}]
+        }))
+        .unwrap();
+        let snapshot = |topology: &c6_api::topology::Topology| CreateSession {
+            topology_json: Some(serde_json::to_string(topology).unwrap()),
+            topology_role_json: Some(serde_json::to_string(topology.role("lead").unwrap()).unwrap()),
+            topology_prompt: Some(topology.playbook.clone()),
+            claude_code: Some(c6_proto::ClaudeCodeToolChoice { native_all: true, ..Default::default() }),
+            ..Default::default()
+        };
+        let old = snapshot(&topology);
+        assert_eq!(claude_code_native(&old).unwrap(), CLAUDE_CODE_NATIVE_TOOLS);
+        let mut edited = topology;
+        edited.revision += 1;
+        edited.playbook = "After the edit".into();
+        edited.roles[0].capabilities.read_only = true;
+        let new = snapshot(&edited);
+        assert!(topology_refresh_allowed(&old, &new));
+        assert!(!topology_refresh_allowed(&new, &old));
+        assert_eq!(claude_code_native(&new).unwrap(), ["Bash", "Read", "ToolSearch"]);
+        assert!(claude_code_system_prompt(&new, &[], &[]).ends_with("After the edit"));
     }
 
     /// With Claude Code's web tools off, carbon6's come over MCP: fetch

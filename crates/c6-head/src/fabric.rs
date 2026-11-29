@@ -149,11 +149,15 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         }
         // Its own remote subagents (docs/remote-subagents.md).
         if let Some(what) = what.strip_prefix("subagent_") {
+            if what == "start" && crate::sessions::session_requires_topology(st, &session.id).await? {
+                return Err(crate::forbidden("topology sessions cannot start unrestricted templates; use Task roles instead"));
+            }
             return crate::remote::for_session(st, &session, what, &params).await;
         }
         // A side chat or subagent works for its parent's conversation.
         let target = session.parent_id.clone().unwrap_or(session_id);
         return match what {
+            "batches" => crate::batches::for_session(st, from, &session, &params).await,
             "capability" => crate::project_contract::capability(st, &session, &params).await,
             "contract_failure" => crate::project_contract::failure(st, &session, &params).await,
             "cache_lifetime" => Ok(serde_json::to_value(crate::cache_lifetime::for_session(st, &session, &params).await?)?),
@@ -179,6 +183,9 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             // A template, in the session's realm or one whose app exports it
             // to this one (docs/packages.md §6).
             "template_start" => {
+                if crate::sessions::session_requires_topology(st, &session.id).await? {
+                    return Err(crate::forbidden("topology sessions cannot start unrestricted templates; use Task roles instead"));
+                }
                 let own = crate::realms::of_session(st, &target).await?.unwrap_or_else(|| crate::realms::HOME.to_owned());
                 let realm = params["realm"].as_str().filter(|r| !r.is_empty()).unwrap_or(&own).to_owned();
                 let template = params["template"].as_str().unwrap_or_default();
@@ -446,6 +453,53 @@ pub async fn get_granted(st: &HeadState, realm: &str, by: &str, params: Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn topology_lead_and_local_role_cannot_escape_through_template_start() {
+        use prost::Message as _;
+
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ? WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let command = c6_proto::SessionCommand {
+            command_id: "topology-create".into(),
+            session_id: "session".into(),
+            kind: Some(c6_proto::session_command::Kind::Create(c6_proto::CreateSession {
+                topology_json: Some(
+                    json!({
+                        "id": "widget", "revision": 1, "name": "Widget", "kind": "development",
+                        "playbook": "Review changes", "roles": [{"name": "lead", "count": 1, "prompt": "Plan reviews", "capabilities": {}}]
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        st.store
+            .enqueue_command(&crate::store::NewCommand {
+                id: &command.command_id,
+                session_id: "session",
+                worker_id: worker,
+                data: command.encode_to_vec(),
+                text: None,
+            })
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm, parent_id, parent_call_id) VALUES ('role-child', ?, 'Writer', '', 'cc', 'opus', 'idle', 1, 1, ?, 'session', 'task-call')")
+            .bind(worker.to_string()).bind(crate::realms::HOME).execute(&st.store.pool).await.unwrap();
+        for session in ["session", "role-child"] {
+            for method in ["session.template_start", "session.subagent_start"] {
+                let error = handle(st, worker, method, json!({"session_id": session, "template": "widget-check"})).await.unwrap_err();
+                assert!(error.to_string().contains("use Task roles"), "{error:#}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn build_folder_context_and_cleanup_notice_are_worker_scoped_and_notify_without_a_session() {

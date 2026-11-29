@@ -11,6 +11,7 @@ pub mod assistant;
 pub mod attention;
 pub mod auth;
 pub mod backups;
+pub mod batches;
 mod brief_cache;
 pub mod cache_lifetime;
 pub mod card_chat;
@@ -67,6 +68,7 @@ pub mod push;
 pub mod quotas;
 pub mod realms;
 pub mod recent;
+pub mod topologies;
 /// Largest message either way on a worker link (a `Restore` carries a whole session log).
 pub(crate) const MAX_WORKER_MESSAGE: usize = 64 * 1024 * 1024;
 pub mod registry;

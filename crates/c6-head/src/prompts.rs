@@ -29,6 +29,16 @@ look at files and run read-only commands as needed, but do not change files unle
 
 pub const DEFAULTS: &[Prompt] = &[
     Prompt {
+        name: "topology.lead",
+        description: "Wraps a selected topology's playbook and roles. Substitutions: {{name}}, {{playbook}}, {{roles}}.",
+        default: "Topology: {{name}}\n\n{{playbook}}\n\nRoles:\n{{roles}}\n\nYou are the lead session. Start the other roles yourself with Task's role argument; carbon6 does not start them. Use the durable batches board for hand-offs and findings. The project contract supplies validation commands and approvals. Role permissions are enforced for classified build commands; they are not an operating-system sandbox.",
+    },
+    Prompt {
+        name: "topology.role",
+        description: "Wraps a topology role's instructions and permissions. Substitutions: {{role}}, {{prompt}}, {{capabilities}}.",
+        default: "Topology role: {{role}}\n\n{{prompt}}\n\nPermissions: {{capabilities}}. Respect the project contract's approvals. Record your batch hand-offs and findings on the durable batches board; use notices rather than polling.",
+    },
+    Prompt {
         name: "machine.reclaim",
         description: "Asks an owning session to reclaim unused build output before worker limits. Substitution: {{folders}}.",
         default: text::MACHINE_RECLAIM,
@@ -591,6 +601,7 @@ pub async fn for_worker(st: &HeadState, realm: &str) -> String {
                 || k == "session.keep_warm"
                 || k == "session.idle_compact"
                 || k == "session.carbon6"
+                || k == "topology.role"
         })
         .collect();
     Value::Object(picked).to_string()

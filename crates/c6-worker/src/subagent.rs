@@ -280,6 +280,107 @@ fn filter_tools(tools: Vec<Arc<dyn Tool>>, parent: Option<(&[Arc<dyn Tool>], boo
         .collect()
 }
 
+pub(crate) fn saved_role(spec: &CreateSession) -> Option<c6_api::topology::Role> {
+    spec.topology_role_json.as_deref().map(|json| {
+        serde_json::from_str(json).unwrap_or_else(|_| c6_api::topology::Role {
+            name: "unreadable role".into(),
+            count: 1,
+            prompt: String::new(),
+            capabilities: c6_api::topology::RoleCapabilities { read_only: true, ..Default::default() },
+        })
+    })
+}
+
+pub(crate) fn role_allows_tool(role: Option<&c6_api::topology::Role>, tool: &str) -> bool {
+    let name = tool.to_ascii_lowercase();
+    if role.is_some() && matches!(name.as_str(), "template_start" | "templatestart") {
+        return false;
+    }
+    if !role.is_some_and(|r| r.capabilities.read_only) {
+        return true;
+    }
+    !matches!(
+        name.as_str(),
+        "write"
+            | "edit"
+            | "apply_patch"
+            | "applypatch"
+            | "multiedit"
+            | "notebookedit"
+            | "mail_send"
+            | "mail_draft"
+            | "chat_post"
+            | "chat_edit"
+            | "chat_delete"
+            | "calendar_create"
+            | "calendar_rsvp"
+            | "mailsend"
+            | "maildraft"
+            | "chatpost"
+            | "chatedit"
+            | "chatdelete"
+            | "calendarcreate"
+            | "calendarrsvp"
+            | "kit_run"
+            | "kit_shell"
+            | "kitrun"
+            | "kitshell"
+    )
+}
+
+/// Role selection never rereads a live topology. An unlabelled descendant
+/// keeps its parent's restrictions; only the lead can delegate wider ones.
+fn task_role(parent: &CreateSession, choice: &str) -> Result<Option<c6_api::topology::Role>, String> {
+    let inherited = saved_role(parent);
+    if choice.is_empty() {
+        return Ok(inherited);
+    }
+    let topology: c6_api::topology::Topology = parent
+        .topology_json
+        .as_deref()
+        .and_then(|snapshot| serde_json::from_str(snapshot).ok())
+        .ok_or("this session has no usable topology snapshot")?;
+    if choice == "lead" {
+        return Err("the topology's lead is the parent session, not a Task role".into());
+    }
+    let role = topology.role(choice).cloned().ok_or_else(|| format!("no topology role named {choice:?}"))?;
+    if let Some(inherited) = inherited.filter(|r| r.name != "lead" || parent.delegation.is_some()) {
+        let before = &inherited.capabilities;
+        let after = &role.capabilities;
+        if (!before.may_build && after.may_build) || (!before.may_push && after.may_push) || (before.read_only && !after.read_only) {
+            return Err(format!("Topology role {:?} cannot delegate to more privileged role {:?}.", inherited.name, role.name));
+        }
+    }
+    Ok(Some(role))
+}
+
+fn install_task_role(spec: &mut CreateSession, choice: &str, role: Option<&c6_api::topology::Role>) -> Result<(), String> {
+    spec.worktree = !choice.is_empty() && role.is_some_and(|r| r.capabilities.own_worktree);
+    spec.worktree_spec = None;
+    if let Some(role) = role {
+        let caps = &role.capabilities;
+        let instructions =
+            crate::session::spec_prompt(spec, "topology.role", "# Topology role: {{role}}\n\n{{prompt}}\n\nPermissions: {{capabilities}}");
+        let permissions = format!(
+            "may_build={}, may_push={}, read_only={}, own_worktree={}",
+            caps.may_build, caps.may_push, caps.read_only, caps.own_worktree
+        );
+        spec.topology_role_json = Some(serde_json::to_string(role).map_err(|e| e.to_string())?);
+        let mut prompt =
+            instructions.replace("{{role}}", &role.name).replace("{{capabilities}}", &permissions).replace("{{prompt}}", &role.prompt);
+        if let Some(topology) = spec.topology_json.as_deref().and_then(|json| serde_json::from_str::<c6_api::topology::Topology>(json).ok())
+        {
+            prompt.push_str("\n\n# Topology playbook\n\n");
+            prompt.push_str(&topology.playbook);
+        }
+        spec.topology_prompt = Some(prompt);
+    } else {
+        spec.topology_role_json = None;
+        spec.topology_prompt = None;
+    }
+    Ok(())
+}
+
 /// The tools a subagent's named agent may use (`None`: any), from its
 /// delegation. A Claude Code session narrows its own tools and carbon6's
 /// by it, as `filter_tools` does in carbon6's own loop.
@@ -291,6 +392,9 @@ pub(crate) fn agent_tools(spec: &CreateSession) -> Option<Vec<String>> {
 /// Augment Started.tools only with tools the child was authorized to use at
 /// creation. Old journals recorded no hidden tools; keep those conservative.
 pub(crate) fn saved_tools(spec: &CreateSession, started: &SessionStarted) -> Vec<String> {
+    if !started.topology_role_tools.is_empty() {
+        return started.topology_role_tools.clone();
+    }
     let mut tools = started.tools.clone();
     if let Some(agent) = spec.delegation.as_ref().and_then(|d| serde_json::from_str::<AgentJson>(&d.agent_json).ok()) {
         tools.extend(agent.hidden_delegation_tools.into_iter().filter(|name| delegation_tool(name)));
@@ -333,6 +437,7 @@ impl Subagents for Runner {
     ) -> Result<String, String> {
         let child_id = uuid::Uuid::now_v7().to_string();
         let p = &self.parent;
+        let role = task_role(&p.spec, &choice.role)?;
         self.check_depth()?;
         let depth = depth_of(&p.spec) + 1;
         let root = p.spec.delegation.as_ref().map_or(p.session_id.as_str(), |d| d.root_session_id.as_str()).to_owned();
@@ -390,6 +495,20 @@ impl Subagents for Runner {
             subagent_model: default.model.clone(),
             ..p.spec.clone()
         };
+        install_task_role(&mut spec, &choice.role, role.as_ref())?;
+        let mut place = p.started.clone();
+        if spec.worktree {
+            if !place.ssh_target.is_empty() {
+                return Err(format!("Topology role {:?} requires its own worktree, which is unavailable over SSH.", choice.role));
+            }
+            let made =
+                crate::worktree::create(&p.manager.worktrees, &child_id, std::path::Path::new(&place.cwd), &Default::default()).await?;
+            place.cwd = made.cwd.display().to_string();
+            place.worktree_branch = made.branch;
+            place.repo_root = made.root;
+            spec.cwd = place.cwd.clone();
+        }
+        let from_lead = !choice.role.is_empty() && p.spec.delegation.is_none() && saved_role(&p.spec).is_some_and(|r| r.name == "lead");
         let claude_code_parent = p.started.tool_profile == crate::claude_code::PROFILE;
         let search_allowed = web_search_allowed(&p.spec, &p.started, agent);
         if on_claude_code {
@@ -399,7 +518,7 @@ impl Subagents for Runner {
             // `filter_tools` keeps a child to them. No hosted search where
             // the parent has none.
             let mut parent: Vec<String> = Vec::new();
-            if !claude_code_parent {
+            if !claude_code_parent && !from_lead {
                 parent = self.tools.iter().map(|t| t.spec().name).collect();
                 if search_allowed {
                     parent.push("web_search".into());
@@ -415,37 +534,43 @@ impl Subagents for Runner {
         // The parent's tools where its model takes the same profile; else
         // (another model family, or a Claude Code parent, whose tools
         // carbon6 does not run) tools of its own in its model's profile.
-        let (tools, skills) = if on_claude_code {
+        let (mut tools, skills) = if on_claude_code {
             (Vec::new(), None)
-        } else if p.started.tool_profile == profile.as_str() {
+        } else if !spec.worktree && !from_lead && p.started.tool_profile == profile.as_str() {
             (filter_tools(self.tools.clone(), None, agent), None)
         } else {
-            let built = p.manager.session_tool_set(&child_id, &spec, &p.started, profile).await;
+            // Save the pre-role delegation inventory. A later edit may lift
+            // read-only, but it must never add tools beyond this inventory.
+            let mut tool_spec = spec.clone();
+            tool_spec.topology_role_json = None;
+            let built = p.manager.session_tool_set(&child_id, &tool_spec, &place, profile).await;
             for e in &built.errors {
                 tracing::warn!(child = %child_id, "subagent setup: {e}");
             }
             // A named parent may already have narrowed its tools.
             // Changing profiles must not give its descendants those tools back.
-            let parent = (!claude_code_parent).then_some((self.tools.as_slice(), search_allowed));
+            let parent = (!claude_code_parent && !from_lead).then_some((self.tools.as_slice(), search_allowed));
             (filter_tools(built.tools, parent, agent), Some(built.skills))
         };
+        let topology_role_tools = if role.is_some() { tools.iter().map(|tool| tool.spec().name).collect() } else { Vec::new() };
+        tools.retain(|tool| role_allows_tool(role.as_ref(), &tool.spec().name));
         let inherited_prompt = crate::session::without_project_contract_prompt(&p.started.system_prompt, &p.spec);
         let mut system_prompt = match &skills {
             None => crate::session::without_task_cards(inherited_prompt),
             Some(skills) => {
-                let base = if claude_code_parent {
+                let base = if claude_code_parent || spec.worktree {
                     // Claude Code's prompt is its own: write the one a
                     // carbon6 session would have.
                     let labels = crate::session::session_labels(
                         &spec.labels,
-                        &p.started.repo,
-                        &p.started.cwd,
-                        &p.started.home,
+                        &place.repo,
+                        &place.cwd,
+                        &place.home,
                         &model_spec.model,
-                        &p.started.ssh_target,
+                        &place.ssh_target,
                     );
                     let date = time::OffsetDateTime::now_utc().date().to_string();
-                    let mut prompt = c6_agent::build_system_prompt(&p.spec.base_prompt, std::path::Path::new(&p.started.cwd), &date);
+                    let mut prompt = c6_agent::build_system_prompt(&p.spec.base_prompt, std::path::Path::new(&place.cwd), &date);
                     prompt.push_str(&crate::session::context_sections(&spec, &labels, &tools));
                     prompt
                 } else {
@@ -463,7 +588,7 @@ impl Subagents for Runner {
             system_prompt = format!(
                 "{}\n\n# Environment\n\nWorking directory: {}\nToday's date: {}",
                 a.prompt,
-                p.started.cwd,
+                place.cwd,
                 time::OffsetDateTime::now_utc().date()
             );
         }
@@ -478,7 +603,7 @@ impl Subagents for Runner {
             .append(session_event::Kind::SubagentSpawned(SubagentSpawned {
                 call_id: parent_call_id.to_owned(),
                 child_session_id: child_id.clone(),
-                agent: agent.map(|a| a.name.clone()).unwrap_or_default(),
+                agent: role.as_ref().map(|r| r.name.clone()).or_else(|| agent.map(|a| a.name.clone())).unwrap_or_default(),
                 description: description.to_owned(),
                 background_task_id: background.unwrap_or_default().to_owned(),
                 model: Some(model_spec.clone()),
@@ -518,7 +643,10 @@ impl Subagents for Runner {
             context_window,
             agent: agent.map(|a| a.name.clone()).unwrap_or_default(),
             depth,
-            ..p.started.clone()
+            topology_role: role.as_ref().map(|r| r.name.clone()).unwrap_or_default(),
+            topology_assignment: spec.topology_assignment(),
+            topology_role_tools,
+            ..place
         };
 
         let child = p.manager.start_subagent(&child_id, spec, started, tools).await.map_err(|e| format!("{e:#}"))?;
@@ -562,6 +690,9 @@ impl Subagents for Runner {
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let p = &self.parent;
+        if p.spec.topology_json.is_some() || saved_role(&p.spec).is_some() {
+            return Err("topology roles cannot delegate to a remote template; use a Task role instead".into());
+        }
         let depth = depth_of(&p.spec);
         self.check_depth()?;
         // Waiting before it starts: its first turn may end at once.
@@ -1630,7 +1761,52 @@ mod tests {
     }
 
     fn choice(connection: &str, model: &str, effort: &str) -> ModelChoice {
-        ModelChoice { connection: connection.into(), model: model.into(), effort: effort.into() }
+        ModelChoice { connection: connection.into(), model: model.into(), effort: effort.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn role_tool_guards_block_template_escape_and_writable_kits() {
+        let mut role =
+            c6_api::topology::Role { name: "writer".into(), count: 1, prompt: "Write the widget".into(), capabilities: Default::default() };
+        for name in ["template_start", "TemplateStart"] {
+            assert!(!role_allows_tool(Some(&role), name));
+            assert!(role_allows_tool(None, name));
+        }
+        role.capabilities.read_only = true;
+        for name in ["kit_run", "kit_shell", "KitRun", "KitShell", "Write", "apply_patch"] {
+            assert!(!role_allows_tool(Some(&role), name), "{name}");
+        }
+        assert!(role_allows_tool(Some(&role), "Read"));
+    }
+
+    #[test]
+    fn task_role_uses_applied_topology_and_cannot_widen_a_nonlead_parent() {
+        let topology: c6_api::topology::Topology = serde_json::from_value(serde_json::json!({
+            "id": "widget", "name": "Widget", "kind": "development", "playbook": "Review every change.",
+            "roles": [{"name":"lead", "count":1, "prompt":"Plan", "capabilities":{}},
+                      {"name":"writer", "count":2, "prompt":"Write widgets", "capabilities":{"own_worktree":true}},
+                      {"name":"integrator", "count":1, "prompt":"Check widgets", "capabilities":{"may_build":true,"may_push":true}}]
+        }))
+        .unwrap();
+        let parent = CreateSession {
+            topology_json: Some(serde_json::to_string(&topology).unwrap()),
+            topology_role_json: Some(serde_json::to_string(topology.role("lead").unwrap()).unwrap()),
+            topology_prompt: Some("Review every change.".into()),
+            ..Default::default()
+        };
+        assert!(task_role(&parent, "unknown").is_err());
+        assert!(task_role(&parent, "lead").is_err());
+        let role = task_role(&parent, "writer").unwrap().unwrap();
+        let mut child = parent.clone();
+        install_task_role(&mut child, "writer", Some(&role)).unwrap();
+        assert_eq!(child.topology_json, parent.topology_json);
+        assert_eq!(saved_role(&child), Some(role));
+        assert!(child.worktree);
+        let prompt = child.topology_prompt.as_deref().unwrap();
+        assert!(prompt.contains("Write widgets") && prompt.contains("Review every change"));
+        assert!(task_role(&parent, "integrator").unwrap().unwrap().capabilities.may_build);
+        assert!(task_role(&child, "integrator").unwrap_err().contains("cannot delegate"));
+        assert_eq!(task_role(&child, "").unwrap(), saved_role(&child));
     }
 
     /// Tool lists combine as both allow, and a combination that allows

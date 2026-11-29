@@ -396,6 +396,116 @@ async fn settings_edits_take_effect_on_the_next_turn_not_a_tool_continuation() {
 }
 
 #[tokio::test]
+async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries() {
+    use c6_api::topology::{Role, Topology};
+
+    let mut env = Env::new().await;
+    env.http = reqwest::Client::builder()
+        .default_headers([(reqwest::header::HeaderName::from_static("x-c6-realm"), "home".parse().unwrap())].into_iter().collect())
+        .build()
+        .unwrap();
+    let mut topology: Topology = serde_json::from_value(
+        env.post(
+            "topologies?realm=home",
+            json!({"id":"", "name":"Widget checks", "kind":"review", "playbook":"WIDGET-PLAYBOOK-BEFORE",
+                "roles":[{"name":"lead", "count":1, "prompt":"WIDGET-LEAD-BEFORE", "capabilities":{"may_push":true}},
+                         {"name":"reviewer", "count":1, "prompt":"WIDGET-ROLE-BEFORE", "capabilities":{"read_only":true}}]}),
+        )
+        .await,
+    )
+    .unwrap();
+    let running = env.worker().await;
+    env.mock.push(Reply::ToolCalls(vec![(
+        "task".into(),
+        json!({"description":"check a widget", "prompt":"WIDGET-CHILD\nReview the label.", "role":"reviewer"}).to_string(),
+    )]));
+    let gate = env.mock.push_gated_about(r#"Review the label.\n\n---\n"#, Reply::Text("Reviewed the label.".into()));
+    env.mock.push_about(r#""tool_call_id":"call_0_task""#, Reply::Text("Initial check complete.".into()));
+    let lead: Session = serde_json::from_value(
+        env.post(
+            "sessions",
+            json!({"worker_id":running.worker().identity.meta.worker_id.0, "cwd":env.project.path(),
+                "connection_id":env.connection, "model":"original-model", "prompt":"WIDGET-START", "topology":topology.id}),
+        )
+        .await,
+    )
+    .unwrap();
+    let child = eventually("the lead and its reviewer to be running", async || {
+        let child = env.head.state.store.events_after(&lead.id, 0, 100).await.ok()?.into_iter().find_map(|event| match event.kind {
+            Some(session_event::Kind::SubagentSpawned(s)) => Some(s.child_session_id),
+            _ => None,
+        })?;
+        let row = env.head.state.store.session(&child).await.ok()??;
+        (row.last_seq > 0 && env.mock.requests().len() >= 2).then_some(child)
+    })
+    .await;
+    let first_requests = env.mock.requests();
+    assert!(first_requests.iter().all(|r| system(r).contains("WIDGET-PLAYBOOK-BEFORE")));
+    assert!(system(&first_requests[1]).contains("WIDGET-ROLE-BEFORE"));
+    assert!(tools(&first_requests[0]).contains(&"write"));
+    assert!(!tools(&first_requests[1]).contains(&"write"));
+
+    topology.playbook = "WIDGET-PLAYBOOK-AFTER".into();
+    topology.roles[0].prompt = "WIDGET-LEAD-AFTER".into();
+    topology.roles[0].capabilities.may_push = false;
+    topology.roles[0].capabilities.read_only = true;
+    topology.roles[1].prompt = "WIDGET-ROLE-AFTER".into();
+    topology.roles[1].capabilities.read_only = false;
+    let rev = topology.revision + 1;
+    env.put(&format!("topologies/{}?realm=home", topology.id), json!(topology)).await;
+    for id in [&lead.id, &child] {
+        let (spec, _) = journal(&running, id).await;
+        let active: Topology = serde_json::from_str(spec.topology_json.as_deref().unwrap()).unwrap();
+        assert_eq!(active.revision, topology.revision, "an active turn must retain its topology");
+    }
+    gate.notify_one();
+    env.ended(&lead.id, 1).await;
+
+    for (id, role_name, role_prompt, read_only) in
+        [(&lead.id, "lead", "WIDGET-LEAD-AFTER", true), (&child, "reviewer", "WIDGET-ROLE-AFTER", false)]
+    {
+        let ack = eventually("the head to receive the live topology acknowledgement without prompting a new turn", async || {
+            let events = env.head.state.store.events_after(id, 0, 100).await.ok()?;
+            let end = events.iter().find(|event| matches!(&event.kind, Some(session_event::Kind::TurnEnded(_))))?.seq;
+            events.into_iter().find_map(|event| match event.kind {
+                Some(session_event::Kind::SpecRefreshed(ack)) if event.seq > end => {
+                    let updated: Topology = serde_json::from_str(ack.spec.as_ref()?.topology_json.as_deref()?).ok()?;
+                    (updated.revision == rev && updated.id == topology.id).then_some(ack)
+                }
+                _ => None,
+            })
+        })
+        .await;
+        let role: Role = serde_json::from_str(ack.spec.as_ref().unwrap().topology_role_json.as_deref().unwrap()).unwrap();
+        assert_eq!(role.name, role_name);
+        assert_eq!(role.capabilities.read_only, read_only);
+        assert!(ack.system_prompt.contains(role_prompt) && ack.system_prompt.contains("WIDGET-PLAYBOOK-AFTER"));
+        assert!(!ack.system_prompt.contains("WIDGET-PLAYBOOK-BEFORE"));
+        assert_eq!(ack.tools.iter().any(|name| name == "write"), !read_only);
+    }
+
+    env.mock.push_about(
+        "WIDGET-NEXT-LEAD",
+        Reply::ToolCalls(vec![("bash".into(), json!({"command":"touch widget-should-not-exist"}).to_string())]),
+    );
+    env.mock.push_about_all(&["WIDGET-NEXT-LEAD", r#""tool_call_id":"call_0_bash""#], Reply::Text("Mutation refused.".into()));
+    env.say(&lead.id, "WIDGET-NEXT-LEAD").await;
+    let lead_events = env.ended(&lead.id, 2).await;
+    assert!(lead_events.iter().any(|event| matches!(&event.kind, EventKind::ToolResult { output, .. } if output.contains("is read-only"))));
+    assert!(!env.project.path().join("widget-should-not-exist").exists());
+
+    env.mock.push_about("WIDGET-NEXT-ROLE", Reply::ToolCalls(vec![("bash".into(), json!({"command":"git push --dry-run"}).to_string())]));
+    env.mock.push_about_all(&["WIDGET-NEXT-ROLE", r#""tool_call_id":"call_0_bash""#], Reply::Text("Push refused.".into()));
+    env.say(&child, "WIDGET-NEXT-ROLE").await;
+    let child_events = env.ended(&child, 2).await;
+    assert!(
+        child_events.iter().any(|event| matches!(&event.kind, EventKind::ToolResult { output, .. } if output.contains("may not push")))
+    );
+    running.stop().await;
+    env.head.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn revoking_catalog_entries_removes_both_their_advertisement_and_execution() {
     let env = Env::new().await;
     env.skills(json!([{"name": "revoked-skill", "description": "SPEC-REVOKED-SKILL", "body": "SPEC-SECRET-BODY"}])).await;

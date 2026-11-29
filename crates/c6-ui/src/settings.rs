@@ -46,6 +46,7 @@ const GROUPS: &[(&str, &[Page])] = &[
             ("suggestions", "Suggestions", "Suggested next messages"),
             ("secrets", "Secrets", "Tokens and passwords, used by name"),
             ("prompts", "Prompts", "What carbon6 tells models: sessions, the assistant, the memex"),
+            ("topologies", "Topologies", "Lead playbooks and roles for sessions"),
             ("rules", "Policies", "Ask or deny the agent's tool calls"),
         ],
     ),
@@ -321,6 +322,9 @@ pub fn SettingsPage(note: Option<String>, section: String) -> impl IntoView {
                     }.into_any(),
                     "prompts" => view! {
                         <Prompts />
+                    }.into_any(),
+                    "topologies" => view! {
+                        <crate::topologies::TopologySettings realm=crate::place::realm().unwrap_or_else(|| "home".into()) />
                     }.into_any(),
                     "rules" => view! {
                     <ListSetting

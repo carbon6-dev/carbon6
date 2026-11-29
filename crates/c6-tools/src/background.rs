@@ -98,6 +98,9 @@ pub type TaskSink = tokio::sync::mpsc::UnboundedSender<TaskEvent>;
 
 /// Worker-supplied policy. Tools do not hard-code any build commands or paths.
 pub trait CommandScheduler: Send + Sync {
+    fn refusal(&self, _command: &str, _cwd: &std::path::Path) -> Option<String> {
+        None
+    }
     fn namespace(&self, command: &str, cwd: &std::path::Path) -> Option<String>;
     fn enqueue(&self, command: &str, namespace: String) -> Box<dyn CommandTicket>;
 }

@@ -1979,8 +1979,9 @@ async fn create_subagent_session(
     .bind(parent.get::<String, _>("realm"))
     .bind(&s.agent)
     .bind(parent.get::<String, _>("root"))
-    // Claude Code's own subagents are mirrored, not run.
-    .bind(s.tool_profile == "claude_code")
+    // Native children are mirrored. A topology assignment explicitly marks
+    // worker-managed Tasks, even when the topology has no named lead role.
+    .bind(s.tool_profile == "claude_code" && s.topology_role.is_empty() && s.topology_assignment.is_none())
     // And acts as the instance its parent acts as.
     .bind(parent.get::<String, _>("instance"))
     // And has its colour.
@@ -2017,7 +2018,7 @@ pub struct NewCommand<'a> {
 
 /// Queues `c`: held when asked or while its session has held commands (so
 /// it stays behind them), else pending.
-async fn insert_command(tx: &mut sqlx::SqliteConnection, c: &NewCommand<'_>, held: bool) -> anyhow::Result<()> {
+pub(crate) async fn insert_command(tx: &mut sqlx::SqliteConnection, c: &NewCommand<'_>, held: bool) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO commands (id, session_id, worker_id, data, text, created_at, state, enqueued_after_seq, ownership_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, \
          CASE WHEN ?7 OR EXISTS (SELECT 1 FROM commands WHERE session_id = ?2 AND state = 'held') THEN 'held' ELSE 'pending' END, \
@@ -2403,6 +2404,20 @@ impl Store {
         Ok(origins)
     }
 
+    /// A head-created session's first durable command is its Create spec.
+    /// Imported and locally delegated sessions need not have such a command.
+    pub(crate) async fn created_spec(&self, session_id: &str) -> anyhow::Result<Option<c6_proto::CreateSession>> {
+        let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM commands WHERE session_id = ? ORDER BY seq LIMIT 1")
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(data) = data else { return Ok(None) };
+        match c6_proto::decode_stored_command(&data)?.kind {
+            Some(c6_proto::session_command::Kind::Create(spec)) => Ok(Some(spec)),
+            _ => Ok(None),
+        }
+    }
+
     /// A pending input's text, creation time and encoded command.
     pub async fn pending_input(&self, command_id: &str) -> anyhow::Result<Option<(String, i64, Vec<u8>)>> {
         Ok(sqlx::query("SELECT text, created_at, data FROM commands WHERE id = ? AND state = 'pending'")
@@ -2599,6 +2614,38 @@ async fn input_recorded_on(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn topology_assignment_marks_a_roleless_native_task_as_worker_managed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        let worker = WorkerId::new();
+        store.create_session(&session("parent", worker), &[], false).await.unwrap();
+        let mut tx = store.pool.begin().await.unwrap();
+        for (id, assignment, observed) in [
+            ("native-child", None, true),
+            (
+                "topology-task",
+                Some(c6_proto::TopologyAssignment { topology_json: "{\"id\":\"widget\",\"revision\":1}".into(), ..Default::default() }),
+                false,
+            ),
+        ] {
+            let event = c6_proto::SessionEvent {
+                seq: 1,
+                kind: Some(c6_proto::session_event::Kind::Started(c6_proto::SessionStarted {
+                    parent_session_id: "parent".into(),
+                    parent_call_id: id.into(),
+                    tool_profile: "claude_code".into(),
+                    topology_assignment: assignment,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            assert!(create_subagent_session(&mut tx, worker, id, &[event]).await.unwrap());
+            let actual: bool = sqlx::query_scalar("SELECT observed FROM sessions WHERE id = ?").bind(id).fetch_one(&mut *tx).await.unwrap();
+            assert_eq!(actual, observed, "{id}");
+        }
+    }
 
     #[tokio::test]
     async fn build_folder_archive_clock_is_durable_and_only_rearms_after_unarchive() {

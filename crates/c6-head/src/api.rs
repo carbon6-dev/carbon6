@@ -328,6 +328,8 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .merge(crate::docs::archive::routes())
         .merge(crate::projects::routes())
         .merge(crate::lines::routes())
+        .merge(crate::topologies::routes())
+        .merge(crate::batches::routes())
         .merge(crate::quotas::routes())
         .merge(crate::decks::routes())
         .fallback(static_asset)
@@ -4323,6 +4325,12 @@ fn refreshes_session_specs(method: &axum::http::Method, path: &str) -> bool {
         return false;
     }
     if path.starts_with("/api/v1/settings/") {
+        return true;
+    }
+    if method == axum::http::Method::POST && path == "/api/v1/topologies"
+        || method == axum::http::Method::PUT
+            && path.strip_prefix("/api/v1/topologies/").is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    {
         return true;
     }
     // Moving sessions or work between projects also changes inherited policy.

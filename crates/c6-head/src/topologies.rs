@@ -1,0 +1,267 @@
+//! Prompt-first topology data in the existing realm system collection. Record
+//! history supplies revision counters; there is no separate version store or
+//! workflow runtime.
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    routing,
+};
+use c6_api::topology::{Role, Topology, TopologyQuery};
+use c6_core::now_ms;
+
+use crate::api::ApiResult;
+use crate::realms::Caller;
+use crate::{HeadState, bad_request, conflict, forbidden, not_found};
+
+pub const COLLECTION: &str = "topologies";
+const STARTER: &str = include_str!("topologies/supervised.json");
+
+/// Insert once, never replace user edits. The existing records/history store
+/// supplies persistence; system collections reject generic agent writes.
+pub async fn seed(st: &HeadState, realm: &str) -> anyhow::Result<()> {
+    if !crate::realms::exists(st, realm).await? {
+        return Err(not_found("no realm"));
+    }
+    let mut topology: Topology = serde_json::from_str(STARTER)?;
+    topology.revision = 1;
+    topology.validate().map_err(anyhow::Error::msg)?;
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM records WHERE realm=? AND collection=? AND json_extract(fields, '$.id')=?)")
+            .bind(realm)
+            .bind(COLLECTION)
+            .bind(&topology.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !exists {
+        insert(&mut tx, realm, &topology, "system").await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn insert(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, realm: &str, topology: &Topology, by: &str) -> anyhow::Result<()> {
+    let id = uuid::Uuid::now_v7().to_string();
+    let fields = serde_json::to_string(topology)?;
+    let at = now_ms();
+    sqlx::query("INSERT INTO records (id, realm, collection, fields, version, created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)")
+        .bind(&id).bind(realm).bind(COLLECTION).bind(&fields).bind(by).bind(by).bind(at).bind(at).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO record_history (record_id, version, op, fields, changed_by, changed_at) VALUES (?, 1, 'create', ?, ?, ?)")
+        .bind(id)
+        .bind(fields)
+        .bind(by)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn get(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<Topology> {
+    seed(st, realm).await?;
+    let data: Option<(String, i64)> =
+        sqlx::query_as("SELECT fields, version FROM records WHERE realm=? AND collection=? AND json_extract(fields, '$.id')=?")
+            .bind(realm)
+            .bind(COLLECTION)
+            .bind(id)
+            .fetch_optional(&st.store.pool)
+            .await?;
+    let (fields, revision) = data.ok_or_else(|| not_found("no topology in this realm"))?;
+    let mut topology: Topology = serde_json::from_str(&fields)?;
+    topology.revision = revision.try_into()?;
+    Ok(topology)
+}
+
+pub async fn list(st: &HeadState, realm: &str) -> anyhow::Result<Vec<Topology>> {
+    seed(st, realm).await?;
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT fields, version FROM records WHERE realm=? AND collection=? ORDER BY created_at, id")
+            .bind(realm)
+            .bind(COLLECTION)
+            .fetch_all(&st.store.pool)
+            .await?;
+    rows.into_iter()
+        .map(|(fields, revision)| {
+            let mut topology: Topology = serde_json::from_str(&fields)?;
+            topology.revision = revision.try_into()?;
+            Ok(topology)
+        })
+        .collect()
+}
+
+/// Human-only edits retain the generic record's history and stable identity.
+pub async fn save(st: &HeadState, realm: &str, id: Option<&str>, topology: &Topology, caller: &Caller) -> anyhow::Result<Topology> {
+    if !caller.human_origin(st.auth.required) || !caller.sees(realm) {
+        return Err(forbidden("only the user may edit topology playbooks"));
+    }
+    if !crate::realms::exists(st, realm).await? {
+        return Err(not_found("no realm"));
+    }
+    topology.validate().map_err(bad_request)?;
+    let mut topology = topology.clone();
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(id) = id {
+        topology.id = id.to_owned();
+        let current: Option<(String, i64)> =
+            sqlx::query_as("SELECT id, version FROM records WHERE realm=? AND collection=? AND json_extract(fields, '$.id')=?")
+                .bind(realm)
+                .bind(COLLECTION)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let (record, version) = current.ok_or_else(|| not_found("no topology in this realm"))?;
+        if topology.revision != u64::try_from(version)? {
+            return Err(conflict("the topology changed; reload it before saving your edit"));
+        }
+        topology.revision = (version + 1).try_into()?;
+        let fields = serde_json::to_string(&topology)?;
+        let at = now_ms();
+        sqlx::query("UPDATE records SET fields=?,version=?,updated_by='you',updated_at=? WHERE id=?")
+            .bind(&fields)
+            .bind(version + 1)
+            .bind(at)
+            .bind(&record)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO record_history (record_id,version,op,fields,changed_by,changed_at) VALUES (?,?,'update',?,'you',?)")
+            .bind(record)
+            .bind(version + 1)
+            .bind(fields)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        topology.id = uuid::Uuid::now_v7().to_string();
+        topology.revision = 1;
+        insert(&mut tx, realm, &topology, "you").await?;
+    }
+    tx.commit().await?;
+    st.registry.bump();
+    Ok(topology)
+}
+
+/// The wrapper is editable; the playbook and role instructions are realm data.
+pub async fn render_lead(st: &HeadState, realm: &str, topology: &Topology) -> String {
+    let roles = topology
+        .roles
+        .iter()
+        .map(|role| format!("- {} × {}: {}\n  Permissions: {}", role.name, role.count, role.prompt, permissions(role)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    crate::prompts::get(st, "topology.lead", realm)
+        .await
+        .replace("{{name}}", &topology.name)
+        .replace("{{playbook}}", &topology.playbook)
+        .replace("{{roles}}", &roles)
+}
+
+pub async fn render_role(st: &HeadState, realm: &str, role: &Role) -> String {
+    crate::prompts::get(st, "topology.role", realm)
+        .await
+        .replace("{{role}}", &role.name)
+        .replace("{{prompt}}", &role.prompt)
+        .replace("{{capabilities}}", &permissions(role))
+}
+
+fn permissions(role: &Role) -> String {
+    let c = &role.capabilities;
+    format!("may_build={}, may_push={}, read_only={}, own_worktree={}", c.may_build, c.may_push, c.read_only, c.own_worktree)
+}
+
+async fn realm(st: &HeadState, caller: &Caller, query: &TopologyQuery) -> anyhow::Result<String> {
+    let realm = caller.realm_for_new(Some(&query.realm))?;
+    if !crate::realms::exists(st, &realm).await? {
+        return Err(not_found("no realm"));
+    }
+    Ok(realm)
+}
+
+pub fn routes() -> Router<Arc<HeadState>> {
+    Router::new()
+        .route("/api/v1/topologies", routing::get(get_list).post(create))
+        .route("/api/v1/topologies/{id}", routing::get(get_one).put(edit))
+}
+
+async fn get_list(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<TopologyQuery>,
+) -> ApiResult<Json<Vec<Topology>>> {
+    let realm = realm(&st, &caller, &query).await?;
+    Ok(Json(list(&st, &realm).await?))
+}
+
+async fn get_one(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<TopologyQuery>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Topology>> {
+    let realm = realm(&st, &caller, &query).await?;
+    Ok(Json(get(&st, &realm, &id).await?))
+}
+
+async fn create(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<TopologyQuery>,
+    Json(topology): Json<Topology>,
+) -> ApiResult<Json<Topology>> {
+    let realm = realm(&st, &caller, &query).await?;
+    Ok(Json(save(&st, &realm, None, &topology, &caller).await?))
+}
+
+async fn edit(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<TopologyQuery>,
+    Path(id): Path<String>,
+    Json(topology): Json<Topology>,
+) -> ApiResult<Json<Topology>> {
+    let realm = realm(&st, &caller, &query).await?;
+    seed(&st, &realm).await?;
+    Ok(Json(save(&st, &realm, Some(&id), &topology, &caller).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realms::HOME;
+
+    #[tokio::test]
+    async fn seed_keeps_edits_and_generic_history_and_checks_human_origin() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let caller = Caller { browser: true, ..Caller::in_realm(HOME) };
+        let first = list(st, HOME).await.unwrap();
+        assert_eq!(first.len(), 1);
+        let mut topology = first[0].clone();
+        topology.playbook = "Review the widget batches.".into();
+        assert_eq!(topology.revision, 1);
+        assert!(save(st, HOME, Some(&topology.id), &topology, &Caller::in_realm(HOME)).await.is_err());
+        let mut stale = topology.clone();
+        stale.revision = 900;
+        assert!(save(st, HOME, Some(&stale.id), &stale, &caller).await.is_err());
+        topology = save(st, HOME, Some(&topology.id), &topology, &caller).await.unwrap();
+        assert_eq!(topology.revision, 2);
+        stale.revision = 1;
+        assert!(save(st, HOME, Some(&stale.id), &stale, &caller).await.unwrap_err().to_string().contains("reload"));
+        seed(st, HOME).await.unwrap();
+        seed(st, HOME).await.unwrap();
+        assert_eq!(list(st, HOME).await.unwrap(), [topology.clone()]);
+        assert_eq!(get(st, HOME, &topology.id).await.unwrap().revision, 2);
+        let revisions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM record_history WHERE record_id=(SELECT id FROM records WHERE realm=? AND collection='topologies')",
+        )
+        .bind(HOME)
+        .fetch_one(&st.store.pool)
+        .await
+        .unwrap();
+        assert_eq!(revisions, 2);
+        assert!(get(st, "unavailable", &topology.id).await.is_err());
+        let rendered = render_lead(st, HOME, &topology).await;
+        assert!(rendered.contains(&topology.playbook));
+        assert!(rendered.contains("implementer × 3"));
+    }
+}

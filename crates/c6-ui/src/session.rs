@@ -2729,7 +2729,10 @@ fn SessionOverview(
     #[prop(default = false)] wide: bool,
     #[prop(default = false)] phone: bool,
 ) -> impl IntoView {
-    view! { <BackgroundWork chrome on_done wide phone /> }
+    view! {
+        <BackgroundWork chrome on_done wide phone />
+        <crate::topologies::BatchBoard session=chrome.id.get_value() />
+    }
 }
 
 /// A desktop session's own strip, when its tile's bar speaks for another view
@@ -7345,6 +7348,8 @@ fn Composer(
                     worktree: false,
                     worktree_options: None,
                     realm: Some(d.session.realm),
+                    // Task shifts start plain; they do not silently pick the project's topology.
+                    topology: Some(String::new()),
                 })
                 .await?;
                 if let Some(command_id) = command_id {

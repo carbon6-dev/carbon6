@@ -5,6 +5,7 @@ pub mod api_reference;
 pub mod apps;
 mod background;
 mod bash;
+pub mod batches;
 pub mod browser;
 pub mod capabilities;
 mod files;
@@ -211,6 +212,7 @@ pub struct SessionTools {
     /// The session's web browser, started on first use.
     pub browser: browser::BrowserSlot,
     head: Mutex<Option<Arc<dyn HeadCaller>>>,
+    batch_topology: Mutex<Option<(String, u64)>>,
     /// How many session messages led to what the agent is doing now
     /// (docs/background.md §6): a message it sends is one more.
     message_hops: std::sync::atomic::AtomicU32,
@@ -244,6 +246,7 @@ impl SessionTools {
             notices: Mutex::default(),
             browser: Default::default(),
             head: Mutex::default(),
+            batch_topology: Mutex::default(),
             message_hops: Default::default(),
         }
     }
@@ -274,6 +277,11 @@ impl SessionTools {
 
     pub fn set_head(&self, h: Option<Arc<dyn HeadCaller>>) {
         *self.head.lock().unwrap() = h;
+    }
+
+    /// Runtime-applied topology, not an input to the batch tool.
+    pub fn set_batch_topology(&self, topology: Option<(String, u64)>) {
+        *self.batch_topology.lock().unwrap() = topology;
     }
 
     /// How many session messages led to the agent's current work.

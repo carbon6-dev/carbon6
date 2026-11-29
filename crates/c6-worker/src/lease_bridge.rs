@@ -94,6 +94,10 @@ async fn serve(stream: UnixStream, manager: Arc<Manager>) -> anyhow::Result<()> 
     let request: Request = serde_json::from_str(&line(&mut reader).await?)?;
     anyhow::ensure!(request.command.len() <= 8192 && request.session.len() <= 128, "invalid lease request");
     let scheduler = manager.scheduler(&request.session);
+    if let Some(reason) = scheduler.refusal(&request.command, &request.cwd) {
+        send(&mut write, json!({"denied": reason})).await?;
+        return Ok(());
+    }
     let classified = scheduler.namespace(&request.command, &request.cwd);
     let Some(pgid) = request.pgid else {
         send(&mut write, json!({"namespace": classified})).await?;
@@ -140,6 +144,9 @@ async fn acquire(socket: &Path, request: &Request) -> anyhow::Result<()> {
     let mut reader = connect(socket, request).await?;
     loop {
         let reply: Value = serde_json::from_str(&line(&mut reader).await?)?;
+        if let Some(reason) = reply["denied"].as_str() {
+            anyhow::bail!("{reason}");
+        }
         if let Some(message) = reply["message"].as_str() {
             eprintln!("{message}");
         }
@@ -241,6 +248,9 @@ pub async fn hook(socket: &Path, session: &str, cli: &Path, executable: &Path, i
     let request = Request { command: command.into(), cwd, session: session.into(), namespace: None, pgid: None };
     let mut reader = connect(socket, &request).await?;
     let response: Value = serde_json::from_str(&line(&mut reader).await?)?;
+    if let Some(reason) = response["denied"].as_str() {
+        anyhow::bail!("{reason}");
+    }
     let Some(namespace) = response["namespace"].as_str() else {
         return Ok(json!({}));
     };
@@ -450,6 +460,25 @@ mod tests {
         })
         .await;
         assert!(grant["message"].as_str().unwrap().contains("disk headroom unknown"));
+    }
+
+    #[tokio::test]
+    async fn claude_hook_refuses_classified_build_for_role_before_admission() {
+        let (dir, manager, _server, socket) = fixture();
+        manager.register_role(
+            "owner",
+            c6_api::topology::Role { name: "writer".into(), count: 1, prompt: "Write widgets".into(), capabilities: Default::default() },
+        );
+        let input = json!({"hook_event_name":"PreToolUse", "tool_name":"Bash", "cwd":dir.path(),
+                           "tool_input":{"command":"compile-widget"}});
+        let error = hook(&socket, "owner", Path::new("/unused/claude"), Path::new("/worker/c6w"), &input.to_string()).await.unwrap_err();
+        assert!(error.to_string().contains("role \"writer\" may not run classified build commands"), "{error:#}");
+        let mut input = input;
+        input["tool_input"]["command"] = json!("inspect-widget");
+        assert_eq!(
+            hook(&socket, "owner", Path::new("/unused/claude"), Path::new("/worker/c6w"), &input.to_string()).await.unwrap(),
+            json!({})
+        );
     }
 
     #[tokio::test]

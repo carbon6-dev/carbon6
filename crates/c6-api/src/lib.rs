@@ -13,6 +13,7 @@ pub mod projects;
 pub mod prompts;
 pub mod slides;
 pub mod starts;
+pub mod topology;
 pub mod watchers;
 pub mod work;
 use serde::{Deserialize, Serialize};
@@ -2136,6 +2137,10 @@ pub struct CreateSession {
     /// Or several of its to-dos, started together (docs/batch-starts.md).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<String>,
+    /// Explicit topology ID. Omitted: the project's default, if one is set.
+    /// An empty string explicitly starts a plain session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<String>,
 }
 
 #[cfg(test)]
@@ -2153,6 +2158,7 @@ mod create_session_tests {
         assert!(request.connection_id.is_empty(), "routing still chooses the connection");
         assert!(!request.worktree);
         assert!(request.ssh.is_none());
+        assert!(request.topology.is_none());
     }
 
     #[test]

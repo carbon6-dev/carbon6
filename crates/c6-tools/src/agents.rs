@@ -125,16 +125,18 @@ pub struct ModelChoice {
     /// A model id, or `<connection>/<model>`.
     pub model: String,
     pub effort: String,
+    /// An optional role in the parent session's topology, not a routing choice.
+    pub role: String,
 }
 
 impl ModelChoice {
     pub fn from_input(input: &Value) -> Self {
         let s = |k: &str| input[k].as_str().unwrap_or_default().trim().to_owned();
-        Self { connection: s("connection"), model: s("model"), effort: s("effort") }
+        Self { connection: s("connection"), model: s("model"), effort: s("effort"), role: s("role") }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.connection.is_empty() && self.model.is_empty() && self.effort.is_empty()
+        self.connection.is_empty() && self.model.is_empty() && self.effort.is_empty() && self.role.is_empty()
     }
 }
 
@@ -249,6 +251,7 @@ impl Tool for Task {
             "model": {"type": "string", "description": "The model to run it on, when the user asks for one (a model id, or connection/model); omit for the default"},
             "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Its reasoning effort, when the user asks for one; omit for the default"}
         });
+        properties["role"] = json!({"type": "string", "description": "Optional role from the current session's topology (not for template or named-agent Tasks)"});
         if self.background {
             properties["run_in_background"] = json!({"type": "boolean", "description": format!("Start it in the background and continue; its report arrives as a notice when it finishes (stop it with {})", self.kill_tool)});
             properties["group"] =
@@ -331,11 +334,17 @@ impl Tool for Task {
                 }
             },
         };
+        if input.get("role").is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
+            return ToolOutput::err("role must be a nonempty topology role name");
+        }
         let choice = ModelChoice::from_input(&input);
+        if agent.is_some() && !choice.role.is_empty() {
+            return ToolOutput::err("choose either a topology role or subagent_type, not both");
+        }
         if let Some(template) = input["template"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
             if agent.is_some() || !choice.is_empty() {
                 return ToolOutput::err(
-                    "a template sets where and on what its subagent runs: leave out subagent_type, connection, model and effort",
+                    "a template sets where and on what its subagent runs: leave out role, subagent_type, connection, model and effort",
                 );
             }
             let on = input["on"].as_str().unwrap_or_default().trim().to_owned();
@@ -675,7 +684,10 @@ mod tests {
         assert!(fg.parameters["properties"].get("run_in_background").is_none());
         assert!(SendMessage::claude().foreground_only().spec().parameters["properties"].get("run_in_background").is_none());
         let choice = ModelChoice::from_input(&json!({"connection": " gpt ", "model": "gpt-6.1-sol", "effort": "high"}));
-        assert_eq!(choice, ModelChoice { connection: "gpt".into(), model: "gpt-6.1-sol".into(), effort: "high".into() });
+        assert_eq!(
+            choice,
+            ModelChoice { connection: "gpt".into(), model: "gpt-6.1-sol".into(), effort: "high".into(), ..Default::default() }
+        );
         assert!(ModelChoice::from_input(&json!({})).is_empty());
     }
 }

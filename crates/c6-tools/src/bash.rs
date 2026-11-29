@@ -71,12 +71,16 @@ impl Tool for Bash {
             Ok(i) => i,
             Err(e) => return e,
         };
+        let scheduler = ctx.session.background.command_scheduler();
+        if let Some(reason) = scheduler.as_ref().and_then(|s| s.refusal(&input.command, &ctx.session.cwd())) {
+            return ToolOutput::err(reason);
+        }
         if ctx.session.polling.lock().unwrap().check(&input.command) {
             return ToolOutput::err(ctx.session.polling_note());
         }
         // A scheduled command always returns a background handle, including
         // while queued. Waiting must never occupy the agent's tool turn.
-        if let Some(scheduler) = ctx.session.background.command_scheduler()
+        if let Some(scheduler) = scheduler
             && let Some(namespace) = scheduler.namespace(&input.command, &ctx.session.cwd())
         {
             if ctx.cancel.is_cancelled() {
@@ -480,6 +484,29 @@ mod tests {
         Bash.call(&ctx, json!({"command": "cd sub"})).await;
         let r = Bash.call(&ctx, json!({"command": "pwd -P"})).await;
         assert!(r.content.trim().ends_with("/sub"), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn scheduler_refusal_blocks_builtin_shell_before_queue_or_launch() {
+        use crate::background::{CommandScheduler, CommandTicket};
+
+        struct Restricted;
+        impl CommandScheduler for Restricted {
+            fn refusal(&self, command: &str, _: &std::path::Path) -> Option<String> {
+                (command == "compile-widget").then(|| "Topology role writer may not run classified build commands.".into())
+            }
+            fn namespace(&self, _: &str, _: &std::path::Path) -> Option<String> {
+                panic!("a refused shell command must not be scheduled")
+            }
+            fn enqueue(&self, _: &str, _: String) -> Box<dyn CommandTicket> {
+                panic!("a refused shell command must not be queued")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), Arc::new(Mutex::new(String::new())));
+        ctx.session.background.set_command_scheduler(Arc::new(Restricted));
+        let result = Bash.call(&ctx, json!({"command": "compile-widget"})).await;
+        assert!(result.is_error && result.content.contains("role writer"), "{result:?}");
     }
 
     #[tokio::test]

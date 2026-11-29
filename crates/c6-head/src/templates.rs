@@ -330,6 +330,7 @@ async fn start(
             work_refs: Vec::new(),
             todo: None,
             todos: Vec::new(),
+            topology: None,
         };
         match crate::sessions::create_as(st, req, &acting).await {
             Ok(s) => sessions.push(s),
@@ -465,6 +466,7 @@ pub(crate) async fn start_subagent_with(
         work_refs: Vec::new(),
         todo: None,
         todos: Vec::new(),
+        topology: None,
     };
     let link = crate::sessions::Link {
         parent_id: parent.id.clone(),

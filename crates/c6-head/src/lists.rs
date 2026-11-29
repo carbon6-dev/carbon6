@@ -37,6 +37,13 @@ pub struct List {
 
 pub const LISTS: &[List] = &[
     List {
+        key: "topologies",
+        description: "Editable topology playbooks and role permissions.",
+        realm: HOME,
+        key_fields: &["id"],
+        merge: Merge::Override,
+    },
+    List {
         key: "skills",
         description: "Skills: instructions agents load by name when they apply.",
         realm: HOME,

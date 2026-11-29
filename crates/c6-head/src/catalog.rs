@@ -118,6 +118,7 @@ pub fn scope(name: &str) -> Option<Scope> {
         "work.",
         "projects.",
         "lines.",
+        "topologies.",
         "marks.",
         "docs.",
         "decks.",
@@ -645,6 +646,13 @@ fn build() -> Vec<Op> {
         op!("projects.links", "projects", "POST" "/api/v1/projects/{id}/links", Write, Input::Body(schema::<api::projects::ProjectLinkIn>), "Links a record (record:<collection>:<id>), decision, session or URL to a project.", choices = &[("id", "projects.list")]),
         op!("projects.refresh", "projects", "POST" "/api/v1/projects/{id}/refresh", Write, Input::None, "Brings a project's \"where we are\" note up to date now.", choices = &[("id", "projects.list")]),
         op!("projects.contract.get", "projects", "GET" "/api/v1/projects/{id}/contract", Read, Input::None, "Reads the project's current accepted contract, or null.", choices = &[("id", "projects.list")]),
+        op!("topologies.list", "projects", "GET" "/api/v1/topologies", Read, Input::Query(schema::<api::topology::TopologyQuery>), "Lists the realm's editable playbooks and roles; seeds the starter without overwriting edits."),
+        op!("topologies.get", "projects", "GET" "/api/v1/topologies/{id}", Read, Input::Query(schema::<api::topology::TopologyQuery>), "Reads a topology playbook.", choices = &[("id", "topologies.list")]),
+        op!("topologies.create", "projects", "POST" "/api/v1/topologies", Write, Input::BodyQuery(schema::<api::topology::Topology>, schema::<api::topology::TopologyQuery>), "User-only: creates a playbook and roles in the existing settings record store."),
+        op!("topologies.edit", "projects", "PUT" "/api/v1/topologies/{id}", Write, Input::BodyQuery(schema::<api::topology::Topology>, schema::<api::topology::TopologyQuery>), "User-only: edits a playbook; generic record history retains previous content.", choices = &[("id", "topologies.list")]),
+        op!("sessions.batches.get", "sessions", "GET" "/api/v1/sessions/{id}/batches", Read, Input::None, "Reads the compact durable batch board for a topology lead or role session. Changes and findings use the session-scoped batches tool.", choices = &[("id", "sessions.list")]),
+        op!("sessions.batches.detail", "sessions", "GET" "/api/v1/sessions/{id}/batches/{batch}", Read, Input::None, "Reads a batch on this session's topology board, with state durations, review rounds and findings count.", choices = &[("id", "sessions.list")]),
+        op!("topologies.stats", "projects", "GET" "/api/v1/topologies/{id}/revisions/{revision}/stats", Read, Input::Query(schema::<api::topology::TopologyQuery>), "Reads board-derived batch metrics for a topology record revision: state durations, first-pass green, review rounds and accepted wait without active integration.", choices = &[("id", "topologies.list")]),
         op!("lines.starter", "projects", "GET" "/api/v1/lines/starter", Read, Input::None, "Reads a copyable starter line. Does not adopt it or activate any policy."),
         op!("projects.lines", "projects", "GET" "/api/v1/projects/{id}/lines", Read, Input::None, "Reads stage columns and the evidence ledger. Agents cannot write evidence, enroll items or advance stages.", choices = &[("id", "projects.list")]),
         op!("projects.contract.set", "projects", "PUT" "/api/v1/projects/{id}/contract", Write, Input::Body(schema::<api::project_contract::ContractSet>), "User-only: replaces the project contract with a version-checked revision. Agents propose instead.", choices = &[("id", "projects.list")]),
@@ -929,6 +937,7 @@ fn build() -> Vec<Op> {
 /// The schema of one entry of a system list (docs/os.md §12.2).
 pub fn list_schema(key: &str) -> Option<Value> {
     Some(match key {
+        "topologies" => schema::<api::topology::Topology>(),
         "skills" => schema::<api::SkillDef>(),
         "agents" => schema::<api::AgentDef>(),
         "commands" => schema::<api::CommandDef>(),
@@ -1565,6 +1574,8 @@ mod tests {
             include_str!("docs/archive.rs"),
             include_str!("projects.rs"),
             include_str!("lines.rs"),
+            include_str!("topologies.rs"),
+            include_str!("batches.rs"),
             include_str!("decks.rs"),
             include_str!("quotas.rs"),
         ] {

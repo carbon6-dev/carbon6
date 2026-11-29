@@ -1,161 +1,191 @@
-# Agent topologies — Design
+# Prompt-first topologies
 
-Status: proposed (2026-11-29). Supersedes the role and line parts of docs/factory.md §2.2 and §2.5 where they differ.
+A topology is a reusable playbook and a few named roles, not a workflow
+engine. The lead decides how to divide work, review it, pipeline batches and
+return findings. carbon6 remembers the arrangement, supplies the instructions
+and enforces role permissions on classified builds. It does not start roles
+or advance batches automatically.
 
-## 1. Why
+## Data and editing
 
-How agents are organized decides how well a long task goes: who writes code, who builds and tests, who reviews, how work is handed over, and what happens with failures. Users find good arrangements by trial and error and then retype them into every session ("you are the supervisor; start three implementers that never build; one integrator takes complete batches; while it validates, the implementers start the next batch; route its failures back to whoever wrote the code; review every diff for duplication").
+`c6-api::topology::Topology` has an id, name, free-text kind, playbook text and
+roles. A `Role` has a unique name, positive default count, prompt text and
+`RoleCapabilities`: `may_build`, `may_push`, `read_only`, `own_worktree`.
+The role named `lead`, when present, is the session itself and has count one.
+Unknown fields, duplicate role names and zero counts are rejected.
 
-A **topology** makes that arrangement a definition carbon6 holds and runs: which roles exist, how many of each, what each may do, how work moves between them and what is checked. carbon6 sets it up when a session starts, keeps the mechanics going deterministically, and measures how well it works, so arrangements can be compared and improved instead of retyped.
+Topologies are realm data in the existing `topologies` system collection.
+There is no separate topology version store: the existing generic record
+version is the topology's `revision`, and generic record history retains edits.
+An edit must include the revision the editor loaded; stale edits are rejected
+instead of overwriting a newer playbook or role policy. Topology writes require
+human-origin requests; the generic records API cannot bypass this through a
+system collection.
+The list/editor follows the existing Settings patterns: edit the playbook and
+role data, rather than configure a routing language or generated settings form.
 
-## 2. Three layers
+API and catalog operations:
 
-| Layer | What it is | Holds |
-|---|---|---|
-| **Topology** | A reusable definition for a *kind of task* (development, research, review, …). Not tied to a project. | Roles and their capabilities, the unit of work and its flow, routing choices, the **settings it needs** (declared, typed, with defaults), role prompts. |
-| **Project binding** | A project's specialization. | Per kind of task, the default topology (and version policy); values for the topology's settings: validation commands, architecture rules, where each role runs and on which model, counts, approvals. |
-| **Session** | One run. | The chosen topology and pinned version, overrides of settings the topology marks overridable, and the live state: role sessions, units, their states and evidence. |
+- `GET /api/v1/topologies` (`topologies.list`), optional `realm` query;
+- `GET /api/v1/topologies/{id}` (`topologies.get`);
+- `POST /api/v1/topologies` (`topologies.create`) with a complete topology;
+- `PUT /api/v1/topologies/{id}` (`topologies.edit`) with edited data.
 
-Settings resolve topology default → project binding → session override. A setting the topology requires and nobody supplies blocks the start with a clear message ("this topology needs a validation command; add one to the project").
+## Starter playbook
 
-The project contract (docs/factory.md §2.1) becomes the project's store for these values: it holds what some topology asks for, capabilities, and approvals. Facts about the code stay in the repository's agent instructions (AGENTS.md and the like), things learned stay in memory and memex, and details of one piece of work stay on its work item (docs/work.md). A rule belongs to the binding only if a topology uses it.
+**Supervised batch development** (kind `development`) is seeded as JSON data
+on first use. Seeding is idempotent and never replaces an edited record.
 
-## 3. The vocabulary
+- **lead** is this session: plan batches, review every implementer diff for
+  architecture and duplication, request changes and keep the work on track;
+- **implementer × 3**: own worktree, never build, submit complete batches and
+  fold the integrator's findings into the next batch;
+- **integrator × 1**: take every accepted batch, run the project contract's
+  validation commands under leases, fix integration-only problems by root
+  cause and push only as the contract's approvals allow.
 
-Deliberately small and fixed: carbon6 is not a general workflow engine. A topology is data in this vocabulary; new arrangements are new data. When a useful arrangement doesn't fit, the vocabulary is extended on purpose, with a design change here.
+The playbook describes batching, pipelining and routing failures back to the
+producer. Every word is editable data. Project validation commands and approval
+rules remain in the project contract, not duplicated as topology settings.
 
-### 3.1 Roles
+## Project defaults and session start
 
-Each role has:
-- **name** and **prompt** (an editable prompt; never text in code);
-- **count**: fixed, or a setting (e.g. `implementers`, default 3);
-- **binding**: `session` (the role *is* the session the user started — at most one role, the lead) or `subagent` (started by carbon6 as subagents of the session, from the place and model the binding names: a template, a worker and folder, or the session's own);
-- **capabilities**: `may_build` (may hold build leases; others are refused build commands, docs/leases.md), `may_push`, `read_only`, `own_worktree` (each instance works in its own worktree off the session's branch);
-- **serial**: at most one unit at a time.
+The project contract has one optional `default_topology` id for development
+sessions. Old contracts remain valid. The project page shows a select beside
+the contract; saving uses the contract's expected-version flow and preserves
+its other fields. Only the user accepts a contract edit.
 
-### 3.2 The unit of work and its flow
+The new-session form offers the project default preselected, any topology in
+the realm, or **plain session**. The creation API's `topology` field is a chosen
+id: omission follows the project default, and an empty string explicitly
+chooses plain. The head captures the selected topology data in the durable
+session spec. Edits to that topology can refresh existing sessions at the
+normal quiet configuration boundary; changing a project default does not
+switch the topology of a running session.
 
-Each topology names one **unit** (a batch, a finding, a review item, a hypothesis). Every unit moves through the same fixed lifecycle; a topology may switch steps off:
+The existing spec refresh delivers the edited playbook, role prompts and
+capabilities to the lead and its running roles at each session's next quiet
+boundary. `SpecRefreshed` records the applied snapshot and revision as its
+acknowledgement; sessions need not reach that boundary simultaneously. Native
+Claude Code replaces its idle process to apply the new instructions and guards.
+If an assigned role disappears, the session retains its last applied policy
+rather than becoming unrestricted. `own_worktree` controls creation of new
+Tasks; an edit does not relocate a running session.
 
-```
-planned → producing → submitted → in review → accepted ──┐
-              ▲            (changes requested)│          │
-              └────────────────────────────────┘          ▼
-                                         ready → checking → passed → done
-                                                      │
-                                                      └── failed → findings routed
-```
+The lead's system prompt receives the playbook and role list through the
+editable `topology.lead` wrapper prompt. A role's instructions use the editable
+`topology.role` wrapper. The role text itself lives in the topology record.
+The lead starts its roles with the existing Task tool, for example
+`role: "implementer"`; no deterministic scheduler launches them.
 
-- **produce:** a producer role instance works on the unit and submits it (commits, a document section, a list of claims).
-- **review** (optional): a reviewer role accepts it or requests changes with comments; changes go back to the same producer.
-- **combine and check** (optional): a checker role takes accepted units, combines them per the routing choice, and runs the topology's checks. Gates are decided from evidence (exit codes, structured capability results; docs/lines.md), never from a claim.
-- **findings:** a failed check produces findings, each attributed to units where possible (files and commits touched, claims cited). Routing sends them on (§3.3). A finding becomes part of a new unit; the failed unit is closed with its evidence.
+## Role permissions
 
-### 3.3 Routing choices
+Task's optional `role` names a role of the parent session's topology. The child
+gets that role's instructions and capabilities in its spec; `own_worktree`
+uses the existing subagent worktree option. An unknown role is rejected, not
+silently treated as a plain subagent.
 
-A fixed set of options, each a setting:
+Unlabelled descendants inherit the caller's restrictions; a non-lead role
+cannot delegate broader permissions to itself. Role Tasks do not combine with
+named-agent or remote-template Tasks. An own-worktree role on an unsupported
+remote place fails explicitly rather than silently sharing the parent's tree.
+The standalone template-start path is also refused for topology sessions;
+read-only roles do not receive writable kit tools.
 
-| Choice | Options |
-|---|---|
-| `review_by` | `lead`, a named role, `none` |
-| `combine` | `all_ready` (take every accepted unit as one combined check), `one_at_a_time` |
-| `findings_to` | `producer` (the instance that wrote the attributed unit), `lead` (to triage), a named role |
-| `ahead` | how many submitted-but-unchecked units a producer may have before it waits (pipelining depth) |
-| `on_check_free` | `take_next_ready` (default) or `wait_for_lead` |
-| `approvals` | which actions need the user: push, merge, opening a PR, external runs; from the binding |
+A role without `may_build` is refused commands recognized by the existing build
+lease classifier. The refusal names the role. This applies on both the built-in
+agent path and the native tool-hook path. Roles that may build still need normal
+resource leases. Prompts do not bypass these checks.
 
-### 3.4 Settings a topology declares
+The classifier is opt-in and pattern-based (docs/leases.md): unclassified
+commands are not magically identified as builds. Role capabilities are not an
+operating-system sandbox. Project approvals still apply even to a role with
+`may_push`; a role permission is not user approval for an external action.
+Direct pushes and known mutating tools/commands are also checked against
+`may_push` and `read_only` on a best-effort basis, not by parsing every possible
+shell program.
 
-Each setting has a name, a type (`count`, `commands`, `rules`, `place`, `approvals`, `text`, `choice`), a default, whether it's required, and whether a session may override it. Example: `validation` (commands, required), `architecture_rules` (rules), `implementers` (count, default 3, overridable), `integrator_place` (place), `ahead` (count, default 1, overridable).
+## Durable batch board
 
-## 4. Who does what
+The `batches` tool is shared by the lead and its roles. It can:
 
-**carbon6, deterministic, no model calls:**
-- at session start (or at the first planned unit), starts the subagent roles in their places, worktrees prepared;
-- keeps every unit's state; offers the tools each role needs and no others (the lead plans and reviews units; producers submit; the checker takes the ready set and reports with evidence);
-- enforces capabilities: build commands refused for roles without `may_build`; leases for those with it;
-- hands the checker the next ready set as soon as it is free; holds producers at their `ahead` limit;
-- routes findings and review comments to the right instance as notices; tells the lead what is waiting for it;
-- asks the user for approvals the binding requires;
-- records every unit's timings in the ledger (§6).
+- create a batch with title, owner subagent, branch and/or commits;
+- set `writing`, `submitted`, `changes_requested`, `accepted`, `integrating`,
+  `green` or `red`, with a note and evidence references;
+- add a finding, delivered to the batch owner as a notice;
+- list the board after a restart or compaction, or get the measured detail of
+  one batch.
 
-**The agents, judgment only:** the lead plans units, keeps architecture coherent and work on track, reviews; producers write; the checker fixes integration problems by root cause and reports; producers decide how a finding changes their next unit.
+The head persists the board scoped to the lead session, with a timestamp on
+every state change. The allowed manual transitions are:
 
-## 5. Starter topologies
+| From | To |
+| --- | --- |
+| `writing` | `submitted` |
+| `submitted` | `accepted` or `changes_requested` |
+| `changes_requested` | `writing` |
+| `accepted` | `integrating` |
+| `integrating` | `green` or `red` |
+| `green` or `red` | terminal; no state changes |
 
-carbon6 ships these as copyable data, generic, with editable prompts. A project or user copies and edits; nothing is fixed in code.
+Only the lead or the owner can create a batch for that owner. The owner
+records writing and submission; only the lead accepts or requests changes.
+Only a session whose assigned role has `may_build` can
+record integration or its result. This does not grant permission to build.
+The board refuses integration before lead acceptance. A red batch stays red; the
+integrator can send findings to its owner, who addresses them in a **new**
+batch. This guard does not schedule work, attest that review occurred, or
+verify command exits. The session UI keeps the compact read-only list.
 
-### 5.1 Supervised batch development (kind: development)
+### Revision and metrics
 
-- **lead** (`session`): plans batches; reviews every submitted batch for architecture, duplication and fit with shared code, and requests changes; keeps the work on track.
-- **implementer** × `implementers` (`subagent`, `own_worktree`, no `may_build`): writes code and tests, commits, submits a batch, starts the next.
-- **integrator** × 1 (`subagent`, `serial`, `may_build`): takes all accepted batches, rebases them onto the integration branch, runs `validation` under leases, fixes integration-only problems, pushes when `approvals` allow, checks CI through the binding's capability.
-- Routing: `review_by: lead`, `combine: all_ready`, `findings_to: producer`, `ahead: 1`, `on_check_free: take_next_ready`.
-- Settings: `validation` (required), `architecture_rules`, `integration_branch`, `implementers`, `integrator_place`, `implementer_place`, `approvals`, `ci_capability`.
+Each new batch records the topology id and generic record version applied to
+the session that creates it. The head matches the worker's active snapshot
+against its durable `Started` or `SpecRefreshed` event (or the original create
+spec for older sessions). If the worker has applied a revision but the event
+has not reached the head, creation and integration annotations fail with a
+retryable explanation rather than using the wrong revision. A revision stays attached
+to the batch; it is not a claim that every later participant or transition
+used that same revision. Old rows without provenance remain readable but are
+not silently assigned a revision.
 
-While the integrator validates set k, implementers produce set k+1; its findings come back to the implementers who wrote the code and go into set k+2.
+- `GET /api/v1/sessions/{id}/batches/{batch}` (`sessions.batches.detail`, also
+  `batches` with action `get`) returns the batch, elapsed milliseconds per
+  visited nonterminal state, review rounds, change-request rounds, terminal
+  outcome flags and findings count. Repeated visits are summed. An open state
+  runs through the response's `as_of` time; sending a finding does not reset the
+  state timer. One submission opens one round, even if no decision is recorded.
+- `GET /api/v1/topologies/{id}/revisions/{revision}/stats` (`topologies.stats`,
+  optional `realm`) is read-only. It groups batches by their creation revision.
+  State medians use **finished** batches that visited each state, taking each
+  batch's cumulative time there. First-pass green means reaching `green` with
+  one submission and no change request, divided by all finished (`green` or
+  `red`) batches. Review and change-request means use all batches in the cohort,
+  including open ones. Rates with no eligible denominator are null.
+- Accepted wait without integration is a **board-derived idle proxy**, not
+  integrator utilization. On each board, take the union of this revision's
+  accepted-wait intervals and subtract periods when any batch on that board
+  (of any revision) was marked `integrating`. Sum the remaining board-time in
+  milliseconds. Multiple concurrent waits on one board are not double-counted;
+  separate boards contribute separately. These intervals include any currently
+  open wait or integration through `as_of`. The metric cannot see other work,
+  staffing, leases, delayed annotations, or how many integrators are free.
 
-### 5.2 Research (kind: research)
+## Verification
 
-- **lead** (`session`): splits the question into angles, decides when the answer is good enough.
-- **investigator** × `investigators` (`subagent`, `read_only`): each takes an angle and submits findings with sources.
-- **skeptic** × 1 (`subagent`, `read_only`): checks each finding (source supports the claim, contradictions with other findings); weak ones go back.
-- **synthesizer** × 1 (`subagent`): writes the result as a carbon6 document once findings are accepted.
-- Unit: a finding. Routing: `review_by: skeptic`, `combine: all_ready` (synthesis), `findings_to: producer`.
-- Checks: every claim cites a source; no unresolved contradiction.
+Written regressions cover validation, seed preservation, old contracts and the
+default field, session snapshots and prompt rendering, Task role propagation,
+build refusal on both agent paths, durable batch changes and owner notices,
+all state-transition pairs and review authorization, revision provenance and
+replication lag, state-duration/statistics arithmetic, live lead/role refresh,
+and catalog routes. The registered browser regression picks a topology for a
+synthetic project at 1440px and 390px on native and Linux navigator platforms.
+These tests are **not run** in the implementing worktree; integration
+verification remains required.
 
-Others fit the same vocabulary (review/audit: N aspect reviewers, a verifier, the lead ranks; incident: one investigator per hypothesis, one fixer acting with approval) and can be written as data when wanted.
+## Add only when needed
 
-## 6. Choosing, changing and improving
-
-**Choosing.** The new-session form offers the project's default topology for the chosen kind of task, any other topology, or a plain session. carbon6 may suggest a kind from the first message; it never applies one on its own. Sessions outside a project can still pick a topology, supplying required settings themselves.
-
-**Versions.** Topologies are versioned; a session pins the version it started with. A newer version reaches a running session only when the user accepts it, at a quiet boundary (docs/session-specs.md). A project binding either follows the latest version or pins one.
-
-**Changing a running session.** Overridable settings (e.g. `implementers`) change at the next unit boundary; changing the topology itself means ending its roles cleanly (no unit lost: unfinished units return to `planned`) and starting the new one's.
-
-**Measurement.** The ledger records per unit: producing, waiting for review, review rounds, waiting for check, checking, outcome, findings, returns; per role: busy and idle time (an idle checker with ready units, or producers held at `ahead`, are the signals). Results are kept per topology version, per project and across projects, so a topology can be judged on all the work that used it.
-
-**Improvement.** The throughput agent (docs/factory.md §2.5) proposes changes as cards: a binding change (more implementers, deeper `ahead`) or a new topology version (a separate reviewer role). An accepted proposal is tried on the next sessions as an override and kept or reverted from the measured result. No provider-spending evaluations.
-
-## 7. Where topologies live
-
-- In the head, realm-scoped, edited in Settings → Topologies (roles, routing, settings, prompts) with version history; the project page shows the binding next to the contract.
-- As packages (docs/packages.md, a new `topology` kind) to share them; installing one adds it to the realm's topologies.
-- Starter topologies are seeded as data with editable prompts (docs: no hard-coded agent behavior).
-
-## 8. How existing pieces fit
-
-| Piece | Becomes |
-|---|---|
-| Project contract | The binding's store: setting values, capabilities, approvals. |
-| Lines and the ledger (docs/lines.md) | The ledger records unit runs instead of stage runs; gates from evidence carry over unchanged. A line is a topology whose unit runs through review and check with a single producer per unit; existing lines remain valid as such. |
-| Build leases and the resource guardian | Enforce `may_build`; the checker's builds take leases. |
-| Subscriptions | The checker's long builds and CI report progress; roles wait on notices, not polling. |
-| Role templates and the line supervisor (unmerged) | Reworked into topology roles; the supervisor becomes the session-bound lead. |
-| Throughput agent (unmerged) | Proposes binding and topology changes from unit and role measurements. |
-| Project view (unmerged) | Shows units moving between roles, role utilization and topology metrics. |
-| Subagents, groups, templates, worktrees | The mechanism carbon6 uses to start and address roles. |
-
-## 9. Not doing
-
-- No general workflow language: no arbitrary states, loops, conditions or scripts.
-- No automatic topology choice or switching.
-- No project specifics in carbon6: starter topologies, prompts and tests are generic; projects supply their values.
-
-## 10. Build order
-
-1. Topology definitions (data model, Settings editor, versions, the two starter topologies) and project bindings (default per kind, setting values in the contract).
-2. Session start with a topology: roles started, tools per role, capabilities enforced, units and their states; the supervised batch topology end to end with mock models.
-3. Routing: review rounds, combined checks, findings attribution and return, `ahead`, approvals.
-4. Ledger per unit and role; the project view of units and roles.
-5. Throughput proposals on bindings and versions, with trials.
-6. Packages of kind `topology`; the research topology end to end.
-
-Tests (docs/testing.md): deterministic, mock models, injected clocks, synthetic projects; never provider-spending evaluations.
-
-## 11. Decisions on earlier open questions
-
-- **Findings spanning several producers** go to the lead first, which splits them; a finding attributed to exactly one producer's unit goes straight to that producer (with `findings_to: producer`).
-- **One topology per session.** A side task of another kind is a separate session (a subagent may itself be a session with its own topology).
-- **Prompts:** a binding may *append* to a role's prompt (e.g. a project's review checklist) but never replaces the topology's text; a session may append further for itself.
+Earlier ideas are deliberately not built: a full routing vocabulary, declared
+typed settings and generated forms, a separate revision store, a research
+starter, topology packages, throughput trials and a dedicated project view.
+Add one only when experience with real work demonstrates the need.

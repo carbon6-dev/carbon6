@@ -38,6 +38,13 @@ Nested namespaces also exclude one another. Classification has a separate
 explicit-namespace hook for project contracts; contract interpretation is not
 implemented here.
 
+Topology roles reuse this classifier. A role with `may_build: false` receives
+a refusal naming the role before a classified command is queued or launched,
+on both the built-in Bash path and the native Claude Code hook. A permitted
+role still needs normal lease admission. This does not identify unclassified
+builds or turn role capabilities into an operating-system sandbox; see
+docs/topologies.md.
+
 Other settings (all have defaults):
 
 | Setting | Default | Meaning |

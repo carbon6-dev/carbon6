@@ -1593,6 +1593,32 @@ fn SessionForm(
     // Active projects, for a quick session in one (docs/projects.md §3.1).
     let quick_projects = LocalResource::new(|| api::projects_list(false));
     let work_pick = RwSignal::new(work);
+    let start_realm = Signal::derive(move || {
+        if seeded {
+            return seed_realm.get_value();
+        }
+        let realm = api::realm().get();
+        // Console settings belong to root, but a new unscoped session belongs in home.
+        if realm == "root" && crate::place::is_console() { "home".into() } else { realm }
+    });
+    let topology = crate::topologies::SessionTopologySetup::new(
+        Signal::derive(move || {
+            let r = start_realm.get();
+            if r.is_empty() { "home".into() } else { r }
+        }),
+        Signal::derive(move || {
+            let work = work_pick.get();
+            if let Some(id) = work.strip_prefix("project:") {
+                return Some(id.to_owned());
+            }
+            if matches!(work.as_str(), "" | "new" | "none" | "guess") {
+                return Some(String::new());
+            }
+            work_items.get().map(|items| {
+                items.ok().and_then(|items| items.into_iter().find(|w| w.id == work)).map(|w| w.fields.project).unwrap_or_default()
+            })
+        }),
+    );
     if !seed.from.is_empty() && work_pick.get_untracked().is_empty() {
         let from = seed.from.clone();
         spawn_local(async move {
@@ -1822,6 +1848,13 @@ fn SessionForm(
             error.set(Some("Pick a worker".into()));
             return;
         };
+        let chosen_topology = match topology.session() {
+            Ok(t) => t,
+            Err(e) => {
+                error.set(Some(e));
+                return;
+            }
+        };
         let req = CreateSession {
             worker_id,
             cwd: if on_ssh { remote_dir.get_untracked().trim().to_owned() } else { cwd.get_untracked() },
@@ -1840,7 +1873,8 @@ fn SessionForm(
                 .filter(|_| worktree.get_untracked() && !on_ssh)
                 .map(|o| c6_api::starts::WorktreeOptions { branch: branch.get_untracked().trim().to_owned(), ..o }),
             // A seed's realm; else the realm you are looking at (else home).
-            realm: if seeded { Some(seed_realm.get_value()) } else { Some(crate::api::realm().get_untracked()) }.filter(|r| !r.is_empty()),
+            realm: Some(start_realm.get_untracked()).filter(|r| !r.is_empty()),
+            topology: chosen_topology,
             // "An agent picks" asks for its guess.
             work: Some(work_pick.get_untracked()).map(|w| if w.is_empty() { "guess".to_owned() } else { w }),
             work_refs: work_refs.get_value(),
@@ -2123,7 +2157,8 @@ fn SessionForm(
                 <span class="flex-1"></span>
                 {on_cancel.map(|c| view! { <button class=tool on:click=move |_| c.run(())>"Cancel"</button> })}
                 <button class=move || format!("{SEND} {SEND_SHAPE} {}", if ready() { SEND_READY } else { SEND_EMPTY })
-                    title=send_title aria-label=send_title prop:disabled=move || pending.get() || !draft_ready.get() on:click=move |_| submit()>
+                    title=send_title aria-label=send_title prop:disabled=move || pending.get() || !draft_ready.get()
+                        || (template.with(Option::is_none) && topology.session().is_err()) on:click=move |_| submit()>
                     {move || if pending.get() {
                         view! { <span class="h-2.5 w-2.5 animate-spin rounded-full border-2 border-current border-t-transparent"></span> }.into_any()
                     } else {
@@ -2131,6 +2166,12 @@ fn SessionForm(
                     }}
                 </button>
             </div>
+            <div hidden=move || template.with(Option::is_some)>
+                <crate::topologies::SessionTopologyChooser setup=topology />
+            </div>
+            {move || template.with(Option::is_some).then(|| view! {
+                <p class="px-2 pb-1 text-xs text-muted" role="status">"Templates cannot use a session topology. Clear the template to start with a topology."</p>
+            })}
             <Popover at=template_at class="w-80">
                 {move || template.with(Option::is_some).then(|| view! {
                     <button class="block w-full rounded-md px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800" on:click=move |_| pick_template(None)>

@@ -99,6 +99,15 @@ The note answers "where does this stand?": the current phase and its progress, w
 
 ## 8. Context for sessions
 
+The accepted project contract may also hold a `default_topology` id for new
+development sessions (docs/topologies.md). The project page shows this choice
+next to the contract. Changes use the contract's expected-version flow and
+preserve its other fields; only the user accepts them. New-session forms
+preselect the default but also offer any topology or a plain session. The
+session keeps its chosen topology and assigned role. Changing the project
+default affects only new sessions. Editing the chosen topology reaches its
+running lead and Tasks at their next quiet settings refresh.
+
 The most useful thing a project gives is **context**. A session started in a work item that is in a project gets, in its first message, the project's purpose, the current phase, the "where we are" note and a list of its docs and decks with their roles. It reads the ones it needs with the `doc` tool (docs/docs.md §9), instead of being told the background again by you. The text is the editable prompt `project.context`, and a realm can turn it off.
 
 The `work` tool's `get` includes the project. A session may attach a doc, deck or link it made to the **project** (`attach` with `to: "project"`), so what it made outlives its work. It can't change a project's purpose, phases or status, or close it.

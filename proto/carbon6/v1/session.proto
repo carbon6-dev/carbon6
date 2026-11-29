@@ -336,6 +336,18 @@ message SessionStarted {
   // The provider's own web search isn't offered: a tool list leaves out
   // web_search. False for older records, which keep hosted search.
   bool hosted_search_off = 19;
+  // Assigned by the worker from the session spec, never from task prose.
+  string topology_role = 20;
+  // Durable initial policy for a locally created Task, which has no head Create command.
+  TopologyAssignment topology_assignment = 21;
+  // Original delegation allowlist before the topology role filters it.
+  repeated string topology_role_tools = 22;
+}
+
+message TopologyAssignment {
+  string topology_json = 1;
+  optional string role_json = 2;
+  optional string prompt = 3;
 }
 
 // Display metadata supplied by a task's producer, never parsed from its prose.
@@ -876,6 +888,12 @@ message CreateSession {
   // Rendered section, applied separately so named-agent overrides preserve it.
   optional string project_contract_prompt = 55;
   optional string background_progress_json = 60;
+  // Derived definition for the selected topology identity (JSON c6_api::topology::Topology).
+  optional string topology_json = 61;
+  // Derived instructions and capabilities for the assigned role identity (JSON c6_api::topology::Role).
+  optional string topology_role_json = 62;
+  // Derived lead or role instructions, appended to system prompts.
+  optional string topology_prompt = 63;
 }
 
 // How a new git worktree is made: the branch ({{id}} is the session's

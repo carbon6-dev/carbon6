@@ -17,6 +17,8 @@ pub const SESSION_MOVE_CAPABILITY: &str = "session_move_v1";
 pub const SESSION_MOVE_TARGET_CAPABILITY: &str = "session_move_target_v1";
 /// The worker journals derived configuration and applies it between turns.
 pub const SESSION_SPEC_REFRESH_CAPABILITY: &str = "session_spec_refresh_v1";
+/// This worker retains topology snapshots and enforces their role capabilities.
+pub const TOPOLOGY_CAPABILITY: &str = "topology_v1";
 /// The worker accepts structured capability observations for one-shot waits.
 pub const BACKGROUND_SUBSCRIPTIONS_CAPABILITY: &str = "background_subscriptions_v1";
 /// A second connection for control messages only (docs/control-plane.md §3).
@@ -92,6 +94,13 @@ impl CreateSession {
         if !self.subagent_target_explicit && self.subagent_model.is_empty() {
             self.subagent_target.clone_from(&fresh.subagent_target);
         }
+        // A missing topology is not a revocation: older and partial
+        // refreshes must not remove a session's role restrictions.
+        if fresh.topology_json.is_some() {
+            self.topology_json.clone_from(&fresh.topology_json);
+            self.topology_role_json.clone_from(&fresh.topology_role_json);
+            self.topology_prompt.clone_from(&fresh.topology_prompt);
+        }
     }
 
     /// A configuration-only wire snapshot, also used for no-op detection.
@@ -99,6 +108,20 @@ impl CreateSession {
         let mut derived = Self::default();
         derived.apply_derived(self);
         derived
+    }
+
+    pub fn topology_assignment(&self) -> Option<TopologyAssignment> {
+        Some(TopologyAssignment {
+            topology_json: self.topology_json.clone()?,
+            role_json: self.topology_role_json.clone(),
+            prompt: self.topology_prompt.clone(),
+        })
+    }
+
+    pub fn set_topology_assignment(&mut self, assignment: TopologyAssignment) {
+        self.topology_json = Some(assignment.topology_json);
+        self.topology_role_json = assignment.role_json;
+        self.topology_prompt = assignment.prompt;
     }
 }
 
@@ -137,6 +160,9 @@ mod tests {
             seed: vec![SessionEvent { seq: 7, ..Default::default() }],
             memex_brief: "conversation context".into(),
             keep_warm_snapshot_json: Some("prefix".into()),
+            topology_json: Some(r#"{"id":"widget","name":"Widget","kind":"review","playbook":"Original","roles":[]}"#.into()),
+            topology_role_json: Some(r#"{"name":"reviewer","count":1,"prompt":"Review","capabilities":{}}"#.into()),
+            topology_prompt: Some("Original role instructions".into()),
             subagent_model: "legacy choice".into(),
             subagent_target: Some(model.clone()),
             subagent_target_explicit: true,
@@ -147,6 +173,9 @@ mod tests {
             base_prompt: "today's prompt".into(),
             project_contract_json: Some(r#"{"version":1}"#.into()),
             project_contract_prompt: Some("Widget contract".into()),
+            topology_json: Some(r#"{"id":"widget","name":"Widget","kind":"review","playbook":"Edited","roles":[]}"#.into()),
+            topology_role_json: Some(r#"{"name":"reviewer","count":1,"prompt":"Edit","capabilities":{"may_build":true}}"#.into()),
+            topology_prompt: Some("Edited role instructions".into()),
             tools: vec!["Task".into(), "SendMessage".into()],
             subagent_connections_json: "[]".into(),
             subagent_target: Some(ModelSpec::default()),
@@ -159,6 +188,7 @@ mod tests {
         expected.project_contract_prompt.clone_from(&fresh.project_contract_prompt);
         expected.tools.clone_from(&fresh.tools);
         expected.subagent_connections_json.clone_from(&fresh.subagent_connections_json);
+        expected.set_topology_assignment(fresh.topology_assignment().unwrap());
         assert_eq!(spec, expected);
         assert_eq!(spec.subagent_target, Some(model));
         let snapshot = spec.derived();
@@ -166,11 +196,13 @@ mod tests {
         assert!(snapshot.delegation.is_none() && snapshot.labels.is_empty());
         assert!(snapshot.keep_warm_snapshot_json.is_none() && snapshot.memex_brief.is_empty());
         assert!(!snapshot.subagent_target_explicit);
+        assert_eq!(snapshot.topology_assignment(), fresh.topology_assignment());
         assert_eq!(snapshot.project_contract_json, fresh.project_contract_json);
         assert_eq!(snapshot.project_contract_prompt, fresh.project_contract_prompt);
         spec.apply_derived(&CreateSession::default());
         assert!(spec.project_contract_json.is_none());
         assert!(spec.project_contract_prompt.is_none());
+        assert_eq!(spec.topology_assignment(), fresh.topology_assignment(), "older snapshots cannot remove a role");
     }
 
     #[test]

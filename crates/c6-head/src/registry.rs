@@ -222,6 +222,12 @@ impl Registry {
         {
             return Err("Worker: update the destination worker before moving to a selected folder or worktree".into());
         }
+        if method.starts_with("move.")
+            && params["requires_topology"] == true
+            && !live.capabilities.iter().any(|c| c == c6_proto::TOPOLOGY_CAPABILITY)
+        {
+            return Err("Worker: update this worker before moving a topology session".into());
+        }
         let (tx, waiters) = (live.tx, live.rpc_waiters);
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let (done, wait) = oneshot::channel();
