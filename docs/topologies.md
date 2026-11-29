@@ -154,8 +154,8 @@ Others fit the same vocabulary (review/audit: N aspect reviewers, a verifier, th
 
 Tests (docs/testing.md): deterministic, mock models, injected clocks, synthetic projects; never provider-spending evaluations.
 
-## 11. Open questions
+## 11. Decisions on earlier open questions
 
-- Findings attribution when a failure spans units from several producers: send to each, or to the lead first.
-- Whether a session may run two topologies at once (e.g. development with a research side task) or starts a separate session for the second.
-- How much of a role's prompt the binding may extend (project-specific review checklists) versus only fill settings.
+- **Findings spanning several producers** go to the lead first, which splits them; a finding attributed to exactly one producer's unit goes straight to that producer (with `findings_to: producer`).
+- **One topology per session.** A side task of another kind is a separate session (a subagent may itself be a session with its own topology).
+- **Prompts:** a binding may *append* to a role's prompt (e.g. a project's review checklist) but never replaces the topology's text; a session may append further for itself.
