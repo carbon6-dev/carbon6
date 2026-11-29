@@ -218,7 +218,7 @@ async fn capability_run_transitions_publish_schema_validated_observations_to_the
             name: "inspect widget".into(),
             description: "Inspect the widget".into(),
             location: CapabilityLocation::Template { name: "inspect".into() },
-            inputs: json!({"type":"object"}),
+            inputs: json!({"type":"object","properties":{}}),
             result_schema: json!({"type":"object","required":["observation"],"properties":{"observation":{"type":"string"}}}),
             trigger_phrases: vec![],
             command_patterns: vec![],
@@ -261,7 +261,10 @@ async fn capability_run_transitions_publish_schema_validated_observations_to_the
             seq: 2,
             ts_ms: 2,
             kind: Some(session_event::Kind::Assistant(AssistantMessage {
-                blocks: vec![ContentBlock { block: Some(content_block::Block::Text(r#"{"status":"succeeded","details":{}}"#.into())) }],
+                blocks: vec![ContentBlock {
+                    block: Some(content_block::Block::Text(r#"{"status":"succeeded","details":{}}"#.into())),
+                    ..Default::default()
+                }],
                 ..Default::default()
             })),
         },

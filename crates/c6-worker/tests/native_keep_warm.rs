@@ -131,6 +131,9 @@ impl Fixture {
             model: Some(model.clone()),
             cwd: dir.path().display().to_string(),
             keep_warm_json: Some(serde_json::to_string(&settings).unwrap()),
+            // This fixture advances almost an hour to inspect cache deadlines,
+            // not the independent silence-notice clock (tested separately).
+            background_progress_json: Some(json!({"stall_seconds":0}).to_string()),
             ..Default::default()
         };
         journal

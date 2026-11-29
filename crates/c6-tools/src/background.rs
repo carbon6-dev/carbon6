@@ -352,8 +352,16 @@ fn emit(sink: &Arc<crate::subscriptions::Subscriptions>, secrets: &crate::Secret
     if state == TaskState::Started && p.kind == TaskKind::Shell {
         *p.progress.lock().unwrap() = Some((id.to_owned(), sink.clone()));
     }
+    sink.send(proc_event(secrets, id, p, state));
+    if state == TaskState::Started {
+        let out = p.out.lock().unwrap();
+        sink.output(id, &String::from_utf8_lossy(&out.combined.data));
+    }
+}
+
+fn proc_event(secrets: &crate::Secrets, id: &str, p: &BackgroundProc, state: TaskState) -> TaskEvent {
     let output = if state == TaskState::Started { String::new() } else { p.tail(secrets) };
-    sink.send(TaskEvent {
+    TaskEvent {
         id: id.to_owned(),
         kind: p.kind,
         description: secrets.redact(&p.command),
@@ -365,10 +373,6 @@ fn emit(sink: &Arc<crate::subscriptions::Subscriptions>, secrets: &crate::Secret
         pgid: p.pgid.map(|g| g.as_raw()),
         native_type: String::new(),
         foreground: false,
-    });
-    if state == TaskState::Started {
-        let out = p.out.lock().unwrap();
-        sink.output(id, &String::from_utf8_lossy(&out.combined.data));
     }
 }
 
@@ -410,7 +414,8 @@ impl Background {
         };
         let pgid = (meta.pgid > 0).then(|| Pid::from_raw(meta.pgid));
         let proc = Arc::new(BackgroundProc::new(&meta.command, TaskKind::Shell, meta.notify, pgid, None));
-        emit(&self.sink, &self.secrets, id, &proc, TaskState::Started);
+        *proc.progress.lock().unwrap() = Some((id.to_owned(), self.sink.clone()));
+        self.sink.restore(proc_event(&self.secrets, id, &proc, TaskState::Started));
         let code = dir.join("code");
         follow(dir.join("out"), code.clone(), pgid, proc.clone(), false);
         follow(dir.join("err"), code.clone(), pgid, proc.clone(), true);
@@ -503,7 +508,10 @@ impl Background {
                 kind: TaskKind::Capability,
                 description: self.secrets.redact(description),
                 state,
-                notify: true,
+                // A project run already has a child-report path. Mirroring
+                // its lifecycle must not create extra turns; an explicit
+                // subscription owns the waking condition result.
+                notify: false,
                 exit_code,
                 elapsed: Duration::ZERO,
                 output: crate::util::truncate_middle(&self.secrets.redact(summary), crate::MAX_OUTPUT_CHARS).0,
@@ -747,27 +755,27 @@ impl Background {
     pub fn capture_native_output(&self, id: &str, root: &std::path::Path, path: &std::path::Path, task_id: &str) {
         let captured = self.read_native_output(root, path, task_id);
         if let Some(task) = self.native.lock().unwrap().tasks.get_mut(id) {
-            if let Ok(stream) = &captured {
-                if task.combined.as_ref() != Some(stream) {
-                    let fresh = task.combined.as_ref().map_or(stream.text.as_str(), |previous| {
-                        if let Some(suffix) = stream.text.strip_prefix(&previous.text) {
-                            return suffix;
-                        }
-                        // Bounded native log tails rotate. Align their retained
-                        // suffix instead of replaying old phase lines as new.
-                        let mut start = previous.text.len().saturating_sub(256);
-                        while !previous.text.is_char_boundary(start) {
-                            start += 1;
-                        }
-                        let anchor = &previous.text[start..];
-                        stream
-                            .text
-                            .rfind(anchor)
-                            .filter(|_| !anchor.is_empty())
-                            .map_or(stream.text.as_str(), |at| &stream.text[at + anchor.len()..])
-                    });
-                    self.sink.output(id, fresh);
-                }
+            if let Ok(stream) = &captured
+                && task.combined.as_ref() != Some(stream)
+            {
+                let fresh = task.combined.as_ref().map_or(stream.text.as_str(), |previous| {
+                    if let Some(suffix) = stream.text.strip_prefix(&previous.text) {
+                        return suffix;
+                    }
+                    // Bounded native log tails rotate. Align their retained
+                    // suffix instead of replaying old phase lines as new.
+                    let mut start = previous.text.len().saturating_sub(256);
+                    while !previous.text.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    let anchor = &previous.text[start..];
+                    stream
+                        .text
+                        .rfind(anchor)
+                        .filter(|_| !anchor.is_empty())
+                        .map_or(stream.text.as_str(), |at| &stream.text[at + anchor.len()..])
+                });
+                self.sink.output(id, fresh);
             }
             task.combined = Some(match captured {
                 Ok(stream) => stream,
@@ -1739,6 +1747,7 @@ mod tests {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             bg.set_sink(Some(tx));
             assert!(bg.adopt(&id));
+            assert_eq!(bg.subscription_target(&id).unwrap(), id, "adoption restores the observer without a duplicate lifecycle start");
             assert!(bg.snapshot(&id).unwrap().running);
             std::fs::write(dir.path().join("release"), "").unwrap();
             let done = next(&mut rx).await;

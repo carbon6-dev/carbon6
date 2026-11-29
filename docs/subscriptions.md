@@ -91,6 +91,10 @@ terminal results are validated against the accepted capability result schema.
 The head forwards changes to the current parent owner, without polling or a
 model call. These live observations are advisory; after recovery an unrestored
 wait reports observer unavailable. The adapter is not a remote status scraper.
+Mirrored capability lifecycle events are non-waking: the capability's existing
+child-report path remains responsible for ordinary completion, while an
+explicit subscription owns its one-shot condition notice. Registering a
+queued run does not start an unsolicited model turn.
 
 ## Polling feedback and editable prompts
 
@@ -111,6 +115,8 @@ command. It detects loop-shaped polling, reads the editable note from the
 process's private directory and uses an atomic create-new marker for once-per-
 turn feedback. It neither rewrites commands nor replaces other preflight hooks.
 The successful-wait post-tool entry is independent of that feedback marker.
+Ordinary filesystem/FIFO gate loops are not status-service polling and remain
+allowed; a shell `test` or `[` alone is not evidence of a status query.
 
 ## Notices and recovery
 

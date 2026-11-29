@@ -139,7 +139,16 @@ impl Subscriptions {
         self.send_observed(event, None);
     }
 
-    pub(crate) fn send_observed(self: &Arc<Self>, mut event: TaskEvent, phase: Option<&str>) {
+    pub(crate) fn send_observed(self: &Arc<Self>, event: TaskEvent, phase: Option<&str>) {
+        self.observe(event, phase, true);
+    }
+
+    /// Reattach observation without inventing another task start in the journal.
+    pub(crate) fn restore(self: &Arc<Self>, event: TaskEvent) {
+        self.observe(event, None, false);
+    }
+
+    fn observe(self: &Arc<Self>, mut event: TaskEvent, phase: Option<&str>, announce: bool) {
         let mut state = self.state.lock().unwrap();
         let id = event.id.clone();
         let is_new = !state.tasks.contains_key(&id);
@@ -174,7 +183,9 @@ impl Subscriptions {
         if subscribed {
             event.notify = false;
         }
-        self.publish(event.clone());
+        if announce {
+            self.publish(event.clone());
+        }
         if let Some(phase) = changed_phase.filter(|_| !terminal(event.state)) {
             let mut progress = event;
             progress.state = TaskState::Progress;
@@ -420,7 +431,7 @@ pub fn polling_loop(command: &str) -> bool {
         && words.contains(&"do")
         && words.contains(&"done")
         && words.contains(&"sleep")
-        && words.iter().any(|w| matches!(*w, "status" | "check" | "checks" | "show" | "list" | "inspect" | "ps" | "kill" | "test" | "["))
+        && words.iter().any(|w| matches!(*w, "status" | "check" | "checks" | "show" | "list" | "inspect" | "ps" | "kill"))
 }
 
 impl PollingDetector {
@@ -598,6 +609,8 @@ mod tests {
         assert!(!detector.check("widget set status ready"));
         assert!(detector.check("until widget status run-a; do sleep 30; done"));
         assert!(!polling_loop("for item in a b; do echo $item; done"));
+        assert!(!polling_loop("while [ ! -f gate ]; do sleep 0.05; done; compile-widget"), "file gates are not status-service polling");
+        assert!(!polling_loop("until test -p gate; do sleep 0.05; done"), "ordinary shell synchronization remains allowed");
         assert!(!polling_loop("echo 'sleep 30'"));
         assert!(!polling_loop("widget status run-a"));
     }

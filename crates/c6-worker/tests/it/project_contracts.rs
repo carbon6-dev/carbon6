@@ -12,6 +12,7 @@ const LIST: &str = "WIDGET-LIST";
 const LAUNCH: &str = "WIDGET-LAUNCH";
 const CHILD: &str = "WIDGET-CHILD-PROCEDURE";
 const STATUS: &str = "WIDGET-STATUS";
+const WAIT: &str = "WIDGET-WAIT";
 const POLICY_V1: &str = "Keep the widget interface stable.";
 const POLICY_V2: &str = "Keep widget adapters separate.";
 
@@ -207,13 +208,40 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     let v2 = system_for(&mock, LAUNCH);
     assert!(v2.contains(POLICY_V2) && !v2.contains(POLICY_V1));
 
+    mock.push_about(
+        WAIT,
+        Reply::ToolCalls(vec![(
+            "wait_for".into(),
+            json!({
+                "capability_run":run_id,"until":"finished","timeout":900
+            })
+            .to_string(),
+        )]),
+    );
+    write(&http, &api, Method::POST, &messages_path, json!({"text": WAIT})).await;
+    let waited = completed_turn(&http, &api, &session.id, WAIT, &mock).await;
+    assert!(waited.iter().any(|event| matches!(&event.kind,
+        EventKind::ToolResult { tool, is_error:false, output, .. }
+            if tool == "wait_for" && output.contains(c6_tools::subscriptions::WAIT_ACCEPTED))));
+
     // Match the explicit query before the optional waking report if the
     // parent happens to receive both in the same turn.
     mock.push_about(STATUS, tool_reply(json!({"run_id": run_id})));
     mock.push_about(STATUS, Reply::Text("Read the structured widget result.".into()));
+    let finished = format!("capability:{run_id} reached finished");
+    mock.push_about_all(&[&finished, "widget-panel-ready"], Reply::Text("Received the capability subscription result.".into()));
     mock.push_about_all(&["Subagent ", "widget-panel-ready"], Reply::Text("Received the widget report.".into()));
     child_gate.notify_one();
     completed_turn(&http, &api, child_id, CHILD, &mock).await;
+    let notified = completed_turn(&http, &api, &session.id, &finished, &mock).await;
+    assert_eq!(
+        notified
+            .iter()
+            .filter(|event| matches!(&event.kind,
+        EventKind::User { text, .. } if text.contains(&finished)))
+            .count(),
+        1
+    );
     let child_system = system_for(&mock, CHILD);
     assert!(child_system.contains(POLICY_V2) && !child_system.contains(POLICY_V1));
     let child_request = mock.requests().into_iter().find(|r| r["messages"].to_string().contains(CHILD)).unwrap();

@@ -344,7 +344,8 @@ async fn mid_turn_input(input: PendingInput, expected: &str) {
     let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, vec!["system", "user", "assistant", "tool", "user"]);
     assert_eq!(msgs[4]["content"], expected);
-    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 13);
+    assert!(reqs[0]["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "wait_for"));
 
     // The recorded log rebuilds the same conversation.
     let events = vec_sink.events.lock().unwrap().clone();

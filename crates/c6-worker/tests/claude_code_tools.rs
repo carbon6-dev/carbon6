@@ -115,7 +115,7 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     }
     assert_eq!(
         setting["core"],
-        json!(["Task", "SendMessage", "doc", "Work", "Carbon6", "Remember", "Forget", "TaskPropose", "TaskWithdraw"])
+        json!(["Task", "SendMessage", "doc", "Work", "Carbon6", "Remember", "Forget", "TaskPropose", "TaskWithdraw", "wait_for"])
     );
     let available: Vec<&str> = setting["available"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(available.contains(&"PublishFile") && !available.contains(&"Bash"), "{available:?}");
@@ -241,9 +241,12 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     assert_eq!(settings["effortLevel"], "high");
     assert_eq!(settings["disableAllHooks"], false);
     let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-    assert_eq!(pre.len(), 1);
+    assert_eq!(pre.len(), 2, "lease rewriting and advisory polling stay independent in native-all mode");
     assert_eq!(pre[0]["matcher"], "Bash");
     assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().contains(" lease-hook --cli "));
+    assert_eq!(pre[1]["matcher"], "Bash");
+    assert!(pre[1]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
+    assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
     worker.stop();
     head.shutdown().await.unwrap();
 }

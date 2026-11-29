@@ -6753,7 +6753,7 @@ EOF
         let launch = Launch {
             conversation: "0199-session".into(),
             effort: Some("high".into()),
-            settings: Some(r#"{"hooks":{}}"#.into()),
+            settings: Some(r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"keep-user-hook"}]}]}}"#.into()),
             // A NUL (as in a mail quoted in the memex brief) can't go on a
             // command line: it's left out, and the guidance goes by file.
             system_prompt: Some("carbon6's\0 guidance.".into()),
@@ -6785,7 +6785,15 @@ EOF
         let end =
             p.turn(2, inputs, true, Some("CONTEXT"), "opus", &sink, &Joining::default, &more, &CancellationToken::new()).await.unwrap();
         assert_eq!(end.reason, Some(TurnEndReason::Completed));
-        assert_eq!(std::fs::read_to_string(dir.path().join("settings.txt")).unwrap(), r#"{"hooks":{}}"#, "the head's hooks are passed on");
+        let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("settings.txt")).unwrap()).unwrap();
+        assert_eq!(
+            settings["hooks"]["Stop"],
+            serde_json::json!([{"hooks":[{"type":"command","command":"keep-user-hook"}]}]),
+            "the head's hooks are passed on"
+        );
+        assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
+        assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
         assert_eq!(std::fs::read_to_string(dir.path().join("system.txt")).unwrap(), "carbon6's guidance.", "in its system prompt");
         assert!(std::fs::read_to_string(dir.path().join("args.txt")).unwrap().contains("--append-system-prompt-file"), "from a file");
         assert_eq!(

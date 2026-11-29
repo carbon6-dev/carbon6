@@ -5072,7 +5072,7 @@ impl Actor {
                         if matches!(ev.state, c6_tools::TaskState::Progress | c6_tools::TaskState::Stalled | c6_tools::TaskState::Subscription) {
                             if ev.notify {
                                 let input = PendingInput {
-                                    command_id: if ev.state == c6_tools::TaskState::Subscription { ev.id.clone() } else { Uuid::now_v7().to_string() },
+                                    command_id: if ev.state == c6_tools::TaskState::Subscription { ev.id.clone() } else { uuid::Uuid::now_v7().to_string() },
                                     command: "task-notification".into(),
                                     text: format!("Background observation for {}: {}\n{}", ev.id, ev.description, ev.output),
                                     task_notice: Some(c6_proto::TaskNotice {
