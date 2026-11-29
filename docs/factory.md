@@ -51,6 +51,17 @@ The head's migrated `line_runs` ledger retains the accepted contract snapshot fo
 ### 2.4 Subscriptions instead of polling
 Long commands and CI runs report **state changes** (compile phase, lock wait, test progress, CI stage) as notices; agents subscribe and stop polling. Keep-warm covers the waits. "Observer unavailable" is a state, not a reason to give up.
 
+**First slice implemented:** [subscriptions](subscriptions.md) observe local
+shell tasks, native background tasks and structured project capability runs.
+`wait_for` registers a one-shot condition and ends the current turn; condition,
+timeout and observer-loss notices use the existing batching and spending
+controls. Editable progress patterns and silence thresholds report observations,
+not invented success. Capability statuses come from durable child transitions
+and validated result schemas, without a built-in CI service or status scraper.
+Observers are worker-local: recovery explicitly reports unavailable rather than
+silently recreating a remote wait. Native polling feedback, capability preflight,
+lease rewriting and the successful-wait post-tool hook remain independent.
+
 ### 2.5 The management agents (watchers with a job, not generic retrospectives)
 Each reads the **ledger and measurements**, not raw transcripts, and acts through cards and line rules:
 - **Throughput agent.** Watches stage durations, queue lengths, slot contention, idle stages, rework loops, and validation invocations per change. Proposes process changes with an expected saving, from a generic catalogue of levers (batching, pipelining, sharing identical builds, consolidating fragmented validation runs, scoping diagnostics, slot limits): e.g. batch these five items; start N+1 while N validates; two sessions build the same commit — share; these three narrow runs each rebuilt the same dependencies — use the contract's consolidated run; this stage is 70% of wall clock. Each proposal is a card; accepted ones become line rules; it then **measures** the result against the line's own history and reports whether the saving happened (and reverts the rule if it didn't).
