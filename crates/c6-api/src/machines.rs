@@ -39,6 +39,10 @@ pub struct MachineBuildLease {
     pub since_ms: i64,
     pub queued: bool,
     pub position: usize,
+    /// CPU, memory and namespace admission still apply when this partition
+    /// is absent from disk telemetry; no disk-headroom guarantee is made.
+    #[serde(default)]
+    pub disk_headroom_unknown: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

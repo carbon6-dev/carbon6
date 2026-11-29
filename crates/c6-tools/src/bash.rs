@@ -513,6 +513,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admitted_build_caveat_is_retained_in_live_and_held_background_output() {
+        use crate::background::{CommandLease, CommandScheduler, CommandTicket};
+        struct Ready;
+        impl CommandScheduler for Ready {
+            fn namespace(&self, _: &str, _: &std::path::Path) -> Option<String> {
+                Some("/output/shared".into())
+            }
+            fn enqueue(&self, _: &str, _: String) -> Box<dyn CommandTicket> {
+                Box::new(Ready)
+            }
+        }
+        #[async_trait]
+        impl CommandTicket for Ready {
+            fn message(&self) -> String {
+                "queued".into()
+            }
+            async fn wait(&self, _: &tokio_util::sync::CancellationToken) -> std::io::Result<Box<dyn CommandLease>> {
+                Ok(Box::new(Ready))
+            }
+        }
+        impl CommandLease for Ready {
+            fn notice(&self) -> Option<String> {
+                Some("disk headroom unknown".into())
+            }
+            fn launched(&mut self, pgid: Option<i32>) -> std::io::Result<()> {
+                assert!(pgid.is_some());
+                Ok(())
+            }
+        }
+        for held in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = ctx(dir.path(), Default::default());
+            if held {
+                ctx.session.background.set_held_dir(dir.path().join("held"));
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            ctx.session.background.set_sink(Some(tx));
+            ctx.session.background.set_command_scheduler(Arc::new(Ready));
+            let result = Bash.call(&ctx, json!({"command":"printf done"})).await;
+            assert!(!result.is_error);
+            c6_testkit::within("the admitted build to finish", async {
+                loop {
+                    let event = rx.recv().await.unwrap();
+                    if event.state == crate::TaskState::Finished {
+                        break;
+                    }
+                }
+            })
+            .await;
+            let output = ctx.session.background.snapshot("bg1").unwrap();
+            assert!(output.stdout.text.contains("disk headroom unknown\n"));
+            assert!(output.stdout.text.ends_with("done"));
+        }
+    }
+
+    #[tokio::test]
     async fn long_output_keeps_its_end_inline_and_all_of_it_in_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path(), Default::default());

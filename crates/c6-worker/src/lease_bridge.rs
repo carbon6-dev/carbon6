@@ -121,7 +121,7 @@ async fn serve(stream: UnixStream, manager: Arc<Manager>) -> anyhow::Result<()> 
             result = &mut wait => {
                 let mut lease = result?;
                 lease.launched(Some(pgid))?;
-                send(&mut write, json!({"granted": true})).await?;
+                send(&mut write, json!({"granted": true, "message": lease.notice()})).await?;
                 // Ownership now belongs to the process group, not the socket.
                 return Ok(());
             },
@@ -140,11 +140,11 @@ async fn acquire(socket: &Path, request: &Request) -> anyhow::Result<()> {
     let mut reader = connect(socket, request).await?;
     loop {
         let reply: Value = serde_json::from_str(&line(&mut reader).await?)?;
-        if reply["granted"] == true {
-            return Ok(());
-        }
         if let Some(message) = reply["message"].as_str() {
             eprintln!("{message}");
+        }
+        if reply["granted"] == true {
+            return Ok(());
         }
     }
 }
@@ -412,6 +412,32 @@ mod tests {
         let mut observed = sample();
         manager.observe(&mut observed).unwrap();
         assert!(observed.build_leases.is_empty(), "preflight classification must not acquire a lease");
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_partition_grant_carries_a_visible_admission_caveat() {
+        let (dir, manager, _server, socket) = fixture();
+        let mut unknown = sample();
+        unknown.disks.clear();
+        manager.observe(&mut unknown).unwrap();
+        let request = Request {
+            command: "compile-widget".into(),
+            cwd: dir.path().into(),
+            session: "owner".into(),
+            namespace: Some(dir.path().canonicalize().unwrap()),
+            pgid: Some(nix::unistd::getpgrp().as_raw()),
+        };
+        let mut reader = connect(&socket, &request).await.unwrap();
+        let grant = c6_testkit::within("admission without disk telemetry", async {
+            loop {
+                let reply: Value = serde_json::from_str(&line(&mut reader).await.unwrap()).unwrap();
+                if reply["granted"] == true {
+                    break reply;
+                }
+            }
+        })
+        .await;
+        assert!(grant["message"].as_str().unwrap().contains("disk headroom unknown"));
     }
 
     #[tokio::test]

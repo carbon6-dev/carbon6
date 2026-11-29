@@ -424,6 +424,7 @@ fn History(mut samples: Vec<MachineSample>, current: Option<MachineSample>, star
                         <Go to=View::session(&lease.session_id) class="text-sky-700 hover:underline dark:text-sky-400">{lease.session_id.clone()}</Go>
                         <span class="ml-2 text-muted">{if lease.queued { format!("queued · position {}", lease.position) } else { "running".into() }}</span>
                         <span class="ml-2 text-muted">{format!("since {}", crate::when::ago(now_ms() - lease.since_ms))}</span>
+                        {lease.disk_headroom_unknown.then(|| view! { <p class="text-amber-700 dark:text-amber-400">"disk headroom unknown · CPU, memory and namespace limits still apply"</p> })}
                         <p class="break-all font-mono">{lease.command}</p><p class="break-all text-muted">{lease.namespace}</p>
                     </div>
                 }).collect_view()}</div>

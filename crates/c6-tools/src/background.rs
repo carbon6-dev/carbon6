@@ -102,6 +102,10 @@ pub trait CommandTicket: Send + Sync {
 }
 
 pub trait CommandLease: Send {
+    /// A visible admission caveat retained beside the command's output.
+    fn notice(&self) -> Option<String> {
+        None
+    }
     /// Called as soon as the held shell has a process identity. A missing
     /// identity must not silently release a possibly running command.
     fn launched(&mut self, pgid: Option<i32>) -> std::io::Result<()>;
@@ -876,6 +880,9 @@ impl Background {
         let mut proc = BackgroundProc::new(command, TaskKind::Shell, notify, child.id().map(|p| Pid::from_raw(p as i32)), None);
         proc.remote = remote_pidfile;
         let proc = Arc::new(proc);
+        if let Some(note) = lease.as_ref().and_then(|lease| lease.notice()) {
+            proc.push_output(format!("{note}\n").as_bytes(), false);
+        }
         // Keep the combined incremental view in pipe-read order, while also
         // retaining each stream independently for non-destructive inspection.
         for (mut reader, is_stderr) in [(stdout, false), (stderr, true)] {
@@ -984,6 +991,9 @@ impl Background {
         let meta = HeldMeta { command: command.to_owned(), notify, pgid: pgid.map_or(0, |p| p.as_raw()) };
         std::fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap_or_default())?;
         let proc = Arc::new(BackgroundProc::new(command, TaskKind::Shell, notify, pgid, None));
+        if let Some(note) = lease.as_ref().and_then(|lease| lease.notice()) {
+            proc.push_output(format!("{note}\n").as_bytes(), false);
+        }
         follow(out, code.clone(), pgid, proc.clone(), false);
         follow(err, code.clone(), pgid, proc.clone(), true);
         self.procs.lock().unwrap().insert(id.clone(), proc.clone());

@@ -40,7 +40,9 @@ function sample(at, generation) {
     swap_used: generation ? 200 : 100, swap_total: 1000, oom_kills: 0,
     pressure: {}, disks: [{ mount: '/', filesystem: 'fixturefs', total: 1000,
       used: generation ? 650 : 250, available: generation ? 350 : 750,
-      inodes_used: 50 }], sessions: [] };
+      inodes_used: 50 }], sessions: [], build_slots: 4,
+    build_leases: [{ session_id: 'fixture-build', command: 'compile-widget', namespace: '/output/widget',
+      since_ms: at, queued: false, position: 0, disk_headroom_unknown: true }] };
 }
 
 async function check(browser, origin, engine, viewport) {
@@ -120,6 +122,7 @@ async function check(browser, origin, engine, viewport) {
       && [...document.querySelectorAll('[data-machine-card] svg path, [data-machine-panel] figure path')]
         .every(path => path.getAttribute('d')));
     await settle(page);
+    await page.locator('[data-machine-panel]').getByText('disk headroom unknown · CPU, memory and namespace limits still apply', { exact: true }).waitFor();
     assert.equal(countHistory(), 11, 'one history request per card plus the selected machine detail');
     const timers = await page.evaluate(() => __machinesPoll.ids());
     assert(timers.length >= 2, 'inventory and selected-detail polling timers installed');

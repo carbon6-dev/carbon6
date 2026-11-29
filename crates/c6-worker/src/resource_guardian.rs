@@ -74,13 +74,16 @@ impl Guardian {
 
     /// Independent folder growth can warn sooner than a noisy partition
     /// sample (other processes may free space while build folders grow).
-    pub(crate) fn folders(&mut self, now: i64, folders: &[MachineBuildFolder], available: u64, config: &Config) -> bool {
+    pub(crate) fn folders(&mut self, now: i64, folders: &[MachineBuildFolder], available: Option<u64>, config: &Config) -> bool {
         let bytes = folders.iter().fold(0u64, |sum, folder| sum.saturating_add(folder.bytes));
-        let warning = self.previous_folders.is_some_and(|(then, prior)| {
-            let growth = bytes.saturating_sub(prior);
-            projected(available, available.saturating_add(growth), now.saturating_sub(then), config.forecast_secs) < config.warning_bytes
+        let warning = available.is_some_and(|available| {
+            self.previous_folders.is_some_and(|(then, prior)| {
+                let growth = bytes.saturating_sub(prior);
+                projected(available, available.saturating_add(growth), now.saturating_sub(then), config.forecast_secs)
+                    < config.warning_bytes
+            })
         });
-        self.previous_folders = Some((now, bytes));
+        self.previous_folders = available.map(|_| (now, bytes));
         warning
     }
 }
@@ -211,6 +214,18 @@ mod tests {
         let config = Config { warning_bytes: 0, memory_reserve: 0, ..Default::default() };
         guardian.sample(&MachineSample::default(), &config);
         assert!(guardian.needs_notice("one"));
+    }
+
+    #[test]
+    fn unknown_disk_headroom_does_not_trigger_a_zero_space_growth_forecast() {
+        let mut guardian = Guardian::default();
+        let config = Config { warning_bytes: 100, forecast_secs: 10, ..Default::default() };
+        let folders = |bytes| vec![MachineBuildFolder { bytes, ..Default::default() }];
+        assert!(!guardian.folders(1000, &folders(100), Some(1000), &config));
+        assert!(!guardian.folders(2000, &folders(500), None, &config));
+        assert!(!guardian.folders(3000, &folders(900), None, &config));
+        assert!(!guardian.folders(4000, &folders(1300), Some(1000), &config), "returning telemetry starts a measured baseline");
+        assert!(guardian.folders(5000, &folders(1700), Some(1000), &config), "known headroom still forecasts growth");
     }
 
     #[test]

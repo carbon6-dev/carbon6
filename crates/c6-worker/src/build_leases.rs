@@ -136,7 +136,7 @@ struct Entry {
     pgid: Option<i32>,
     memory: u64,
     disk: u64,
-    initial_free: u64,
+    initial_free: Option<u64>,
     peak_memory: u64,
     peak_disk: u64,
 }
@@ -147,7 +147,7 @@ impl Entry {
         serde_json::to_string(&(&self.command, &self.namespace)).unwrap_or_default()
     }
 
-    fn view(&self, position: usize) -> MachineBuildLease {
+    fn view(&self, position: usize, sample: &MachineSample) -> MachineBuildLease {
         MachineBuildLease {
             session_id: self.session_id.clone(),
             command: self.command.clone(),
@@ -155,6 +155,7 @@ impl Entry {
             since_ms: self.since_ms,
             queued: position > 0,
             position,
+            disk_headroom_unknown: disk_for(sample, Path::new(&self.namespace)).is_none(),
         }
     }
 }
@@ -301,7 +302,8 @@ impl Manager {
             let rss = sample.sessions.iter().find(|s| s.session_id == entry.session_id).map_or(0, |s| s.rss);
             entry.peak_memory = entry.peak_memory.max(rss);
             if let Some(disk) = disk_for(sample, Path::new(&entry.namespace)) {
-                entry.peak_disk = entry.peak_disk.max(entry.initial_free.saturating_sub(disk.available));
+                let initial = entry.initial_free.get_or_insert(disk.available);
+                entry.peak_disk = entry.peak_disk.max(initial.saturating_sub(disk.available));
             }
         }
         for id in finished {
@@ -327,8 +329,8 @@ impl Manager {
             .saved
             .active
             .values()
-            .map(|e| e.view(0))
-            .chain(state.queue.iter().enumerate().map(|(i, e)| e.view(i + 1)))
+            .map(|e| e.view(0, sample))
+            .chain(state.queue.iter().enumerate().map(|(i, e)| e.view(i + 1, sample)))
             .take(512)
             .collect();
         state.sample = Some(sample.clone());
@@ -342,8 +344,8 @@ impl Manager {
         Ok(notice)
     }
 
-    pub(crate) fn available_disk(&self) -> u64 {
-        self.state.lock().unwrap().sample.as_ref().and_then(|s| disk_for(s, &self.directory)).map_or(0, |d| d.available)
+    pub(crate) fn available_disk(&self) -> Option<u64> {
+        self.state.lock().unwrap().sample.as_ref().and_then(|s| disk_for(s, &self.directory)).map(|d| d.available)
     }
 
     pub(crate) fn scoped_sample(&self, sample: &MachineSample) -> MachineSample {
@@ -381,8 +383,8 @@ fn capacity(state: &mut State, sample: &MachineSample, directory: &Path) {
     let disk = disk_for(sample, directory);
     state.slots = (if sample.cpu_count == 0 { 0 } else { (sample.cpu_count / c.cores_per_slot).max(1) })
         .min(sample.memory_total.saturating_sub(c.memory_reserve).checked_div(c.memory_per_slot).unwrap_or(0) as usize)
-        .min(disk.map_or(0, |d| d.available.saturating_sub(c.disk_reserve) / c.disk_per_slot) as usize);
-    state.critical = disk.is_none_or(|d| (d.available as f64) < d.total as f64 * c.critical_percent / 100.0);
+        .min(disk.map_or(usize::MAX, |d| (d.available.saturating_sub(c.disk_reserve) / c.disk_per_slot) as usize));
+    state.critical = disk.is_some_and(|d| (d.available as f64) < d.total as f64 * c.critical_percent / 100.0);
     state.critical |= sample.memory_total > 0 && sample.memory_available < c.memory_reserve;
 }
 
@@ -414,7 +416,7 @@ impl CommandScheduler for Scheduler {
             pgid: None,
             memory: estimate.memory.max(state.config.memory_per_slot),
             disk: estimate.disk.max(state.config.disk_per_slot),
-            initial_free: 0,
+            initial_free: None,
             peak_memory: 0,
             peak_disk: 0,
         };
@@ -466,7 +468,13 @@ impl CommandTicket for Ticket {
         } else {
             ""
         };
-        format!("queued: build slot busy on {worker}, position {position}{eta}{reason}")
+        let disk_note = state
+            .queue
+            .iter()
+            .find(|e| e.id == self.id)
+            .filter(|e| state.sample.as_ref().is_some_and(|sample| disk_for(sample, Path::new(&e.namespace)).is_none()))
+            .map_or("", |_| "; disk headroom unknown (CPU, memory and namespace limits still apply)");
+        format!("queued: build slot busy on {worker}, position {position}{eta}{reason}{disk_note}")
     }
 
     async fn wait(&self, cancel: &CancellationToken) -> std::io::Result<Box<dyn CommandLease>> {
@@ -494,7 +502,7 @@ impl Ticket {
         // FIFO is deliberate: a large build must not starve behind small ones.
         let Some(entry) = state.queue.front().filter(|e| e.id == self.id) else { return Ok(None) };
         let Some(sample) = &state.sample else { return Ok(None) };
-        let Some(disk) = disk_for(sample, Path::new(&entry.namespace)) else { return Ok(None) };
+        let disk = disk_for(sample, Path::new(&entry.namespace));
         // Session RSS and partition growth are shared observations, not
         // exclusive command accounting. Crediting them to every concurrent
         // lease could under-reserve; retain the full budgets until death.
@@ -512,12 +520,14 @@ impl Ticket {
             || namespace_busy
             || entry.namespace == "unresolved namespace"
             || sample.memory_available < memory.saturating_add(entry.memory).saturating_add(state.config.memory_reserve)
-            || disk.available < reserved_disk.saturating_add(entry.disk).saturating_add(state.config.disk_reserve)
-            || (disk.available as f64) < disk.total as f64 * state.config.critical_percent / 100.0
+            || disk.is_some_and(|disk| {
+                disk.available < reserved_disk.saturating_add(entry.disk).saturating_add(state.config.disk_reserve)
+                    || (disk.available as f64) < disk.total as f64 * state.config.critical_percent / 100.0
+            })
         {
             return Ok(None);
         }
-        let free = disk.available;
+        let free = disk.map(|disk| disk.available);
         let mut entry = state.queue.pop_front().expect("front checked");
         entry.since_ms = (self.manager.clock)();
         entry.initial_free = free;
@@ -538,6 +548,15 @@ struct Lease {
 }
 
 impl CommandLease for Lease {
+    fn notice(&self) -> Option<String> {
+        let state = self.manager.state.lock().unwrap();
+        let entry = state.saved.active.get(&self.id)?;
+        let sample = state.sample.as_ref()?;
+        disk_for(sample, Path::new(&entry.namespace))
+            .is_none()
+            .then(|| "disk headroom unknown (CPU, memory and namespace limits still apply)".into())
+    }
+
     fn launched(&mut self, pgid: Option<i32>) -> std::io::Result<()> {
         self.launched = true;
         let mut state = self.manager.state.lock().unwrap();
@@ -647,6 +666,76 @@ mod tests {
         assert!(futures::poll!(wait.as_mut()).is_pending());
         manager.observe_with(&mut sample(), |pgid| pgid == 101).unwrap();
         let _three = c6_testkit::within("memory budget after an existing holder exits", wait).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_disk_headroom_admits_with_visible_notes_but_keeps_cpu_memory_and_namespace_limits() {
+        let (_directory, manager, _clock) = fixture();
+        let mut observation = sample();
+        observation.disks.clear();
+        observation.cpu_count = 2;
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        assert_eq!(observation.build_slots, 1, "unmeasured disk must not turn CPU capacity into zero");
+        let first = ticket(&manager, "one", "/output/shared");
+        assert!(first.message().contains("disk headroom unknown"));
+        let mut lease = first.wait(&CancellationToken::new()).await.unwrap();
+        assert!(lease.notice().unwrap().contains("disk headroom unknown"));
+        lease.launched(Some(101)).unwrap();
+        drop(lease);
+        let other = ticket(&manager, "two", "/output/other");
+        let cancel = CancellationToken::new();
+        let mut wait = Box::pin(other.wait(&cancel));
+        assert!(futures::poll!(wait.as_mut()).is_pending(), "CPU slots still apply");
+        observation.cpu_count = 8;
+        observation.memory_available = 150;
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        assert_eq!(observation.build_slots, 4);
+        assert!(futures::poll!(wait.as_mut()).is_pending(), "live memory reservations still apply");
+        observation.memory_available = 1000;
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        let mut other_lease = c6_testkit::within("memory headroom to admit an unmeasured partition", wait).await.unwrap();
+        other_lease.launched(Some(102)).unwrap();
+        drop(other_lease);
+        let shared = ticket(&manager, "three", "/output/shared/nested");
+        let mut wait = Box::pin(shared.wait(&cancel));
+        assert!(futures::poll!(wait.as_mut()).is_pending(), "overlapping namespaces still exclude each other");
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        assert_eq!(observation.build_leases.len(), 3);
+        assert!(observation.build_leases.iter().all(|lease| lease.disk_headroom_unknown));
+        manager.observe_with(&mut observation, |pgid| pgid == 101).unwrap();
+        let _shared = c6_testkit::within("the unmeasured namespace to release after holder death", wait).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn returning_disk_telemetry_reinstates_checks_without_inventing_growth_from_an_unknown_baseline() {
+        let (_directory, manager, _clock) = fixture();
+        let mut unknown = sample();
+        unknown.disks.clear();
+        manager.observe_with(&mut unknown, |_| false).unwrap();
+        let first = ticket(&manager, "one", "/output/one");
+        let mut lease = first.wait(&CancellationToken::new()).await.unwrap();
+        lease.launched(Some(101)).unwrap();
+        let mut measured = sample();
+        measured.disks[0].available = 50;
+        manager.observe_with(&mut measured, |_| false).unwrap();
+        assert!(lease.notice().is_none());
+        assert!(!measured.build_leases[0].disk_headroom_unknown);
+        {
+            let state = manager.state.lock().unwrap();
+            let entry = state.saved.active.values().next().unwrap();
+            assert_eq!(entry.initial_free, Some(50));
+            assert_eq!(entry.peak_disk, 0, "unknown initial free space is not a measured zero");
+            // Pre-change persisted numeric baselines still deserialize.
+            let mut legacy = serde_json::to_value(entry).unwrap();
+            legacy["initial_free"] = serde_json::json!(1000);
+            assert_eq!(serde_json::from_value::<Entry>(legacy).unwrap().initial_free, Some(1000));
+        }
+        let second = ticket(&manager, "two", "/output/two");
+        let cancel = CancellationToken::new();
+        let mut wait = Box::pin(second.wait(&cancel));
+        assert!(futures::poll!(wait.as_mut()).is_pending(), "measured disk limits resume for new admissions");
+        manager.observe_with(&mut sample(), |_| false).unwrap();
+        let _second = c6_testkit::within("measured free space recovery", wait).await.unwrap();
     }
 
     #[tokio::test]

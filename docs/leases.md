@@ -74,8 +74,20 @@ leases retain their full estimated memory and disk-growth reservations until
 their process groups disappear; shared session/partition observations are not
 credited against individual reservations. This deliberately double-counts some
 current usage rather than under-reserving concurrent work. No namespace can
-have overlapping holders. Missing telemetry holds admission. Returning
+have overlapping holders. Missing CPU/memory telemetry holds admission. Returning
 headroom or a released holder wakes waiters without model polling.
+
+Disk telemetry is optional **per partition**, not a reason to wait forever.
+When the sampler omits the worker-state or lease-namespace partition (for
+example an overlay filesystem), admission uses the available CPU and memory
+budgets and still excludes overlapping namespaces. That lease has no disk
+headroom guarantee: its queue/admission output and Machines page visibly say
+**disk headroom unknown**. Known partitions still enforce their disk budgets
+and critical-space floors. Completely missing machine telemetry, unknown
+memory/CPU capacity, invalid namespace identity, corrupt state or invalid
+settings continue to hold admission. If disk telemetry returns, disk checks
+resume for new admissions and growth estimates start at the first known sample;
+unknown disk space is never treated as zero free space or a measured baseline.
 
 Leases record command, namespace, owning session, start time and process group
 in `build-leases.json`. The sampler releases a launched lease **only when the
