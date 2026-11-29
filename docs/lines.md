@@ -71,7 +71,7 @@ edits the live contract.
 
 ## Ledger and measurements
 
-Migration `0080_line_ledger.sql` adds head-owned `line_runs`: one record per
+Migration `0081_line_ledger.sql` adds head-owned `line_runs`: one record per
 work item per stage run, with a partial unique index for the current run.
 Each record retains the accepted contract snapshot plus:
 

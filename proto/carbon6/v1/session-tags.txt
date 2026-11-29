@@ -452,3 +452,6 @@ carbon6.v1.SpecRefreshed 3 repeated:string tools
 carbon6.v1.UserInput 19 bool trim_context
 carbon6.v1.CreateSession 54 optional:string project_contract_json
 carbon6.v1.CreateSession 55 optional:string project_contract_prompt
+carbon6.v1.BackgroundTask 11 optional:int32 process_exit_code
+carbon6.v1.ToolResult 8 optional:int32 exit_code
+carbon6.v1.ToolResult 9 optional:string log_path

@@ -117,6 +117,7 @@ pub fn scope(name: &str) -> Option<Scope> {
         "attention.",
         "work.",
         "projects.",
+        "lines.",
         "marks.",
         "docs.",
         "decks.",
@@ -966,6 +967,8 @@ pub fn list_schema(key: &str) -> Option<Value> {
 /// Routes the assistant does not call, and why (the parity test allows
 /// these).
 pub const NOT_OPERATIONS: &[(&str, &str, &str, Scope)] = &[
+    ("POST", "/api/v1/projects/{id}/lines", "human-only line enrollment; agents read the ledger", Scope::Realm),
+    ("POST", "/api/v1/projects/{id}/lines/owner", "human-only stage owner assignment", Scope::Realm),
     ("GET", "/api/v1/live", "a live WebSocket for the UI", Scope::Realm),
     ("POST", "/api/v1/ui/error", "the web UI reporting that it broke, for the head's log", Scope::Device),
     ("GET", "/api/v1/docs/{id}/exports/{export}/file", "an export's file, to download (docs.exports gives its address)", Scope::Realm),
@@ -1509,6 +1512,20 @@ mod tests {
     }
 
     #[test]
+    fn line_reads_are_realm_scoped_and_human_assignments_are_not_operations() {
+        for (name, path) in [("lines.starter", "/api/v1/lines/starter"), ("projects.lines", "/api/v1/projects/widget/lines")] {
+            assert_eq!(find(name).unwrap().effect, Effect::Read);
+            assert_eq!(scope(name), Some(Scope::Realm));
+            assert_eq!(route_scope("GET", path), Scope::Realm);
+        }
+        for path in ["/api/v1/projects/{id}/lines", "/api/v1/projects/{id}/lines/owner"] {
+            assert_eq!(route_scope("POST", &path.replace("{id}", "widget")), Scope::Realm);
+            assert!(NOT_OPERATIONS.iter().any(|(method, route, _, scope)| *method == "POST" && *route == path && *scope == Scope::Realm));
+            assert!(!ops().iter().any(|op| matches!(op.via, Via::Http { method: "POST", path: route } if route == path)));
+        }
+    }
+
+    #[test]
     fn card_discussion_effects_and_scopes() {
         for (name, effect) in
             [("decisions.discussion", Effect::Read), ("decisions.discuss", Effect::Write), ("decisions.discussion_session", Effect::Write)]
@@ -1547,6 +1564,7 @@ mod tests {
             include_str!("docs/http.rs"),
             include_str!("docs/archive.rs"),
             include_str!("projects.rs"),
+            include_str!("lines.rs"),
             include_str!("decks.rs"),
             include_str!("quotas.rs"),
         ] {

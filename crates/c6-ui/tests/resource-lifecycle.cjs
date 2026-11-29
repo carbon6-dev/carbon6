@@ -167,6 +167,14 @@ async function contract(f, state) {
 
   const content = { architecture_rules: [{ value: 'Validate widget changes before integration.' }] };
   await editor.fill(JSON.stringify(content));
+  const starter = page.getByRole('button', { name: 'Copy starter line into draft', exact: true });
+  await starter.click();
+  await starter.click();
+  const draft = JSON.parse(await editor.inputValue());
+  assert.equal(draft.lines.length, 1, 'copying the starter twice does not duplicate it');
+  assert.deepEqual(draft.lines[0].value.stages.map(stage => stage.name),
+    ['design', 'implement', 'integrate', 'review', 'validate', 'release']);
+  assert.equal(state.contractWrites.length, 0, 'copying a starter only edits the draft');
   const response = () => page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/projects/widget/contract');
   state.rejectContract = true;
   let saved = response();
@@ -195,12 +203,38 @@ async function contract(f, state) {
   await heading(2).click();
   assert.equal(JSON.parse(await editor.inputValue()).architecture_rules[0].value, content.architecture_rules[0].value);
   assert.equal(state.contractWrites.length, 2, 'loading a revision does not save it again');
+
+  f.phase = 'line enrollment and owner handoff';
+  const panel = page.getByRole('region', { name: 'Project lines', exact: true });
+  await panel.getByRole('heading', { name: 'starter · design', exact: true }).waitFor();
+  assert.equal(await panel.locator('[data-line-card]').count(), 0);
+  await panel.getByText('Put work on a line / assign owner', { exact: true }).click();
+  await panel.getByRole('textbox', { name: 'Work item ID', exact: true }).fill('work-widget');
+  await panel.getByRole('textbox', { name: 'Adopted line name', exact: true }).fill('starter');
+  await panel.getByRole('textbox', { name: 'Owner session ID', exact: true }).fill('session-one');
+  await panel.getByRole('spinbutton', { name: 'Queue priority', exact: true }).fill('7');
+  state.rejectLine = true;
+  await panel.getByRole('button', { name: 'Put on line', exact: true }).click();
+  await panel.getByText('Line fixture refused enrollment.', { exact: true }).waitFor();
+  assert.equal(await panel.locator('[data-line-card]').count(), 0, 'failed enrollment invents no card');
+  await panel.getByRole('button', { name: 'Put on line', exact: true }).click();
+  const card = panel.locator('[data-line-card]');
+  await card.getByText('Owner: session-one', { exact: true }).waitFor();
+  assert.equal(await card.count(), 1);
+  assert.deepEqual(state.lineWrites.slice(0, 2), [0, 1].map(() =>
+    ({ work: 'work-widget', line: 'starter', owner_session: 'session-one', priority: 7 })));
+  await panel.getByText('Line fixture refused enrollment.', { exact: true }).waitFor({ state: 'hidden' });
+  await panel.getByRole('textbox', { name: 'Owner session ID', exact: true }).fill('session-two');
+  await panel.getByRole('button', { name: 'Assign owner', exact: true }).click();
+  await card.getByText('Owner: session-two', { exact: true }).waitFor();
+  assert.deepEqual(state.lineWrites[2], { work: 'work-widget', owner_session: 'session-two' });
+  assert.equal(await card.count(), 1, 'handoff replaces the current owner rather than duplicating a card');
 }
 
 async function check(browser, origin, engine, theme, kind) {
   let f;
   const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
-    contractWrites: [], rejectContract: false,
+    contractWrites: [], rejectContract: false, lineWrites: [], lineView: { columns: [], ledger: [] }, rejectLine: false,
     project: { id: 'widget', realm: 'home', version: 1, title: 'Widget project', status: 'active', state: 'quiet',
       labels: [], created_at: 1, updated_at: 1,
       contract_history: [{ version: 1, provenance: { by: 'you', at: 1 },
@@ -224,6 +258,20 @@ async function check(browser, origin, engine, theme, kind) {
               if (url.origin !== origin) return route.fallback();
               if (url.pathname === '/api/v1/projects/widget' && request.method() === 'GET')
                 return route.fulfill({ json: state.project });
+              if (url.pathname === '/api/v1/projects/widget/lines' && request.method() === 'GET')
+                return route.fulfill({ json: state.lineView });
+              if (['/api/v1/projects/widget/lines', '/api/v1/projects/widget/lines/owner'].includes(url.pathname)) {
+                assert.equal(request.method(), 'POST');
+                const input = request.postDataJSON();
+                state.lineWrites.push(input);
+                if (state.rejectLine) {
+                  state.rejectLine = false;
+                  return route.fulfill({ status: 500, json: { error: 'Line fixture refused enrollment.' } });
+                }
+                state.lineView.columns[0].cards = [{ work: input.work, title: 'Widget work', run: 'run-widget',
+                  owner_session: input.owner_session, stage_ms: 1000, last_outcome: 'running' }];
+                return route.fulfill({ json: state.lineView });
+              }
               if (url.pathname !== '/api/v1/projects/widget/contract') return route.fallback();
               assert.equal(request.method(), 'PUT');
               const change = request.postDataJSON();
@@ -234,6 +282,8 @@ async function check(browser, origin, engine, theme, kind) {
               }
               const revision = { version: 2, provenance: { by: 'you', at: 2 }, content: change.contract };
               state.project.contract_history.push(revision);
+              state.lineView.columns = change.contract.lines.flatMap(line => line.value.stages.map(stage =>
+                ({ line: line.value.name, stage: stage.name, cards: [] })));
               return route.fulfill({ json: revision });
             });
             await context.route('**/api/v1/memex/rpc**', async route => {

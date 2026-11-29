@@ -60,7 +60,6 @@ fn tool_events(code: Option<i32>, output: &str) -> Vec<SessionEvent> {
                 }],
                 ..Default::default()
             })),
-            ..Default::default()
         },
         SessionEvent {
             seq: 2,
@@ -73,9 +72,8 @@ fn tool_events(code: Option<i32>, output: &str) -> Vec<SessionEvent> {
                 duration_ms: 50,
                 ..Default::default()
             })),
-            ..Default::default()
         },
-        SessionEvent { seq: 3, ts_ms: 180, kind: Some(Kind::TurnEnded(Default::default())), ..Default::default() },
+        SessionEvent { seq: 3, ts_ms: 180, kind: Some(Kind::TurnEnded(Default::default())) },
     ]
 }
 
@@ -297,7 +295,7 @@ fn structured_capability_results_are_required_and_bound_to_the_named_gate() {
             details: json!({"ci_green":true,"review_clean":true,"run_id":"fake-ci-run"}),
         },
     };
-    assert!(gates(&run, &line.stages[0], &snapshot, &[success.clone()]).0);
+    assert!(gates(&run, &line.stages[0], &snapshot, std::slice::from_ref(&success)).0);
     let mut failed = success;
     failed.result.status = CapabilityStatus::ProductFailed;
     let (passed, evidence) = gates(&run, &line.stages[0], &snapshot, &[failed]);
