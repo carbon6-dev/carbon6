@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use c6_core::{WorkerId, now_ms, protocol_compatible};
 use c6_proto::{
     EnrollRequest, EnrollResponse, EventAck, HeadMsg, Hello, Pong, PtyFrame, Welcome, WorkerMsg, enrollment_server::Enrollment, head_msg,
-    pty_frame, worker_hub_server::WorkerHub, worker_msg,
+    pty_frame, session_command, worker_hub_server::WorkerHub, worker_msg,
 };
 use futures::Stream;
 use prost::Message as _;

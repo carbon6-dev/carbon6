@@ -462,3 +462,12 @@ carbon6.v1.CapabilityObservation 1 string run_id
 carbon6.v1.CapabilityObservation 2 string description
 carbon6.v1.CapabilityObservation 3 string status
 carbon6.v1.CapabilityObservation 4 string summary
+carbon6.v1.SessionStarted 20 string topology_role
+carbon6.v1.SessionStarted 21 TopologyAssignment topology_assignment
+carbon6.v1.SessionStarted 22 repeated:string topology_role_tools
+carbon6.v1.TopologyAssignment 1 string topology_json
+carbon6.v1.TopologyAssignment 2 optional:string role_json
+carbon6.v1.TopologyAssignment 3 optional:string prompt
+carbon6.v1.CreateSession 61 optional:string topology_json
+carbon6.v1.CreateSession 62 optional:string topology_role_json
+carbon6.v1.CreateSession 63 optional:string topology_prompt

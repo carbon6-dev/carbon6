@@ -318,4 +318,6 @@ async fn descendant_refresh_snapshots_pick_up_only_same_realm_contract_changes()
     let other = snapshot(st, "widget-other").await;
     assert!(other.project_contract_json.is_none());
     assert!(other.project_contract_prompt.is_none());
+    assert!(other.topology_json.is_none());
+    assert!(other.topology_role_json.is_none());
 }

@@ -620,7 +620,6 @@ mod tests {
                 seq: 1,
                 ts_ms: 1,
                 kind: Some(session_event::Kind::Started(SessionStarted { topology_role: role.into(), ..Default::default() })),
-                ..Default::default()
             };
             sqlx::query("INSERT INTO events (session_id, seq, ts, data) VALUES (?, 1, 1, ?)")
                 .bind(id)

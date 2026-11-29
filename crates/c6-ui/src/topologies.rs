@@ -215,7 +215,7 @@ pub fn ProjectDefaultTopology(
                     let current_id = current.with(|c| c.content.default_topology.clone());
                     let missing = current_id.filter(|id| !items.iter().any(|t| &t.id == id));
                     view! { <label class="block max-w-sm">"Project default topology"
-                        <select class=INPUT prop:value=move || draft.get().unwrap_or_default() disabled=move || pending.get()
+                        <select class=INPUT aria-label="Project default topology" prop:value=move || draft.get().unwrap_or_default() disabled=move || pending.get()
                             on:change=move |ev| { let id = event_target_value(&ev); draft.set((!id.is_empty()).then_some(id)); }>
                             <option value="">"Plain session"</option>
                             {missing.map(|id| view! { <option value=id>"Current default (unavailable)"</option> })}
@@ -237,6 +237,7 @@ pub fn ProjectDefaultTopology(
 
 type Context = (String, Option<String>);
 type DefaultLoad = Option<(String, Result<Option<String>, String>)>;
+type TopologyLoad = Option<(String, Result<Vec<Topology>, String>)>;
 
 #[derive(Clone, Copy)]
 pub struct SessionTopologySetup {
@@ -245,7 +246,7 @@ pub struct SessionTopologySetup {
     project: Signal<Option<String>>,
     selected: RwSignal<Option<(Context, String)>>,
     default: Memo<Result<Option<String>, String>>,
-    list: LocalResource<Option<(String, Result<Vec<Topology>, String>)>>,
+    list: LocalResource<TopologyLoad>,
 }
 
 impl SessionTopologySetup {
@@ -315,7 +316,7 @@ pub fn SessionTopologyChooser(setup: SessionTopologySetup) -> impl IntoView {
                 Err(_) => "Topology: checking project default".into(),
             }}</summary>
             <label class="block min-w-0">"Session topology"
-                <select class=INPUT prop:value=move || {
+                <select class=INPUT aria-label="Session topology" prop:value=move || {
                     setup.list.track();
                     setup.session().map(|id| id.filter(|id| !id.is_empty()).map_or_else(|| PLAIN.into(), |id| format!("topology:{id}"))).unwrap_or_default()
                 } on:change=move |ev| {

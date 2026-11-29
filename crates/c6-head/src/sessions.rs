@@ -3556,7 +3556,13 @@ async fn original_topology(st: &HeadState, session: &SessionRow) -> anyhow::Resu
             return Ok(None);
         };
         let Some(parent) = st.store.session(parent).await? else { return Ok(None) };
-        anyhow::ensure!(parent.realm == session.realm, "cross-realm session topology ancestry");
+        // A legacy cross-realm link is an inheritance boundary, not a
+        // reason to break refreshes for otherwise plain sessions. Never
+        // read the other realm's topology; an applied role stays in the
+        // worker's snapshot and session_requires_topology checks its marker.
+        if parent.realm != session.realm {
+            return Ok(None);
+        }
         row = parent;
     }
 }

@@ -104,6 +104,8 @@ const READ_OK: &[&str] = &[
 /// Yours alone, wherever they are.
 const NEVER: &[&str] = &[
     "projects.contract.set",
+    "topologies.create",
+    "topologies.edit",
     "voice.transcribe",
     "voice.tidy",
     // Watchers are yours to set and run (docs/watchers.md).
@@ -1357,6 +1359,10 @@ mod tests {
         assert_eq!(c("work.todos.remove"), Class::Delete);
         assert_eq!(c("work.list"), Class::Read);
         assert_eq!(c("decisions.answer"), Class::Never);
+        assert_eq!(c("topologies.create"), Class::Never);
+        assert_eq!(c("topologies.edit"), Class::Never);
+        assert_eq!(c("topologies.list"), Class::Read);
+        assert_eq!(c("topologies.get"), Class::Read);
         assert_eq!(c("decisions.discussion"), Class::Read);
         assert_eq!(c("decisions.discuss"), Class::Never);
         assert_eq!(c("decisions.discussion_session"), Class::Never);
