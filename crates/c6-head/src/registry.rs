@@ -253,8 +253,26 @@ impl Registry {
         tx.is_some_and(|tx| tx.try_send(Ok(HeadMsg { msg: Some(head_msg::Msg::Command(cmd)) })).is_ok())
     }
 
-    /// Settings updates must not be dropped merely because the stream's
-    /// bounded queue is busy. Disconnection is retried on the next attach.
+    /// Live observations must not disappear merely because the control stream
+    /// is busy. Recovered waits explicitly report an unavailable observer.
+    pub async fn send_capability_observation(&self, worker_id: WorkerId, cmd: SessionCommand) -> bool {
+        // Gate and send on the same captured connection: a replacement may
+        // have downgraded while the bounded control stream was busy.
+        let tx = self
+            .conns
+            .lock()
+            .unwrap()
+            .get(&worker_id)
+            .filter(|live| live.capabilities.iter().any(|c| c == c6_proto::BACKGROUND_SUBSCRIPTIONS_CAPABILITY))
+            .filter(|live| cmd.ownership_epoch == 0 || live.capabilities.iter().any(|c| c == c6_proto::SESSION_MOVE_CAPABILITY))
+            .map(|live| live.tx.clone());
+        match tx {
+            Some(tx) => tx.send(Ok(HeadMsg { msg: Some(head_msg::Msg::Command(cmd)) })).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// Settings changes are retried on the next attach after disconnection.
     pub async fn send_settings(&self, worker_id: WorkerId, cmd: SessionCommand) -> bool {
         let tx = self.conns.lock().unwrap().get(&worker_id).map(|c| c.tx.clone());
         match tx {

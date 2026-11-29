@@ -44,7 +44,7 @@ impl Tool for Capability {
         };
         match head.call("session.capability", input.clone()).await {
             Ok(v) => {
-                if let Some(run) = v["details"]["run_id"].as_str() {
+                if let Some(run) = v["details"]["run_id"].as_str().or_else(|| input["run_id"].as_str()) {
                     ctx.session.background.observe_capability_result(
                         run,
                         input["name"].as_str().unwrap_or("Project capability"),
@@ -94,16 +94,14 @@ mod tests {
         let session = Arc::new(SessionTools::new(".".into()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         session.background.set_sink(Some(tx));
-        let ctx = ToolCtx {
-            session,
-            cancel: CancellationToken::new(),
-            output: Arc::new(|_| {}),
-            call_id: "start".into(),
-        };
+        let ctx = ToolCtx { session, cancel: CancellationToken::new(), output: Arc::new(|_| {}), call_id: "start".into() };
         let input = json!({"name":"widget","input":{}});
-        ctx.session.set_head(Some(Arc::new(ExpectedCall(input.clone(), Ok(json!({
-            "status":"queued","details":{"run_id":"run-a","sessions":["child-a"]}
-        }))))));
+        ctx.session.set_head(Some(Arc::new(ExpectedCall(
+            input.clone(),
+            Ok(json!({
+                "status":"queued","details":{"run_id":"run-a","sessions":["child-a"]}
+            })),
+        ))));
         assert!(!Capability::new(false).call(&ctx, input).await.is_error);
         assert_eq!(ctx.session.background.subscription_target("capability:run-a").unwrap(), "capability:run-a");
         while rx.try_recv().is_ok() {}

@@ -145,7 +145,8 @@ impl Subscriptions {
         let is_new = !state.tasks.contains_key(&id);
         if event.kind == crate::TaskKind::Capability
             && state.tasks.get(&id).is_some_and(|task| {
-                terminal(task.event.state) || (task.event.state == event.state && task.phase.as_deref() == phase && task.event.output == event.output)
+                terminal(task.event.state)
+                    || (task.event.state == event.state && task.phase.as_deref() == phase && task.event.output == event.output)
             })
         {
             return;

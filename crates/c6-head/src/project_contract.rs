@@ -415,11 +415,10 @@ async fn capability_result(st: &HeadState, parent: &crate::store::SessionRow, ru
 /// Capture results at the durable end hook, before later messages can change
 /// the child's latest reply. Status reads recover an interrupted hook too.
 pub async fn ended(st: &HeadState, child: &str) -> anyhow::Result<()> {
-    let runs: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, parent_id FROM project_capability_runs WHERE child_id = ? AND result IS NULL")
-            .bind(child)
-            .fetch_all(&st.store.pool)
-            .await?;
+    let runs: Vec<(String, String)> = sqlx::query_as("SELECT id, parent_id FROM project_capability_runs WHERE child_id = ?")
+        .bind(child)
+        .fetch_all(&st.store.pool)
+        .await?;
     for (run, parent) in runs {
         if let Some(parent) = st.store.session(&parent).await? {
             let result = capability_result(st, &parent, &run).await?;
@@ -435,21 +434,23 @@ pub async fn ended(st: &HeadState, child: &str) -> anyhow::Result<()> {
 /// observer rather than recreating a wait by polling the head.
 async fn publish_observation(st: &HeadState, parent: &crate::store::SessionRow, run: &str, result: &Value) -> anyhow::Result<()> {
     let worker = parent.worker_id.parse()?;
-    if !st.registry.get(worker).is_some_and(|live| live.capabilities.iter().any(|c| c == c6_proto::BACKGROUND_SUBSCRIPTIONS_CAPABILITY)) {
-        return Ok(());
-    }
     let observation = c6_proto::CapabilityObservation {
         run_id: run.into(),
         description: "Project capability".into(),
         status: result["status"].as_str().unwrap_or("unknown").into(),
         summary: result["details"].to_string(),
     };
-    st.registry.send_settings(worker, c6_proto::SessionCommand {
-        command_id: format!("capability-observation:{run}:{}", observation.status),
-        session_id: parent.id.clone(),
-        ownership_epoch: parent.ownership_epoch as u64,
-        kind: Some(c6_proto::session_command::Kind::CapabilityObservation(observation)),
-    }).await;
+    st.registry
+        .send_capability_observation(
+            worker,
+            c6_proto::SessionCommand {
+                command_id: format!("capability-observation:{run}:{}", observation.status),
+                session_id: parent.id.clone(),
+                ownership_epoch: parent.ownership_epoch as u64,
+                kind: Some(c6_proto::session_command::Kind::CapabilityObservation(observation)),
+            },
+        )
+        .await;
     Ok(())
 }
 

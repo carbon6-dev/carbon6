@@ -200,6 +200,87 @@ async fn covered_failure_proposes_a_ledger_note_without_changing_policy_until_ac
 }
 
 #[tokio::test]
+async fn capability_run_transitions_publish_schema_validated_observations_to_the_current_parent_owner() {
+    use c6_proto::{AssistantMessage, ContentBlock, SessionEvent, TurnEnded, TurnStarted, content_block, head_msg, session_event};
+    let (_dir, head, _mock, _work) = routing_fixture().await;
+    let st = &head.state;
+    let worker = c6_core::WorkerId::new();
+    sqlx::query("UPDATE sessions SET worker_id = ?, ownership_epoch = 7 WHERE id = 'session'")
+        .bind(worker.to_string())
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    child_row(st, "capability-child", "session", HOME).await;
+    let project_id = project(st).await;
+    let mut proposed = change(0, &[]);
+    proposed.contract.capabilities.push(ContractItem {
+        value: Capability {
+            name: "inspect widget".into(),
+            description: "Inspect the widget".into(),
+            location: CapabilityLocation::Template { name: "inspect".into() },
+            inputs: json!({"type":"object"}),
+            result_schema: json!({"type":"object","required":["observation"],"properties":{"observation":{"type":"string"}}}),
+            trigger_phrases: vec![],
+            command_patterns: vec![],
+        },
+        provenance: Provenance::default(),
+    });
+    let snapshot = contract::set(st, &project_id, &proposed, &human()).await.unwrap();
+    sqlx::query("INSERT INTO project_capability_runs (id,parent_id,child_id,project_id,capability,contract,created_at) VALUES ('run-a','session','capability-child',?,?,?,1)")
+        .bind(&project_id).bind("inspect widget").bind(serde_json::to_string(&snapshot).unwrap())
+        .execute(&st.store.pool).await.unwrap();
+    let started =
+        SessionEvent { seq: 1, ts_ms: 1, kind: Some(session_event::Kind::TurnStarted(TurnStarted { turn: 1, ..Default::default() })) };
+    st.store.ingest(worker, "capability-child", &[started]).await.unwrap().unwrap();
+    let (old_tx, mut old_rx) = crate::registry::HeadTx::new();
+    let _old = st.registry.attach(worker, 1, old_tx, vec![], "worker").await;
+    contract::ended(st, "capability-child").await.unwrap();
+    assert!(old_rx.try_recv().is_err(), "old workers must not receive an unknown command");
+    let (tx, mut rx) = crate::registry::HeadTx::new();
+    let _live = st
+        .registry
+        .attach(
+            worker,
+            2,
+            tx,
+            vec![c6_proto::BACKGROUND_SUBSCRIPTIONS_CAPABILITY.into(), c6_proto::SESSION_MOVE_CAPABILITY.into()],
+            "worker",
+        )
+        .await;
+    contract::ended(st, "capability-child").await.unwrap();
+    let command = c6_testkit::within("running capability observation", rx.recv()).await.unwrap().unwrap();
+    let Some(head_msg::Msg::Command(command)) = command.msg else { panic!("expected observation command") };
+    assert_eq!(command.session_id, "session");
+    assert_eq!(command.ownership_epoch, 7);
+    let Some(session_command::Kind::CapabilityObservation(observation)) = command.kind else { panic!("expected capability observation") };
+    assert_eq!(observation.run_id, "run-a");
+    assert_eq!(observation.status, "running");
+    // A completed turn with a malformed structured result is unknown, not success.
+    let events = [
+        SessionEvent {
+            seq: 2,
+            ts_ms: 2,
+            kind: Some(session_event::Kind::Assistant(AssistantMessage {
+                blocks: vec![ContentBlock { block: Some(content_block::Block::Text(r#"{"status":"succeeded","details":{}}"#.into())) }],
+                ..Default::default()
+            })),
+        },
+        SessionEvent {
+            seq: 3,
+            ts_ms: 3,
+            kind: Some(session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: c6_proto::TurnEndReason::Completed as i32 })),
+        },
+    ];
+    st.store.ingest(worker, "capability-child", &events).await.unwrap().unwrap();
+    contract::ended(st, "capability-child").await.unwrap();
+    let command = c6_testkit::within("terminal capability observation", rx.recv()).await.unwrap().unwrap();
+    let Some(head_msg::Msg::Command(command)) = command.msg else { panic!("expected observation command") };
+    let Some(session_command::Kind::CapabilityObservation(observation)) = command.kind else { panic!("expected capability observation") };
+    assert_eq!(observation.status, "unknown");
+    assert!(observation.summary.contains("without a valid terminal structured result"));
+}
+
+#[tokio::test]
 async fn descendant_refresh_snapshots_pick_up_only_same_realm_contract_changes() {
     let (_dir, head, _mock, _work) = routing_fixture().await;
     let st = &head.state;

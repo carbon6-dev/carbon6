@@ -478,7 +478,7 @@ impl Background {
     pub fn observe_capability_result(&self, run: &str, description: &str, status: &str, summary: &str) {
         let (state, exit_code) = match status {
             "queued" | "running" => (TaskState::Started, None),
-            "succeeded" => (TaskState::Finished, Some(0)),
+            "succeeded" => (TaskState::Finished, None),
             "product-failed" | "infrastructure-failed" => (TaskState::Failed, None),
             "skipped" | "unknown" => (TaskState::Finished, None),
             _ => return,
@@ -497,19 +497,22 @@ impl Background {
         summary: &str,
     ) {
         let id = format!("capability:{run}");
-        self.sink.send_observed(TaskEvent {
-            id: id.clone(),
-            kind: TaskKind::Capability,
-            description: self.secrets.redact(description),
-            state,
-            notify: true,
-            exit_code,
-            elapsed: Duration::ZERO,
-            output: self.secrets.redact(summary),
-            pgid: None,
-            native_type: String::new(),
-            foreground: false,
-        }, phase.map(|phase| self.secrets.redact(phase)).as_deref());
+        self.sink.send_observed(
+            TaskEvent {
+                id: id.clone(),
+                kind: TaskKind::Capability,
+                description: self.secrets.redact(description),
+                state,
+                notify: true,
+                exit_code,
+                elapsed: Duration::ZERO,
+                output: self.secrets.redact(summary),
+                pgid: None,
+                native_type: String::new(),
+                foreground: false,
+            },
+            phase.map(|phase| self.secrets.redact(phase)).as_deref(),
+        );
     }
 
     pub fn set_shell_owner(&self, owner: Arc<dyn ShellOwner>) {

@@ -387,10 +387,9 @@ mod tests {
 
         let (dir, manager, _server, socket) = fixture();
         let cli = stand_in(dir.path(), "2.1.314");
-        manager.configure(Config {
-            patterns: vec![Pattern { command: "compile-widget".into(), namespace: None }],
-            ..Default::default()
-        }).unwrap();
+        manager
+            .configure(Config { patterns: vec![Pattern { command: "compile-widget".into(), namespace: None }], ..Default::default() })
+            .unwrap();
         std::fs::write(dir.path().join("polling-note"), "Subscribe instead of polling.").unwrap();
         let state = dir.path().join("capability-state.json");
         let policy = Policy {
