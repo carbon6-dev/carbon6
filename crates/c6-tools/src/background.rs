@@ -506,7 +506,7 @@ impl Background {
                 notify: true,
                 exit_code,
                 elapsed: Duration::ZERO,
-                output: self.secrets.redact(summary),
+                output: crate::util::truncate_middle(&self.secrets.redact(summary), crate::MAX_OUTPUT_CHARS).0,
                 pgid: None,
                 native_type: String::new(),
                 foreground: false,

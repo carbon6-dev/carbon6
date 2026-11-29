@@ -9432,6 +9432,17 @@ fn background_task_notice(t: &BackgroundTask, output: &str) -> c6_proto::TaskNot
 }
 
 fn task_notice(t: &BackgroundTask, output: &str, cause: Option<&str>) -> String {
+    if t.kind == "capability" {
+        // Structured project results are not process exits, and these IDs do
+        // not name shell-output handles.
+        return format!(
+            "<background-task id=\"{}\" kind=\"capability\" status=\"{}\">\nCapability: {}\n{}\n</background-task>",
+            t.task_id,
+            t.state,
+            t.description,
+            output.trim_end()
+        );
+    }
     // One of Claude Code's own tasks, lost with its process (its id is the
     // CLI's; Claude Code itself can no longer say what became of it).
     if t.kind == "claude_code" {
@@ -11482,6 +11493,12 @@ mod notice_tests {
         assert!(notice.session_id.is_empty());
         assert_eq!(notice.markdown, "```text\nwarning: one failed\n```");
         assert_eq!(background_task_notice(&record, "").markdown, "Command exited with code 1.");
+        let capability = BackgroundTask { kind: "capability".into(), state: "finished".into(), ..record.clone() };
+        let text = task_notice(&capability, "A validated structured result", None);
+        assert!(text.contains("kind=\"capability\" status=\"finished\""));
+        assert!(text.contains("A validated structured result"));
+        assert!(!text.contains("exited with code"));
+        assert!(!text.contains("Full output"));
         let mut lost = BackgroundTask { kind: "claude_code".into(), state: "lost".into(), ..record };
         let notice = background_task_notice(&lost, "");
         assert_eq!(notice.kind, "task");
