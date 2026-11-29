@@ -422,8 +422,8 @@ pub async fn observe(st: &HeadState, child: &str) -> anyhow::Result<()> {
     for (run, parent) in runs {
         if let Some(parent) = st.store.session(&parent).await? {
             let result = capability_result(st, &parent, &run).await?;
-            publish_observation(st, &parent, &run, &result).await?;
             crate::lines::sync(st, &parent.id, now_ms()).await?;
+            publish_observation(st, &parent, &run, &result).await?;
         }
     }
     Ok(())

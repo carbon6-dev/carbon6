@@ -483,7 +483,7 @@ impl Background {
             "skipped" | "unknown" => (TaskState::Finished, None),
             _ => return,
         };
-        self.observe_capability(run, description, state, Some(status), exit_code, summary);
+        self.observe_capability(run, description, state, Some(status), exit_code, &format!("Status: {status}\n{summary}"));
     }
 
     #[allow(clippy::too_many_arguments)]
