@@ -178,6 +178,8 @@ pub async fn admit(st: &HeadState, caller: &Caller, method: &Method, path: &str)
     match segments.as_slice() {
         // What you viewed lately is narrowed to the caller's realm itself.
         ["sessions", "recent"] => Ok(()),
+        // Not a session: the catalog for a new session, checked against the caller's realm by its handler.
+        ["sessions", "subagent-connections"] => Ok(()),
         ["sessions", id, ..] => owned("sessions", "session", (*id).to_owned()).await,
         ["decisions", id, ..] if *id != "count" => owned("decisions", "decision", (*id).to_owned()).await,
         ["memories", id, ..] => owned("memories", "note", (*id).to_owned()).await,
@@ -398,6 +400,9 @@ mod tests {
         sqlx::query("UPDATE sessions SET realm = 'home' WHERE id = 'owned'").execute(&st.store.pool).await.unwrap();
         assert_eq!(admit(st, &Caller::in_realm("lab"), &Method::GET, path).await.unwrap_err().0, StatusCode::NOT_FOUND);
         assert!(admit(st, &Caller::in_realm("home"), &Method::GET, path).await.is_ok());
+        // The new-session catalog sits under /sessions/ but names no session.
+        let catalog = "/api/v1/sessions/subagent-connections";
+        assert!(admit(st, &Caller::in_realm("lab"), &Method::GET, catalog).await.is_ok());
 
         delete(st, "lab").await.unwrap();
         assert!(!exists(st, "lab").await.unwrap(), "a warm realm entry cannot survive deletion");
