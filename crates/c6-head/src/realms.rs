@@ -360,6 +360,92 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn subagent_catalog_http_admits_realm_callers_without_bypassing_realm_or_worker_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        create(st, &api::RealmIn { id: "lab".into(), name: "Lab".into(), ..Default::default() }, "you").await.unwrap();
+        let worker = c6_core::WorkerId::new();
+        st.store
+            .insert_worker(
+                &crate::store::NewWorker {
+                    id: worker,
+                    name: "sample-worker",
+                    hostname: "localhost",
+                    os: "test",
+                    arch: "test",
+                    version: "test",
+                    cert_serial: "subagent-catalog-http",
+                },
+                "unused",
+                c6_core::now_ms(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workers SET realms='[\"lab\"]' WHERE id=?").bind(worker.to_string()).execute(&st.store.pool).await.unwrap();
+        for (id, name, realm) in [("sample-api", "Sample API label", "lab"), ("other-api", "Other API label", "home")] {
+            sqlx::query(
+                "INSERT INTO connections (id,name,kind,base_url,default_model,realms,created_at) VALUES (?,?,'openai_compat','','sample-model',?,0)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(serde_json::to_string(&[realm]).unwrap())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        }
+        let token = st.store.create_api_token("lab", Some("lab")).await.unwrap().token.unwrap();
+        let http = &st.http;
+        let url = format!("http://{}/api/v1", head.ui_addrs[0]);
+        let link = st.store.create_login_link().await.unwrap();
+        let login = http.post(format!("{url}/auth/link")).json(&serde_json::json!({"token": link})).send().await.unwrap();
+        assert_eq!(login.status(), StatusCode::NO_CONTENT);
+        let cookie = login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        let catalog_url = format!("{url}/sessions/subagent-connections");
+        let request = |browser: bool| {
+            let request = http.get(&catalog_url).query(&[("worker_id", worker.to_string())]);
+            if browser { request.header("cookie", cookie).header("x-c6-realm", "lab") } else { request.bearer_auth(&token) }
+        };
+        for browser in [false, true] {
+            // Exercise authentication, admit and the handler, not a mocked route
+            // or root token (which would bypass the admission bug).
+            for explicit_realm in [false, true] {
+                let request = request(browser);
+                let request = if explicit_realm { request.query(&[("realm", "lab")]) } else { request };
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "browser={browser}, explicit_realm={explicit_realm}");
+                let catalog: Vec<api::SubagentConnection> = response.json().await.unwrap();
+                assert_eq!(
+                    catalog,
+                    [api::SubagentConnection {
+                        id: "sample-api".into(),
+                        name: "Sample API label".into(),
+                        kind: "openai_compat".into(),
+                        default_model: "sample-model".into(),
+                    }],
+                    "only the caller's realm catalog, browser={browser}"
+                );
+            }
+            let response = request(browser).query(&[("realm", "home")]).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "an explicit query cannot escape the caller's realm, browser={browser}");
+        }
+        sqlx::query("UPDATE workers SET realms='[\"home\"]' WHERE id=?").bind(worker.to_string()).execute(&st.store.pool).await.unwrap();
+        for browser in [false, true] {
+            let response = request(browser).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "worker availability still applies after admission, browser={browser}");
+        }
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn brief_realm_cache_deletion_revokes_tokens_and_object_checks_stay_live() {
         use futures::FutureExt;
 
