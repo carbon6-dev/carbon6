@@ -4,6 +4,13 @@ Status: phone revision and first desktop combined ring implemented (2026-11-06);
 
 ## 1. The tile bar
 
+The new-session form also has a **Subagents** row for connection, model and
+effort, independent of the lead session's model. Empty means **Default**.
+Choosing a topology adds a row per subagent role, initially **Same as
+Subagents**; the lead keeps the main form's model. The running session's model
+menu can change both defaults and role choices for subsequently started
+subagents. See [topologies.md](topologies.md) for precedence and scope.
+
 Desktop, left to right: the session's identity dot, title (double-click to rename), optional aspect shapes, then **combined ring, Changes, Terminal, Pin, Actions, Focus, Close**. The identity dot is independent of agent state. Back/Forward, detach and minimize are in Actions, retaining their icons and keyboard shortcuts. Desktop dragging still reorders tiles. Tiles share the available workspace width without a minimum tile width or horizontal canvas scrolling; their contents must adapt to the tile rather than the window.
 
 Fine-pointer desktop slots use the tile's own width: 36px at 40rem and above, 32px at 30–40rem, and compact 28px below 30rem. Phones and coarse pointers keep 44px targets. Below 30rem of tile width, Changes, Terminal and Pin move into Actions with the same icons. The combined ring, Actions, Focus (Maximize) and Close remain in the bar, leaving the title room to truncate even in a 240px tile. Focus is immediately left of Close, after Actions, at every width where they appear. Below 14rem Focus and Close also move into Actions, in that order, so even four columns at the smallest desktop breakpoint retain usable chrome. No action is removed.

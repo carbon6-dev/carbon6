@@ -119,6 +119,7 @@ impl SubagentDefault {
 /// Shared by a session's actor and its turn's runner, so a change applies
 /// to the next `Task` call, also in a running turn.
 pub type SharedDefault = Arc<std::sync::Mutex<SubagentDefault>>;
+pub(crate) type SharedCatalog = Arc<std::sync::Mutex<(Vec<SubagentConnection>, c6_api::topology::RoleModels)>>;
 
 /// The session a subagent is started from.
 pub struct Parent {
@@ -129,6 +130,7 @@ pub struct Parent {
     pub log: Arc<Writer>,
     pub manager: SessionManager,
     pub default: SharedDefault,
+    pub(crate) catalog: SharedCatalog,
     pub(crate) limits: Arc<std::sync::Mutex<LaunchLimits>>,
 }
 
@@ -136,7 +138,8 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// The connection, model and effort a subagent runs on. In order, each
 /// overriding the one before: its parent's model, the session's default
-/// for subagents, a named agent's model, and what the `Task` call asks for.
+/// for subagents, the topology role's choices, a named agent's model, and
+/// what the `Task` call asks for.
 /// Only `connections` (those the session's realm may use), the head-authorized
 /// default target or the parent's own may be used. Credentials still require
 /// the head's current realm authorization. One on Claude Code runs as a Claude Code session of its
@@ -144,6 +147,17 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 pub fn resolve_model(
     parent: &ModelSpec,
     default: &SubagentDefault,
+    agent_model: &str,
+    choice: &ModelChoice,
+    connections: &[SubagentConnection],
+) -> Result<ModelSpec, String> {
+    resolve_role_model(parent, default, None, agent_model, choice, connections)
+}
+
+fn resolve_role_model(
+    parent: &ModelSpec,
+    default: &SubagentDefault,
+    role: Option<&c6_api::SubagentModelChoice>,
     agent_model: &str,
     choice: &ModelChoice,
     connections: &[SubagentConnection],
@@ -186,6 +200,33 @@ pub fn resolve_model(
     } else if !default.model.is_empty() {
         m.model = default.model.clone();
     }
+    if let Some(role) = role {
+        // Stored choices are field overrides, not a Task model shorthand.
+        // In particular, slashes in a saved model are part of that model ID.
+        // A fully explicit higher-priority choice need not resolve an old
+        // role connection that has since been removed from the catalog.
+        let role_connection = connections.iter().find(|c| c.id == role.connection_id);
+        if !role.connection_id.is_empty()
+            && role.connection_id != m.connection_id
+            && role_connection.is_none()
+            && choice.connection.is_empty()
+            && split(&choice.model).is_none()
+        {
+            return Err(format!("the configured role connection {:?} is no longer available", role.connection_id));
+        }
+        if let Some(c) = role_connection.filter(|c| c.id != m.connection_id) {
+            let model = if role.model.is_empty() { c.default_model.clone() } else { role.model.clone() };
+            if model.is_empty() && choice.model.is_empty() && choice.connection.is_empty() && agent_model.is_empty() {
+                return Err(format!("the connection {} has no default model: name the model to run on it", c.name));
+            }
+            m = on(&m, c, model);
+        } else if !role.model.is_empty() {
+            m.model.clone_from(&role.model);
+        }
+        if !role.effort.is_empty() {
+            m.effort.clone_from(&role.effort);
+        }
+    }
     let wanted = agent_model.trim();
     if !wanted.is_empty() && wanted != "inherit" {
         if let Some((c, model)) = split(wanted) {
@@ -201,6 +242,7 @@ pub fn resolve_model(
             Some((named, model)) if named.id == c.id => model,
             _ if !choice.model.is_empty() => choice.model.clone(),
             _ if c.id == m.connection_id => m.model.clone(),
+            _ if role.is_some_and(|r| !r.model.is_empty()) && (wanted.is_empty() || wanted == "inherit") => m.model.clone(),
             _ if !c.default_model.is_empty() => c.default_model.clone(),
             _ => return Err(format!("the connection {} has no default model: name the model to run on it", c.name)),
         };
@@ -216,6 +258,8 @@ pub fn resolve_model(
             return Err(format!("effort must be one of {}", EFFORTS.join(", ")));
         }
         m.effort = choice.effort.clone();
+    } else if let Some(role) = role.filter(|r| !r.effort.is_empty()) {
+        m.effort.clone_from(&role.effort);
     }
     match connections.iter().find(|c| c.id == m.connection_id) {
         Some(c) => m.connection_kind = c.kind.clone(),
@@ -443,8 +487,10 @@ impl Subagents for Runner {
         let root = p.spec.delegation.as_ref().map_or(p.session_id.as_str(), |d| d.root_session_id.as_str()).to_owned();
         let default = p.default.lock().unwrap().clone();
         let parent_model = p.spec.model.clone().unwrap_or_default();
-        let connections = crate::session::subagent_connections(&p.spec);
-        let model_spec = resolve_model(&parent_model, &default, agent.map_or("", |a| a.model.as_str()), choice, &connections)?;
+        let (connections, role_models) = p.catalog.lock().unwrap().clone();
+        let role_model = role.as_ref().and_then(|role| role_models.get(&role.name));
+        let model_spec =
+            resolve_role_model(&parent_model, &default, role_model, agent.map_or("", |a| a.model.as_str()), choice, &connections)?;
         if !p.spec.subagent_connections_json.is_empty() && !connections.iter().any(|c| c.id == model_spec.connection_id) {
             return Err("that connection is no longer available to this session's subagents".into());
         }
@@ -493,6 +539,12 @@ impl Subagents for Runner {
             delegation: Some(delegation),
             subagent_target: default.target.clone(),
             subagent_model: default.model.clone(),
+            // The choices are for the spawning session, not its children.
+            subagent_connections_json: if p.spec.subagent_connections_json.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&connections).map_err(|e| e.to_string())?
+            },
             ..p.spec.clone()
         };
         install_task_role(&mut spec, &choice.role, role.as_ref())?;
@@ -1849,6 +1901,7 @@ mod tests {
                 log: Arc::new(Writer::new("child".into(), journal, link, 2)),
                 manager,
                 default: SharedDefault::default(),
+                catalog: SharedCatalog::default(),
                 limits: limits.clone(),
             },
             &[],
@@ -1958,6 +2011,45 @@ mod tests {
         assert!(!crate::session::has_tool(&filtered, "web_search"));
         let filtered = filter_tools(child_tools.clone(), Some((&child_tools, false)), None);
         assert!(crate::session::has_tool(&filtered, "web_search"), "a parent's function search also passes the cap");
+    }
+
+    #[test]
+    fn role_model_choices_overlay_the_session_and_preserve_task_and_named_agent_precedence() {
+        let parent = spec("lead", "openai_compat", "lead-model", "low");
+        let routed = SubagentDefault { target: Some(spec("lead", "openai_compat", "routed", "low")), ..Default::default() };
+        let picked = SubagentDefault { target: Some(spec("shared", "openai_compat", "picked", "medium")), ..Default::default() };
+        let connections = [
+            SubagentConnection {
+                id: "lead".into(),
+                name: "lead".into(),
+                kind: "openai_compat".into(),
+                default_model: "lead-default".into(),
+            },
+            SubagentConnection {
+                id: "shared".into(),
+                name: "shared".into(),
+                kind: "openai_compat".into(),
+                default_model: "shared-default".into(),
+            },
+        ];
+        let before = c6_api::SubagentModelChoice { model: "role/before".into(), effort: "high".into(), ..Default::default() };
+        let after = c6_api::SubagentModelChoice { model: "role/after".into(), ..before.clone() };
+        let run = |default: &SubagentDefault, role: Option<&c6_api::SubagentModelChoice>, agent: &str, task: ModelChoice| {
+            resolve_role_model(&parent, default, role, agent, &task, &connections).unwrap()
+        };
+        assert_eq!(run(&routed, None, "", ModelChoice::default()).model, "routed");
+        assert_eq!(run(&picked, None, "", ModelChoice::default()).model, "picked");
+        let first_launch = run(&picked, Some(&before), "", ModelChoice::default());
+        assert_eq!(first_launch, spec("shared", "openai_compat", "role/before", "high"));
+        let next_launch = run(&picked, Some(&after), "", ModelChoice::default());
+        assert_eq!(next_launch.model, "role/after");
+        assert_eq!(first_launch.model, "role/before");
+        assert_eq!(run(&picked, Some(&after), "lead/named", ModelChoice::default()).model, "named");
+        assert_eq!(
+            run(&picked, Some(&after), "lead/named", choice("lead", "explicit", "max")),
+            spec("lead", "openai_compat", "explicit", "max"),
+        );
+        assert_eq!(run(&picked, Some(&after), "", choice("lead", "", "")), spec("lead", "openai_compat", "role/after", "high"),);
     }
 
     #[test]

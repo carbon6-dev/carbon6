@@ -315,6 +315,7 @@ pub fn session(r: &SessionRow, head: Option<WorkerId>) -> api::Session {
         subagent_connection_id: r.subagent_connection_id.clone(),
         subagent_model: r.subagent_model.clone(),
         subagent_effort: r.subagent_effort.clone(),
+        topology_models: serde_json::from_str(&r.topology_models).unwrap_or_default(),
         followups: 0,
         goal: None,
     }

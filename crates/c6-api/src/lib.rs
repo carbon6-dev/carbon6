@@ -603,6 +603,9 @@ pub struct Session {
     pub subagent_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subagent_effort: String,
+    /// Session-local defaults for Tasks in each topology role.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub topology_models: topology::RoleModels,
     /// Your follow-ups for it not sent yet (docs/capture.md §4).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub followups: u32,
@@ -815,11 +818,14 @@ mod session_tests {
 }
 
 /// `PUT /api/v1/sessions/{id}/subagent-model`: the default connection,
-/// model and effort for a session's subagents from now on. An empty model:
-/// they run on the session's own.
+/// model and effort for a session's future subagents. An empty choice
+/// clears the selected default.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SetSubagentModel {
+    /// Omitted: the session default. Otherwise, update only this Task role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// A connection id; empty: the session's.
     #[serde(default)]
     pub connection_id: String,
@@ -827,6 +833,33 @@ pub struct SetSubagentModel {
     pub model: String,
     #[serde(default)]
     pub effort: String,
+}
+
+/// Overrides for a subagent target. An empty choice removes a role override.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct SubagentModelChoice {
+    pub connection_id: String,
+    pub model: String,
+    pub effort: String,
+}
+
+impl SubagentModelChoice {
+    pub fn is_empty(&self) -> bool {
+        self.connection_id.trim().is_empty() && self.model.trim().is_empty() && self.effort.trim().is_empty()
+    }
+}
+
+/// The same connection catalog supplied to the selected worker's Task tool.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SubagentConnectionsQuery {
+    pub worker_id: Uuid,
+    #[serde(default)]
+    pub realm: Option<String>,
+    #[serde(default)]
+    pub ssh: bool,
 }
 
 /// A connection a session's subagents may run on, as the worker is told
@@ -839,6 +872,27 @@ pub struct SubagentConnection {
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_model: String,
+}
+
+/// Head-to-worker Task catalog. The plain list is the legacy wire format.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SubagentCatalog {
+    WithRoleModels { connections: Vec<SubagentConnection>, role_models: topology::RoleModels },
+    Connections(Vec<SubagentConnection>),
+}
+
+impl SubagentCatalog {
+    pub fn new(connections: Vec<SubagentConnection>, role_models: topology::RoleModels) -> Self {
+        if role_models.is_empty() { Self::Connections(connections) } else { Self::WithRoleModels { connections, role_models } }
+    }
+
+    pub fn into_parts(self) -> (Vec<SubagentConnection>, topology::RoleModels) {
+        match self {
+            Self::WithRoleModels { connections, role_models } => (connections, role_models),
+            Self::Connections(connections) => (connections, topology::RoleModels::new()),
+        }
+    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -2093,6 +2147,16 @@ pub struct CreateSession {
     /// model, else the model of your latest session on that connection.
     #[serde(default)]
     pub model: String,
+    /// Omitted: keep the routed defaults for subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_effort: Option<String>,
+    /// Session-local defaults for Tasks in non-lead topology roles.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub topology_models: topology::RoleModels,
     pub title: Option<String>,
     /// First message, sent right after creation.
     pub prompt: Option<String>,
@@ -2797,6 +2861,9 @@ pub struct SessionDetail {
     pub worker_name: String,
     pub worker_online: bool,
     pub queued: Vec<QueuedInput>,
+    /// Non-lead Task roles, including those without a saved model override.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topology_roles: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

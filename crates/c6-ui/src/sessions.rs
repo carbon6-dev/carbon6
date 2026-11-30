@@ -16,6 +16,31 @@ use crate::workspace::{Go, How, Popover, View, below, use_column, use_workspace}
 /// may be monospace).
 const PLACEHOLDER: &str = "placeholder:font-sans placeholder:text-muted";
 
+#[component]
+fn RoleModelRow(name: String, choices: RwSignal<c6_api::topology::RoleModels>, catalog: Signal<Vec<String>>) -> impl IntoView {
+    let initial = choices.with_untracked(|map| map.get(&name).cloned()).unwrap_or_default();
+    let connection = RwSignal::new(initial.connection_id);
+    let model = RwSignal::new(initial.model);
+    let effort = RwSignal::new(initial.effort);
+    let role = name.clone();
+    Effect::new(move || {
+        let choice = c6_api::SubagentModelChoice { connection_id: connection.get(), model: model.get(), effort: effort.get() };
+        choices.update(|map| {
+            if choice.is_empty() {
+                map.remove(&role);
+            } else {
+                map.insert(role.clone(), choice);
+            }
+        });
+    });
+    view! {
+        <div data-subagent-role=name.clone() class="min-w-0 space-y-1">
+            <div class="font-medium">{name}</div>
+            <crate::session::SubagentModelPicker connection model effort catalog default_label="Same as Subagents" />
+        </div>
+    }
+}
+
 /// A choice among a few, as a chip to tap: filled when chosen.
 fn chip(on: bool) -> &'static str {
     if on {
@@ -1601,6 +1626,27 @@ fn SessionForm(
         // Console settings belong to root, but a new unscoped session belongs in home.
         if realm == "root" && crate::place::is_console() { "home".into() } else { realm }
     });
+    let subagent_connection = RwSignal::new(String::new());
+    let subagent_model = RwSignal::new(String::new());
+    let subagent_effort = RwSignal::new(String::new());
+    let topology_models = RwSignal::new(c6_api::topology::RoleModels::new());
+    let subagent_catalog = LocalResource::new(move || {
+        let key = (worker.get(), start_realm.get(), remote.get());
+        async move {
+            let result = api::subagent_connections(&key.0, &key.1, key.2).await;
+            (key, result)
+        }
+    });
+    let subagent_connections = Signal::derive(move || {
+        subagent_catalog
+            .get()
+            .filter(|(key, _)| key == &(worker.get(), start_realm.get(), remote.get()))
+            .and_then(|(_, result)| result.ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+    });
     let topology = crate::topologies::SessionTopologySetup::new(
         Signal::derive(move || {
             let r = start_realm.get();
@@ -1861,6 +1907,14 @@ fn SessionForm(
             ssh: on_ssh.then(|| target.clone()),
             connection_id: connection.get_untracked(),
             model: model.get_untracked(),
+            subagent_connection_id: Some(subagent_connection.get_untracked()).filter(|s| !s.is_empty()),
+            subagent_model: Some(subagent_model.get_untracked()).filter(|s| !s.trim().is_empty()),
+            subagent_effort: Some(subagent_effort.get_untracked()).filter(|s| !s.is_empty()),
+            topology_models: topology_models
+                .get_untracked()
+                .into_iter()
+                .filter(|(name, choice)| !choice.is_empty() && topology.subagent_roles().iter().any(|r| &r.name == name))
+                .collect(),
             title: None,
             prompt: Some(prompt.get_untracked()).filter(|p| !p.trim().is_empty()),
             attachments: attachments.get_untracked(),
@@ -2167,6 +2221,17 @@ fn SessionForm(
                 </button>
             </div>
             <div hidden=move || template.with(Option::is_some)>
+                <div data-session-subagents class="min-w-0 space-y-2 px-2 py-2 text-xs">
+                    <div class="font-medium">"Subagents"</div>
+                    <crate::session::SubagentModelPicker connection=subagent_connection model=subagent_model effort=subagent_effort
+                        catalog=subagent_connections />
+                    {move || subagent_catalog.get().and_then(|(_, result)| result.err()).map(|e| view! {
+                        <p role="status" class="text-muted">{e}</p>
+                    })}
+                    <For each=move || topology.subagent_roles() key=|r| r.name.clone() children=move |role| view! {
+                        <RoleModelRow name=role.name choices=topology_models catalog=subagent_connections />
+                    } />
+                </div>
                 <crate::topologies::SessionTopologyChooser setup=topology />
             </div>
             {move || template.with(Option::is_some).then(|| view! {

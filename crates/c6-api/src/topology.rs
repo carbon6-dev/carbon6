@@ -20,6 +20,11 @@ pub struct Topology {
     pub roles: Vec<Role>,
 }
 
+pub type RoleModels = std::collections::BTreeMap<String, crate::SubagentModelChoice>;
+
+/// Capability for interpreting the session-local part of a topology snapshot.
+pub const ROLE_MODELS_CAPABILITY: &str = "topology_role_models_v1";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

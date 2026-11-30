@@ -1409,10 +1409,13 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
                         // Ask runs it on the head's machine, if it has it.
                         let no_claude_code = row.as_ref().is_some_and(|s| s.ssh.is_some());
                         let ask = row.as_ref().is_some_and(|s| s.on_head);
-                        let start = row.map(|s| (s.subagent_connection_id, s.subagent_model, s.subagent_effort)).unwrap_or_default();
-                        let subagents = SubagentChoice::follow(events, start, choice.current);
+                        let subagents = row.map(|s| {
+                            let start = (s.subagent_connection_id, s.subagent_model, s.subagent_effort);
+                            (SubagentChoice::follow(events, start), own_session)
+                        });
                         view! {
-                            <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived error model=choice files subagents no_claude_code ask recovery=feed.composer header_model=model_disclosure shift_events=events />
+                            <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived error model=choice files subagents=subagents no_claude_code ask recovery=feed.composer header_model=model_disclosure shift_events=events
+                                topology_roles=Signal::derive(move || detail.get().and_then(Result::ok).map(|d| d.topology_roles).unwrap_or_default()) />
                         }.into_any()
                     }
                 }
@@ -4757,20 +4760,17 @@ struct SubagentChoice {
     model: RwSignal<String>,
     effort: RwSignal<String>,
     /// (connection, model, effort) they run on by default now.
-    current: Memo<(String, String, String)>,
-    /// The session's own (connection, model, effort).
-    own: Memo<(String, String, String)>,
+    current: RwSignal<(String, String, String)>,
 }
 
 impl SubagentChoice {
-    /// `own`: the session's connection, shown while the default names none.
-    fn follow(events: RwSignal<Vec<Event>>, start: (String, String, String), own: Memo<(String, String, String)>) -> Self {
+    fn follow(events: RwSignal<Vec<Event>>, start: (String, String, String)) -> Self {
         let current = Memo::new(move |_| {
             events.with(|evs| {
                 evs.iter()
                     .rev()
                     .find_map(|e| match &e.kind {
-                        EventKind::SubagentModelSet { connection_id, model, effort } => {
+                        EventKind::SubagentModelSet { connection_id, model, effort, .. } => {
                             Some((connection_id.clone(), model.clone(), effort.clone()))
                         }
                         _ => None,
@@ -4778,36 +4778,39 @@ impl SubagentChoice {
                     .unwrap_or_else(|| start.clone())
             })
         });
+        Self::new(current.into())
+    }
+
+    fn new(current: Signal<(String, String, String)>) -> Self {
+        let (c, m, e) = current.get_untracked();
         let choice = SubagentChoice {
-            connection: RwSignal::new(String::new()),
-            model: RwSignal::new(String::new()),
-            effort: RwSignal::new(String::new()),
-            current,
-            own,
+            connection: RwSignal::new(c.clone()),
+            model: RwSignal::new(m.clone()),
+            effort: RwSignal::new(e.clone()),
+            current: RwSignal::new((c, m, e)),
         };
-        Effect::new(move || {
-            let (c, m, e) = current.get();
-            let (own_c, own_m, _) = own.get();
-            choice.connection.set(if c.is_empty() { own_c } else { c });
-            choice.model.set(if m.is_empty() { own_m } else { m });
-            choice.effort.set(e);
-        });
+        Effect::new(move || choice.sync(current.get()));
         choice
     }
 
+    fn sync(self, value: (String, String, String)) {
+        let (c, m, e) = value.clone();
+        self.connection.try_set(c);
+        self.model.try_set(m);
+        self.effort.try_set(e);
+        self.current.try_set(value);
+    }
+
     /// What to set, if the picker differs from the default now.
-    fn change(&self) -> Option<c6_api::SetSubagentModel> {
+    fn change(&self, allowed: Signal<Vec<String>>) -> Option<c6_api::SetSubagentModel> {
         let (c, m, e) = (self.connection.get(), self.model.get().trim().to_owned(), self.effort.get());
-        // Shown as they run now: the session's own when none is set.
-        let (cc, cm, ce) = match self.current.get() {
-            (_, cm, _) if cm.is_empty() => {
-                let (oc, om, _) = self.own.get();
-                (oc, om, String::new())
-            }
-            (cc, cm, ce) if cc.is_empty() => (self.own.get().0, cm, ce),
-            now => now,
-        };
-        (!m.is_empty() && (c != cc || m != cm || e != ce)).then_some(c6_api::SetSubagentModel { connection_id: c, model: m, effort: e })
+        let (cc, cm, ce) = self.current.get();
+        ((c.is_empty() || allowed.with(|ids| ids.contains(&c))) && (c != cc || m != cm || e != ce)).then_some(c6_api::SetSubagentModel {
+            connection_id: c,
+            model: m,
+            effort: e,
+            role: None,
+        })
     }
 }
 
@@ -4832,6 +4835,13 @@ pub(crate) fn ModelPicker(
     #[prop(optional)]
     claude_off: Option<Signal<Option<String>>>,
     #[prop(optional, into)] auto: Option<Signal<bool>>,
+    #[prop(optional)] auto_label: Option<&'static str>,
+    /// With inheritance, a model can be set without selecting a connection.
+    #[prop(optional)]
+    inherit_connection: bool,
+    /// When present, the head's allowlist is authoritative, even while empty.
+    #[prop(optional)]
+    allowed_connections: Option<Signal<Vec<String>>>,
     /// Inside a scrolling sheet, keep the offered models in that same scroll.
     #[prop(optional)]
     inline_list: bool,
@@ -4847,24 +4857,32 @@ pub(crate) fn ModelPicker(
     #[cfg(target_arch = "wasm32")]
     let inline_list = inline_list || crate::util::phone();
     let connections = crate::resources::connections();
+    let allowed = move |id: &str| allowed_connections.is_none_or(|ids| ids.with(|ids| ids.iter().any(|c| c == id)));
     // Effort only where the connection passes it on to the model.
     let supports_effort =
         move |id: &str| connections.get().and_then(Result::ok).is_some_and(|cs| cs.iter().any(|c| c.id == id && c.supports_effort));
     view! {
         <select class=format!("{SMALL_INPUT} {}", if stacked { "w-full" } else { "max-w-48" }) on:change=move |ev| {
             let c = event_target_value(&ev);
+            if !c.is_empty() && !allowed(&c) {
+                return;
+            }
             let chosen = connections.get().and_then(Result::ok).and_then(|cs| cs.into_iter().find(|x| x.id == c));
             let default = chosen.map(|x| picker_model(&x.kind, x.default_model)).unwrap_or_default();
-            if !supports_effort(&c) {
+            if c.is_empty() || !supports_effort(&c) {
                 effort.set(String::new());
             }
             connection.set(c);
             model.set(default);
         }>
             {move || auto.filter(|a| a.get() || connection.with(String::is_empty)).map(|_| view! {
-                <option value="" selected=move || connection.with(String::is_empty)>"Auto (your routing rules)"</option>
+                <option value="" selected=move || connection.with(String::is_empty)>{auto_label.unwrap_or("Auto (your routing rules)")}</option>
             })}
+            {move || connection.with(|c| (!c.is_empty() && !allowed(c)).then(|| view! {
+                <option disabled=true selected=true>{"Connection unavailable"}</option>
+            }))}
             {move || connections.get().and_then(Result::ok).unwrap_or_default().into_iter()
+                .filter(|c| allowed(&c.id))
                 .filter(|c| !(no_claude_code && c.kind == "claude_code") || connection.get_untracked() == c.id)
                 .map(|c| {
                 let id = c.id.clone();
@@ -4877,16 +4895,34 @@ pub(crate) fn ModelPicker(
             }).collect_view()}
         </select>
         <crate::quota::QuotaNote connection />
-        <div class=if stacked { "w-full space-y-2" } else { "w-56 max-w-full" } class:hidden=move || auto.is_some() && connection.with(String::is_empty)>
+        <div class=if stacked { "w-full space-y-2" } else { "w-56 max-w-full" } class:hidden=move || connection.with(|c| (auto.is_some() && c.is_empty() && !inherit_connection) || (!c.is_empty() && !allowed(c)))>
             {stacked.then(|| view! { <div class="font-medium">"Model"</div> })}
-            <ModelInput connection=connection value=model on_set=move |v| model.set(v)
-                class=if stacked { format!("{SMALL_INPUT} min-w-0 flex-1") } else { SMALL_INPUT.to_owned() } placeholder="model id" inline_list />
+            <ModelInput connection=connection value=model on_set=move |v| model.set(v) allowed_connections=allowed_connections
+                class=if stacked { format!("{SMALL_INPUT} min-w-0 flex-1") } else { SMALL_INPUT.to_owned() }
+                placeholder=Signal::derive(move || if inherit_connection && connection.with(String::is_empty) { "Inherited model".to_owned() } else { "model id".to_owned() }) inline_list />
         </div>
         {(!hide_effort).then(|| view! {
-            <div class=if stacked { "w-full" } else { "" } hidden=move || !supports_effort(&connection.get())>
+            <div class=if stacked { "w-full" } else { "" }
+                hidden=move || connection.with(|c| !(inherit_connection && c.is_empty() || allowed(c) && supports_effort(c)))>
                 <ReasoningEffort effort stacked />
             </div>
         })}
+    }
+}
+
+/// An empty subagent override inherits, rather than invoking model routing.
+#[component]
+pub(crate) fn SubagentModelPicker(
+    connection: RwSignal<String>,
+    model: RwSignal<String>,
+    effort: RwSignal<String>,
+    catalog: Signal<Vec<String>>,
+    #[prop(default = "Default")] default_label: &'static str,
+    #[prop(optional)] inline_list: bool,
+    #[prop(optional)] stacked: bool,
+) -> impl IntoView {
+    view! {
+        <ModelPicker connection model effort allowed_connections=catalog auto=Signal::derive(|| true) auto_label=default_label inherit_connection inline_list stacked />
     }
 }
 
@@ -5029,7 +5065,125 @@ const MENU_RULE: &str = "my-1 border-t border-zinc-200 dark:border-zinc-700";
 /// hover, so the toolbar doesn't compete with what you're typing.
 const CHIP: &str = "inline-flex h-6 max-w-full items-center gap-1 rounded-md px-1.5 text-muted hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-100";
 
-const SUBAGENTS_HELP: &str = "The agent starts a subagent with its Task tool when it decides a piece of work suits one (or you ask). This is the connection and model they run on, unless a call or a named agent asks for another. carbon6 runs them itself, whatever this session runs on.";
+const SUBAGENTS_HELP: &str = "New Tasks use these model settings unless the call or a named agent specifies a different one. Already-running subagents keep their model.";
+
+#[component]
+fn SubagentSettings(
+    id: StoredValue<String>,
+    choice: SubagentChoice,
+    session: Memo<Option<Session>>,
+    topology_roles: Signal<Vec<String>>,
+    stacked: bool,
+    divided: bool,
+) -> impl IntoView {
+    let place = Memo::new(move |_| session.with(|s| s.as_ref().map(|s| (s.worker_id.to_string(), s.realm.clone(), s.ssh.is_some()))));
+    let connections = LocalResource::new(move || {
+        let place = place.get();
+        async move {
+            let catalog = match &place {
+                Some((worker, realm, ssh)) => api::subagent_connections(worker, realm, *ssh).await,
+                None => Ok(Vec::new()),
+            };
+            (place, catalog)
+        }
+    });
+    let for_place = move || connections.get().filter(|(loaded, _)| place.with(|current| loaded == current)).map(|(_, catalog)| catalog);
+    let catalog =
+        Signal::derive(move || for_place().and_then(Result::ok).map_or_else(Vec::new, |cs| cs.into_iter().map(|c| c.id).collect()));
+    let roles = Memo::new(move |_| {
+        let mut names: std::collections::BTreeSet<_> = topology_roles.get().into_iter().collect();
+        session.with(|row| {
+            if let Some(row) = row {
+                names.extend(row.topology_models.keys().cloned());
+            }
+        });
+        names.remove("lead");
+        names.into_iter().collect::<Vec<_>>()
+    });
+    view! {
+        <div data-session-subagents class=if divided { "space-y-2 border-t border-zinc-200 pt-2 dark:border-zinc-700" } else { "space-y-2" }>
+            <div class="font-medium">"Subagents"</div>
+            <p class="max-w-md text-muted">{SUBAGENTS_HELP}</p>
+            <p class="text-muted">"Default inherits this session’s model."</p>
+            {move || for_place().and_then(Result::err).map(|message| view! { <ErrorBox message /> })}
+            <SubagentModelSetting id choice role=None catalog stacked />
+            <For each=move || roles.get() key=String::clone let:role>
+                <SubagentRoleModelSetting id role session catalog stacked />
+            </For>
+        </div>
+    }
+}
+
+#[component]
+fn SubagentRoleModelSetting(
+    id: StoredValue<String>,
+    role: String,
+    session: Memo<Option<Session>>,
+    catalog: Signal<Vec<String>>,
+    stacked: bool,
+) -> impl IntoView {
+    let name = StoredValue::new(role.clone());
+    let current = Memo::new(move |_| {
+        session.with(|s| s.as_ref().map_or_else(Default::default, |s| name.with_value(|role| role_model_choice(s, role))))
+    });
+    let choice = SubagentChoice::new(current.into());
+    view! {
+        <div data-session-role-model=role.clone() class="space-y-2 border-t border-zinc-200 pt-2 dark:border-zinc-700">
+            <div class="font-medium">{role.clone()}</div>
+            <SubagentModelSetting id choice role=Some(role) catalog stacked />
+        </div>
+    }
+}
+
+#[component]
+fn SubagentModelSetting(
+    id: StoredValue<String>,
+    choice: SubagentChoice,
+    role: Option<String>,
+    catalog: Signal<Vec<String>>,
+    stacked: bool,
+) -> impl IntoView {
+    let default_label = if role.is_some() { "Same as Subagents" } else { "Default" };
+    let role = StoredValue::new(role);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let set = move |mut req: c6_api::SetSubagentModel| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let id = id.get_value();
+        req.role = role.get_value();
+        spawn_local(async move {
+            let role = req.role.clone();
+            match api::set_subagent_model(id, req).await {
+                Ok(row) => choice.sync(match role {
+                    None => (row.subagent_connection_id, row.subagent_model, row.subagent_effort),
+                    Some(role) => role_model_choice(&row, &role),
+                }),
+                Err(e) => {
+                    error.try_set(Some(e));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <div class=if stacked { "flex flex-col items-stretch gap-2" } else { "flex flex-wrap items-center gap-2" }>
+            <SubagentModelPicker connection=choice.connection model=choice.model effort=choice.effort catalog default_label inline_list=stacked stacked />
+            {move || choice.change(catalog).map(|req| view! {
+                <button type="button" class="rounded-md bg-violet-600 px-2 py-1 text-white hover:bg-violet-700 disabled:opacity-50"
+                    prop:disabled=move || busy.get() on:click=move |_| set(req.clone())>"Set"</button>
+            })}
+        </div>
+        {move || error.get().map(|message| view! { <ErrorBox message /> })}
+    }
+}
+
+fn role_model_choice(row: &Session, role: &str) -> (String, String, String) {
+    row.topology_models.get(role).map_or_else(Default::default, |m| (m.connection_id.clone(), m.model.clone(), m.effort.clone()))
+}
 
 /// A model change waiting for Send, as (what it does, more about it).
 fn switch_note(m: ModelChoice, kinds: Vec<c6_api::Connection>) -> Option<(AnyView, String)> {
@@ -7152,8 +7306,11 @@ fn Composer(
     #[prop(optional)]
     wake: Option<RwSignal<bool>>,
     /// Offer a picker for the model its subagents run on.
+    #[prop(optional_no_strip)]
+    subagents: Option<(SubagentChoice, Memo<Option<Session>>)>,
+    /// All non-lead roles, including those still inheriting the default.
     #[prop(optional)]
-    subagents: Option<SubagentChoice>,
+    topology_roles: Option<Signal<Vec<String>>>,
     /// Leave Claude Code out of the model picker (an SSH session).
     #[prop(optional)]
     no_claude_code: bool,
@@ -7341,6 +7498,10 @@ fn Composer(
                     ssh: d.session.ssh,
                     connection_id,
                     model,
+                    subagent_connection_id: None,
+                    subagent_model: None,
+                    subagent_effort: None,
+                    topology_models: Default::default(),
                     title: None,
                     prompt,
                     attachments,
@@ -7743,7 +7904,7 @@ fn Composer(
                                 let mut label = model_label(&mm, &e);
                                 // Subagents on another model say so; on the
                                 // session's, nothing.
-                                if let Some((_, sm, se)) = subagents.map(|s| s.current.get()).filter(|(_, sm, _)| !sm.is_empty()) {
+                                if let Some((_, sm, se)) = subagents.map(|(s, _)| s.current.get()).filter(|(_, sm, _)| !sm.is_empty()) {
                                     label.push_str(&format!(" · subagents {}", model_label(&sm, &se)));
                                 }
                                 view! {
@@ -7762,7 +7923,7 @@ fn Composer(
                         })}
                         // No model chip to hold them (no caller does this today):
                         // subagents keep a chip of their own.
-                        {subagents.filter(|_| model.is_none()).map(|s| view! {
+                        {subagents.filter(|_| model.is_none()).map(|(s, _)| view! {
                             {move || { let (_, mm, e) = s.current.get(); let label = (!mm.is_empty()).then(|| model_label(&mm, &e)); view! {
                                 <button class=CHIP title=SUBAGENTS_HELP aria-label=format!("Subagents' model: {}, change it", label.as_deref().unwrap_or("the session's"))
                                     aria-expanded=move || picking.get().to_string() data-pop=picking_pop.get_value() on:click=move |_| toggle()>
@@ -7786,41 +7947,9 @@ fn Composer(
                                     })}
                                     <p class="text-muted">"It switches when you send your next message."</p>
                                 })}
-                                {subagents.map(|s| {
-                                    let set = move |req: c6_api::SetSubagentModel| {
-                                        spawn_local(async move {
-                                            if let Err(e) = api::set_subagent_model(subagent_id.get_value(), req).await {
-                                                error.set(Some(e));
-                                            }
-                                        });
-                                    };
-                                    // Turned off here but nothing Set yet: the
-                                    // picker shows until they Set (or close this).
-                                    let choosing = RwSignal::new(false);
-                                    let same = Signal::derive(move || s.current.get().1.is_empty() && !choosing.get());
-                                    // Once a change lands, the switch follows it.
-                                    Effect::new(move || { s.current.track(); choosing.set(false); });
-                                    let flip = move |on: bool| {
-                                        choosing.set(!on);
-                                        if on && !s.current.get_untracked().1.is_empty() {
-                                            set(c6_api::SetSubagentModel::default());
-                                        }
-                                    };
-                                    view! {
-                                        <div class=if model.is_some() { "space-y-2 border-t border-zinc-200 pt-2 dark:border-zinc-700" } else { "space-y-2" }>
-                                            <div class="font-medium">"Subagents"</div>
-                                            <p class="max-w-md text-muted">{SUBAGENTS_HELP}</p>
-                                            <Switch on=same on_change=flip label="Same as the session" title="Run them on the session's own model, or turn off to choose theirs" />
-                                            {move || (!same.get()).then(|| view! {
-                                                <div class=if picking_phone.get_untracked() { "flex flex-col items-stretch gap-2" } else { "flex flex-wrap items-center gap-2" }>
-                                                    <ModelPicker connection=s.connection model=s.model effort=s.effort no_claude_code=no_claude_code inline_list=picking_phone.get_untracked() stacked=picking_phone.get_untracked() />
-                                                    {move || s.change().map(|req| view! {
-                                                        <button class="rounded-md bg-violet-600 px-2 py-1 text-white hover:bg-violet-700" on:click=move |_| set(req.clone())>"Set"</button>
-                                                    })}
-                                                </div>
-                                            })}
-                                        </div>
-                                    }
+                                {subagents.map(|(choice, session)| view! {
+                                    <SubagentSettings id=subagent_id choice session topology_roles=topology_roles.unwrap_or_else(|| Signal::derive(Vec::new))
+                                        stacked=picking_phone.get_untracked() divided=model.is_some() />
                                 })}
                             }.into_any();
                             if picking_phone.get_untracked() {

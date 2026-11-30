@@ -36,6 +36,9 @@ pub fn ModelInput(
     #[prop(optional, into)] disabled: Signal<bool>,
     #[prop(optional)] list: Option<Listed>,
     #[prop(optional)] inline_list: bool,
+    /// Limit inherited-connection suggestions to the same head catalog as the picker.
+    #[prop(optional_no_strip)]
+    allowed_connections: Option<Signal<Vec<String>>>,
 ) -> impl IntoView {
     let shown = RwSignal::new(false);
     // Opened by ▾ (the box keeping no focus), a press outside or Escape
@@ -54,6 +57,7 @@ pub fn ModelInput(
         let requests = all.filter(|_| open && list.is_none()).map(|all| {
             all.into_iter()
                 .filter(|x| c.is_empty() || x.id == c || x.name == c)
+                .filter(|x| allowed_connections.is_none_or(|ids| ids.with(|ids| ids.contains(&x.id))))
                 .map(|x| {
                     // The target can switch via the API or in another tab. Revalidate
                     // aliases when shown; the head still shares the provider's cached list.

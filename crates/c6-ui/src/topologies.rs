@@ -338,6 +338,18 @@ impl SessionTopologySetup {
     fn catalog(self) -> Option<Result<Vec<Topology>, String>> {
         self.list.get().flatten().filter(|(realm, _)| *realm == self.realm.get()).map(|(_, result)| result)
     }
+
+    /// Lead uses the session's main model, not a subagent override.
+    pub fn subagent_roles(self) -> Vec<Role> {
+        let id = self.session().ok().flatten();
+        self.catalog()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|t| Some(&t.id) == id.as_ref())
+            .map(|t| t.roles.into_iter().filter(|r| r.name != "lead").collect())
+            .unwrap_or_default()
+    }
 }
 
 #[component]

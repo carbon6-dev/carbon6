@@ -3,19 +3,34 @@
 
 const assert = require('node:assert/strict');
 const playwright = require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
-const { serve, fixture, within, launchBrowser } = require('./motion.cjs');
+const { serve, fixture, within, launchBrowser, session } = require('./motion.cjs');
 
 const project = 'sample-project';
 const definitions = [
   { id: 'sample-review', name: 'Finding review', kind: 'research', playbook: 'Review synthetic findings.',
-    roles: [{ name: 'lead', count: 1, prompt: 'Check the evidence.', capabilities: {} }] },
+    roles: [{ name: 'lead', count: 1, prompt: 'Check the evidence.', capabilities: {} },
+      { name: 'integrator', count: 1, prompt: 'Summarize the evidence.', capabilities: {} },
+      { name: 'reviewer', count: 1, prompt: 'Review the summary.', capabilities: {} }] },
   { id: 'sample-writing', name: 'Draft review', kind: 'writing', playbook: 'Review synthetic drafts.',
     roles: [{ name: 'lead', count: 1, prompt: 'Mark unsupported claims.', capabilities: {} }] },
 ];
 const motion = { choice: 'off', effective: 'off', os: 'no-preference' };
+const savedId = '00000000-0000-0000-0000-000000000001';
+const savedSeed = session(savedId);
+const choices = [
+  { connection_id: 'sample-default', model: 'sample-default-model', effort: 'medium' },
+  { connection_id: 'sample-role', model: 'sample-integrator-model', effort: 'high' },
+];
+const catalog = choices.map(({ connection_id }, i) => ({ id: connection_id,
+  name: i === 0 ? 'Sample default connection' : 'Sample role connection',
+  kind: 'openai_compat', default_model: 'sample-catalog-model' }));
+const connections = [{ id: 'test', name: 'Test', kind: 'openai_compat', default_model: 'test' }, ...catalog]
+  .map(connection => ({ ...connection, base_url: 'http://127.0.0.1', context_window: null,
+    supports_effort: true, has_api_key: true, created_at: 1 }));
 
 async function check(browser, origin, width, platform) {
   const writes = [];
+  let saved;
   let contract = { version: 1, provenance: { by: 'you', at: 1 }, content: { architecture_rules: [{ value: 'Keep examples synthetic.' }] } };
   const f = await fixture(browser, origin, { width, height: width === 390 ? 844 : 1000 }, 'light', motion, () => {}, {}, {
     path: `/projects/${project}`, ready: '[data-project-topology]', instrumentation: false,
@@ -41,8 +56,29 @@ async function check(browser, origin, width, platform) {
         contract = { version: change.expected_version + 1, provenance: { by: 'you', at: 2 }, content: change.contract };
         return route.fulfill({ json: contract });
       });
-      await context.route('**/api/v1/sessions', route => route.request().method() === 'POST'
-        ? route.fulfill({ status: 400, json: { error: 'Fixture captured start' } }) : route.fallback());
+      await context.route('**/api/v1/connections', route => route.fulfill({ json: connections }));
+      await context.route(/\/api\/v1\/sessions\/subagent-connections\?/, route => {
+        const request = route.request();
+        const query = new URL(request.url()).searchParams;
+        assert.equal(request.method(), 'GET');
+        // Only the selected local worker in this realm may use the fixture choices.
+        const matches = query.get('worker_id') === savedSeed.worker_id && query.get('realm') === 'home' && query.get('ssh') === 'false';
+        return route.fulfill({ json: matches ? catalog : [] });
+      });
+      await context.route('**/api/v1/sessions', route => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        const body = route.request().postDataJSON();
+        if (body.topology === '') return route.fulfill({ status: 400, json: { error: 'Fixture captured plain start' } });
+        saved = { ...savedSeed, title: 'Saved topology session',
+          subagent_connection_id: body.subagent_connection_id, subagent_model: body.subagent_model,
+          subagent_effort: body.subagent_effort, topology_models: body.topology_models };
+        return route.fulfill({ status: 201, json: saved });
+      });
+      await context.route(`**/api/v1/sessions/${savedId}`, route => route.fulfill({ json: {
+        session: saved, worker_name: 'Motion fixture', worker_online: true, queued: [], topology_roles: ['integrator', 'reviewer'],
+      } }));
+      await context.route(`**/api/v1/sessions/${savedId}/view`, route => route.fulfill({ json: { catchup: false, fold: false } }));
+      await context.route(`**/api/v1/sessions/${savedId}/catchup`, route => route.fulfill({ status: 204 }));
     },
   });
   try {
@@ -63,8 +99,28 @@ async function check(browser, origin, width, platform) {
     await select.waitFor();
     assert.equal(await select.inputValue(), `topology:${definitions[0].id}`, 'project default preselected without clicking the chooser');
     assert(await select.evaluate(el => el.getBoundingClientRect().right <= innerWidth + 1), 'chooser fits viewport');
+    const subagents = page.locator('[data-session-subagents]:visible');
+    const integrator = subagents.locator('[data-subagent-role="integrator"]');
+    const controls = row => ({ connection: row.locator('select').first(), model: row.getByPlaceholder('model id').first(),
+      effort: row.getByLabel('Reasoning effort', { exact: true }).first() });
+    const fill = async ({ connection, model, effort }, choice) => {
+      await connection.selectOption(choice.connection_id);
+      assert.equal(await connection.locator('option[value="test"]').count(), 0, 'picker excludes connections outside the worker catalog');
+      await model.fill(choice.model);
+      await effort.selectOption(choice.effort);
+      for (const control of [connection, model, effort]) {
+        assert(await control.evaluate(el => {
+          const box = el.getBoundingClientRect();
+          return box.width > 0 && box.left >= -1 && box.right <= innerWidth + 1;
+        }), 'subagent control fits viewport');
+      }
+    };
+    await integrator.waitFor();
+    assert.equal(await subagents.locator('[data-subagent-role="lead"]').count(), 0, 'lead uses the session model');
+    await fill(controls(integrator), { ...choices[1], model: 'sample-unused-model' });
     await select.selectOption(`topology:${definitions[1].id}`);
     await chooser.getByText(`Topology: ${definitions[1].name}`, { exact: true }).waitFor();
+    await integrator.waitFor({ state: 'detached' });
 
     const start = page.getByRole('button', { name: 'Start an empty session', exact: true });
     const capture = async () => {
@@ -73,13 +129,41 @@ async function check(browser, origin, width, platform) {
       return (await request).postDataJSON();
     };
     await select.selectOption('plain');
-    assert.equal((await capture()).topology, '', 'explicit plain overrides project default');
-    await page.getByText('Fixture captured start').waitFor();
+    const plain = await capture();
+    assert.equal(plain.topology, '', 'explicit plain overrides project default');
+    assert.equal(plain.topology_models, undefined, 'plain start has no role overrides');
+    assert.equal(plain.subagent_connection_id, undefined, 'untouched default leaves the connection to routing');
+    assert.equal(plain.subagent_model, undefined, 'untouched default leaves routing in charge');
+    assert.equal(plain.subagent_effort, undefined, 'untouched default leaves the effort to routing');
+    await page.getByText('Fixture captured plain start').waitFor();
     await select.selectOption(`topology:${definitions[0].id}`);
+
+    // Default picker comes before the role pickers in the same section.
+    await fill(controls(subagents), choices[0]);
+    await fill(controls(integrator), choices[1]);
+
+    const details = page.waitForResponse(r => new URL(r.url()).pathname === `/api/v1/sessions/${savedId}` && r.request().method() === 'GET');
     const startBody = await capture();
     assert.equal(startBody.work, `project:${project}`);
     assert.equal(startBody.realm, 'home');
     assert.equal(startBody.topology, definitions[0].id);
+    assert.equal(startBody.subagent_connection_id, choices[0].connection_id);
+    assert.equal(startBody.subagent_model, choices[0].model);
+    assert.equal(startBody.subagent_effort, choices[0].effort);
+    assert.deepEqual(startBody.topology_models, { integrator: choices[1] });
+    const savedResponse = await details;
+    assert(savedResponse.ok(), 'started session fetched from its saved detail');
+    assert.deepEqual((await savedResponse.json()).session.topology_models, { integrator: choices[1] });
+
+    await page.getByRole('button', { name: /subagents.*sample-default-model.*medium/i }).first().click();
+    const savedIntegrator = page.locator('[data-session-role-model="integrator"]:visible');
+    const savedControls = controls(savedIntegrator);
+    await savedControls.model.waitFor(); // Visible once the saved connection is available for this worker.
+    assert.equal(await savedControls.connection.inputValue(), choices[1].connection_id);
+    assert.equal(await savedControls.model.inputValue(), choices[1].model);
+    assert.equal(await savedControls.effort.inputValue(), choices[1].effort);
+    const inheritedRole = page.locator('[data-session-role-model="reviewer"]:visible');
+    assert.equal(await controls(inheritedRole).connection.inputValue(), '', 'roles without overrides remain editable after starting');
     assert.deepEqual(f.errors, []);
   } finally { await f.context.close(); }
 }

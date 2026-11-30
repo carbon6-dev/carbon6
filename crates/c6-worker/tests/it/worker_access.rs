@@ -166,6 +166,19 @@ async fn subagent_defaults_do_not_bypass_realm_authorization() {
     let own = connection(&api, "own", &[]).await;
     let allowed = connection(&api, "allowed", &[]).await;
     let forbidden = connection(&api, "forbidden", &["home"]).await;
+    let error = api
+        .send(
+            M::POST,
+            "sessions",
+            json!({"worker_id": w.0, "realm": "work-agents", "connection_id": own,
+        "model": "m", "subagent_connection_id": forbidden, "subagent_model": "m"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("not available to realm work-agents"), "{error}");
+    let catalog = api.ok(M::GET, &format!("sessions/subagent-connections?worker_id={w}&realm=work-agents"), json!(null)).await;
+    let ids: Vec<_> = catalog.as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+    assert!(ids.contains(&allowed.as_str()) && !ids.contains(&forbidden.as_str()));
     let s = session(&api, w, &own, "work-agents").await;
     let path = format!("sessions/{s}/subagent-model");
     api.ok(M::PUT, &path, json!({"connection_id": allowed, "model": "m"})).await;

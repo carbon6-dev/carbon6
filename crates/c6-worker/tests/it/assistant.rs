@@ -399,6 +399,7 @@ async fn head_records_old_worker_origins_without_rewriting_legacy_and_limits_rew
         subagent_model: String::new(),
         subagent_connection_id: String::new(),
         subagent_effort: String::new(),
+        topology_models: "{}".into(),
         tools: "[]".into(),
         realm: "admin".into(),
         agent: String::new(),

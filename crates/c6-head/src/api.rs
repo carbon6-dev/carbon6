@@ -117,6 +117,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/followups/{followup}", axum::routing::patch(edit_followup).delete(remove_followup))
         .route("/api/v1/sessions/{id}/followups/{followup}/todo", post(followup_to_todo))
         .route("/api/v1/sessions/{id}/subagent-model", put(set_subagent_model))
+        .route("/api/v1/sessions/subagent-connections", get(subagent_connections))
         .route("/api/v1/sessions/{id}/tasks/{task}", get(task_snapshot))
         .route("/api/v1/sessions/{id}/tasks/{task}/stop", post(stop_task))
         .route("/api/v1/sessions/{id}/notices/deliver", post(deliver_notices))
@@ -1782,6 +1783,7 @@ async fn get_session(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -
         worker_name: worker.map(|w| w.name).unwrap_or_else(|| "(removed)".into()),
         worker_online: worker_id.is_some_and(|w| st.registry.get(w).is_some()),
         queued,
+        topology_roles: crate::sessions::topology_roles(&st, &row).await?,
     }))
 }
 
@@ -2594,6 +2596,15 @@ async fn set_subagent_model(
     Json(req): Json<api::SetSubagentModel>,
 ) -> ApiResult<Json<api::Session>> {
     Ok(Json(crate::sessions::set_subagent_model(&st, &id, &req).await?))
+}
+
+async fn subagent_connections(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<api::SubagentConnectionsQuery>,
+) -> ApiResult<Json<Vec<api::SubagentConnection>>> {
+    let realm = caller.realm_for_new(query.realm.as_deref())?;
+    Ok(Json(crate::sessions::worker_subagent_connections(&st, WorkerId(query.worker_id), &realm, query.ssh).await?))
 }
 
 async fn session_config(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<Json<api::EffectiveConfig>> {

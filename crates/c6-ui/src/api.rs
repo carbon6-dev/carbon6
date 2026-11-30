@@ -1439,6 +1439,11 @@ pub async fn set_subagent_model(id: String, req: c6_api::SetSubagentModel) -> Re
     send_json(Request::put(&format!("/api/v1/sessions/{id}/subagent-model")), &req).await
 }
 
+/// The same realm, SSH and worker-filtered catalog advertised by Task.
+pub async fn subagent_connections(worker: &str, realm: &str, ssh: bool) -> Result<Vec<c6_api::SubagentConnection>, String> {
+    get_json(format!("/api/v1/sessions/subagent-connections?worker_id={}&realm={}&ssh={ssh}", enc(worker), enc(realm))).await
+}
+
 pub async fn set_labels(id: String, labels: Vec<String>) -> Result<Session, String> {
     send_json(Request::put(&format!("/api/v1/sessions/{id}/labels")), &c6_api::SetLabels { labels }).await
 }

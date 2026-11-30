@@ -84,6 +84,11 @@ pub(crate) async fn start(
         if !crate::sessions::worker_supports_topology(st, source) || !crate::sessions::worker_supports_topology(st, target) {
             return Err(conflict("both workers must support topology sessions; update the worker before moving"));
         }
+        if let Some(session) = st.store.session(session_id).await?
+            && !serde_json::from_str::<c6_api::topology::RoleModels>(&session.topology_models)?.is_empty()
+        {
+            crate::sessions::check_role_models_worker(st, target)?;
+        }
         request.as_object_mut().ok_or_else(|| crate::bad_request("invalid move request"))?.insert("requires_topology".into(), json!(true));
     }
     let request = request.to_string();

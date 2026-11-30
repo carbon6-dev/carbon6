@@ -2611,6 +2611,7 @@ impl SessionManager {
             remote_receipts: Vec::new(),
             manager: self.clone(),
             subagent_default: Arc::new(Mutex::new(crate::subagent::SubagentDefault::of(&spec_default))),
+            subagent_catalog: Arc::new(Mutex::new(subagent_catalog(&spec_default))),
             launch_limits: Arc::new(Mutex::new(crate::subagent::LaunchLimits::of(&spec_default))),
             running_flag: Arc::default(),
             claude_code: claude_code.clone(),
@@ -3893,6 +3894,7 @@ struct Actor {
     /// The default for its subagents (as in `spec`), shared with a running
     /// turn's subagent runner.
     subagent_default: crate::subagent::SharedDefault,
+    subagent_catalog: crate::subagent::SharedCatalog,
     // The active turn can make another Task call after settings change.
     launch_limits: Arc<Mutex<crate::subagent::LaunchLimits>>,
     /// Shared with the manager: a turn is running.
@@ -4969,6 +4971,9 @@ impl Actor {
                     }
                     Some(ActorMsg::RefreshSpec(spec)) => {
                         let candidate = self.refreshed_spec(&spec);
+                        // These are launch choices, not the running turn's
+                        // model or tool policy. Publish to its next Task now.
+                        *self.subagent_catalog.lock().unwrap() = subagent_catalog(&candidate);
                         // Input delivery sends snapshots too. An equivalent
                         // snapshot must not gate a live native task's next
                         // input, and the latest snapshot can cancel an older
@@ -7305,6 +7310,7 @@ impl Actor {
         configure_subscriptions(&self.session_tools, &self.spec);
         self.manager.disk.configure(&self.spec);
         *self.subagent_default.lock().unwrap() = crate::subagent::SubagentDefault::of(&self.spec);
+        *self.subagent_catalog.lock().unwrap() = subagent_catalog(&self.spec);
         *self.launch_limits.lock().unwrap() = crate::subagent::LaunchLimits::of(&self.spec);
         self.hooks = crate::hooks::HookRunner::new(&sid, &local, &self.spec.hooks_json, &labels).map(Arc::new);
         let (approval_log, mut approvals) = mpsc::unbounded_channel();
@@ -7617,6 +7623,7 @@ impl Actor {
             log: self.writer.clone(),
             manager: self.manager.clone(),
             default: self.subagent_default.clone(),
+            catalog: self.subagent_catalog.clone(),
             limits: self.launch_limits.clone(),
         };
         let (writer, link, tools, session_tools, inbox, c) =
@@ -8718,10 +8725,16 @@ pub(crate) fn session_agents(spec: &CreateSession, labels: &[String]) -> Vec<c6_
 
 /// The connections a session's subagents may run on (from the head).
 pub(crate) fn subagent_connections(spec: &CreateSession) -> Vec<c6_api::SubagentConnection> {
+    subagent_catalog(spec).0
+}
+
+fn subagent_catalog(spec: &CreateSession) -> (Vec<c6_api::SubagentConnection>, c6_api::topology::RoleModels) {
     // Only the head knows names, alias identities and realm eligibility.
     // Replayed model/default events are not a replacement catalog: making
     // rows from them advertises raw IDs and can widen an SSH session's list.
-    serde_json::from_str(&spec.subagent_connections_json).unwrap_or_default()
+    serde_json::from_str::<c6_api::SubagentCatalog>(&spec.subagent_connections_json)
+        .map(c6_api::SubagentCatalog::into_parts)
+        .unwrap_or_default()
 }
 
 /// Those connections, as `Task` lists them.

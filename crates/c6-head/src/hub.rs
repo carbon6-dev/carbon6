@@ -735,7 +735,11 @@ async fn deliver_pending(
             let mut refresh = None;
             if capabilities.iter().any(|c| c == c6_proto::SESSION_SPEC_REFRESH_CAPABILITY)
                 && match cmd.kind {
-                    Some(c6_proto::session_command::Kind::Create(_) | c6_proto::session_command::Kind::Restore(_)) => true,
+                    Some(
+                        c6_proto::session_command::Kind::Create(_)
+                        | c6_proto::session_command::Kind::Restore(_)
+                        | c6_proto::session_command::Kind::RefreshSpec(_),
+                    ) => true,
                     Some(
                         c6_proto::session_command::Kind::Input(_)
                         | c6_proto::session_command::Kind::DelegationEnded(_)
@@ -747,6 +751,15 @@ async fn deliver_pending(
                 && let Some(fresh) = sessions::refresh_spec(st, &session).await.map_err(command_read_error)?
             {
                 match (&mut cmd.kind, &fresh.kind) {
+                    (
+                        Some(c6_proto::session_command::Kind::RefreshSpec(spec)),
+                        Some(c6_proto::session_command::Kind::RefreshSpec(settings)),
+                    ) => {
+                        // Role-model edits queue a refresh even for a lazy
+                        // worker. Don't deliver a superseded snapshot after
+                        // a pull already received newer settings.
+                        spec.clone_from(settings);
+                    }
                     (Some(c6_proto::session_command::Kind::Create(spec)), Some(c6_proto::session_command::Kind::RefreshSpec(settings))) => {
                         spec.apply_derived(settings);
                     }

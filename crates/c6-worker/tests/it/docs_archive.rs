@@ -94,6 +94,7 @@ impl Env {
             subagent_model: String::new(),
             subagent_connection_id: String::new(),
             subagent_effort: String::new(),
+            topology_models: "{}".into(),
             tools: "[]".into(),
             realm: realm.into(),
             agent: String::new(),

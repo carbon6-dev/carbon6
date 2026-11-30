@@ -271,7 +271,7 @@ async fn create_linked_with_origin(
         return Err(bad_request(format!("{} is not available to realm {realm}", worker.name)));
     }
     let cwd = req.cwd.trim().to_owned();
-    let (connection_id, model, subagent_model, subagent_connection_id, subagent_effort, tools) = {
+    let (connection_id, model, mut subagent_model, mut subagent_connection_id, mut subagent_effort, tools) = {
         let mut route_labels = labels.clone();
         route_labels.extend(api::labels::auto_labels(&worker.name, "", if cwd.starts_with('/') { &cwd } else { "" }, "", "", &ssh));
         if let Some(why) = crate::usage::blocked(st, &route_labels, &realm).await? {
@@ -288,6 +288,21 @@ async fn create_linked_with_origin(
             return Err(bad_request(format!("the connection {} is not available to realm {realm}", c.name)));
         }
         crate::pools::not_for_sessions(&c, "a session")?;
+    }
+    let selected = normalize_subagent_choice(
+        req.subagent_connection_id.as_deref().unwrap_or_default(),
+        req.subagent_model.as_deref().unwrap_or_default(),
+        req.subagent_effort.as_deref().unwrap_or_default(),
+    )?;
+    if !selected.is_empty() {
+        let base_id = if subagent_connection_id.is_empty() { &connection_id } else { &subagent_connection_id };
+        let base_model = if subagent_model.is_empty() { &model } else { &subagent_model };
+        let c = validate_subagent_connection(st, worker_id, &realm, !ssh.is_empty(), base_id, &selected).await?;
+        subagent_model = default_subagent_model(&c, base_id, base_model, &selected)?;
+        subagent_connection_id = c.id;
+        if req.subagent_effort.is_some() {
+            subagent_effort = selected.effort;
+        }
     }
     let now = now_ms();
     let prompt = req.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty());
@@ -327,6 +342,7 @@ async fn create_linked_with_origin(
         subagent_model,
         subagent_connection_id,
         subagent_effort,
+        topology_models: "{}".into(),
         tools: serde_json::to_string(&tools)?,
         realm,
         agent: String::new(),
@@ -337,7 +353,7 @@ async fn create_linked_with_origin(
         colour: String::new(),
         remote_template: String::new(),
     };
-    let row = match &link {
+    let mut row = match &link {
         Some(l) => SessionRow {
             parent_id: Some(l.parent_id.clone()),
             parent_call_id: Some(l.parent_call_id.clone()),
@@ -351,6 +367,23 @@ async fn create_linked_with_origin(
     let mut spec = session_spec(st, &row, Vec::new(), Some(&req)).await?;
     if spec.topology_json.is_some() && !worker_supports_topology(st, worker_id) {
         return Err(bad_request(format!("connect or update {} before starting a topology session there", worker.name)));
+    }
+    if !req.topology_models.is_empty() {
+        let json = spec.topology_json.as_deref().ok_or_else(|| bad_request("role models need a topology session"))?;
+        let topology: api::topology::Topology = serde_json::from_str(json)?;
+        check_role_models_worker(st, worker_id)?;
+        let mut models = api::topology::RoleModels::new();
+        for (role, choice) in &req.topology_models {
+            check_task_role(&topology, role)?;
+            let choice = normalize_subagent_choice(&choice.connection_id, &choice.model, &choice.effort)?;
+            validate_role_choice(st, &row, worker_id, &choice).await?;
+            if !choice.is_empty() {
+                models.insert(role.clone(), choice);
+            }
+        }
+        row.topology_models = serde_json::to_string(&models)?;
+        let connections = subagent_catalog(&spec.subagent_connections_json)?.0;
+        spec.subagent_connections_json = serde_json::to_string(&api::SubagentCatalog::new(connections, models))?;
     }
     spec.depth = link.as_ref().map_or(0, |l| l.depth);
     // How its worktree is made (docs/dev-starts.md §2): {{name}} from its
@@ -496,6 +529,7 @@ async fn create_assistant_with_origin(
         subagent_model: String::new(),
         subagent_connection_id: String::new(),
         subagent_effort: String::new(),
+        topology_models: "{}".into(),
         tools: "[]".into(),
         realm: realm.clone(),
         agent: String::new(),
@@ -616,6 +650,7 @@ async fn create_side_chat_with_origin(
         subagent_model: parent.subagent_model.clone(),
         subagent_connection_id: parent.subagent_connection_id.clone(),
         subagent_effort: parent.subagent_effort.clone(),
+        topology_models: "{}".into(),
         tools: parent.tools.clone(),
         // A side chat is in its parent's realm.
         realm: parent.realm.clone(),
@@ -788,7 +823,10 @@ async fn session_config(
         // route. Refresh must not widen a delegated session's authority.
         tools: serde_json::from_str(&row.tools)?,
         subagent_target: subagent_target(row, &connections),
-        subagent_connections_json: serde_json::to_string(&subagent_connections)?,
+        subagent_connections_json: serde_json::to_string(&api::SubagentCatalog::new(
+            subagent_connections,
+            serde_json::from_str(&row.topology_models)?,
+        ))?,
         memex_tools: memex,
         memex_mail: memex && scope.iter().any(|k| k == "email"),
         memex_calendar: memex && scope.iter().any(|k| k == "event"),
@@ -957,6 +995,121 @@ fn subagent_connections(connections: &[crate::store::ConnectionRow], realm: &str
             default_model: c.default_model.clone().unwrap_or_default(),
         })
         .collect()
+}
+
+fn subagent_catalog(json: &str) -> anyhow::Result<(Vec<api::SubagentConnection>, api::topology::RoleModels)> {
+    if json.is_empty() {
+        return Ok(Default::default());
+    }
+    Ok(serde_json::from_str::<api::SubagentCatalog>(json)?.into_parts())
+}
+
+fn worker_has_claude_subagents(st: &HeadState, worker: WorkerId) -> bool {
+    st.registry.get(worker).is_some_and(|live| claude_code_subagents(&live.capabilities))
+}
+
+pub(crate) async fn worker_subagent_connections(
+    st: &HeadState,
+    worker: WorkerId,
+    realm: &str,
+    ssh: bool,
+) -> anyhow::Result<Vec<api::SubagentConnection>> {
+    check_subagent_worker(st, worker, realm).await?;
+    let mut catalog = subagent_connections(&st.store.effective_connections().await?, realm, ssh);
+    if !worker_has_claude_subagents(st, worker) {
+        catalog.retain(|c| c.kind != "claude_code");
+    }
+    Ok(catalog)
+}
+
+async fn check_subagent_worker(st: &HeadState, worker: WorkerId, realm: &str) -> anyhow::Result<()> {
+    let enrolled = st.store.worker(worker).await?.ok_or_else(|| not_found("no such worker"))?;
+    if enrolled.revoked_at.is_some()
+        || matches!(enrolled.role.as_str(), "head" | "memex")
+        || !crate::realms::available(&enrolled.realms, realm)
+    {
+        return Err(bad_request("that worker is not available for sessions in this realm"));
+    }
+    Ok(())
+}
+
+fn normalize_subagent_choice(connection: &str, model: &str, effort: &str) -> anyhow::Result<api::SubagentModelChoice> {
+    Ok(api::SubagentModelChoice {
+        connection_id: connection.trim().to_owned(),
+        model: model.trim().to_owned(),
+        effort: check_effort(Some(effort.trim().to_owned()))?.unwrap_or_default(),
+    })
+}
+
+async fn validate_subagent_connection(
+    st: &HeadState,
+    worker: WorkerId,
+    realm: &str,
+    ssh: bool,
+    fallback: &str,
+    choice: &api::SubagentModelChoice,
+) -> anyhow::Result<crate::store::ConnectionRow> {
+    let id = if choice.connection_id.is_empty() { fallback } else { &choice.connection_id };
+    let c = st.store.effective_connection(id).await?.ok_or_else(|| bad_request("no such subagent connection"))?;
+    if !crate::realms::available(&c.realms, realm) {
+        return Err(bad_request(format!("the connection {} is not available to realm {realm}", c.name)));
+    }
+    crate::pools::not_for_sessions(&c, "subagents")?;
+    if c.kind == "claude_code" {
+        if ssh {
+            return Err(bad_request("Claude Code subagents cannot run on an SSH target"));
+        }
+        if !worker_has_claude_subagents(st, worker) {
+            return Err(bad_request(CLAUDE_CODE_SUBAGENTS_UNAVAILABLE));
+        }
+    }
+    Ok(c)
+}
+
+fn default_subagent_model(
+    connection: &crate::store::ConnectionRow,
+    base_id: &str,
+    base_model: &str,
+    choice: &api::SubagentModelChoice,
+) -> anyhow::Result<String> {
+    if !choice.model.is_empty() {
+        return Ok(choice.model.clone());
+    }
+    if connection.id == base_id && !base_model.is_empty() {
+        return Ok(base_model.to_owned());
+    }
+    connection
+        .default_model
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .ok_or_else(|| bad_request(format!("the connection {} has no default model: pick a subagent model", connection.name)))
+}
+
+pub(crate) fn check_role_models_worker(st: &HeadState, worker: WorkerId) -> anyhow::Result<()> {
+    if !st.registry.get(worker).is_some_and(|live| live.capabilities.iter().any(|c| c == api::topology::ROLE_MODELS_CAPABILITY)) {
+        return Err(bad_request("connect or update this session's worker before choosing topology role models"));
+    }
+    Ok(())
+}
+
+fn check_task_role(topology: &api::topology::Topology, role: &str) -> anyhow::Result<()> {
+    if role == "lead" || topology.role(role).is_none() {
+        return Err(bad_request(format!("{role:?} is not a Task role in this topology")));
+    }
+    Ok(())
+}
+
+async fn validate_role_choice(st: &HeadState, row: &SessionRow, worker: WorkerId, choice: &api::SubagentModelChoice) -> anyhow::Result<()> {
+    if choice.is_empty() {
+        return Ok(());
+    }
+    let connections = st.store.effective_connections().await?;
+    let base = subagent_target(row, &connections);
+    let (base_id, base_model) =
+        base.as_ref().map(|m| (m.connection_id.as_str(), m.model.as_str())).unwrap_or((&row.connection_id, &row.model));
+    let c = validate_subagent_connection(st, worker, &row.realm, !row.ssh_target.is_empty(), base_id, choice).await?;
+    default_subagent_model(&c, base_id, base_model, choice)?;
+    Ok(())
 }
 
 /// A connection's compaction point for its sessions (0: the default).
@@ -1273,10 +1426,18 @@ pub(crate) fn prepare_worker_subagents(capabilities: &[String], command: &mut Se
     };
     if let Some(spec) = spec {
         check_worker_subagent_target(capabilities, spec.subagent_target.as_ref())?;
-        if !claude_code_subagents(capabilities) && !spec.subagent_connections_json.is_empty() {
-            let mut connections: Vec<api::SubagentConnection> = serde_json::from_str(&spec.subagent_connections_json)?;
-            connections.retain(|c| c.kind != "claude_code");
-            spec.subagent_connections_json = serde_json::to_string(&connections)?;
+        if !spec.subagent_connections_json.is_empty() {
+            let (mut connections, roles) = subagent_catalog(&spec.subagent_connections_json)?;
+            if !roles.is_empty() && !capabilities.iter().any(|c| c == api::topology::ROLE_MODELS_CAPABILITY) {
+                return Err(bad_request("update this session's worker to use topology role models"));
+            }
+            if !claude_code_subagents(capabilities) {
+                if roles.values().any(|target| connections.iter().any(|c| c.id == target.connection_id && c.kind == "claude_code")) {
+                    return Err(bad_request(CLAUDE_CODE_SUBAGENTS_UNAVAILABLE));
+                }
+                connections.retain(|c| c.kind != "claude_code");
+                spec.subagent_connections_json = serde_json::to_string(&api::SubagentCatalog::new(connections, roles))?;
+            }
         }
     }
     Ok(())
@@ -1292,11 +1453,20 @@ fn check_worker_subagent_target(capabilities: &[String], target: Option<&ModelSp
 /// A refused restore or model-setting command must not let a later input
 /// run with the worker's previous default. The durable target stays saved.
 pub(crate) async fn check_worker_subagent_input(st: &HeadState, capabilities: &[String], session_id: &str) -> anyhow::Result<()> {
-    if !claude_code_subagents(capabilities)
+    if (!claude_code_subagents(capabilities) || !capabilities.iter().any(|c| c == api::topology::ROLE_MODELS_CAPABILITY))
         && let Some(row) = st.store.session(session_id).await?
     {
         let connections = st.store.effective_connections().await?;
         check_worker_subagent_target(capabilities, subagent_target(&row, &connections).as_ref())?;
+        let roles: api::topology::RoleModels = serde_json::from_str(&row.topology_models)?;
+        if !roles.is_empty() && !capabilities.iter().any(|c| c == api::topology::ROLE_MODELS_CAPABILITY) {
+            return Err(bad_request("update this session's worker to use topology role models"));
+        }
+        if !claude_code_subagents(capabilities)
+            && roles.values().any(|role| connections.iter().any(|c| c.id == role.connection_id && c.kind == "claude_code"))
+        {
+            return Err(bad_request(CLAUDE_CODE_SUBAGENTS_UNAVAILABLE));
+        }
     }
     Ok(())
 }
@@ -1425,32 +1595,30 @@ pub async fn set_subagent_model(st: &HeadState, session_id: &str, req: &api::Set
     if session.observed {
         return Err(bad_request("this is Claude Code's own subagent: it is shown here, and Claude Code runs it"));
     }
-    let model = req.model.trim();
-    let spec = if model.is_empty() {
+    let worker_id: WorkerId = session.worker_id.parse()?;
+    check_subagent_worker(st, worker_id, &session.realm).await?;
+    let choice = normalize_subagent_choice(&req.connection_id, &req.model, &req.effort)?;
+    if let Some(role) = &req.role {
+        return set_topology_role_model(st, session, worker_id, role, choice).await;
+    }
+    let spec = if choice.is_empty() {
         None
     } else {
-        let effort = check_effort(Some(req.effort.trim().to_owned()))?.unwrap_or_default();
-        let connection_id = if req.connection_id.trim().is_empty() { session.connection_id.as_str() } else { req.connection_id.trim() };
-        let c = st.store.effective_connection(connection_id).await?.ok_or_else(|| bad_request("no such connection"))?;
-        if c.kind == "claude_code" {
-            return Err(bad_request("subagents run in carbon6's own loop, not on Claude Code: pick an API connection for them"));
-        }
-        if !crate::realms::available(&c.realms, &session.realm) {
-            return Err(bad_request(format!("the connection {} is not available to realm {}", c.name, session.realm)));
-        }
-        crate::pools::not_for_sessions(&c, "subagents")?;
+        let c =
+            validate_subagent_connection(st, worker_id, &session.realm, !session.ssh_target.is_empty(), &session.connection_id, &choice)
+                .await?;
+        let model = default_subagent_model(&c, &session.connection_id, &session.model, &choice)?;
         Some(ModelSpec {
             compact_at_percent: compact_at(&c),
             connection_id: c.id,
-            model: model.to_owned(),
+            model,
             max_output_tokens: 0,
-            effort,
+            effort: choice.effort,
             connection_kind: c.kind,
         })
     };
     let (c, m, e) = spec.as_ref().map(|s| (s.connection_id.as_str(), s.model.as_str(), s.effort.as_str())).unwrap_or_default();
     st.store.set_subagent_model(session_id, c, m, e).await?;
-    let worker_id: WorkerId = session.worker_id.parse()?;
     let id = Uuid::now_v7().to_string();
     let data = SessionCommand {
         command_id: id.clone(),
@@ -1464,6 +1632,57 @@ pub async fn set_subagent_model(st: &HeadState, session_id: &str, req: &api::Set
     st.registry.bump();
     let row = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
     Ok(crate::convert::session(&row, st.assistant.head_id()))
+}
+
+async fn set_topology_role_model(
+    st: &HeadState,
+    mut session: SessionRow,
+    worker: WorkerId,
+    role: &str,
+    choice: api::SubagentModelChoice,
+) -> anyhow::Result<api::Session> {
+    check_role_models_worker(st, worker)?;
+    let topology = topology_for_role_models(st, &session).await?.ok_or_else(|| bad_request("role models need a topology session"))?;
+    // Additions to an already refreshed topology are also valid choices;
+    // allow clearing a saved override even if the definition removed it.
+    let previous = session.topology_models.clone();
+    let mut models: api::topology::RoleModels = serde_json::from_str(&previous)?;
+    if !choice.is_empty() || !models.contains_key(role) {
+        check_task_role(&topology, role)?;
+    }
+    validate_role_choice(st, &session, worker, &choice).await?;
+    if choice.is_empty() {
+        models.remove(role);
+    } else {
+        models.insert(role.to_owned(), choice);
+    }
+    session.topology_models = serde_json::to_string(&models)?;
+    // Use the same derived snapshot as a normal refresh, but queue it even
+    // for a worker that normally pulls settings at the start of a turn.
+    let command = refresh_spec(st, &session).await?.ok_or_else(|| bad_request("this session cannot refresh its role models"))?;
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let changed = sqlx::query("UPDATE sessions SET topology_models = ? WHERE id = ? AND topology_models = ? AND ownership_epoch = ?")
+        .bind(&session.topology_models)
+        .bind(&session.id)
+        .bind(previous)
+        .bind(session.ownership_epoch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if changed == 0 {
+        return Err(crate::conflict("the session's models or worker changed; refresh and try again"));
+    }
+    crate::store::insert_command(
+        &mut tx,
+        &NewCommand { id: &command.command_id, session_id: &session.id, worker_id: worker, data: command.encode_to_vec(), text: None },
+        false,
+    )
+    .await?;
+    tx.commit().await?;
+    st.registry.config_changed();
+    st.registry.deliver(worker);
+    st.registry.bump();
+    Ok(crate::convert::session(&session, st.assistant.head_id()))
 }
 
 /// Replaces the labels you attached to a session (and its side chats keep
@@ -3567,6 +3786,36 @@ async fn original_topology(st: &HeadState, session: &SessionRow) -> anyhow::Resu
     }
 }
 
+async fn topology_for_role_models(st: &HeadState, row: &SessionRow) -> anyhow::Result<Option<api::topology::Topology>> {
+    let Some((owner, spec)) = original_topology(st, row).await? else { return Ok(None) };
+    let original: api::topology::Topology = serde_json::from_str(spec.topology_json.as_deref().unwrap_or_default())?;
+    let latest = match crate::topologies::get(st, &row.realm, &original.id).await {
+        Ok(latest) => latest,
+        Err(error) if matches!(error.downcast_ref::<crate::UserError>(), Some(crate::UserError::NotFound(_))) => return Ok(Some(original)),
+        Err(error) => return Err(error),
+    };
+    // Fall back to the saved definition when refresh would remove this
+    // session's own role rather than publish the newer topology to it.
+    let assigned = if owner == row.id {
+        original.role("lead").map(|role| role.name.clone())
+    } else {
+        started_role(&st.store.events_after(&row.id, 0, 1).await?).map(str::to_owned)
+    };
+    if assigned.as_deref().is_some_and(|name| !name.is_empty() && latest.role(name).is_none()) {
+        return Ok(Some(original));
+    }
+    Ok(Some(latest))
+}
+
+pub(crate) async fn topology_roles(st: &HeadState, row: &SessionRow) -> anyhow::Result<Vec<String>> {
+    Ok(topology_for_role_models(st, row)
+        .await?
+        .into_iter()
+        .flat_map(|topology| topology.roles)
+        .filter_map(|role| (role.name != "lead").then_some(role.name))
+        .collect())
+}
+
 pub(crate) async fn session_requires_topology(st: &HeadState, id: &str) -> anyhow::Result<bool> {
     let Some(session) = st.store.session(id).await? else { return Ok(false) };
     if original_topology(st, &session).await?.is_some() {
@@ -4214,10 +4463,80 @@ mod input_compatibility_tests {
         assert!(error.to_string().contains("before starting a topology session"));
         let plain = create(st, req(Some(&work), Some(""))).await.unwrap();
         assert!(st.store.created_spec(&plain.id).await.unwrap().unwrap().topology_json.is_none());
+        assert!(plain.topology_models.is_empty(), "legacy starts have no role overrides");
+        let plain_row = st.store.session(&plain.id).await.unwrap().unwrap();
+        assert!(topology_roles(st, &plain_row).await.unwrap().is_empty());
+        let catalog = worker_subagent_connections(st, worker, realm, false).await.unwrap();
+        assert_eq!(catalog.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["api"]);
+
+        let mut start: api::CreateSession = req(None, Some(&first.id));
+        start.subagent_connection_id = Some("cc".into());
+        start.subagent_model = Some("m".into());
+        assert!(create(st, start.clone()).await.unwrap_err().to_string().contains(CLAUDE_CODE_SUBAGENTS));
+        start.subagent_connection_id = Some("api".into());
+        start.subagent_effort = Some("low".into());
+        start.topology_models.insert("reviewer".into(), api::SubagentModelChoice { model: "role-model".into(), ..Default::default() });
 
         let (tx, _capable_rx) = crate::registry::HeadTx::new();
         let _capable = st.registry.attach(worker, now_ms(), tx, vec![c6_proto::TOPOLOGY_CAPABILITY.into()], "worker").await;
+        assert!(create(st, start.clone()).await.unwrap_err().to_string().contains("before choosing topology role models"));
+        let (tx, _models_rx) = crate::registry::HeadTx::new();
+        let _models = st
+            .registry
+            .attach(
+                worker,
+                now_ms(),
+                tx,
+                vec![c6_proto::TOPOLOGY_CAPABILITY.into(), api::topology::ROLE_MODELS_CAPABILITY.into()],
+                "worker",
+            )
+            .await;
+        let with_models = create(st, start).await.unwrap();
+        assert_eq!(with_models.subagent_effort, "low");
+        assert_eq!(with_models.topology_models["reviewer"].model, "role-model");
+        let initial = st.store.created_spec(&with_models.id).await.unwrap().unwrap();
+        assert_eq!(subagent_catalog(&initial.subagent_connections_json).unwrap().1, with_models.topology_models);
+        let update = api::SetSubagentModel { role: Some("reviewer".into()), model: "new-role-model".into(), ..Default::default() };
+        let updated = set_subagent_model(st, &with_models.id, &update).await.unwrap();
+        assert_eq!(updated.topology_models["reviewer"].model, "new-role-model");
+        let old = st.store.created_spec(&with_models.id).await.unwrap().unwrap();
+        assert_eq!(subagent_catalog(&old.subagent_connections_json).unwrap().1["reviewer"].model, "role-model");
+        let bad_role = api::SetSubagentModel { role: Some("lead".into()), ..update };
+        assert!(set_subagent_model(st, &with_models.id, &bad_role).await.unwrap_err().to_string().contains("not a Task role"));
+
+        sqlx::query("INSERT INTO connections (id, name, kind, base_url, created_at) VALUES ('sub', 'sub', 'openai_compat', '', 0)")
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        st.store
+            .set_setting(
+                ROUTES,
+                &json!([{"name":"route", "enabled":true, "connection":"api", "model":"lead-model",
+            "subagent_connection":"sub", "subagent_model":"route-model", "subagent_effort":"low"}])
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let mut partial = req(None, Some(""));
+        partial.model.clear();
+        partial.subagent_effort = Some("high".into());
+        let effort_only = create(st, partial.clone()).await.unwrap();
+        assert_eq!(
+            (effort_only.subagent_connection_id.as_str(), effort_only.subagent_model.as_str(), effort_only.subagent_effort.as_str()),
+            ("sub", "route-model", "high")
+        );
+        partial.subagent_effort = None;
+        partial.subagent_model = Some("form-model".into());
+        let model_only = create(st, partial).await.unwrap();
+        assert_eq!(
+            (model_only.subagent_connection_id.as_str(), model_only.subagent_model.as_str(), model_only.subagent_effort.as_str()),
+            ("sub", "form-model", "low")
+        );
+
         let default = create(st, req(Some(&work), None)).await.unwrap();
+        assert!(default.topology_models.is_empty());
+        let default_row = st.store.session(&default.id).await.unwrap().unwrap();
+        assert_eq!(topology_roles(st, &default_row).await.unwrap(), ["reviewer"]);
         let target = WorkerId::new();
         let (tx, _move_rx) = crate::registry::HeadTx::new();
         let _old_target = st.registry.attach(target, now_ms(), tx, vec![c6_proto::SESSION_MOVE_CAPABILITY.into()], "worker").await;

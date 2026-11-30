@@ -296,9 +296,71 @@ async fn an_unknown_connection_is_refused() {
     stop.cancel();
 }
 
-/// Picked in the session: the default applies to the next Task call, is in
-/// the log and on the row, survives a worker restart, and goes back to the
-/// session's own model when cleared.
+/// A running child keeps its current model when its parent's role changes.
+#[tokio::test]
+async fn changing_a_topology_role_only_changes_future_task_launches() {
+    let env = Env::new().await;
+    let state = tempfile::tempdir().unwrap();
+    env.enroll(state.path()).await;
+    let worker = RestartableWorker::start(state.path()).await;
+    let realm = c6_head::realms::HOME;
+    let caller = c6_head::realms::Caller { browser: true, authenticated_browser: true, ..c6_head::realms::Caller::in_realm(realm) };
+    let topology = serde_json::from_value(json!({
+        "id": "", "name": "Widget test", "kind": "review", "playbook": "Inspect widgets.",
+        "roles": [{"name": "reader", "prompt": "Inspect a widget.", "count": 1, "capabilities": {"read_only": true}}]
+    }))
+    .unwrap();
+    let topology = c6_head::topologies::save(&env.head.state, realm, None, &topology, &caller).await.unwrap();
+    env.main.push_about("initial role check", Reply::Text("ready".into()));
+    let session = env
+        .http
+        .post(format!("{}/sessions", env.api))
+        .json(&json!({
+            "worker_id": worker.worker.identity.meta.worker_id.0, "connection_id": env.main_id, "model": "lead",
+            "prompt": "initial role check", "topology": topology.id,
+            "subagent_connection_id": env.other_id, "subagent_model": "session-default",
+            "topology_models": {"reader": {"model": "role-before"}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Session>()
+        .await
+        .unwrap();
+    let id = &session.id;
+    env.after_turns(id, 1).await;
+
+    let task =
+        |prompt| Reply::ToolCalls(vec![("task".into(), json!({"description":"Check", "role":"reader", "prompt":prompt}).to_string())]);
+    env.main.push_about("first inspection", task("first widget"));
+    let gate = env.other.push_gated_about("first widget", Reply::Text("first result".into()));
+    env.main.push_about("first result", Reply::Text("noted".into()));
+    let first = env.say(id, "first inspection").await;
+    eventually("the first role task to start", async || env.other.requests().iter().any(|r| r["model"] == "role-before").then_some(()))
+        .await;
+    let response = env.set_subagent_model(id, json!({"role":"reader", "model":"role-after"})).await;
+    assert!(response.status().is_success(), "{}", response.text().await.unwrap());
+    gate.send(()).unwrap();
+    let first_turn = env.input_turn(id, &first).await;
+    let first_child = env.turn_child(id, &first_turn).await;
+    assert_eq!(first_child.model, "role-before");
+
+    env.main.push_about("second inspection", task("second widget"));
+    env.other.push_about("second widget", Reply::Text("second result".into()));
+    env.main.push_about("second result", Reply::Text("finished".into()));
+    let second = env.say(id, "second inspection").await;
+    let second_turn = env.input_turn(id, &second).await;
+    let second_child = env.turn_child(id, &second_turn).await;
+    assert_eq!(second_child.model, "role-after");
+    assert_eq!(env.session(&first_child.id).await.model, "role-before");
+    assert_eq!(env.session(id).await.subagent_model, "session-default");
+    worker.stop(&env).await;
+    env.head.shutdown().await.unwrap();
+}
+
+/// A selected session default affects future Task calls and survives reloading.
 #[tokio::test]
 async fn the_session_default_for_subagents_can_be_changed() {
     let env = Env::new().await;

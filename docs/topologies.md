@@ -14,6 +14,22 @@ roles. A `Role` has a unique name, positive default count, prompt text and
 The role named `lead`, when present, is the session itself and has count one.
 Unknown fields, duplicate role names and zero counts are rejected.
 
+### Models for a session's roles
+
+The new-session form's **Subagents** row chooses a connection, model and
+reasoning effort for future subagents. Empty fields use the default. Selecting
+a topology adds the same choices for each subagent role; **Same as Subagents**
+inherits the session-wide choice. The lead uses the main session connection
+and model. These are session choices, not edits to the reusable playbook.
+
+An explicit Task connection or model wins over the role choice, which wins
+over the session's Subagents choice, which wins over routing rules. Named
+agents keep their existing model precedence. The model menu in a running
+session also edits these choices, including individual roles. Changes affect
+subagents started afterwards, never ones already running. Connection choices
+use the head's realm, SSH and worker-capability-filtered Task catalog and keep
+the connections' display names.
+
 Topologies are realm data in the existing `topologies` system collection.
 There is no separate topology version store: the existing generic record
 version is the topology's `revision`, and generic record history retains edits.

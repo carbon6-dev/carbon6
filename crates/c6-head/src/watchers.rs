@@ -316,6 +316,7 @@ async fn state_for(st: &HeadState, d: &WatcherDef, key: &str, realm: &str, watch
         subagent_model: String::new(),
         subagent_connection_id: String::new(),
         subagent_effort: String::new(),
+        topology_models: "{}".into(),
         tools: "[]".into(),
         realm: realm.to_owned(),
         agent: String::new(),

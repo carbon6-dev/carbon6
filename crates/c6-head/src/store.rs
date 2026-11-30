@@ -609,6 +609,7 @@ pub struct SessionRow {
     /// session's) and their effort.
     pub subagent_connection_id: String,
     pub subagent_effort: String,
+    pub topology_models: String,
     /// Tools from the routing rule, as a JSON array; `[]`: all tools.
     pub tools: String,
     /// The realm it runs in (docs/os.md §3).
@@ -736,8 +737,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, effort, parent_id, fork_seq, \
              labels, worker_name, ssh_target, subagent_model, realm, root_id, instance, colour, subagent_connection_id, subagent_effort, tools, \
-             parent_call_id, agent, remote_template) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             parent_call_id, agent, remote_template, topology_models) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&s.id)
         .bind(&s.worker_id)
@@ -765,6 +766,7 @@ impl Store {
         .bind(&s.parent_call_id)
         .bind(&s.agent)
         .bind(&s.remote_template)
+        .bind(&s.topology_models)
         .execute(&mut *tx)
         .await?;
         for c in commands {
@@ -2777,6 +2779,7 @@ pub(crate) mod tests {
             subagent_model: String::new(),
             subagent_connection_id: String::new(),
             subagent_effort: String::new(),
+            topology_models: "{}".into(),
             tools: "[]".into(),
             realm: "home".into(),
             agent: String::new(),

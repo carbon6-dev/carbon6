@@ -331,6 +331,10 @@ async fn start(
             todo: None,
             todos: Vec::new(),
             topology: None,
+            subagent_connection_id: None,
+            subagent_model: None,
+            subagent_effort: None,
+            topology_models: Default::default(),
         };
         match crate::sessions::create_as(st, req, &acting).await {
             Ok(s) => sessions.push(s),
@@ -467,6 +471,10 @@ pub(crate) async fn start_subagent_with(
         todo: None,
         todos: Vec::new(),
         topology: None,
+        subagent_connection_id: None,
+        subagent_model: None,
+        subagent_effort: None,
+        topology_models: Default::default(),
     };
     let link = crate::sessions::Link {
         parent_id: parent.id.clone(),
