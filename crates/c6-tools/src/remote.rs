@@ -312,15 +312,17 @@ exec sh -c "$*"
 
         // Background commands, stoppable.
         Bash.call(&ctx, json!({"command": "echo started; sleep 30", "run_in_background": true})).await;
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        c6_testkit::eventually("remote shell output to reach its snapshot", async || {
+            session.background.snapshot("bg1").filter(|task| task.running && task.stdout.text.starts_with("started"))
+        })
+        .await;
         let o = BashOutput::generic().call(&ctx, json!({"id": "bg1"})).await;
         assert!(o.content.starts_with("started") && o.content.contains("still running"), "{o:?}");
         assert_eq!(session.background.kill_by_user("bg1"), Some(true));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while session.background.list().iter().any(|t| t.running) {
-            assert!(std::time::Instant::now() < deadline, "the remote task did not stop");
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        c6_testkit::eventually("the remote task to stop", async || {
+            (!session.background.list().iter().any(|task| task.running)).then_some(())
+        })
+        .await;
     }
 }
 

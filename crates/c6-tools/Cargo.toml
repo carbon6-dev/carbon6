@@ -30,3 +30,4 @@ tokio-util = "0.7.20"
 [dev-dependencies]
 c6-testkit.workspace = true
 tempfile = "3.27.0"
+tokio = { version = "1.53.2", features = ["test-util"] }
