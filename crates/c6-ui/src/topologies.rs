@@ -87,7 +87,9 @@ fn TopologyProposals(topology_id: String, realm: StoredValue<String>) -> impl In
     let cards = LocalResource::new(move || {
         revision.track();
         async move {
-            if id.get_value().is_empty() { return Ok(Vec::new()); }
+            if id.get_value().is_empty() {
+                return Ok(Vec::new());
+            }
             api::topology_proposals(&realm.get_value(), &id.get_value()).await
         }
     });

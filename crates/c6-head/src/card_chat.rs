@@ -57,7 +57,9 @@ mod guard_tests {
             },
             crate::realms::HOME,
             "topology:widget:proposal",
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert!(revised(&d, &json!({"context": {}})).is_err());
         assert!(revised(&d, &json!({"document": "A different edit"})).is_err());
         let next = revised(&d, &json!({"title": "Discuss the widget review queue"})).unwrap();
@@ -530,7 +532,9 @@ fn snapshot(d: &api::Decision) -> Value {
 fn revised(d: &api::Decision, input: &Value) -> anyhow::Result<api::Decision> {
     let obj = input.as_object().ok_or_else(|| bad_request("a revision must be an object"))?;
     if d.source == "topology-throughput" && (obj.contains_key("context") || obj.contains_key("document")) {
-        return Err(bad_request("the topology diff and batch evidence are head-owned; discuss the proposal or change its title, not its edit"));
+        return Err(bad_request(
+            "the topology diff and batch evidence are head-owned; discuss the proposal or change its title, not its edit",
+        ));
     }
     if d.source == "line" && obj.contains_key("context") {
         return Err(bad_request("stage approval evidence is head-owned; only its wording may be revised"));

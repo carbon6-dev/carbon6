@@ -97,11 +97,24 @@ pub async fn save(st: &HeadState, realm: &str, id: Option<&str>, topology: &Topo
 
 /// Acceptance uses exactly the human edit path. Tagging the original card and
 /// recording the edit share a transaction, so a crash cannot lose attribution.
-pub(crate) async fn accept_proposal(st: &HeadState, realm: &str, topology: &Topology, caller: &Caller, decision: i64) -> anyhow::Result<Topology> {
+pub(crate) async fn accept_proposal(
+    st: &HeadState,
+    realm: &str,
+    topology: &Topology,
+    caller: &Caller,
+    decision: i64,
+) -> anyhow::Result<Topology> {
     save_inner(st, realm, Some(&topology.id), topology, caller, Some(decision)).await
 }
 
-async fn save_inner(st: &HeadState, realm: &str, id: Option<&str>, topology: &Topology, caller: &Caller, decision: Option<i64>) -> anyhow::Result<Topology> {
+async fn save_inner(
+    st: &HeadState,
+    realm: &str,
+    id: Option<&str>,
+    topology: &Topology,
+    caller: &Caller,
+    decision: Option<i64>,
+) -> anyhow::Result<Topology> {
     if !caller.human_origin(st.auth.required) || !caller.sees(realm) {
         return Err(forbidden("only the user may edit topology playbooks"));
     }

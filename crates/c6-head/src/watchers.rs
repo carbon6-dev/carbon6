@@ -240,7 +240,12 @@ pub fn is_watcher(row: &SessionRow) -> bool {
 /// The connection and model a watcher uses: a routing rule for
 /// `task:watch:<name>`, else the watched session's (if the head can ask
 /// it), else the assistant's.
-pub(crate) async fn model_for(st: &HeadState, d: &WatcherDef, realm: &str, watched: Option<&SessionRow>) -> anyhow::Result<(String, String)> {
+pub(crate) async fn model_for(
+    st: &HeadState,
+    d: &WatcherDef,
+    realm: &str,
+    watched: Option<&SessionRow>,
+) -> anyhow::Result<(String, String)> {
     let mut fallback = None;
     if let Some(w) = watched
         && crate::pools::cannot_answer(st, &w.connection_id).await.is_none()
@@ -1839,9 +1844,11 @@ pub fn spawn(st: std::sync::Arc<HeadState>) {
             if def(&st, "throughput").await.is_some_and(|d| d.enabled) {
                 // Cadence and deterministic gates live in throughput::run. The
                 // ordinary watcher queue serializes a board's concurrent wakes.
-                let leads: Vec<String> = sqlx::query_scalar(
-                    "SELECT DISTINCT b.lead FROM topology_batches b JOIN sessions s ON s.id=b.lead WHERE s.archived=0",
-                ).fetch_all(&st.store.pool).await.unwrap_or_default();
+                let leads: Vec<String> =
+                    sqlx::query_scalar("SELECT DISTINCT b.lead FROM topology_batches b JOIN sessions s ON s.id=b.lead WHERE s.archived=0")
+                        .fetch_all(&st.store.pool)
+                        .await
+                        .unwrap_or_default();
                 for lead in leads {
                     poke(&st, "throughput", &lead, vec!["batches".into()], None);
                 }

@@ -151,10 +151,16 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
         priority: if d.priority == "high" { "high" } else { "normal" },
         // Policy acceptance needs the browser's authenticated origin, not
         // an actionable notification bearer link.
-        session_id: (!d.options.is_empty() && !reference.starts_with("contract:") && !reference.starts_with("line:") && !reference.starts_with("topology:"))
-            .then(|| "dc:".to_owned()),
-        call_id: (!d.options.is_empty() && !reference.starts_with("contract:") && !reference.starts_with("line:") && !reference.starts_with("topology:"))
-            .then(|| d.id.to_string()),
+        session_id: (!d.options.is_empty()
+            && !reference.starts_with("contract:")
+            && !reference.starts_with("line:")
+            && !reference.starts_with("topology:"))
+        .then(|| "dc:".to_owned()),
+        call_id: (!d.options.is_empty()
+            && !reference.starts_with("contract:")
+            && !reference.starts_with("line:")
+            && !reference.starts_with("topology:"))
+        .then(|| d.id.to_string()),
         labels: Vec::new(),
         path: None,
     });
@@ -265,7 +271,13 @@ pub async fn answer(st: &HeadState, id: i64, a: &api::DecisionAnswer, via: &str)
     answer_as(st, id, a, via, None).await
 }
 
-pub(crate) async fn answer_as(st: &HeadState, id: i64, a: &api::DecisionAnswer, via: &str, caller: Option<&Caller>) -> anyhow::Result<api::Decision> {
+pub(crate) async fn answer_as(
+    st: &HeadState,
+    id: i64,
+    a: &api::DecisionAnswer,
+    via: &str,
+    caller: Option<&Caller>,
+) -> anyhow::Result<api::Decision> {
     let _guard = crate::card_chat::lock(st, id).await;
     let d = get(st, id).await?.ok_or_else(|| not_found("no such decision"))?;
     if !matches!(d.state.as_str(), "open" | "snoozed") {
