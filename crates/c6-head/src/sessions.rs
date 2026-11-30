@@ -4408,6 +4408,72 @@ mod input_compatibility_tests {
     }
 
     #[tokio::test]
+    async fn subagent_form_catalog_matches_task_delivery_and_preserves_display_names() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let mut row = st.store.session("session").await.unwrap().unwrap();
+        let worker = WorkerId::new();
+        st.store
+            .insert_worker(
+                &crate::store::NewWorker {
+                    id: worker,
+                    name: "sample-worker",
+                    hostname: "localhost",
+                    os: "test",
+                    arch: "test",
+                    version: "test",
+                    cert_serial: "subagent-catalog-test",
+                },
+                "unused",
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        row.worker_id = worker.to_string();
+        sqlx::query("UPDATE connections SET name='Sample API label' WHERE id='api'").execute(&st.store.pool).await.unwrap();
+        for (id, name, kind, realms) in [
+            ("native", "Sample native label", "claude_code", "[]"),
+            ("private", "Other realm label", "openai_compat", r#"["other"]"#),
+            ("pool", "Sample pool label", crate::pools::KIND, "[]"),
+        ] {
+            sqlx::query("INSERT INTO connections (id,name,kind,base_url,realms,created_at) VALUES (?,?,?,'',?,0)")
+                .bind(id)
+                .bind(name)
+                .bind(kind)
+                .bind(realms)
+                .execute(&st.store.pool)
+                .await
+                .unwrap();
+        }
+        for capabilities in [vec![], vec![CLAUDE_CODE_SUBAGENTS.into()]] {
+            let (tx, _rx) = crate::registry::HeadTx::new();
+            let _live = st.registry.attach(worker, now_ms(), tx, capabilities.clone(), "worker").await;
+            for ssh in [false, true] {
+                row.ssh_target = if ssh { "sample-host".into() } else { String::new() };
+                let form = worker_subagent_connections(st, worker, &row.realm, ssh).await.unwrap();
+                let spec = session_spec(st, &row, Vec::new(), None).await.unwrap();
+                let mut command = SessionCommand { kind: Some(session_command::Kind::Create(spec)), ..Default::default() };
+                prepare_worker_subagents(&capabilities, &mut command).unwrap();
+                let Some(session_command::Kind::Create(spec)) = command.kind else { unreachable!() };
+                let task = subagent_catalog(&spec.subagent_connections_json).unwrap().0;
+                assert_eq!(form, task, "the form and Task must expose the same authorized connections");
+                assert_eq!(form.iter().find(|c| c.id == "api").unwrap().name, "Sample API label");
+                assert!(!form.iter().any(|c| matches!(c.id.as_str(), "private" | "pool")));
+                let native = form.iter().find(|c| c.id == "native");
+                assert_eq!(native.is_some(), !ssh && claude_code_subagents(&capabilities));
+                if let Some(native) = native {
+                    assert_eq!(native.name, "Sample native label");
+                }
+            }
+        }
+        sqlx::query("UPDATE workers SET realms='[\"other\"]' WHERE id=?").bind(&row.worker_id).execute(&st.store.pool).await.unwrap();
+        assert!(worker_subagent_connections(st, worker, &row.realm, false).await.is_err());
+        sqlx::query("UPDATE workers SET realms='[]',revoked_at=1 WHERE id=?").bind(&row.worker_id).execute(&st.store.pool).await.unwrap();
+        assert!(worker_subagent_connections(st, worker, &row.realm, false).await.is_err());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn topology_start_snapshots_default_and_honors_explicit_selection_and_plain() {
         use api::topology::{Role, Topology};
 

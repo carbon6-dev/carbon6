@@ -4910,6 +4910,26 @@ pub(crate) fn ModelPicker(
     }
 }
 
+/// Share the form and running-session catalog, including its stale-place guard.
+pub(crate) fn subagent_catalog(place: Signal<Option<(String, String, bool)>>) -> (Signal<Vec<String>>, Signal<Option<String>>) {
+    let connections = LocalResource::new(move || {
+        let place = place.get();
+        async move {
+            let catalog = match &place {
+                Some((worker, realm, ssh)) => api::subagent_connections(worker, realm, *ssh).await,
+                None => Ok(Vec::new()),
+            };
+            (place, catalog)
+        }
+    });
+    let current =
+        Signal::derive(move || connections.get().filter(|(loaded, _)| place.with(|current| loaded == current)).map(|(_, catalog)| catalog));
+    (
+        Signal::derive(move || current.get().and_then(Result::ok).unwrap_or_default().into_iter().map(|c| c.id).collect()),
+        Signal::derive(move || current.get().and_then(Result::err)),
+    )
+}
+
 /// An empty subagent override inherits, rather than invoking model routing.
 #[component]
 pub(crate) fn SubagentModelPicker(
@@ -4922,7 +4942,7 @@ pub(crate) fn SubagentModelPicker(
     #[prop(optional)] stacked: bool,
 ) -> impl IntoView {
     view! {
-        <ModelPicker connection model effort allowed_connections=catalog auto=Signal::derive(|| true) auto_label=default_label inherit_connection inline_list stacked />
+        <ModelPicker connection model effort allowed_connections=catalog auto=Signal::derive(|| true) auto_label=default_label inherit_connection=true inline_list stacked />
     }
 }
 
@@ -5077,19 +5097,7 @@ fn SubagentSettings(
     divided: bool,
 ) -> impl IntoView {
     let place = Memo::new(move |_| session.with(|s| s.as_ref().map(|s| (s.worker_id.to_string(), s.realm.clone(), s.ssh.is_some()))));
-    let connections = LocalResource::new(move || {
-        let place = place.get();
-        async move {
-            let catalog = match &place {
-                Some((worker, realm, ssh)) => api::subagent_connections(worker, realm, *ssh).await,
-                None => Ok(Vec::new()),
-            };
-            (place, catalog)
-        }
-    });
-    let for_place = move || connections.get().filter(|(loaded, _)| place.with(|current| loaded == current)).map(|(_, catalog)| catalog);
-    let catalog =
-        Signal::derive(move || for_place().and_then(Result::ok).map_or_else(Vec::new, |cs| cs.into_iter().map(|c| c.id).collect()));
+    let (catalog, catalog_error) = subagent_catalog(place.into());
     let roles = Memo::new(move |_| {
         let mut names: std::collections::BTreeSet<_> = topology_roles.get().into_iter().collect();
         session.with(|row| {
@@ -5105,7 +5113,7 @@ fn SubagentSettings(
             <div class="font-medium">"Subagents"</div>
             <p class="max-w-md text-muted">{SUBAGENTS_HELP}</p>
             <p class="text-muted">"Default inherits this session’s model."</p>
-            {move || for_place().and_then(Result::err).map(|message| view! { <ErrorBox message /> })}
+            {move || catalog_error.get().map(|message| view! { <ErrorBox message /> })}
             <SubagentModelSetting id choice role=None catalog stacked />
             <For each=move || roles.get() key=String::clone let:role>
                 <SubagentRoleModelSetting id role session catalog stacked />
@@ -5130,7 +5138,7 @@ fn SubagentRoleModelSetting(
     view! {
         <div data-session-role-model=role.clone() class="space-y-2 border-t border-zinc-200 pt-2 dark:border-zinc-700">
             <div class="font-medium">{role.clone()}</div>
-            <SubagentModelSetting id choice role=Some(role) catalog stacked />
+            <SubagentModelSetting id choice role=Some(role.clone()) catalog stacked />
         </div>
     }
 }

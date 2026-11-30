@@ -107,6 +107,7 @@ async function check(browser, origin, width, platform) {
       await connection.selectOption(choice.connection_id);
       assert.equal(await connection.locator('option[value="test"]').count(), 0, 'picker excludes connections outside the worker catalog');
       await model.fill(choice.model);
+      assert.equal(await model.inputValue(), choice.model, 'model input retains typed text while suggestions load');
       await effort.selectOption(choice.effort);
       for (const control of [connection, model, effort]) {
         assert(await control.evaluate(el => {
@@ -143,7 +144,7 @@ async function check(browser, origin, width, platform) {
     await fill(controls(integrator), choices[1]);
 
     const details = page.waitForResponse(r => new URL(r.url()).pathname === `/api/v1/sessions/${savedId}` && r.request().method() === 'GET');
-    const startBody = await capture();
+    const [startBody, savedResponse] = await Promise.all([capture(), details]);
     assert.equal(startBody.work, `project:${project}`);
     assert.equal(startBody.realm, 'home');
     assert.equal(startBody.topology, definitions[0].id);
@@ -151,7 +152,6 @@ async function check(browser, origin, width, platform) {
     assert.equal(startBody.subagent_model, choices[0].model);
     assert.equal(startBody.subagent_effort, choices[0].effort);
     assert.deepEqual(startBody.topology_models, { integrator: choices[1] });
-    const savedResponse = await details;
     assert(savedResponse.ok(), 'started session fetched from its saved detail');
     assert.deepEqual((await savedResponse.json()).session.topology_models, { integrator: choices[1] });
 

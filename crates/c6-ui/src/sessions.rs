@@ -35,7 +35,7 @@ fn RoleModelRow(name: String, choices: RwSignal<c6_api::topology::RoleModels>, c
     });
     view! {
         <div data-subagent-role=name.clone() class="min-w-0 space-y-1">
-            <div class="font-medium">{name}</div>
+            <div class="font-medium">{name.clone()}</div>
             <crate::session::SubagentModelPicker connection model effort catalog default_label="Same as Subagents" />
         </div>
     }
@@ -1286,13 +1286,15 @@ pub fn NewSessionDialog(seed: SessionSeed, #[prop(into)] on_close: Callback<()>)
                         <button class=format!("{BUTTON_QUIET} text-xs text-muted") title="Close (Esc)" on:click=move |_| on_close.run(())>{crate::icons::x()}</button>
                     </div>
                     <p class="text-xs text-muted">"A new, empty session with this one's worker, folder, model and labels (so the same agents, skills and hooks). Change anything before starting it."</p>
-                    <Suspense fallback=|| view! { <p class="text-sm text-muted">"Loading…"</p> }>
+                    // Keep an already-mounted form interactive while nested model/catalog
+                    // resources load; Suspense detaches it on input focus.
+                    <Transition fallback=|| view! { <p class="text-sm text-muted">"Loading…"</p> }>
                         {move || connections.get().map(|r| match r {
                             Ok(conns) if conns.is_empty() => view! { <p class="text-sm text-muted">"Add an LLM connection in Settings to start a session."</p> }.into_any(),
                             Ok(conns) => view! { <SessionForm connections=conns seed=seed.get_value() on_started=on_close on_cancel=on_close /> }.into_any(),
                             Err(e) => view! { <ErrorBox message=e /> }.into_any(),
                         })}
-                    </Suspense>
+                    </Transition>
                 </div>
             </div>
         </leptos::portal::Portal>
@@ -1452,7 +1454,9 @@ pub fn SessionDialog(
                         <button class=format!("{BUTTON_QUIET} text-xs text-muted") title="Close (Esc)" on:click=move |_| on_close.run(())>{crate::icons::x()}</button>
                     </div>
                     <p class="text-xs text-muted">{note.clone()}</p>
-                    <Suspense fallback=|| view! { <p class="text-sm text-muted">"Loading…"</p> }>
+                    // Keep an already-mounted form interactive while nested model/catalog
+                    // resources load; Suspense detaches it on input focus.
+                    <Transition fallback=|| view! { <p class="text-sm text-muted">"Loading…"</p> }>
                         {move || connections.get().map(|r| match r {
                             Ok(conns) if conns.is_empty() => view! { <p class="text-sm text-muted">"Add an LLM connection in Settings to start a session."</p> }.into_any(),
                             Ok(conns) => match seed.get_value() {
@@ -1467,7 +1471,7 @@ pub fn SessionDialog(
                             },
                             Err(e) => view! { <ErrorBox message=e /> }.into_any(),
                         })}
-                    </Suspense>
+                    </Transition>
                 </div>
             </div>
         </leptos::portal::Portal>
@@ -1630,23 +1634,8 @@ fn SessionForm(
     let subagent_model = RwSignal::new(String::new());
     let subagent_effort = RwSignal::new(String::new());
     let topology_models = RwSignal::new(c6_api::topology::RoleModels::new());
-    let subagent_catalog = LocalResource::new(move || {
-        let key = (worker.get(), start_realm.get(), remote.get());
-        async move {
-            let result = api::subagent_connections(&key.0, &key.1, key.2).await;
-            (key, result)
-        }
-    });
-    let subagent_connections = Signal::derive(move || {
-        subagent_catalog
-            .get()
-            .filter(|(key, _)| key == &(worker.get(), start_realm.get(), remote.get()))
-            .and_then(|(_, result)| result.ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| c.id)
-            .collect::<Vec<_>>()
-    });
+    let (subagent_connections, subagent_catalog_error) =
+        crate::session::subagent_catalog(Signal::derive(move || Some((worker.get(), start_realm.get(), remote.get()))));
     let topology = crate::topologies::SessionTopologySetup::new(
         Signal::derive(move || {
             let r = start_realm.get();
@@ -2225,7 +2214,7 @@ fn SessionForm(
                     <div class="font-medium">"Subagents"</div>
                     <crate::session::SubagentModelPicker connection=subagent_connection model=subagent_model effort=subagent_effort
                         catalog=subagent_connections />
-                    {move || subagent_catalog.get().and_then(|(_, result)| result.err()).map(|e| view! {
+                    {move || subagent_catalog_error.get().map(|e| view! {
                         <p role="status" class="text-muted">{e}</p>
                     })}
                     <For each=move || topology.subagent_roles() key=|r| r.name.clone() children=move |role| view! {

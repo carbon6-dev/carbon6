@@ -66,7 +66,8 @@ async function check(browser, origin, engine, name, theme) {
     assert(await chip.locator('svg').count() > 0, 'retain the model chip icon');
     await choice.click();
     assert.equal(await input.inputValue(), 'fixture-model-32');
-    const effort = popup.getByRole('combobox', { name: 'Reasoning effort', exact: true });
+    const effort = popup.getByRole('combobox', { name: 'Reasoning effort', exact: true })
+      .and(popup.locator(':not([data-session-subagents] *)'));
     await effort.selectOption('high');
     assert.equal(await effort.inputValue(), 'high');
     if (phone) {

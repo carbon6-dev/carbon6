@@ -886,7 +886,10 @@ async function modelPicker(f) {
   await input.waitFor(); await settle(page);
   assert.equal(await dialog.count(), phone ? 1 : 0, 'only phones use the existing bottom sheet');
   const originalModel = await input.inputValue();
-  const originalEffort = await page.getByRole('combobox', { name: 'Reasoning effort', exact: true }).inputValue();
+  // The shared surface also contains independently editable subagent effort.
+  const effort = page.getByRole('combobox', { name: 'Reasoning effort', exact: true })
+    .and(page.locator(':not([data-session-subagents] *)'));
+  const originalEffort = await effort.inputValue();
   await input.fill('custom-model-id');
   assert.equal(await input.inputValue(), 'custom-model-id', 'free-form model selection is unchanged');
   const last = page.getByRole('button', { name: 'fixture-model-32', exact: true });
@@ -923,7 +926,6 @@ async function modelPicker(f) {
   }
   await last.click();
   assert.equal(await input.inputValue(), 'fixture-model-32');
-  const effort = page.getByRole('combobox', { name: 'Reasoning effort', exact: true });
   await effort.scrollIntoViewIfNeeded();
   await effort.selectOption('high');
   assert.equal(await effort.inputValue(), 'high', 'effort selection stays usable after choosing a model');
@@ -1029,7 +1031,8 @@ async function modelForms(f) {
       assert.equal(await model.getAttribute('aria-expanded'), 'true', `${route}: selecting a model keeps its panel open`);
       await more.click();
       await input.waitFor({ state: 'hidden' });
-      const effort = formPage.getByRole('combobox', { name: 'Reasoning effort', exact: true });
+      const effort = formPage.getByRole('combobox', { name: 'Reasoning effort', exact: true })
+        .and(formPage.locator(':not([data-session-subagents] *)'));
       await effort.evaluate(el => el.scrollIntoView({ block: 'center' })); await visibleBounds(effort);
       await effort.selectOption('high');
       assert.equal(await effort.inputValue(), 'high');

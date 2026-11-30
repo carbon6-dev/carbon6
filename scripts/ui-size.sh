@@ -23,7 +23,11 @@ cd "$(dirname "$0")/.."
 # editor add 117,414 raw / 21,876 Brotli bytes to the preceding integrated UI.
 # Record the measured Linux release rather than remove typed policy validation
 # or revision history to fit the older allowance.
-accepted_raw=11973351
+# 2026-11-30: topology and throughput controls plus session/role subagent
+# model choices measure 12,364,606 raw / 3,067,218 Brotli in Linux release.
+# Share the form/menu picker and catalog loader; retain Transition so loading
+# model suggestions does not detach the focused form. Keep the usual 3%.
+accepted_raw=12364606
 # 2026-11-26: adding worker compile-cache settings/statistics and confirmed
 # build-folder cleanup to keep-warm measures 11,588,494 raw / 2,888,277 Brotli
 # bytes in the Linux release build, within the existing allowance below.
@@ -32,7 +36,7 @@ accepted_raw=11973351
 # 2,790,904 bytes Brotli (82,824 above the previous accepted build); raw WASM
 # still fits its existing allowance, so retain that baseline.
 # The same combined Linux release measures 2,874,984 Brotli bytes.
-accepted_br=2975111
+accepted_br=3067218
 dist=${UI_DIST:-crates/c6-ui/dist}
 shopt -s nullglob
 wasm=("$dist"/*_bg.wasm)

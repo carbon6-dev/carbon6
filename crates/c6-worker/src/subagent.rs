@@ -144,7 +144,8 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// default target or the parent's own may be used. Credentials still require
 /// the head's current realm authorization. One on Claude Code runs as a Claude Code session of its
 /// own; any other in carbon6's own loop.
-pub fn resolve_model(
+#[cfg(test)]
+pub(crate) fn resolve_model(
     parent: &ModelSpec,
     default: &SubagentDefault,
     agent_model: &str,

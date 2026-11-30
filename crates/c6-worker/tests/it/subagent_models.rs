@@ -342,7 +342,7 @@ async fn changing_a_topology_role_only_changes_future_task_launches() {
         .await;
     let response = env.set_subagent_model(id, json!({"role":"reader", "model":"role-after"})).await;
     assert!(response.status().is_success(), "{}", response.text().await.unwrap());
-    gate.send(()).unwrap();
+    gate.notify_one();
     let first_turn = env.input_turn(id, &first).await;
     let first_child = env.turn_child(id, &first_turn).await;
     assert_eq!(first_child.model, "role-before");
