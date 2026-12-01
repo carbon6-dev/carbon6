@@ -128,6 +128,13 @@ fn last_seq(events: &[Event]) -> u64 {
     events.last().map_or(0, |e| e.seq)
 }
 
+// Match a complete serialized user message, not the prompt quoted inside a
+// concurrent conversation-naming request or a parent's tool arguments.
+fn user_prompt_scope(prompt: &str) -> String {
+    let message = json!({"content": prompt, "role": "user"}).to_string();
+    message.strip_prefix("{\"content\":\"").expect("serialized Chat user message").to_owned()
+}
+
 #[tokio::test]
 async fn final_assistant_reports_complete_locally_and_through_the_relay() {
     for remote in [false, true] {
@@ -180,8 +187,10 @@ async fn classified_background_outcome(remote: bool, case: &str) {
     assert_eq!(env.turn_ended_after(&id, 0).await, TurnEndReason::Completed);
     let child = eventually("the child link", async || env.children(&id).await.into_iter().next()).await;
     let seq = last_seq(&env.events(&id).await);
+    let parent_scope = user_prompt_scope("Continue the widget work.");
+    let child_scope = user_prompt_scope("Finish the widget work.");
     env.mock.push_about(
-        "outcome-parent",
+        &parent_scope,
         Reply::ToolCalls(vec![(
             "send_message".into(),
             json!({
@@ -190,21 +199,34 @@ async fn classified_background_outcome(remote: bool, case: &str) {
             .to_string(),
         )]),
     );
-    env.mock.push_about("outcome-parent", Reply::Text("Waiting for the result.".into()));
+    env.mock.push_about(&parent_scope, Reply::Text("Waiting for the result.".into()));
     let reply = match case {
         "recovered" | "failure" => Reply::ToolCalls(vec![("read".into(), json!({"path": "missing-widget-file.txt"}).to_string())]),
         "empty" => Reply::Text(String::new()),
         _ => Reply::Text(REPORT.into()),
     };
-    let gate = env.mock.push_gated(reply);
+    let gate = env.mock.push_gated_about(&child_scope, reply);
     if case == "recovered" {
-        env.mock.push(Reply::Text(REPORT.into()));
+        env.mock.push_about(&child_scope, Reply::Text(REPORT.into()));
     } else if case == "failure" {
-        env.mock.push(Reply::Status(400));
+        env.mock.push_about(&child_scope, Reply::Status(400));
     }
+    // Force a naming request after scripting the continuation. Quoting the
+    // prompts must not consume either actor's replies, regardless of timing.
+    let naming = env
+        .http
+        .post(format!("{}/chat/completions", env.mock.base_url()))
+        .json(&json!({"model": "m", "messages": [{"role": "user", "content": format!(
+            "{} between a user and an agent:\n\nUser: outcome-parent: delegate widget work\nUser: Continue the widget work.\nUser: Finish the widget work.\nAssistant: quoted history",
+            c6_testkit::NAMING
+        )}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(naming.status(), reqwest::StatusCode::BAD_REQUEST, "naming must not take a scripted continuation");
     env.message(&id, "Continue the widget work.", false).await;
     assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
-    env.mock.push_about("outcome-parent", Reply::Text("Received the outcome.".into()));
+    env.mock.push_about(&parent_scope, Reply::Text("Received the outcome.".into()));
     gate.notify_one();
     let (task, text) = eventually_or(
         "the terminal background notice",
