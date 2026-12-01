@@ -136,6 +136,10 @@ pub struct Parent {
 
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+fn message_has_report_waiter(reply: &serde_json::Value) -> bool {
+    reply["report_waiter"].as_bool().unwrap_or(reply["running"].as_bool() == Some(false))
+}
+
 /// The connection, model and effort a subagent runs on. In order, each
 /// overriding the one before: its parent's model, the session's default
 /// for subagents, the topology role's choices, a named agent's model, and
@@ -844,7 +848,7 @@ impl Subagents for Runner {
             // Older heads register a waiter only when they see an idle
             // child. A running steer on such a head can still report as a
             // generic notice, but will never send to this call's waiter.
-            let report_waiter = sent["report_waiter"].as_bool().unwrap_or(sent["running"].as_bool() == Some(false));
+            let report_waiter = message_has_report_waiter(&sent);
             if !report_waiter {
                 p.manager.take_remote_wait(&p.session_id, call_id);
                 return Ok(None);
@@ -1592,6 +1596,20 @@ impl c6_tools::Hooks for SubagentHooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_message_report_waiter_acknowledgement_supports_older_heads() {
+        for (reply, expected) in [
+            (serde_json::json!({"running": true}), false),
+            (serde_json::json!({"running": false}), true),
+            (serde_json::json!({}), false),
+            (serde_json::json!({"running": true, "report_waiter": true}), true),
+            (serde_json::json!({"running": false, "report_waiter": false}), false),
+            (serde_json::json!({"report_waiter": true}), true),
+        ] {
+            assert_eq!(message_has_report_waiter(&reply), expected, "{reply}");
+        }
+    }
 
     #[test]
     fn keep_warm_live_settings_reach_children_and_legacy_updates_preserve_them() {

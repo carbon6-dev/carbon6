@@ -4175,10 +4175,9 @@ impl Process {
                 && self.lines.is_empty()
                 && self.mapper.blocked_on_carbon6()
                 && let Some(uuid) = self.unconfirmed.iter().find(|w| w.auto_now == Some(turn)).map(|w| w.uuid.clone())
+                && self.deliver_now(&uuid, cancel).await.is_err()
             {
-                if self.deliver_now(&uuid, cancel).await.is_err() {
-                    break;
-                }
+                break;
             }
             let mut v = match self
                 .warm_lines

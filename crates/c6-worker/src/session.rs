@@ -16366,7 +16366,9 @@ mod steering_wait_tests {
         let events = journal.events_after("parent", 0, u32::MAX).await.unwrap();
         assert!(events.iter().any(|event| matches!(&event.kind, Some(session_event::Kind::SubagentSpawned(spawn))
             if spawn.call_id == "steer" && spawn.background_task_id == started.id && spawn.child_session_id == "child")));
-        done.send(Outcome { reason: TurnEndReason::Completed, report: "Validation finished.".into(), error: String::new() }).unwrap();
+        assert!(
+            done.send(Outcome { reason: TurnEndReason::Completed, report: "Validation finished.".into(), error: String::new() }).is_ok()
+        );
         let report = notices.recv().await.unwrap();
         assert_eq!(report.id, started.id);
         assert!(report.notify);

@@ -816,7 +816,10 @@ async function check(browser, origin, viewport, label, platform) {
     // A source-row hover owns unrelated transient lifecycle listeners.
     await page.mouse.move(0, 0);
     const previewClose = page.getByRole('button', { name: 'Close session details', exact: true });
-    if (await previewClose.isVisible()) await previewClose.click();
+    if (viewport.width >= 768 && viewport.height >= 512) {
+      await page.clock.runFor(250);
+      await previewClose.waitFor({ state: 'hidden' });
+    } else if (await previewClose.isVisible()) await previewClose.click();
     await page.mouse.move(0, 0);
     await settle(page);
     const draftListeners = await page.evaluate(() => window.__workspaceDraftListeners.length);

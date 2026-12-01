@@ -412,11 +412,17 @@ async fn failed_background_resume(remote: bool) {
     env.mock.push_about("resume failure probe", Reply::Text("The steer was sent.".into()));
     let gate = env.mock.push_gated(Reply::Text("Recovered final report.".into()));
     env.message(&id, "resume failure probe", false).await;
-    // The child has started, and SendMessage returned without a new bg id.
+    // SendMessage returns immediately; its background sender then links the
+    // report obligation to the existing child without starting another run.
     let parent_events = eventually("the steering parent idle", async || {
         let events = env.events(&id).await;
         let sent = result_of(&events, "send_message").is_some();
-        (sent && events.iter().any(|e| e.seq > seq && matches!(e.kind, EventKind::TurnEnded { .. })) && turn_finished(&events))
+        let linked = events.iter().any(|e| {
+            matches!(&e.kind,
+            EventKind::SubagentSpawned { child_session_id, background_task_id, .. }
+                if e.seq > seq && child_session_id == &child_id && !background_task_id.is_empty())
+        });
+        (sent && linked && events.iter().any(|e| e.seq > seq && matches!(e.kind, EventKind::TurnEnded { .. })) && turn_finished(&events))
             .then_some(events)
     })
     .await;
@@ -424,8 +430,8 @@ async fn failed_background_resume(remote: bool) {
     assert!(!error && sent.starts_with("Sent:"), "{sent}\n{}", env.mock.log());
     assert_eq!(
         parent_events.iter().filter(|e| matches!(e.kind, EventKind::SubagentSpawned { .. })).count(),
-        1,
-        "steering a running child does not create a continuation run link"
+        2,
+        "steering links its background report obligation to the existing child"
     );
     if remote {
         assert_eq!(
