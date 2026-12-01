@@ -3042,21 +3042,45 @@ fn unavailable_subscriptions(events: &[SessionEvent]) -> Vec<(PendingInput, bool
             _ => None,
         })
         .collect();
-    events.iter().filter_map(|event| {
+    // Only the most recent registration owns a wait. A new registration
+    // supersedes its predecessor even if the new wait has already resolved.
+    let Some(result) = events.iter().rev().find_map(|event| {
         let Some(session_event::Kind::ToolResult(result)) = &event.kind else { return None };
-        if !matches!(result.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for") || result.is_error
-            || !result.output.contains(c6_tools::subscriptions::WAIT_ACCEPTED) { return None; }
-        let command_id = format!("subscription:{}", result.call_id);
-        if known.contains(command_id.as_str()) { return None; }
-        let text = "Observer unavailable after worker recovery. The wait's in-memory observer could not be restored. Reattach to the task or capability observer and register wait_for again; do not start a polling loop. This is not a claim that the task failed.".to_owned();
-        Some((PendingInput {
-            command_id, command: "task-notification".into(), text: text.clone(),
+        (matches!(result.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for")
+            && !result.is_error
+            && result.output.contains(c6_tools::subscriptions::WAIT_ACCEPTED)
+            && !result.output.contains(c6_tools::subscriptions::WAIT_ALREADY))
+        .then_some(result)
+    }) else {
+        return Vec::new();
+    };
+    let command_id = format!("subscription:{}", result.call_id);
+    if known.contains(command_id.as_str()) {
+        return Vec::new();
+    }
+    let text = "Observer unavailable after worker recovery. The wait's in-memory observer could not be restored. Reattach to the task or capability observer, then register wait_for with its observed ID. Until then, do not retry or poll. This is not a claim that the task failed.".to_owned();
+    vec![(
+        PendingInput {
+            command_id,
+            command: "task-notification".into(),
+            text: text.clone(),
             task_notice: Some(c6_proto::TaskNotice {
-                kind: "task".into(), title: "Subscription observer unavailable".into(),
-                status: "observer_unavailable".into(), markdown: text, ..Default::default()
-            }), ..Default::default()
-        }, true))
-    }).collect()
+                kind: "task".into(),
+                title: "Subscription observer unavailable".into(),
+                status: "observer_unavailable".into(),
+                markdown: text,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        true,
+    )]
+}
+
+fn is_wait_waking_message(input: &PendingInput) -> bool {
+    !matches!(input.command.as_str(), "task-notification" | "stop-hook" | "machine-reclaim")
+        && !input.command_id.starts_with("idle-compact:")
+        && input.blocked.is_empty()
 }
 
 /// What a log says about its notices (docs/background.md §5): when notices
@@ -4657,6 +4681,14 @@ impl Actor {
                     return;
                 }
             }
+            // A message can be queued before an in-flight wait_for registers.
+            // Settle that wait before starting the turn that consumes the message.
+            let queued_message =
+                running.is_none() && self.inbox.lock().unwrap().queue.iter().any(|(input, _)| is_wait_waking_message(input));
+            if queued_message && let Err(e) = self.wake_wait_for_message(true).await {
+                error!(session = %self.writer.session_id, "recording a wait woken by a queued message: {e:#}");
+                return;
+            }
             let can_start = self.spec_ready()
                 && !rewind_blocked
                 && !adoption_blocked
@@ -4758,6 +4790,7 @@ impl Actor {
                     // notice, not your message (no commands, mentions or hooks).
                     Some(ActorMsg::Input(input, _, _)) if !input.from_session_id.is_empty() => {
                         let mut input = *input;
+                        let wakes_wait = !self.noticed.contains(&input.command_id) && !self.withdrawn_input(&input);
                         let note = spec_prompt(&self.spec, "session.message_received", c6_agent::SESSION_MESSAGE_NOTE);
                         input.command = "session-message".into();
                         input.prompt = format!(
@@ -4768,6 +4801,10 @@ impl Actor {
                         );
                         if let Err(e) = self.notice(input, turn_running, true).await {
                             error!(session = %self.writer.session_id, "queueing a session message: {e:#}");
+                            return;
+                        }
+                        if wakes_wait && let Err(e) = self.wake_wait_for_message(turn_running).await {
+                            error!(session = %self.writer.session_id, "recording a wait woken by a session message: {e:#}");
                             return;
                         }
                     }
@@ -4837,6 +4874,7 @@ impl Actor {
                                 input.prompt = format!("{}\n\n<user-prompt-submit-hook>\n{context}\n</user-prompt-submit-hook>", input.model_text());
                             }
                         }
+                        let wakes_wait = is_wait_waking_message(&input) && !self.inbox.lock().unwrap().seen.contains(&input.command_id);
                         let held = if direct { std::mem::take(&mut self.deferred) } else { Vec::new() };
                         let command_id = input.command_id.clone();
                         // Send now in carbon6's own loop: the turn stops (it takes
@@ -4853,6 +4891,10 @@ impl Actor {
                                 inbox.push(n, None);
                             }
                             inbox.push(*input, model);
+                        }
+                        if wakes_wait && let Err(e) = self.wake_wait_for_message(true).await {
+                            error!(session = %self.writer.session_id, "recording a wait woken by a message: {e:#}");
+                            return;
                         }
                         // A running turn of carbon6's own loop takes it at its next
                         // step: it is with the agent. (A Claude Code turn says so
@@ -4897,6 +4939,7 @@ impl Actor {
                         }
                     }
                     Some(ActorMsg::Delegate(input, done, admission)) => {
+                        let wakes_wait = !self.inbox.lock().unwrap().seen.contains(&input.command_id);
                         if (running.is_none() || maintenance_running) && let Some(admission) = admission {
                             launch_admission = Some((input.command_id.clone(), admission));
                         }
@@ -4905,11 +4948,17 @@ impl Actor {
                         }
                         // Notices held for the next input come with it.
                         let held = std::mem::take(&mut self.deferred);
-                        let mut inbox = self.inbox.lock().unwrap();
-                        for (n, _) in held {
-                            inbox.push(n, None);
+                        {
+                            let mut inbox = self.inbox.lock().unwrap();
+                            for (n, _) in held {
+                                inbox.push(n, None);
+                            }
+                            inbox.push(*input, None);
                         }
-                        inbox.push(*input, None);
+                        if wakes_wait && let Err(e) = self.wake_wait_for_message(true).await {
+                            error!(session = %self.writer.session_id, "recording a wait woken by a delegation: {e:#}");
+                            return;
+                        }
                     }
                     Some(ActorMsg::RemoteReport(command_id, ended, recorded)) => {
                         match self.remote_report(command_id, *ended, turn_running).await {
@@ -6387,6 +6436,26 @@ impl Actor {
             return Err(e);
         }
         self.deliver_notice(input, busy, wake, true).await
+    }
+
+    async fn wake_wait_for_message(&mut self, busy: bool) -> anyhow::Result<()> {
+        let Some(event) = self.session_tools.background.subscriptions().wake_for_message() else { return Ok(()) };
+        let input = PendingInput {
+            command_id: event.id,
+            command: "task-notification".into(),
+            text: event.output.clone(),
+            task_notice: Some(c6_proto::TaskNotice {
+                kind: "task".into(),
+                title: event.description,
+                status: "message".into(),
+                markdown: event.output,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // The message already supplies the wake. Keep this result in the
+        // same turn rather than scheduling a second automatic turn.
+        self.notice(input, busy, false).await
     }
 
     /// Delivers a notice: it joins a running turn at its next step; in an
@@ -9581,7 +9650,9 @@ impl c6_tools::HeadCaller for SessionHead {
     async fn call(&self, method: &str, mut params: serde_json::Value) -> Result<serde_json::Value, String> {
         // Permission-sensitive calls use the actual subagent, not the lead
         // on whose behalf realm-wide helpers normally act.
-        let caller = if matches!(method, "session.batches" | "session.template_start") {
+        let caller = if matches!(method, "session.batches" | "session.template_start")
+            || method == "session.decision" && !params["push_approval"].is_null()
+        {
             &self.session_id
         } else {
             if let Some(parent) = &self.inherited {
@@ -11759,6 +11830,40 @@ mod notice_tests {
         assert!(unavailable_subscriptions(&[accepted, taken]).is_empty());
     }
 
+    #[test]
+    fn recovery_uses_the_latest_registration_not_a_duplicate_or_replaced_wait() {
+        use c6_tools::subscriptions::{WAIT_ACCEPTED, WAIT_ALREADY};
+        let registration = |seq, id: &str, output: String| {
+            ev(
+                seq,
+                seq as i64,
+                session_event::Kind::ToolResult(c6_proto::ToolResult {
+                    call_id: id.into(),
+                    tool: "wait_for".into(),
+                    output,
+                    ..Default::default()
+                }),
+            )
+        };
+        let mut events = vec![
+            registration(1, "original", WAIT_ACCEPTED.into()),
+            registration(2, "replacement", format!("{WAIT_ACCEPTED} this replaced the previous wait without stopping its task.")),
+            registration(3, "duplicate", format!("{WAIT_ACCEPTED} {WAIT_ALREADY}")),
+        ];
+        let pending = unavailable_subscriptions(&events);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0.command_id, "subscription:replacement");
+        events.push(ev(
+            4,
+            4,
+            session_event::Kind::NoticeQueued(c6_proto::NoticeQueued {
+                command_id: "subscription:replacement".into(),
+                ..Default::default()
+            }),
+        ));
+        assert!(unavailable_subscriptions(&events).is_empty());
+    }
+
     struct Head(String);
 
     #[async_trait]
@@ -11918,6 +12023,56 @@ mod notice_tests {
         let manager =
             SessionManager::new(journal, Arc::new(HeadLink::local(Arc::new(Head(mock.base_url())))), dir.path().join("worktrees"));
         (dir, manager, mock)
+    }
+
+    #[tokio::test]
+    async fn user_decision_remote_and_local_messages_wake_a_wait_with_one_mailbox_delivery() {
+        for (text, delegated_by, from_session, local) in [
+            ("Human asks for progress", "", "", false),
+            ("Your question was answered (decision #7)", "", "", false),
+            ("Parent sent remote instructions", "call-remote", "", false),
+            ("Parent sent local instructions", "call-local", "", true),
+            ("Peer sent a session message", "", "peer", false),
+        ] {
+            let (_dir, manager, mock) = idle_session().await;
+            let actor = manager.actor("held").await.unwrap().unwrap();
+            let tools = manager.actors.lock().unwrap()["held"].tools.clone();
+            let _clock = pause_clock();
+            tools.background.observe_capability_result("demo", "Check a widget", "running", "Still checking.");
+            tools.background.subscriptions().subscribe("capability:demo", "finished", std::time::Duration::from_secs(600)).unwrap();
+            mock.push(c6_testkit::Reply::Text("Got the message.".into()));
+            let input = PendingInput {
+                command_id: "message".into(),
+                text: text.into(),
+                delegated_by: delegated_by.into(),
+                from_session_id: from_session.into(),
+                ..Default::default()
+            };
+            let message = if local {
+                ActorMsg::Delegate(Box::new(input), None, None)
+            } else {
+                ActorMsg::Input(
+                    Box::new(input),
+                    None,
+                    Box::new(CommandChoice { candidates_json: String::new(), labels: Vec::new(), claude_code: None }),
+                )
+            };
+            actor.send(message).unwrap();
+            barrier(&manager, "message received").await;
+            assert!(!tools.background.subscriptions().waiting());
+            assert!(tools.background.list().iter().any(|task| task.id == "capability:demo" && task.running));
+            if !from_session.is_empty() {
+                tokio::time::advance(QUIET + TICK).await;
+            }
+            let (events, request) = completed_batch(&manager, &mock).await;
+            assert!(request.contains(text));
+            assert!(request.contains("A message woke the wait"));
+            assert!(request.contains("The task continues"));
+            assert_eq!(
+                events.iter().filter(|e| matches!(&e.kind, Some(session_event::Kind::User(u)) if u.command_id == "wait-1")).count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

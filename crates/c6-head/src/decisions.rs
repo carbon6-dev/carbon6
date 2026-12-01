@@ -42,7 +42,13 @@ fn decision_of(r: &sqlx::sqlite::SqliteRow) -> api::Decision {
         snooze_until: r.get("snooze_until"),
         deadline: r.get("deadline"),
         default_answer: r.get("default_answer"),
-        answer: r.get::<Option<String>, _>("answer").and_then(|a| serde_json::from_str(&a).ok()),
+        answer: r.get::<Option<String>, _>("answer").and_then(|a| {
+            let mut answer: Value = serde_json::from_str(&a).ok()?;
+            if let Some(fields) = answer.as_object_mut() {
+                fields.remove("_browser_note");
+            }
+            Some(answer)
+        }),
         note: r.get("note"),
         answered_via: r.get("answered_via"),
         answered_at: r.get("answered_at"),
@@ -311,12 +317,17 @@ pub(crate) async fn answer_as(
     if a.values.keys().any(|k| !(task_new_work && k == "work_title") && !d.form.iter().any(|f| &f.name == k)) {
         return Err(bad_request("answer only the fields it asks for"));
     }
-    let answer = json!({"option": option, "values": a.values});
+    let mut answer = json!({"option": option, "values": a.values});
     // What waits on it first: if that fails, the decision stays open.
     if reference.starts_with("topology:") {
         crate::throughput::decided(st, &d, option, caller).await?;
     } else {
         act(st, &d, &reference, option, &a.values, &a.note).await?;
+    }
+    if reference.starts_with("session:") && caller.is_some_and(|c| c.human_origin(st.auth.required) && c.sees(&d.realm)) {
+        // Present (even if empty) only for a browser-user answer, not for
+        // a token named `carbon6`. Unlike the display note it is immutable.
+        answer["_browser_note"] = json!(a.note);
     }
     record(st, id, "answered", &answer, &a.note, via).await?;
     info!(decision = id, ?option, via, "decision answered");
@@ -783,6 +794,118 @@ pub async fn from_session(st: &HeadState, session_id: &str, what: &str, params: 
     }
 }
 
+/// Read evidence from the existing conversation and decisions; the agent
+/// must still interpret the user's words or selected option in context.
+pub(crate) async fn push_approval(st: &HeadState, session: &crate::store::SessionRow, p: &Value) -> anyhow::Result<Value> {
+    const RECENT_MESSAGES: usize = 12;
+    const OLDER_EXACT_MESSAGES: usize = 4;
+    const MESSAGE_CHARS: usize = 2500;
+    let field = |name: &str, max: usize| {
+        p[name]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= max && !s.chars().any(|c| c.is_whitespace() || c.is_control() || c == '`'))
+            .ok_or_else(|| bad_request(format!("{name} must be a single nonempty value")))
+    };
+    let repository = field("repository", 512)?;
+    let branch = field("branch", 255)?;
+    let sha = field("sha", 64)?;
+    if branch == "refs/heads/" {
+        return Err(bad_request("use a destination branch name"));
+    }
+    if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad_request("use the full commit SHA (40 or 64 hexadecimal characters)"));
+    }
+    let sha = sha.to_ascii_lowercase();
+    let root: Option<String> = sqlx::query_scalar(
+        "WITH RECURSIVE ancestors(id, parent_id) AS (
+           SELECT id, parent_id FROM sessions WHERE id = ?1 AND realm = ?2
+           UNION SELECT s.id, s.parent_id FROM sessions s JOIN ancestors a ON s.id = a.parent_id WHERE s.realm = ?2
+         ) SELECT id FROM ancestors WHERE parent_id IS NULL",
+    )
+    .bind(&session.id)
+    .bind(&session.realm)
+    .fetch_optional(&st.store.pool)
+    .await?;
+
+    let mut messages = Vec::new();
+    let mut decisions = Vec::new();
+    let mut root_context_bounded = false;
+    if let Some(root) = &root {
+        let mut older_exact = 0;
+        for e in st.store.effective_events(root).await?.into_iter().rev() {
+            if let Some(session_event::Kind::User(u)) = e.kind
+                && u.human_origin
+                && u.api_origin.is_none()
+                && u.from_session_id.is_empty()
+                && u.delegated_by.is_empty()
+                && u.command.is_empty()
+                && u.blocked.is_empty()
+                && u.task_notice.is_none()
+            {
+                let exact_branch_sha = exact_branch(&u.text, branch) && exact_token(&u.text.to_ascii_lowercase(), &sha);
+                let recent = messages.len() < RECENT_MESSAGES;
+                root_context_bounded |= !recent;
+                if !recent && !exact_branch_sha {
+                    continue;
+                }
+                let mut chars = u.text.chars();
+                let text: String = chars.by_ref().take(MESSAGE_CHARS).collect();
+                messages.push(json!({"seq": e.seq, "at": e.ts_ms, "text": text, "recent": recent,
+                    "exact_branch_sha": exact_branch_sha, "truncated": chars.next().is_some()}));
+                if !recent {
+                    older_exact += 1;
+                    if older_exact == OLDER_EXACT_MESSAGES {
+                        break;
+                    }
+                }
+            }
+        }
+        // `source` and context on generic HTTP-created cards are caller
+        // supplied. The reference is assigned only by the session route.
+        let rows = sqlx::query(
+            "WITH RECURSIVE tree(id) AS (
+               SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id WHERE s.realm = ?2
+             )
+             SELECT d.*, t.id AS source_session, json_extract(d.answer, '$._browser_note') AS browser_note FROM decisions d JOIN tree t
+               ON d.source = 'session:' || t.id AND instr(d.ref, 'session:' || t.id || ':') = 1
+             WHERE d.realm = ?2 AND d.state = 'answered' AND json_type(d.answer, '$._browser_note') = 'text'
+               AND (instr(lower(d.title), ?3) > 0 OR instr(lower(d.document), ?3) > 0)
+             ORDER BY d.answered_at DESC, d.id DESC",
+        )
+        .bind(root)
+        .bind(&session.realm)
+        .bind(&sha)
+        .fetch_all(&st.store.pool)
+        .await?;
+        for row in rows {
+            let d = decision_of(&row);
+            if (exact_branch(&d.title, branch) || exact_branch(&d.document, branch))
+                && (exact_token(&d.title.to_ascii_lowercase(), &sha) || exact_token(&d.document.to_ascii_lowercase(), &sha))
+            {
+                decisions.push(json!({"session": row.get::<String, _>("source_session"), "id": d.id, "at": d.answered_at,
+                    "title": d.title, "document": d.document, "options": d.options,
+                    "option": d.answer.as_ref().and_then(|a| a["option"].as_str()), "answer_text": row.get::<Option<String>, _>("browser_note")}));
+            }
+        }
+    }
+    Ok(json!({"root": root, "repository": repository, "branch": branch, "sha": sha, "root_user_messages": messages,
+            "root_context_bounded": root_context_bounded, "user_answered_decisions": decisions}))
+}
+
+fn exact_token(text: &str, token: &str) -> bool {
+    let boundary = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '/' | '.');
+    text.match_indices(token).any(|(start, _)| {
+        let after = &text[start + token.len()..];
+        let after = after.strip_prefix('.').filter(|s| s.chars().next().is_none_or(char::is_whitespace)).unwrap_or(after);
+        text[..start].chars().next_back().is_none_or(boundary) && after.chars().next().is_none_or(boundary)
+    })
+}
+
+fn exact_branch(text: &str, branch: &str) -> bool {
+    let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    exact_token(text, short) || exact_token(text, &format!("refs/heads/{short}"))
+}
+
 /// A task card's answers (docs/task-cards.md §4).
 pub const TASK_START: &str = "Start it";
 pub const TASK_HERE: &str = "Do it here";
@@ -1160,6 +1283,121 @@ mod tests {
         .await
         .unwrap();
         (dir, head)
+    }
+
+    #[tokio::test]
+    async fn push_approval_requires_a_matching_user_answer_in_the_session_tree() {
+        let (_dir, head) = question_head().await;
+        let st = &head.state;
+        let root = st.store.session("session").await.unwrap().unwrap();
+        let worker = root.worker_id.parse::<c6_core::WorkerId>().unwrap();
+        for (id, parent, realm) in [
+            ("child", Some("session"), crate::realms::HOME),
+            ("grandchild", Some("child"), crate::realms::HOME),
+            ("integrator", Some("session"), crate::realms::HOME),
+            ("unrelated", None, crate::realms::HOME),
+            ("other-realm", Some("session"), "test-other"),
+        ] {
+            sqlx::query(
+                "INSERT INTO sessions (id, parent_id, realm, worker_id, title, cwd, connection_id, model, status, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, '', 'c', 'm', 'idle', 0, 0)",
+            )
+            .bind(id)
+            .bind(parent)
+            .bind(realm)
+            .bind(&root.worker_id)
+            .bind(id)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        }
+        let repo = "https://example.org/acme/widget.git";
+        let branch = "integration";
+        let sha = "a".repeat(40);
+        let input = |session: &str, branch: &str, sha: &str| json!({"session_id": session, "push_approval": {"repository": repo, "branch": branch, "sha": sha}});
+        let rpc = |p| crate::fabric::handle(st, worker, "session.decision", p);
+        let check = |session: &str| rpc(input(session, branch, &sha));
+        let approval = api::DecisionAnswer { option: Some("Go ahead".into()), note: "Only this commit".into(), ..Default::default() };
+        let request = json!({"title": "Approve this push?", "document": format!("Push `{sha}` to `{branch}` in `{repo}`?"),
+            "options": [{"label": "Go ahead"}, {"label": "Wait"}]});
+        st.store.set_archived(&root.id, true).await.unwrap();
+        let token_card = from_session(st, "session", "decision", &request).await.unwrap()["id"].as_i64().unwrap();
+        let token = Caller { api_token_name: Some("carbon6".into()), ..Caller::in_realm(crate::realms::HOME) };
+        answer_as(st, token_card, &approval, "carbon6", Some(&token)).await.unwrap();
+        assert_eq!(check("grandchild").await.unwrap()["user_answered_decisions"], json!([]));
+
+        let text = format!("I approve pushing {sha} to {branch} in {repo}.");
+        let event = |seq, text: &str, human_origin, from_session_id: &str| SessionEvent {
+            seq,
+            ts_ms: seq as i64,
+            kind: Some(session_event::Kind::User(c6_proto::UserMessage {
+                text: text.into(),
+                human_origin,
+                from_session_id: from_session_id.into(),
+                ..Default::default()
+            })),
+        };
+        let approve = "Push the branch so I can start CI.";
+        let withdraw = "Stop, do not push.";
+        crate::store::tests::insert_events(
+            &st.store,
+            "session",
+            &[
+                event(1, &text, false, ""),
+                event(2, approve, true, ""),
+                event(3, &text, true, "child"),
+                event(4, &text, true, ""),
+                event(5, withdraw, true, ""),
+            ],
+        )
+        .await;
+        let expected_chat = json!([
+            {"seq": 5, "at": 5, "text": withdraw, "recent": true, "exact_branch_sha": false, "truncated": false},
+            {"seq": 4, "at": 4, "text": text, "recent": true, "exact_branch_sha": true, "truncated": false},
+            {"seq": 2, "at": 2, "text": approve, "recent": true, "exact_branch_sha": false, "truncated": false}
+        ]);
+        let direct = check("grandchild").await.unwrap();
+        assert_eq!(direct["root_user_messages"], expected_chat);
+        assert_eq!(direct["user_answered_decisions"], json!([]));
+
+        // An ordinary decision asked in a sibling, answered on the Decisions page.
+        let id = from_session(st, "integrator", "decision", &request).await.unwrap()["id"].as_i64().unwrap();
+        let url = format!("http://127.0.0.1:{}/api/v1/decisions/{id}/answer", head.ui_addrs[0].port());
+        let response = reqwest::Client::new().post(url).header("x-c6-realm", crate::realms::HOME).json(&approval).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        edit(st, id, &api::DecisionEdit { note: Some("Editable card note".into()), ..Default::default() }).await.unwrap();
+        let result = check("grandchild").await.unwrap();
+        assert_eq!(result["root"], "session");
+        assert_eq!(result["root_user_messages"], expected_chat);
+        let decisions = result["user_answered_decisions"].as_array().unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["session"], "integrator");
+        assert_eq!(decisions[0]["id"], id);
+        assert_eq!(decisions[0]["option"], "Go ahead");
+        assert_eq!(decisions[0]["answer_text"], "Only this commit");
+        for result in [check("unrelated").await.unwrap(), check("other-realm").await.unwrap()] {
+            assert_eq!(result["root_user_messages"], json!([]));
+            assert_eq!(result["user_answered_decisions"], json!([]));
+        }
+        for result in
+            [rpc(input("child", "other-branch", &sha)).await.unwrap(), rpc(input("child", branch, &"b".repeat(40))).await.unwrap()]
+        {
+            let chat = result["root_user_messages"].as_array().unwrap();
+            assert_eq!(chat.len(), 3);
+            assert!(chat.iter().all(|m| m["exact_branch_sha"] == false));
+            assert_eq!(result["user_answered_decisions"], json!([]));
+        }
+        let later: Vec<_> = (6..=20).map(|seq| event(seq, "A separate message.", true, "")).collect();
+        crate::store::tests::insert_events(&st.store, "session", &later).await;
+        let bounded = check("grandchild").await.unwrap();
+        assert_eq!(bounded["root_context_bounded"], true);
+        let chat = bounded["root_user_messages"].as_array().unwrap();
+        assert_eq!(chat.len(), 13);
+        assert_eq!(chat[12]["seq"], 4);
+        assert_eq!(chat[12]["recent"], false);
+        assert_eq!(chat[12]["exact_branch_sha"], true);
+        assert!(rpc(input("child", branch, "abcdef")).await.is_err());
+        head.shutdown().await.unwrap();
     }
 
     #[tokio::test]

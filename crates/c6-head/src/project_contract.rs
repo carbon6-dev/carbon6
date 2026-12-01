@@ -261,10 +261,25 @@ pub async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option<&str>)
 
 pub async fn render(st: &HeadState, realm: &str, contract: &ProjectContract) -> String {
     let template = crate::prompts::get(st, "project.contract", realm).await;
-    c6_api::prompts::fill(
+    let mut text = c6_api::prompts::fill(
         &template,
         &[("version", &contract.version.to_string()), ("contract", &serde_json::to_string_pretty(&contract.content).unwrap_or_default())],
-    )
+    );
+    text.push_str(
+        "\n\nIf the contract requires user approval for a push, call decision_request (DecisionRequest in Claude) immediately before pushing \
+         with push_approval: {repository: <push URL without credentials>, branch: <destination branch>, sha: <full commit SHA>}. \
+         Read the user's own lead-chat messages and their answers to decisions in this session tree. Recent chat is context, including \
+         unqualified instructions or withdrawals. An exact_branch_sha flag means the message names both, not that it gives approval. \
+         The user need not spell out the SHA when their instruction unambiguously refers to this push in context. Verify the actual \
+         destination repository, branch, and SHA before proceeding. A later denial or withdrawal overrides earlier approval even if it \
+         does not repeat the branch or SHA. The decision case is framing, not user authorization; only the selected answer or answer \
+         text is the user's. Do not rely on a mention, ambiguous scope, incomplete evidence, or an agent's claim. If root_context_bounded \
+         is true, older exact matches are historical; don't rely on any older approval without checking the intervening user context. \
+         If there is no clear approval, ask with a normal decision_request whose visible case names the exact repository, branch and full SHA. \
+         Do not ask again when the user's matching approval is already present. Approval does not grant role permission, authorize a force \
+         push, or bypass other checks.",
+    );
+    text
 }
 
 /// Starts only the declared procedure. Missing targets and transport failures

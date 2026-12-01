@@ -11,9 +11,11 @@ use tokio::time::Instant;
 
 use crate::{Concurrency, TaskEvent, TaskSink, TaskState, Tool, ToolCtx, ToolOutput};
 
-pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task or capability_run id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds or the timeout expires. Continue independent work before waiting.";
+pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task or capability_run id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. Continue independent work before waiting.";
 pub const POLLING_NOTE: &str = "This looks like repeated status polling. Don't spend turns or run a sleep loop waiting: start the observer in the background, then use wait_for. If no observer exists, report observer unavailable instead of silently polling.";
 pub const WAIT_ACCEPTED: &str = "Subscribed. End this turn now;";
+pub const WAIT_ALREADY: &str = "already waiting for this task and condition";
+pub(crate) const OBSERVER_UNAVAILABLE: &str = "Observer unavailable: no such task or capability run is being observed in this session. Reattach to the task or capability observer, then register wait_for with its observed ID. Until then, do not retry or poll.";
 
 /// Literal, case-insensitive output patterns. Projects supply their own rules;
 /// these defaults describe output, not a particular command or provider.
@@ -60,6 +62,28 @@ struct Wait {
     command_id: String,
     target: String,
     until: String,
+    deadline: Instant,
+    cancelled: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        self.cancelled.cancel();
+    }
+}
+
+enum Outcome {
+    Reached,
+    TaskEnded,
+    TimedOut,
+    Message,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Registration {
+    New,
+    Already,
+    Replaced,
 }
 
 #[derive(Default)]
@@ -115,23 +139,57 @@ impl Subscriptions {
         }
     }
 
-    fn complete(&self, state: &mut State, timed_out: bool) {
-        let Some(wait) = state.wait.take() else { return };
-        let Some(task) = state.tasks.get(&wait.target) else { return };
+    fn take_result(state: &mut State, outcome: Outcome) -> Option<TaskEvent> {
+        let wait = state.wait.take()?;
+        let task = state.tasks.get(&wait.target)?;
         let mut event = task.event.clone();
-        event.id = wait.command_id;
+        event.id = wait.command_id.clone();
         event.description = format!("Wait for {} ({})", wait.target, wait.until);
         event.state = TaskState::Subscription;
         event.notify = true;
-        event.output = if timed_out {
-            format!(
+        event.output = match outcome {
+            Outcome::TimedOut => format!(
                 "Timed out waiting for {}: {}. The observer has not reported that condition; the task was not stopped.",
                 wait.target, wait.until
-            )
-        } else {
-            format!("{} reached {}.\n{}", wait.target, wait.until, task.event.output)
+            ),
+            Outcome::Reached => format!("{} reached {}.\n{}", wait.target, wait.until, task.event.output),
+            Outcome::TaskEnded => format!("{} ended without reaching {}.\n{}", wait.target, wait.until, task.event.output),
+            Outcome::Message => {
+                format!("A message woke the wait for {} ({}). The task continues; this did not stop it.", wait.target, wait.until)
+            }
         };
-        self.publish(event);
+        Some(event)
+    }
+
+    fn complete(&self, state: &mut State, outcome: Outcome) {
+        if let Some(event) = Self::take_result(state, outcome) {
+            self.publish(event);
+        }
+    }
+
+    fn expire(&self, state: &mut State) {
+        if state.wait.as_ref().is_some_and(|w| w.deadline <= Instant::now()) {
+            self.complete(state, Outcome::TimedOut);
+        }
+    }
+
+    fn resolve(&self, state: &mut State, id: &str) {
+        if let Some(wait) = state.wait.as_ref().filter(|w| w.target == id) {
+            let task = &state.tasks[id];
+            if matches(wait, task) {
+                self.complete(state, Outcome::Reached);
+            } else if terminal(task.event.state) {
+                self.complete(state, Outcome::TaskEnded);
+            }
+        }
+    }
+
+    /// The mailbox owns delivery of this result, alongside the incoming message.
+    /// Resolving only the wait leaves the observed task alone.
+    pub fn wake_for_message(&self) -> Option<TaskEvent> {
+        let mut state = self.state.lock().unwrap();
+        self.expire(&mut state);
+        Self::take_result(&mut state, Outcome::Message)
     }
 
     /// Called by every task producer, before the existing worker notice path.
@@ -150,6 +208,7 @@ impl Subscriptions {
 
     fn observe(self: &Arc<Self>, mut event: TaskEvent, phase: Option<&str>, announce: bool) {
         let mut state = self.state.lock().unwrap();
+        self.expire(&mut state);
         let id = event.id.clone();
         let is_new = !state.tasks.contains_key(&id);
         if event.kind == crate::TaskKind::Capability
@@ -192,9 +251,7 @@ impl Subscriptions {
             progress.output = format!("Phase: {phase}");
             self.publish(progress);
         }
-        if state.wait.as_ref().is_some_and(|w| w.target == id && matches(w, &state.tasks[&id])) {
-            self.complete(&mut state, false);
-        }
+        self.resolve(&mut state, &id);
         drop(state);
         if is_new && event_kind_observed(&self.state.lock().unwrap().tasks[&id].event) && tokio::runtime::Handle::try_current().is_ok() {
             let weak = Arc::downgrade(self);
@@ -231,6 +288,7 @@ impl Subscriptions {
         }
         let settings = self.settings.lock().unwrap().clone();
         let mut state = self.state.lock().unwrap();
+        self.expire(&mut state);
         let Some(task) = state.tasks.get_mut(id).filter(|t| !terminal(t.event.state)) else { return };
         task.last_output = Instant::now();
         task.stalled = false;
@@ -269,9 +327,7 @@ impl Subscriptions {
                     !subscribed && !task.event.foreground && (task.event.notify || task.event.kind == crate::TaskKind::ClaudeCode);
                 self.publish(event);
             }
-            if state.wait.as_ref().is_some_and(|w| w.target == id && matches(w, &state.tasks[id])) {
-                self.complete(&mut state, false);
-            }
+            self.resolve(&mut state, id);
         }
     }
 
@@ -298,6 +354,7 @@ impl Subscriptions {
             return;
         }
         let mut state = self.state.lock().unwrap();
+        self.expire(&mut state);
         let subscribed = state.wait.as_ref().is_some_and(|w| w.target == id);
         let Some(task) = state.tasks.get_mut(id) else { return };
         if terminal(task.event.state) || task.stalled || now.duration_since(task.last_output) < Duration::from_secs(seconds) {
@@ -317,7 +374,9 @@ impl Subscriptions {
     }
 
     pub fn waiting(&self) -> bool {
-        self.state.lock().unwrap().wait.is_some()
+        let mut state = self.state.lock().unwrap();
+        self.expire(&mut state);
+        state.wait.is_some()
     }
 
     pub fn take_yield(&self) -> bool {
@@ -329,40 +388,48 @@ impl Subscriptions {
     }
 
     pub fn subscribe(self: &Arc<Self>, target: &str, until: &str, timeout: Duration) -> Result<(), String> {
-        self.subscribe_as(target, until, timeout, None)
+        self.subscribe_as(target, until, timeout, None).map(|_| ())
     }
 
-    fn subscribe_as(self: &Arc<Self>, target: &str, until: &str, timeout: Duration, call_id: Option<&str>) -> Result<(), String> {
+    fn subscribe_as(self: &Arc<Self>, target: &str, until: &str, timeout: Duration, call_id: Option<&str>) -> Result<Registration, String> {
+        let mut state = self.state.lock().unwrap();
+        self.expire(&mut state);
         if !matches!(until, "finished" | "failure") && !until.strip_prefix("phase:").is_some_and(|s| !s.is_empty()) {
             return Err("until must be finished, failure or phase:<name>".into());
         }
-        let mut state = self.state.lock().unwrap();
         if !state.tasks.contains_key(target) {
-            return Err("Observer unavailable: no such task or capability run is being observed in this session.".into());
+            return Err(OBSERVER_UNAVAILABLE.into());
         }
-        if state.wait.is_some() {
-            return Err("This session already has a wait subscription.".into());
-        }
+        self.yield_turn.store(true, std::sync::atomic::Ordering::Release);
+        let registration = match state.wait.as_ref() {
+            Some(wait) if wait.target == target && wait.until == until => return Ok(Registration::Already),
+            Some(_) => Registration::Replaced,
+            None => Registration::New,
+        };
         state.next += 1;
         let id = state.next;
         let command_id = call_id.map(|id| format!("subscription:{id}")).unwrap_or_else(|| format!("wait-{id}"));
-        state.wait = Some(Wait { id, command_id, target: target.into(), until: until.into() });
-        self.yield_turn.store(true, std::sync::atomic::Ordering::Release);
-        if matches(state.wait.as_ref().unwrap(), &state.tasks[target]) {
-            self.complete(&mut state, false);
+        let deadline = Instant::now() + timeout.min(Duration::from_secs(86400));
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        state.wait = Some(Wait { id, command_id, target: target.into(), until: until.into(), deadline, cancelled: cancelled.clone() });
+        self.resolve(&mut state, target);
+        if state.wait.is_none() {
+            return Ok(registration);
         }
         drop(state);
         let weak = Arc::downgrade(self);
-        let deadline = Instant::now() + timeout;
         tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
+            tokio::select! {
+                _ = cancelled.cancelled() => return,
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
             let Some(this) = weak.upgrade() else { return };
             let mut state = this.state.lock().unwrap();
             if state.wait.as_ref().is_some_and(|w| w.id == id) {
-                this.complete(&mut state, true);
+                this.expire(&mut state);
             }
         });
-        Ok(())
+        Ok(registration)
     }
 }
 
@@ -411,7 +478,13 @@ impl Tool for WaitFor {
             Duration::from_secs(timeout),
             Some(&ctx.call_id),
         ) {
-            Ok(()) => ToolOutput::ok(format!("{WAIT_ACCEPTED} the condition or timeout will arrive as one notice. Do not poll.")),
+            Ok(Registration::New) => ToolOutput::ok(format!("{WAIT_ACCEPTED} the outcome will arrive as one notice. Do not poll.")),
+            Ok(Registration::Already) => {
+                ToolOutput::ok(format!("{WAIT_ACCEPTED} {WAIT_ALREADY}. The original timeout and notice still apply. Do not poll."))
+            }
+            Ok(Registration::Replaced) => ToolOutput::ok(format!(
+                "{WAIT_ACCEPTED} this replaced the previous wait without stopping its task. The new outcome will arrive as one notice. Do not poll."
+            )),
             Err(e) => ToolOutput::err(e),
         }
     }
@@ -579,6 +652,61 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn duplicate_keeps_original_deadline_and_changed_wait_replaces_it() {
+        let (observer, mut rx) = observer();
+        observer.send(event("bg1", TaskState::Started));
+        observer.send(event("bg2", TaskState::Started));
+        drain(&mut rx);
+
+        let timeout = Duration::from_secs(10);
+        assert_eq!(observer.subscribe_as("bg1", "finished", timeout, Some("original")).unwrap(), Registration::New);
+        assert_eq!(observer.subscribe_as("bg1", "finished", timeout * 10, Some("duplicate")).unwrap(), Registration::Already);
+        assert_eq!(observer.state.lock().unwrap().wait.as_ref().unwrap().command_id, "subscription:original");
+        // Expiry clears the wait even before its timer future gets polled.
+        tokio::time::advance(timeout).await;
+        assert_eq!(observer.subscribe_as("bg1", "finished", timeout, Some("fresh")).unwrap(), Registration::New);
+        let expired = drain(&mut rx);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, "subscription:original");
+        assert!(expired[0].output.contains("Timed out"));
+
+        assert_eq!(observer.subscribe_as("bg1", "failure", timeout, Some("condition")).unwrap(), Registration::Replaced);
+        assert_eq!(observer.subscribe_as("bg2", "failure", timeout, Some("replacement")).unwrap(), Registration::Replaced);
+        observer.send(event("bg1", TaskState::Failed));
+        assert!(observer.waiting());
+        observer.send(event("bg2", TaskState::Finished));
+        assert!(!observer.waiting());
+        tokio::time::advance(timeout).await;
+        let notices: Vec<_> = drain(&mut rx).into_iter().filter(|e| e.state == TaskState::Subscription).collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].id, "subscription:replacement");
+        assert!(notices[0].output.contains("ended without reaching failure"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_results_are_taken_once_and_leave_command_running_and_observed() {
+        let (observer, mut rx) = observer();
+        observer.send(event("bg1", TaskState::Started));
+        drain(&mut rx);
+        let timeout = Duration::from_secs(10);
+        assert_eq!(observer.subscribe_as("bg1", "finished", timeout, Some("first")).unwrap(), Registration::New);
+        let wake = observer.wake_for_message().unwrap();
+        assert_eq!(wake.id, "subscription:first");
+        assert!(wake.output.contains("A message woke the wait"));
+        assert!(wake.output.contains("The task continues"));
+        assert!(observer.wake_for_message().is_none());
+        assert!(!observer.waiting());
+        assert_eq!(observer.state.lock().unwrap().tasks["bg1"].event.state, TaskState::Started);
+        tokio::time::advance(timeout).await;
+        assert!(drain(&mut rx).is_empty());
+        observer.send(event("bg1", TaskState::Finished));
+        let ordinary = drain(&mut rx);
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].state, TaskState::Finished);
+        assert!(ordinary[0].notify);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn late_subscription_and_structured_capability_phases_cannot_lose_a_condition() {
         let (observer, mut rx) = observer();
         observer.send(event("bg1", TaskState::Finished));
@@ -594,6 +722,33 @@ mod tests {
         let events = drain(&mut rx);
         assert_eq!(events.iter().filter(|e| e.state == TaskState::Subscription).count(), 1);
         assert!(observer.subscribe("missing", "finished", Duration::from_secs(1)).unwrap_err().contains("Observer unavailable"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_reports_duplicates_replacements_and_how_to_reattach() {
+        let session = Arc::new(crate::SessionTools::new(".".into()));
+        for run in ["run-a", "run-b"] {
+            session.background.observe_capability_result(run, "Check a widget", "running", "Still checking.");
+        }
+        let mut ctx =
+            ToolCtx { session, cancel: tokio_util::sync::CancellationToken::new(), output: Arc::new(|_| {}), call_id: String::new() };
+        let tool = WaitFor::default();
+        for (call_id, run, expected) in [
+            ("initial", "run-a", "the outcome will arrive"),
+            ("duplicate", "run-a", WAIT_ALREADY),
+            ("replacement", "run-b", "replaced the previous wait"),
+        ] {
+            ctx.call_id = call_id.into();
+            let result = tool.call(&ctx, json!({"capability_run":run,"until":"finished","timeout":60})).await;
+            assert!(!result.is_error);
+            assert!(result.content.starts_with(WAIT_ACCEPTED));
+            assert!(result.content.contains(expected));
+        }
+        let missing = tool.call(&ctx, json!({"capability_run":"missing","until":"finished","timeout":60})).await;
+        assert!(missing.is_error);
+        assert!(missing.content.contains("Reattach to the task or capability observer, then register wait_for"));
+        assert!(missing.content.contains("do not retry or poll"));
+        assert_eq!(ctx.session.background.subscriptions().wake_for_message().unwrap().id, "subscription:replacement");
     }
 
     #[test]

@@ -161,6 +161,9 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             "capability" => crate::project_contract::capability(st, &session, &params).await,
             "contract_failure" => crate::project_contract::failure(st, &session, &params).await,
             "cache_lifetime" => Ok(serde_json::to_value(crate::cache_lifetime::for_session(st, &session, &params).await?)?),
+            "decision" if !params["push_approval"].is_null() => {
+                crate::decisions::push_approval(st, &session, &params["push_approval"]).await
+            }
             "todo" | "todo_resolve" | "decision" => crate::decisions::from_session(st, &target, what, &params).await,
             // Task cards (docs/task-cards.md).
             "task_propose" | "task_withdraw" => crate::decisions::task_card(st, &target, what, &params).await,

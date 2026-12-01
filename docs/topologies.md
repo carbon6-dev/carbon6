@@ -78,9 +78,14 @@ live on existing decisions, not in a trial store. No spending evaluation runs.
 
 **Supervised batch development** (kind `development`) is seeded as JSON data
 on first use. Seeding is idempotent and never replaces an edited record.
+The original, unedited system seed is upgraded once to a new revision granting
+the lead push permission; edited copies are left untouched, including copies
+whose text was later restored. Existing session snapshots keep their revision.
 
 - **lead** is this session: plan batches, review every implementer diff for
-  architecture and duplication, request changes and keep the work on track;
+  architecture and duplication, request changes and keep the work on track.
+  With explicit user approval, the lead may push the integrated branch itself
+  (for example, to start CI early), rather than asking a busy integrator to do it;
 - **implementer × 3**: own worktree, never build, submit complete batches and
   fold the integrator's findings into the next batch;
 - **integrator × 1**: take every accepted batch, run the project contract's
@@ -90,6 +95,9 @@ on first use. Seeding is idempotent and never replaces an edited record.
 The playbook describes batching, pipelining and routing failures back to the
 producer. Every word is editable data. Project validation commands and approval
 rules remain in the project contract, not duplicated as topology settings.
+Pending subscriptions wake early when messages or user decision answers arrive,
+without stopping the observed task. Read the message and decide whether to act
+or subscribe again; do not poll a busy integrator for a push.
 
 ## Project defaults and session start
 
@@ -147,6 +155,17 @@ operating-system sandbox. Project approvals still apply even to a role with
 Direct pushes and known mutating tools/commands are also checked against
 `may_push` and `read_only` on a best-effort basis, not by parsing every possible
 shell program.
+
+Push approval remains a contract instruction, not a Git authorization gate.
+Before pushing, use the existing `decision_request` tool's `push_approval`
+read mode with the destination repository, branch and full SHA. It returns
+trusted lead-chat context and matching user-answered decisions from the same
+realm's session tree, using the existing event log and Decisions store. Read
+the actual user answer: agent relays and API-token answers are not approval,
+and later withdrawals override earlier permission. A matching user answer
+does not need a second decision card. Older cards without recorded user-origin
+evidence cannot safely supply this check; bounded chat context is identified
+so historical approvals are not mistaken for current permission.
 
 ## Durable batch board
 

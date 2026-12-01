@@ -1,5 +1,21 @@
 # Tests that fail only when something is wrong
 
+## Push-oriented workflows
+
+`subscriptions::tests` cover duplicate registration without extending the
+deadline, replacement, expiry, condition resolution and message wakes on
+observed commands. Worker session tests cover recovery without resurrecting
+superseded waits and deliver user, decision, peer and parent messages with their
+wait result in one turn. Deadline and notice-window assertions advance a paused
+clock; the mailbox tests use a mock model and journal acknowledgements.
+
+The starter topology tests in `topologies.rs` cover seeding and migration without
+overwriting user edits. The lease tests in `build_leases.rs` cover role-based
+validation and push eligibility with synthetic command and role names.
+The decision regressions cover trusted lead-chat context, sibling decision
+visibility, different branch/SHA and unrelated-tree exclusion, and rejection
+of API-token answers and agent-authored messages as user evidence.
+
 ## Local private-term guard
 
 Maintainers with private projects keep a local term list; the hook refuses

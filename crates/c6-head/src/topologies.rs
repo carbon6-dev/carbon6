@@ -17,6 +17,9 @@ use crate::{HeadState, bad_request, conflict, forbidden, not_found};
 
 pub const COLLECTION: &str = "topologies";
 const STARTER: &str = include_str!("topologies/supervised.json");
+// Frozen original, used only to recognize the unedited system seed. Do not
+// update this when changing the current starter.
+const ORIGINAL_STARTER: &str = include_str!("topologies/supervised-v1.json");
 
 /// Insert once, never replace user edits. The existing records/history store
 /// supplies persistence; system collections reject generic agent writes.
@@ -28,14 +31,39 @@ pub async fn seed(st: &HeadState, realm: &str) -> anyhow::Result<()> {
     topology.revision = 1;
     topology.validate().map_err(anyhow::Error::msg)?;
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM records WHERE realm=? AND collection=? AND json_extract(fields, '$.id')=?)")
-            .bind(realm)
-            .bind(COLLECTION)
-            .bind(&topology.id)
-            .fetch_one(&mut *tx)
+    let current: Option<(String, String, i64, String, String)> = sqlx::query_as(
+        "SELECT id, fields, version, created_by, updated_by FROM records WHERE realm=? AND collection=? AND json_extract(fields, '$.id')=?",
+    )
+    .bind(realm)
+    .bind(COLLECTION)
+    .bind(&topology.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((id, fields, version, created_by, updated_by)) = current {
+        let mut original: Topology = serde_json::from_str(ORIGINAL_STARTER)?;
+        original.revision = 1;
+        if version == 1 && created_by == "system" && updated_by == "system" && serde_json::from_str::<Topology>(&fields)? == original {
+            // One-time upgrade, with normal record history. User edits, even
+            // an edit that restored the original text, must remain untouched.
+            topology.revision = 2;
+            let fields = serde_json::to_string(&topology)?;
+            let at = now_ms();
+            sqlx::query("UPDATE records SET fields=?, version=2, updated_by='system', updated_at=? WHERE id=?")
+                .bind(&fields)
+                .bind(at)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT INTO record_history (record_id,version,op,fields,changed_by,changed_at) VALUES (?,2,'update',?,'system',?)",
+            )
+            .bind(id)
+            .bind(fields)
+            .bind(at)
+            .execute(&mut *tx)
             .await?;
-    if !exists {
+        }
+    } else {
         insert(&mut tx, realm, &topology, "system").await?;
     }
     tx.commit().await?;
@@ -270,6 +298,51 @@ async fn edit(
 mod tests {
     use super::*;
     use crate::realms::HOME;
+
+    #[tokio::test]
+    async fn original_system_starter_migrates_once_with_history() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let mut original: Topology = serde_json::from_str(ORIGINAL_STARTER).unwrap();
+        original.revision = 1;
+        let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        insert(&mut tx, HOME, &original, "system").await.unwrap();
+        tx.commit().await.unwrap();
+        seed(st, HOME).await.unwrap();
+        let upgraded = get(st, HOME, &original.id).await.unwrap();
+        assert_eq!(upgraded.revision, 2);
+        assert!(upgraded.roles.iter().find(|r| r.name == "lead").unwrap().capabilities.may_push);
+        seed(st, HOME).await.unwrap();
+        assert_eq!(get(st, HOME, &original.id).await.unwrap(), upgraded);
+        let history: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT version, changed_by FROM record_history WHERE record_id=(SELECT id FROM records WHERE realm=? AND collection='topologies') ORDER BY version",
+        )
+        .bind(HOME)
+        .fetch_all(&st.store.pool)
+        .await
+        .unwrap();
+        assert_eq!(history, [(1, "system".into()), (2, "system".into())]);
+    }
+
+    #[tokio::test]
+    async fn original_starter_with_user_edit_or_restored_text_is_not_migrated() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let mut original: Topology = serde_json::from_str(ORIGINAL_STARTER).unwrap();
+        original.revision = 1;
+        let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let mut edited = original.clone();
+        edited.playbook = "Review widget changes before integration.".into();
+        insert(&mut tx, HOME, &edited, "system").await.unwrap();
+        tx.commit().await.unwrap();
+        seed(st, HOME).await.unwrap();
+        assert_eq!(get(st, HOME, &edited.id).await.unwrap(), edited);
+        let caller = Caller { browser: true, ..Caller::in_realm(HOME) };
+        let restored = save(st, HOME, Some(&original.id), &original, &caller).await.unwrap();
+        seed(st, HOME).await.unwrap();
+        assert_eq!(get(st, HOME, &original.id).await.unwrap(), restored);
+        assert!(!restored.roles.iter().find(|r| r.name == "lead").unwrap().capabilities.may_push);
+    }
 
     #[tokio::test]
     async fn seed_keeps_edits_and_generic_history_and_checks_human_origin() {

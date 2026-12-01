@@ -423,7 +423,7 @@ impl CommandScheduler for Scheduler {
             .unwrap()
         });
         if (!role.capabilities.may_push || role.capabilities.read_only) && PUSH.is_match(command) {
-            return Some(format!("Topology role {:?} may not push.", role.name));
+            return Some(format!("Topology role {:?} may not push; ask the user, or a role that may push.", role.name));
         }
         if role.capabilities.read_only && MUTATION.is_match(command) {
             return Some(format!("Topology role {:?} is read-only.", role.name));
@@ -797,6 +797,26 @@ mod tests {
         assert!(futures::poll!(wait.as_mut()).is_pending());
         manager.observe_with(&mut sample(), |_| false).unwrap();
         let _lease = c6_testkit::within("space recovery to wake queued builds", wait).await.unwrap();
+    }
+
+    #[test]
+    fn starter_lead_may_push_but_implementer_may_not() {
+        let (dir, manager, _clock) = fixture();
+        let starter: c6_api::topology::Topology =
+            serde_json::from_str(include_str!("../../c6-head/src/topologies/supervised.json")).unwrap();
+        let lead = starter.roles.iter().find(|r| r.name == "lead").unwrap();
+        let implementer = starter.roles.iter().find(|r| r.name == "implementer").unwrap();
+        manager.register_role("lead-session", lead.clone());
+        manager.register_role("implementer-session", implementer.clone());
+        for guard in [manager.scheduler("lead-session"), manager.remote_role_guard("lead-session")] {
+            assert!(guard.refusal("git push origin widget", dir.path()).is_none());
+        }
+        for guard in [manager.scheduler("implementer-session"), manager.remote_role_guard("implementer-session")] {
+            assert_eq!(
+                guard.refusal("git push origin widget", dir.path()).as_deref(),
+                Some("Topology role \"implementer\" may not push; ask the user, or a role that may push.")
+            );
+        }
     }
 
     #[test]

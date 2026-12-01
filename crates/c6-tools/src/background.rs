@@ -476,7 +476,7 @@ impl Background {
         }
         match candidates.as_slice() {
             [(id, _)] => Ok(id.to_string()),
-            [] => Err("Observer unavailable: no such task or capability run is being observed in this session.".into()),
+            [] => Err(crate::subscriptions::OBSERVER_UNAVAILABLE.into()),
             _ => Err("Ambiguous native task id: use its fully qualified background task id.".into()),
         }
     }

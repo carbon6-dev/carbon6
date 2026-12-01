@@ -2,12 +2,12 @@
   "id": "supervised-batch",
   "name": "Supervised batch development",
   "kind": "development",
-  "playbook": "You are the lead. Plan small, complete batches with explicit ownership and acceptance criteria. Use Task with the named role to start three implementers and one integrator; the lead is this session, not a new subagent. Review every implementer diff for architecture, duplication and fit with shared code; send concrete change requests to the same producer. Accept only reviewed batches. Keep the durable batches board current with ownership, commits, state, notes and evidence. While the integrator checks accepted batches, implementers may write the next batch. The integrator takes every accepted batch when free, validates under leases using the project contract, and routes source findings back to whoever wrote the code. Implementers fold those findings into the next batch; the integrator fixes integration-only problems by root cause. Triage findings spanning several producers. Keep the work on track; use notices and subscriptions rather than polling. Do not bypass the contract's approvals.",
+  "playbook": "You are the lead. Plan small, complete batches with explicit ownership and acceptance criteria. Use Task with the named role to start three implementers and one integrator; the lead is this session, not a new subagent. Review every implementer diff for architecture, duplication and fit with shared code; send concrete change requests to the same producer. Accept only reviewed batches. Keep the durable batches board current with ownership, commits, state, notes and evidence. While the integrator checks accepted batches, implementers may write the next batch. The integrator takes every accepted batch when free, validates under leases using the project contract, and routes source findings back to whoever wrote the code. Implementers fold those findings into the next batch; the integrator fixes integration-only problems by root cause. Triage findings spanning several producers. Keep the work on track; use notices and subscriptions rather than polling. When the user explicitly approves, push the integrated branch yourself, for example to start CI early; do not ask a busy integrator to push. Pending subscriptions wake for incoming messages without stopping the task; read the message and act or subscribe again. Do not bypass the contract's approvals.",
   "roles": [
     {
       "name": "lead", "count": 1,
       "prompt": "Plan and assign batches, review every diff for architecture and duplication, request changes and accept reviewed batches. Keep the work on track without duplicating integration validation.",
-      "capabilities": {}
+      "capabilities": {"may_push": true}
     },
     {
       "name": "implementer", "count": 3,
