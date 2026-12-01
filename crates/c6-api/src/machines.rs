@@ -24,6 +24,10 @@ pub struct MachineSample {
     pub disks: Vec<MachineDisk>,
     #[serde(default)]
     pub sessions: Vec<MachineSessionUsage>,
+    /// Worker-local RSS bytes by process group. Summed RSS can count shared
+    /// pages more than once; this is not proportional set size (PSS).
+    #[serde(skip)]
+    pub process_groups: BTreeMap<i32, u64>,
     #[serde(default)]
     pub build_slots: usize,
     #[serde(default)]
@@ -43,6 +47,18 @@ pub struct MachineBuildLease {
     /// is absent from disk telemetry; no disk-headroom guarantee is made.
     #[serde(default)]
     pub disk_headroom_unknown: bool,
+    /// Worker-provided explanation of this lease's capacity or admission state.
+    #[serde(default)]
+    pub capacity_note: Option<String>,
+}
+
+/// Exact key of a learned build lease estimate on a worker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BuildEstimateReset {
+    pub command: String,
+    pub namespace: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

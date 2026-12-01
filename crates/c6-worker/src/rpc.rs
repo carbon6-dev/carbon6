@@ -179,6 +179,12 @@ pub async fn handle(worker: &Arc<Worker>, method: &str, params: Value) -> anyhow
             tokio::task::spawn_blocking(move || manager.configure(config)).await??;
             Ok(serde_json::json!({"config": worker.sessions.build_leases.config()}))
         }
+        "machine.build_slots.reset_estimate" => {
+            let c6_api::machines::BuildEstimateReset { command, namespace } = serde_json::from_value(params)?;
+            let manager = worker.sessions.build_leases.clone();
+            tokio::task::spawn_blocking(move || manager.forget_estimate(&command, &namespace)).await??;
+            Ok(json!({"reset": true}))
+        }
         "machine.compile_cache.configure" => crate::compile_cache::configure(worker.state_dir.clone(), params).await,
         "kit.cancel" => {
             let id = params["job_id"].as_str().context("job_id required")?;

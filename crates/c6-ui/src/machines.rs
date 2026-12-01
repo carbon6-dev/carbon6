@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use c6_api::machines::{Machine, MachineBuildFolder, MachineDiskScan, MachineSample};
+use c6_api::machines::{BuildEstimateReset, Machine, MachineBuildFolder, MachineDiskScan, MachineSample};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::Value;
@@ -334,6 +334,26 @@ pub fn MachineDetails(machine_id: String) -> impl IntoView {
         api::realm().get();
         api::machines()
     });
+    // Keep action state outside the history view, which is replaced on polls.
+    let reset_busy = RwSignal::new(false);
+    let reset_result = RwSignal::new(None::<Result<(), String>>);
+    let reset_estimate = Callback::new(move |key: BuildEstimateReset| {
+        if reset_busy.get_untracked() || !crate::place::is_console() {
+            return;
+        }
+        let id = machine_id.get_value();
+        reset_busy.set(true);
+        reset_result.set(None);
+        spawn_local(async move {
+            let result = machine_request(&id, "build_slots/reset_estimate", "POST", Some(serde_json::json!(key))).await;
+            if reset_busy.try_set(false).is_none() {
+                if result.is_ok() {
+                    inventory.refetch();
+                }
+                reset_result.set(Some(result.map(|_| ())));
+            }
+        });
+    });
     let tick = set_interval_with_handle(
         move || {
             end.set(now_ms());
@@ -359,10 +379,15 @@ pub fn MachineDetails(machine_id: String) -> impl IntoView {
             <Transition fallback=|| view! { <p class="text-sm text-muted">"Loading history…"</p> }>{move || samples.get().map(|r| match r {
                 Ok(ss) => {
                     let current = inventory.get().and_then(Result::ok).and_then(|ms| ms.into_iter().find(|m| m.id == machine_id.get_value())).and_then(|m| m.last_sample);
-                    view! { <History samples=ss current start=end.get() - range.get() end=end.get() /> }.into_any()
+                    let can_reset = machine_id.get_value() != "head" && crate::place::is_console();
+                    view! { <History samples=ss current start=end.get() - range.get() end=end.get() can_reset reset_estimate reset_busy /> }.into_any()
                 },
                 Err(e) => view! { <crate::util::ErrorBox message=e /> }.into_any(),
             })}</Transition>
+            {move || reset_result.get().map(|result| match result {
+                Ok(()) => view! { <p class="text-xs text-muted" role="status">"Build estimate reset."</p> }.into_any(),
+                Err(message) => view! { <crate::util::ErrorBox message=format!("Could not reset build estimate: {message}") /> }.into_any(),
+            })}
             {(machine_id.get_value() != "head" && crate::place::is_console()).then(move || view! { <CompileCache machine_id=machine_id.get_value() /> })}
             <DiskScan machine_id=machine_id.get_value() />
         </section>
@@ -394,7 +419,15 @@ fn MachineInfo(machine: Machine) -> impl IntoView {
 }
 
 #[component]
-fn History(mut samples: Vec<MachineSample>, current: Option<MachineSample>, start: i64, end: i64) -> impl IntoView {
+fn History(
+    mut samples: Vec<MachineSample>,
+    current: Option<MachineSample>,
+    start: i64,
+    end: i64,
+    can_reset: bool,
+    reset_estimate: Callback<BuildEstimateReset>,
+    reset_busy: RwSignal<bool>,
+) -> impl IntoView {
     samples.sort_by_key(|s| s.at_ms);
     let points = |f: fn(&MachineSample) -> f64| samples.iter().map(|s| (s.at_ms, f(s))).collect::<Vec<_>>();
     let oom = oom_markers(&samples);
@@ -425,6 +458,15 @@ fn History(mut samples: Vec<MachineSample>, current: Option<MachineSample>, star
                         <span class="ml-2 text-muted">{if lease.queued { format!("queued · position {}", lease.position) } else { "running".into() }}</span>
                         <span class="ml-2 text-muted">{format!("since {}", crate::when::ago(now_ms() - lease.since_ms))}</span>
                         {lease.disk_headroom_unknown.then(|| view! { <p class="text-amber-700 dark:text-amber-400">"disk headroom unknown · CPU, memory and namespace limits still apply"</p> })}
+                        {lease.capacity_note.map(|note| view! { <p class="break-words text-amber-700 dark:text-amber-400">{note}</p> })}
+                        {can_reset.then(|| {
+                            let key = BuildEstimateReset { command: lease.command.clone(), namespace: lease.namespace.clone() };
+                            view! {
+                                <button type="button" class="ml-2 text-sky-700 hover:underline disabled:opacity-50 dark:text-sky-400"
+                                    title="Forget the learned estimate for this command and namespace"
+                                    disabled=move || reset_busy.get() on:click=move |_| reset_estimate.run(key.clone())>"Reset estimate"</button>
+                            }
+                        })}
                         <p class="break-all font-mono">{lease.command}</p><p class="break-all text-muted">{lease.namespace}</p>
                     </div>
                 }).collect_view()}</div>

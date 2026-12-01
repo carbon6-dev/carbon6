@@ -24,6 +24,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/machines/{id}/disk_scan", post(machine_disk_scan))
         .route("/api/v1/machines/{id}/compile_cache", get(machine_compile_cache_status).put(machine_compile_cache_configure))
         .route("/api/v1/machines/{id}/build_slots", get(machine_build_slots).put(machine_build_slots_configure))
+        .route("/api/v1/machines/{id}/build_slots/reset_estimate", post(machine_build_slots_reset_estimate))
         .route("/api/v1/machines/{id}/build_folders/remove", post(machine_build_folder_remove))
         .route("/api/v1/workers", get(list_workers))
         .route("/api/v1/workers/enrollments", post(create_enrollment))
@@ -450,7 +451,7 @@ async fn machine_console_worker(st: &HeadState, caller: &Caller, id: &str) -> Ap
     }
     crate::machines::authorize(st, caller, id).await?;
     if id == "head" {
-        return Err(crate::bad_request("compile cache and build-folder administration are unsupported on the head; select a worker").into());
+        return Err(crate::bad_request("machine build administration is unsupported on the head; select a worker").into());
     }
     parse_worker_id(id)
 }
@@ -493,6 +494,26 @@ async fn machine_build_slots_configure(
     let result = st
         .registry
         .call(worker, "machine.build_slots.configure", config, Duration::from_secs(15))
+        .await
+        .map_err(|e| ApiErr(StatusCode::CONFLICT, e))?;
+    Ok(Json(result))
+}
+
+async fn machine_build_slots_reset_estimate(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(key): Json<api::machines::BuildEstimateReset>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let worker = machine_console_worker(&st, &caller, &id).await?;
+    let result = st
+        .registry
+        .call(
+            worker,
+            "machine.build_slots.reset_estimate",
+            serde_json::to_value(key).map_err(anyhow::Error::from)?,
+            Duration::from_secs(15),
+        )
         .await
         .map_err(|e| ApiErr(StatusCode::CONFLICT, e))?;
     Ok(Json(result))
@@ -5693,7 +5714,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn compile_cache_routes_authorize_and_forward_worker_operations() {
+    async fn machine_build_routes_authorize_and_forward_worker_operations() {
         let dir = tempfile::tempdir().unwrap();
         let head = crate::start(crate::HeadConfig {
             data_dir: dir.path().to_owned(),
@@ -5735,6 +5756,12 @@ mod tests {
             (reqwest::Method::PUT, "compile_cache", config, "machine.compile_cache.configure"),
             (reqwest::Method::GET, "build_slots", json!({}), "machine.build_slots.status"),
             (reqwest::Method::PUT, "build_slots", json!({"patterns": []}), "machine.build_slots.configure"),
+            (
+                reqwest::Method::POST,
+                "build_slots/reset_estimate",
+                json!({"command": "compile-widget  --profile 'demo build'", "namespace": "/work/widget output/target"}),
+                "machine.build_slots.reset_estimate",
+            ),
             (reqwest::Method::POST, "build_folders/remove", removal, "machine.build_folders.remove"),
         ] {
             for id in ["head".to_owned(), WorkerId::new().to_string(), worker.to_string()] {
@@ -5766,7 +5793,7 @@ mod tests {
                 });
             };
             let request = client.request(method, format!("{base}/{worker}/{suffix}")).json(&params).send();
-            let (response, ()) = c6_testkit::within("compile cache RPC forwarding", async { tokio::join!(request, responder) }).await;
+            let (response, ()) = c6_testkit::within("machine build RPC forwarding", async { tokio::join!(request, responder) }).await;
             let response = response.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.json::<serde_json::Value>().await.unwrap(), expected_result);
@@ -5779,6 +5806,14 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(rx.try_recv().is_err(), "unconfirmed removal must not reach the worker");
+        let response = client
+            .post(format!("{base}/{worker}/build_slots/reset_estimate"))
+            .json(&json!({"command": "compile-widget"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(rx.try_recv().is_err(), "a reset without an exact key must not reach the worker");
         let error = crate::agent_ops::ACTOR
             .scope("session:test".into(), machine_console_worker(&head.state, &Caller::root(), &worker.to_string()))
             .await

@@ -103,12 +103,51 @@ tool result returns. Permission and unknown-liveness errors retain ownership.
 Detached shell processes retain their leases across worker restarts. A launch
 that fails before creating a process releases its reservation.
 
-The saved state also stores bounded estimates (up to 4096 exact command/namespace
-pairs): maximum observed session resident memory, partition growth and elapsed
-duration. These are conservative signals, not exclusive per-command accounting;
-other processes on the same partition and other work in the session can inflate
-them. Resource samples can miss short peaks. This is admission control, not an
-operating-system resource limit.
+Queue messages name the actual blocker: namespace (and its owning session),
+memory (required and available GiB), disk headroom, or occupied slots (in use
+and capacity). A FIFO wait behind another queued command is identified separately;
+an idle machine is not described as having a busy slot.
+
+An estimate larger than usable machine capacity (total memory minus reserve,
+or the namespace partition's total disk minus reserve) cannot become feasible
+by waiting. It is admitted **alone** when all active leases have exited. The
+lease result and Machines display
+"estimate exceeds this machine's capacity; running alone". New leases wait
+until that lease exits. This exception bypasses the impossible estimated budget
+and derived slot count, not namespace exclusion, positive CPU availability,
+memory reserve, known disk reserves/critical floors, worker-state critical
+headroom, or the unknown-disk policy. It is admission control, not a guarantee
+that a command will fit or an operating-system resource limit.
+
+The saved state stores bounded estimates (up to 4096 exact command/namespace
+pairs). Each estimate is the maximum of the **last three observed runs**, for
+memory, partition growth and elapsed duration. Missing telemetry is not a
+measured zero: only runs with a process-group RSS observation and known total
+RAM advance the memory window, and only runs with observed namespace disk
+headroom advance the disk-growth window. A legacy estimate becomes one
+observation and ages out after three new runs, rather than remaining a permanent
+floor. Memory uses only members of the lease's recorded process group, from
+the sampler's existing process-table pass, excluding unrelated session processes.
+Summed process RSS can still double-count shared pages (it is not PSS), so each
+recorded memory observation and estimate is clamped to total machine RAM. Disk
+growth remains a conservative partition-wide signal; unrelated writes can inflate
+it. Samples can miss short peaks, and descendants leaving the recorded group
+are outside this measurement.
+
+Use **Reset estimate** beside a lease on Machines to forget its exact
+command/namespace estimate on the running worker. The console API forwards the
+operation to the manager under its admission lock and persists it immediately.
+The console-only endpoint is
+`POST /api/v1/machines/{id}/build_slots/reset_estimate`, with JSON
+`{"command":"compile-widget","namespace":"/workspace/output"}`; both exact
+key fields are required. Agents cannot reset admission estimates.
+Queued matching commands revert to configured initial budgets and are woken.
+An already-active matching run retains its safety reservation, but its old peak
+is not learned again at completion; subsequent runs learn normally. Reset does
+not discard active leases or namespace ownership. Manual edits to
+`build-leases.json` while the worker runs are **unsupported**: the manager owns
+that file in memory and rewrites it on observation. Stop the worker before any
+manual repair, and preserve live holder ownership.
 
 ## Native Bash and the exec wrapper
 

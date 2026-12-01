@@ -13,7 +13,7 @@ use sysinfo::{Disks, ProcessRefreshKind, ProcessesToUpdate, System};
 pub struct Sampler {
     system: System,
     disks: Disks,
-    // Head/no-root samples never allocate or refresh a process table. Keep
+    // Head samples never allocate or refresh a process table. Keep
     // attribution separate so dropping it cannot reset machine CPU deltas.
     processes: Option<System>,
 }
@@ -32,17 +32,28 @@ impl Sampler {
     }
 
     pub fn sample(&mut self) -> MachineSample {
-        self.sample_with_roots(&[])
+        self.sample_inner(None)
     }
 
     /// Include both active session roots and retained/held Claude process roots.
     /// A nested root wins over an ancestor root, independent of input ordering.
+    /// Worker-local process group RSS is collected even without session roots.
     pub fn sample_with_roots(&mut self, roots: &[(u32, String)]) -> MachineSample {
+        self.sample_inner(Some(roots))
+    }
+
+    fn sample_inner(&mut self, roots: Option<&[(u32, String)]>) -> MachineSample {
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
         self.disks.refresh(true);
         let load = System::load_average();
-        let sessions = self.session_usage(roots);
+        let (sessions, process_groups) = match roots {
+            Some(roots) => self.process_usage(roots),
+            None => {
+                self.processes = None;
+                (Vec::new(), BTreeMap::new())
+            }
+        };
         let mut disks: Vec<_> = self
             .disks
             .iter()
@@ -79,16 +90,13 @@ impl Sampler {
             pressure,
             disks,
             sessions,
+            process_groups,
             build_slots: 0,
             build_leases: Vec::new(),
         }
     }
 
-    fn session_usage(&mut self, roots: &[(u32, String)]) -> Vec<MachineSessionUsage> {
-        if roots.is_empty() {
-            self.processes = None;
-            return Vec::new();
-        }
+    fn process_usage(&mut self, roots: &[(u32, String)]) -> (Vec<MachineSessionUsage>, BTreeMap<i32, u64>) {
         #[cfg(target_os = "linux")]
         {
             // sysinfo otherwise retains one /proc stat FD per indexed process.
@@ -117,7 +125,7 @@ impl Sampler {
                 rss: p.memory(),
             })
             .collect();
-        attribute_processes(&processes, roots)
+        summarize_processes(&processes, roots)
     }
 }
 
@@ -147,12 +155,24 @@ fn process_group(_: u32) -> Option<u32> {
 }
 
 pub fn attribute_processes(processes: &[ProcessUsage], roots: &[(u32, String)]) -> Vec<MachineSessionUsage> {
+    summarize_processes(processes, roots).0
+}
+
+fn summarize_processes(processes: &[ProcessUsage], roots: &[(u32, String)]) -> (Vec<MachineSessionUsage>, BTreeMap<i32, u64>) {
     let roots: HashMap<_, _> = roots.iter().map(|(pid, session)| (*pid, session)).collect();
-    let parents: HashMap<_, _> = processes.iter().map(|p| (p.pid, p.parent)).collect();
+    let parents: HashMap<_, _> = if roots.is_empty() { HashMap::new() } else { processes.iter().map(|p| (p.pid, p.parent)).collect() };
     let mut sessions: BTreeMap<String, MachineSessionUsage> = BTreeMap::new();
+    let mut process_groups = BTreeMap::<i32, u64>::new();
     let mut counted = HashSet::new();
     for process in processes {
         if !counted.insert(process.pid) {
+            continue;
+        }
+        if let Some(pgid) = process.process_group.and_then(|group| i32::try_from(group).ok()).filter(|&pgid| pgid > 0) {
+            let rss = process_groups.entry(pgid).or_default();
+            *rss = rss.saturating_add(process.rss);
+        }
+        if roots.is_empty() {
             continue;
         }
         let mut pid = process.pid;
@@ -186,7 +206,7 @@ pub fn attribute_processes(processes: &[ProcessUsage], roots: &[(u32, String)]) 
             usage.rss = usage.rss.saturating_add(process.rss);
         }
     }
-    sessions.into_values().collect()
+    (sessions.into_values().collect(), process_groups)
 }
 
 pub fn is_real_filesystem(filesystem: &str, mount: &str, device: &str) -> bool {
@@ -383,7 +403,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_root_samples_never_populate_process_state_and_release_old_state() {
+    fn head_samples_never_populate_process_state_and_release_old_state() {
         let mut sampler = Sampler::new();
         assert!(sampler.processes.is_none());
         assert!(sampler.system.processes().is_empty());
@@ -393,7 +413,9 @@ mod tests {
 
         // Model a previous attributed sample without enumerating host PIDs.
         sampler.processes = Some(System::new());
-        assert!(sampler.sample().sessions.is_empty());
+        let sample = sampler.sample();
+        assert!(sample.sessions.is_empty());
+        assert!(sample.process_groups.is_empty());
         assert!(sampler.processes.is_none());
         assert!(sampler.system.processes().is_empty());
     }
@@ -443,6 +465,25 @@ mod tests {
         let mut reversed = roots.to_vec();
         reversed.reverse();
         assert_eq!(usage, attribute_processes(&processes, &reversed));
+    }
+
+    #[test]
+    fn group_rss_excludes_other_groups_in_the_same_session_and_counts_pids_once() {
+        let processes = [
+            ProcessUsage { pid: 10, parent: None, process_group: Some(10), cpu_percent: 0.0, rss: 100 },
+            ProcessUsage { pid: 20, parent: Some(10), process_group: Some(20), cpu_percent: 0.0, rss: 30 },
+            ProcessUsage { pid: 21, parent: Some(20), process_group: Some(20), cpu_percent: 0.0, rss: 40 },
+            ProcessUsage { pid: 21, parent: Some(20), process_group: Some(20), cpu_percent: 0.0, rss: 40 },
+            ProcessUsage { pid: 22, parent: Some(10), process_group: Some(10), cpu_percent: 0.0, rss: 50 },
+        ];
+        let expected_groups = BTreeMap::from([(10, 150), (20, 70)]);
+        let (sessions, groups) = summarize_processes(&processes, &[]);
+        assert!(sessions.is_empty());
+        assert_eq!(groups, expected_groups);
+
+        let (sessions, groups) = summarize_processes(&processes, &[(10, "session".into())]);
+        assert_eq!(sessions, [MachineSessionUsage { session_id: "session".into(), cpu_percent: 0.0, rss: 220 }]);
+        assert_eq!(groups, expected_groups);
     }
 
     #[test]

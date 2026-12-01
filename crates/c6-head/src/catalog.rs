@@ -85,6 +85,7 @@ pub fn scope(name: &str) -> Option<Scope> {
         "machines.compile_cache.configure",
         "machines.build_slots.status",
         "machines.build_slots.configure",
+        "machines.build_slots.reset_estimate",
         "machines.build_folders.remove",
         "imports.list",
         "imports.settings.get",
@@ -408,6 +409,7 @@ fn build() -> Vec<Op> {
         op!("machines.build_folders.remove", "fleet", "POST" "/api/v1/machines/{id}/build_folders/remove", Destructive, Input::Body(schema::<crate::api::BuildFolderRemove>), "Removes a worker build folder (or only its incremental data) after explicit confirmation: path, incremental_only, confirmed. Console only; unsupported on the head; never agent callable. Worker validates the path and active-session safety.", choices = &[("id", "machines.list")]),
         op!("machines.build_slots.status", "fleet", "GET" "/api/v1/machines/{id}/build_slots", Read, Input::None, "Worker build admission configuration and current capacity. Console only; unsupported on the head; never agent callable.", choices = &[("id", "machines.list")]),
         op!("machines.build_slots.configure", "fleet", "PUT" "/api/v1/machines/{id}/build_slots", Write, Input::Body(|| json!({"type":"object"})), "Replaces worker build admission settings: patterns (command regex, optional absolute namespace), cores_per_slot, memory_per_slot, disk_per_slot, memory_reserve, disk_reserve, warning_percent, warning_bytes, critical_percent and forecast_secs. Fields have defaults; unknown or invalid fields are rejected. Console only; never agent callable.", choices = &[("id", "machines.list")]),
+        op!("machines.build_slots.reset_estimate", "fleet", "POST" "/api/v1/machines/{id}/build_slots/reset_estimate", Write, Input::Body(schema::<api::machines::BuildEstimateReset>), "Resets the learned estimate for the exact command and namespace on a worker. Console only; unsupported on the head; never agent callable.", choices = &[("id", "machines.list")]),
         op!("workers.enrollments.create", "fleet", "POST" "/api/v1/workers/enrollments", Secret, Input::Body(schema::<api::CreateEnrollment>), "Creates a one-time enrollment token for a new worker (c6w enroll <token>); valid for an hour.", secret = &["token"]),
         op!("workers.revoke", "fleet", "POST" "/api/v1/workers/{id}/revoke", Destructive, Input::None, "Revokes a worker: it is disconnected and can no longer attach; its sessions stop.", choices = &[("id", "workers.list")]),
         op!("workers.delete", "fleet", "DELETE" "/api/v1/workers/{id}", Destructive, Input::None, "Deletes a revoked worker and its records.", choices = &[("id", "workers.list")]),
@@ -1485,12 +1487,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compile_cache_and_build_folder_operations_are_console_only() {
+    fn machine_build_operations_are_console_only() {
         for (name, method, path, effect) in [
             ("machines.compile_cache.status", "GET", "/api/v1/machines/worker/compile_cache", Effect::Read),
             ("machines.compile_cache.configure", "PUT", "/api/v1/machines/worker/compile_cache", Effect::Write),
             ("machines.build_slots.status", "GET", "/api/v1/machines/worker/build_slots", Effect::Read),
             ("machines.build_slots.configure", "PUT", "/api/v1/machines/worker/build_slots", Effect::Write),
+            ("machines.build_slots.reset_estimate", "POST", "/api/v1/machines/worker/build_slots/reset_estimate", Effect::Write),
             ("machines.build_folders.remove", "POST", "/api/v1/machines/worker/build_folders/remove", Effect::Destructive),
         ] {
             let op = find(name).unwrap();

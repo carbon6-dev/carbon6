@@ -13,6 +13,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const GIB: u64 = 1024 * 1024 * 1024;
+const CAPACITY_NOTE: &str = "estimate exceeds this machine's capacity; running alone";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -124,6 +125,46 @@ struct Estimate {
     memory: u64,
     disk: u64,
     duration_ms: i64,
+    #[serde(default)]
+    duration_runs: VecDeque<i64>,
+    #[serde(default)]
+    memory_runs: VecDeque<u64>,
+    #[serde(default)]
+    disk_runs: VecDeque<u64>,
+}
+
+impl Estimate {
+    fn record(&mut self, memory: Option<u64>, disk: Option<u64>, duration_ms: i64) {
+        // Retain a legacy estimate as one observation, not an eternal floor.
+        if self.memory_runs.is_empty() && self.memory > 0 {
+            self.memory_runs.push_back(self.memory);
+        }
+        if let Some(memory) = memory {
+            self.memory_runs.push_back(memory);
+            while self.memory_runs.len() > 3 {
+                self.memory_runs.pop_front();
+            }
+        }
+        self.memory = self.memory_runs.iter().copied().max().unwrap_or(0);
+        if self.disk_runs.is_empty() && self.disk > 0 {
+            self.disk_runs.push_back(self.disk);
+        }
+        if let Some(disk) = disk {
+            self.disk_runs.push_back(disk);
+            while self.disk_runs.len() > 3 {
+                self.disk_runs.pop_front();
+            }
+        }
+        self.disk = self.disk_runs.iter().copied().max().unwrap_or(0);
+        if self.duration_runs.is_empty() && self.duration_ms > 0 {
+            self.duration_runs.push_back(self.duration_ms);
+        }
+        self.duration_runs.push_back(duration_ms);
+        while self.duration_runs.len() > 3 {
+            self.duration_runs.pop_front();
+        }
+        self.duration_ms = self.duration_runs.iter().copied().max().unwrap_or(0);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,7 +179,15 @@ struct Entry {
     disk: u64,
     initial_free: Option<u64>,
     peak_memory: u64,
+    #[serde(default)]
+    memory_observed: bool,
     peak_disk: u64,
+    #[serde(default)]
+    disk_observed: bool,
+    #[serde(default)]
+    running_alone: bool,
+    #[serde(default)]
+    forget_on_finish: bool,
 }
 
 impl Entry {
@@ -156,6 +205,7 @@ impl Entry {
             queued: position > 0,
             position,
             disk_headroom_unknown: disk_for(sample, Path::new(&self.namespace)).is_none(),
+            capacity_note: self.running_alone.then(|| CAPACITY_NOTE.into()),
         }
     }
 }
@@ -283,6 +333,34 @@ impl Manager {
         atomic_write(&self.directory.join("build-leases.json"), &bytes)
     }
 
+    /// Reset the live manager, not a file which its next sample would overwrite.
+    pub(crate) fn forget_estimate(&self, command: &str, namespace: &str) -> std::io::Result<()> {
+        let key = serde_json::to_string(&(command, namespace)).map_err(std::io::Error::other)?;
+        let mut state = self.state.lock().unwrap();
+        if state.storage_fault {
+            return Err(std::io::Error::other("lease recovery needs review"));
+        }
+        state.saved.estimates.remove(&key);
+        for entry in state.saved.active.values_mut().filter(|e| e.key() == key) {
+            // A reset of a running command must not immediately resurrect its
+            // pre-reset peak when its process group dies.
+            entry.forget_on_finish = true;
+        }
+        let memory = state.config.memory_per_slot;
+        let disk = state.config.disk_per_slot;
+        for entry in state.queue.iter_mut().filter(|e| e.key() == key) {
+            entry.memory = memory;
+            entry.disk = disk;
+        }
+        if let Err(error) = self.save(&state) {
+            state.storage_fault = true;
+            return Err(error);
+        }
+        drop(state);
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
     pub(crate) fn scheduler(self: &Arc<Self>, session_id: &str) -> Arc<dyn CommandScheduler> {
         Arc::new(Scheduler { manager: self.clone(), session_id: session_id.into(), leases: true })
     }
@@ -311,23 +389,46 @@ impl Manager {
         let now = (self.clock)();
         let finished: Vec<_> = state.saved.active.values().filter(|e| e.pgid.is_some_and(&dead)).map(|e| e.id).collect();
         for entry in state.saved.active.values_mut() {
-            let rss = sample.sessions.iter().find(|s| s.session_id == entry.session_id).map_or(0, |s| s.rss);
-            entry.peak_memory = entry.peak_memory.max(rss);
+            if sample.memory_total > 0
+                && let Some(rss) = entry.pgid.and_then(|pgid| sample.process_groups.get(&pgid))
+            {
+                entry.peak_memory = entry.peak_memory.max(*rss).min(sample.memory_total);
+                entry.memory_observed = true;
+            }
             if let Some(disk) = disk_for(sample, Path::new(&entry.namespace)) {
                 let initial = entry.initial_free.get_or_insert(disk.available);
                 entry.peak_disk = entry.peak_disk.max(initial.saturating_sub(disk.available));
+                entry.disk_observed = true;
             }
         }
         for id in finished {
-            if let Some(entry) = state.saved.active.remove(&id) {
+            if let Some(entry) = state.saved.active.remove(&id).filter(|e| !e.forget_on_finish) {
                 let estimate = state.saved.estimates.entry(entry.key()).or_default();
-                estimate.memory = estimate.memory.max(entry.peak_memory);
-                estimate.disk = estimate.disk.max(entry.peak_disk);
-                estimate.duration_ms = estimate.duration_ms.max(now.saturating_sub(entry.since_ms));
+                estimate.record(
+                    entry.memory_observed.then_some(entry.peak_memory),
+                    entry.disk_observed.then_some(entry.peak_disk),
+                    now.saturating_sub(entry.since_ms),
+                );
+                if sample.memory_total > 0 {
+                    estimate.memory = estimate.memory.min(sample.memory_total);
+                    for memory in &mut estimate.memory_runs {
+                        *memory = (*memory).min(sample.memory_total);
+                    }
+                }
             }
         }
         while state.saved.estimates.len() > 4096 {
             state.saved.estimates.pop_first();
+        }
+        // A waiter may have queued before an earlier identical run finished.
+        // Refresh its budget from what we just learned, not its enqueue snapshot.
+        {
+            let State { config, saved, queue, .. } = &mut *state;
+            for entry in queue {
+                let estimate = saved.estimates.get(&entry.key()).cloned().unwrap_or_default();
+                entry.memory = estimate.memory.max(config.memory_per_slot);
+                entry.disk = estimate.disk.max(config.disk_per_slot);
+            }
         }
         if !state.storage_fault
             && let Err(error) = self.save(&state)
@@ -400,6 +501,83 @@ fn capacity(state: &mut State, sample: &MachineSample, directory: &Path) {
     state.critical |= sample.memory_total > 0 && sample.memory_available < c.memory_reserve;
 }
 
+fn oversized(entry: &Entry, sample: &MachineSample, config: &Config) -> bool {
+    (sample.memory_total > 0 && entry.memory > sample.memory_total.saturating_sub(config.memory_reserve))
+        || disk_for(sample, Path::new(&entry.namespace)).is_some_and(|disk| entry.disk > disk.total.saturating_sub(config.disk_reserve))
+}
+
+/// The same explanation controls admission and the visible queue message.
+fn waiting_for(state: &State, entry: &Entry, directory: &Path) -> Option<String> {
+    if state.storage_fault {
+        return Some("lease recovery needs review".into());
+    }
+    if state.config_fault {
+        return Some("repair build slot settings".into());
+    }
+    if entry.namespace == "unresolved namespace" {
+        return Some("namespace cannot be resolved".into());
+    }
+    let Some(sample) = &state.sample else { return Some("waiting for machine telemetry".into()) };
+    if let Some(holder) = state
+        .saved
+        .active
+        .values()
+        .find(|e| Path::new(&e.namespace).starts_with(&entry.namespace) || Path::new(&entry.namespace).starts_with(&e.namespace))
+    {
+        return Some(format!("waiting for namespace {} (held by session {})", entry.namespace, holder.session_id));
+    }
+    let alone = oversized(entry, sample, &state.config);
+    let impossible_memory = sample.memory_total > 0 && entry.memory > sample.memory_total.saturating_sub(state.config.memory_reserve);
+    let idle = state.saved.active.is_empty();
+    let memory = state.saved.active.values().fold(0u64, |sum, e| sum.saturating_add(e.memory));
+    let memory_need = memory.saturating_add(entry.memory).saturating_add(state.config.memory_reserve);
+    if sample.memory_available < state.config.memory_reserve
+        || ((alone || state.saved.active.values().any(|e| e.running_alone)) && !idle)
+        || (!impossible_memory && sample.memory_available < memory_need)
+    {
+        return Some(format!(
+            "waiting for memory: needs ~{:.2} GiB, {:.2} GiB available{}",
+            memory_need as f64 / GIB as f64,
+            sample.memory_available as f64 / GIB as f64,
+            if alone || state.saved.active.values().any(|e| e.running_alone) { "; requires running alone" } else { "" }
+        ));
+    }
+    if let Some(disk) = disk_for(sample, Path::new(&entry.namespace)) {
+        let reserved = state.saved.active.values().fold(0u64, |sum, e| sum.saturating_add(e.disk));
+        let impossible_disk = entry.disk > disk.total.saturating_sub(state.config.disk_reserve);
+        let need = if impossible_disk && idle {
+            state.config.disk_reserve
+        } else {
+            reserved.saturating_add(entry.disk).saturating_add(state.config.disk_reserve)
+        };
+        if disk.available < need || (disk.available as f64) < disk.total as f64 * state.config.critical_percent / 100.0 {
+            return Some(format!(
+                "waiting for disk: needs ~{:.2} GiB, {:.2} GiB available (disk floors apply)",
+                need as f64 / GIB as f64,
+                disk.available as f64 / GIB as f64
+            ));
+        }
+    }
+    // Worker-state disk safety still applies even for a namespace on another disk.
+    if let Some(disk) = disk_for(sample, directory)
+        && (disk.available < state.config.disk_reserve
+            || (disk.available as f64) < disk.total as f64 * state.config.critical_percent / 100.0)
+    {
+        return Some(format!(
+            "waiting for disk on worker state partition: reserve ~{:.2} GiB, {:.2} GiB available (disk floors apply)",
+            state.config.disk_reserve as f64 / GIB as f64,
+            disk.available as f64 / GIB as f64
+        ));
+    }
+    if state.critical {
+        return Some("waiting for resource headroom on the worker state partition".into());
+    }
+    if !(alone && idle && sample.cpu_count > 0) && state.saved.active.len() >= state.slots {
+        return Some(format!("waiting for a slot ({} of {} in use)", state.saved.active.len(), state.slots));
+    }
+    None
+}
+
 struct Scheduler {
     manager: Arc<Manager>,
     session_id: String,
@@ -465,7 +643,11 @@ impl Scheduler {
             disk: estimate.disk.max(state.config.disk_per_slot),
             initial_free: None,
             peak_memory: 0,
+            memory_observed: false,
             peak_disk: 0,
+            disk_observed: false,
+            running_alone: false,
+            forget_on_finish: false,
         };
         state.queue.push_back(entry);
         Box::new(Ticket { manager: self.manager.clone(), id })
@@ -504,24 +686,19 @@ impl CommandTicket for Ticket {
         let eta =
             remaining.map(|ms| format!(", ~{} min", (ms.max(0) + 59_999) / 60_000)).unwrap_or_else(|| ", estimate unavailable".into());
         let worker = self.manager.worker_label.lock().unwrap();
-        let reason = if state.storage_fault {
-            "; lease recovery needs review"
-        } else if state.config_fault {
-            "; repair build slot settings"
-        } else if state.critical {
-            "; waiting for resource headroom"
-        } else if state.queue.iter().find(|e| e.id == self.id).is_some_and(|e| e.namespace == "unresolved namespace") {
-            "; namespace cannot be resolved"
-        } else {
-            ""
-        };
+        let reason = state
+            .queue
+            .iter()
+            .find(|e| e.id == self.id)
+            .and_then(|entry| waiting_for(&state, entry, &self.manager.directory))
+            .unwrap_or_else(|| if position > 1 { "waiting for earlier queued command".into() } else { "waiting for admission".into() });
         let disk_note = state
             .queue
             .iter()
             .find(|e| e.id == self.id)
             .filter(|e| state.sample.as_ref().is_some_and(|sample| disk_for(sample, Path::new(&e.namespace)).is_none()))
             .map_or("", |_| "; disk headroom unknown (CPU, memory and namespace limits still apply)");
-        format!("queued: build slot busy on {worker}, position {position}{eta}{reason}{disk_note}")
+        format!("queued: {reason} on {worker}, position {position}{eta}{disk_note}")
     }
 
     async fn wait(&self, cancel: &CancellationToken) -> std::io::Result<Box<dyn CommandLease>> {
@@ -550,32 +727,13 @@ impl Ticket {
         let Some(entry) = state.queue.front().filter(|e| e.id == self.id) else { return Ok(None) };
         let Some(sample) = &state.sample else { return Ok(None) };
         let disk = disk_for(sample, Path::new(&entry.namespace));
-        // Session RSS and partition growth are shared observations, not
-        // exclusive command accounting. Crediting them to every concurrent
-        // lease could under-reserve; retain the full budgets until death.
-        let memory = state.saved.active.values().fold(0u64, |sum, e| sum.saturating_add(e.memory));
-        let reserved_disk = state.saved.active.values().fold(0u64, |sum, e| sum.saturating_add(e.disk));
-        let namespace_busy = state
-            .saved
-            .active
-            .values()
-            .any(|e| Path::new(&e.namespace).starts_with(&entry.namespace) || Path::new(&entry.namespace).starts_with(&e.namespace));
-        if state.storage_fault
-            || state.config_fault
-            || state.critical
-            || state.saved.active.len() >= state.slots
-            || namespace_busy
-            || entry.namespace == "unresolved namespace"
-            || sample.memory_available < memory.saturating_add(entry.memory).saturating_add(state.config.memory_reserve)
-            || disk.is_some_and(|disk| {
-                disk.available < reserved_disk.saturating_add(entry.disk).saturating_add(state.config.disk_reserve)
-                    || (disk.available as f64) < disk.total as f64 * state.config.critical_percent / 100.0
-            })
-        {
+        if waiting_for(&state, entry, &self.manager.directory).is_some() {
             return Ok(None);
         }
         let free = disk.map(|disk| disk.available);
+        let running_alone = oversized(entry, sample, &state.config);
         let mut entry = state.queue.pop_front().expect("front checked");
+        entry.running_alone = running_alone;
         entry.since_ms = (self.manager.clock)();
         entry.initial_free = free;
         state.saved.active.insert(self.id, entry);
@@ -599,9 +757,14 @@ impl CommandLease for Lease {
         let state = self.manager.state.lock().unwrap();
         let entry = state.saved.active.get(&self.id)?;
         let sample = state.sample.as_ref()?;
-        disk_for(sample, Path::new(&entry.namespace))
-            .is_none()
-            .then(|| "disk headroom unknown (CPU, memory and namespace limits still apply)".into())
+        let mut notes = Vec::new();
+        if entry.running_alone {
+            notes.push(CAPACITY_NOTE);
+        }
+        if disk_for(sample, Path::new(&entry.namespace)).is_none() {
+            notes.push("disk headroom unknown (CPU, memory and namespace limits still apply)");
+        }
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 
     fn launched(&mut self, pgid: Option<i32>) -> std::io::Result<()> {
@@ -670,6 +833,222 @@ mod tests {
         manager.scheduler(session).enqueue("compile-widget", namespace.into())
     }
 
+    fn seed(manager: &Manager, namespace: &str, memory: u64, disk: u64) {
+        let key = serde_json::to_string(&("compile-widget", namespace)).unwrap();
+        manager.state.lock().unwrap().saved.estimates.insert(key, Estimate { memory, disk, ..Default::default() });
+    }
+
+    #[tokio::test]
+    async fn impossible_memory_runs_alone_once_and_explains_the_wait() {
+        let (_directory, manager, _clock) = fixture();
+        let mut machine = sample();
+        machine.memory_total = 31 * GIB;
+        machine.memory_available = 28 * GIB;
+        manager.observe_with(&mut machine, |_| false).unwrap();
+        seed(&manager, "/output/large", 40 * GIB, 0);
+        let first = ticket(&manager, "one", "/output/one");
+        let mut holder = first.wait(&CancellationToken::new()).await.unwrap();
+        holder.launched(Some(101)).unwrap();
+        let large = ticket(&manager, "two", "/output/large");
+        let message = large.message();
+        assert!(message.contains("waiting for memory: needs ~40.00 GiB, 28.00 GiB available; requires running alone"), "{message}");
+        let cancel = CancellationToken::new();
+        let mut wait = Box::pin(large.wait(&cancel));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        manager.observe_with(&mut machine, |pgid| pgid == 101).unwrap();
+        let mut alone = match futures::poll!(wait.as_mut()) {
+            std::task::Poll::Ready(Ok(lease)) => lease,
+            _ => panic!("idle oversized lease should be admitted immediately"),
+        };
+        assert_eq!(alone.notice().as_deref(), Some(CAPACITY_NOTE));
+        alone.launched(Some(102)).unwrap();
+        let mut observation = machine.clone();
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        assert_eq!(observation.build_leases.len(), 1);
+        assert_eq!(observation.build_leases[0].capacity_note.as_deref(), Some(CAPACITY_NOTE));
+        let third = ticket(&manager, "three", "/output/three");
+        assert!(third.message().contains("waiting for memory"));
+        assert!(futures::poll!(Box::pin(third.wait(&cancel)).as_mut()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn impossible_disk_runs_alone_but_never_bypasses_disk_floors() {
+        let (_directory, manager, _clock) = fixture();
+        seed(&manager, "/output/large", 0, 20_000);
+        let mut observation = sample();
+        observation.disks[0].available = 400;
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        let large = ticket(&manager, "one", "/output/large");
+        let cancel = CancellationToken::new();
+        let mut wait = Box::pin(large.wait(&cancel));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert!(large.message().contains("waiting for disk"));
+        observation = sample();
+        observation.memory_available = 50;
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        assert!(large.message().contains("waiting for memory"), "disk exception must not bypass a feasible memory budget");
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        manager.observe_with(&mut sample(), |_| false).unwrap();
+        let lease = match futures::poll!(wait.as_mut()) {
+            std::task::Poll::Ready(Ok(lease)) => lease,
+            _ => panic!("idle oversized disk estimate should be admitted"),
+        };
+        assert_eq!(lease.notice().as_deref(), Some(CAPACITY_NOTE));
+    }
+
+    #[tokio::test]
+    async fn learned_group_peak_is_clamped_and_ages_out_after_three_small_runs() {
+        let (_directory, manager, clock) = fixture();
+        manager.observe_with(&mut sample(), |_| false).unwrap();
+        for (index, rss) in [5000, 50, 60, 70].into_iter().enumerate() {
+            let build = ticket(&manager, "one", "/output/one");
+            let mut lease = build.wait(&CancellationToken::new()).await.unwrap();
+            lease.launched(Some(123)).unwrap();
+            let mut observation = sample();
+            // The same session's unrelated agent and other process group must
+            // not contaminate this lease's peak.
+            observation.sessions.push(MachineSessionUsage { session_id: "one".into(), rss: 90_000, ..Default::default() });
+            observation.process_groups.insert(456, 80_000);
+            observation.process_groups.insert(123, rss);
+            manager.observe_with(&mut observation, |_| false).unwrap();
+            clock.fetch_add(1000, Ordering::Relaxed);
+            manager.observe_with(&mut sample(), |_| true).unwrap();
+            let state = manager.state.lock().unwrap();
+            let key = serde_json::to_string(&("compile-widget", "/output/one")).unwrap();
+            let estimate = &state.saved.estimates[&key];
+            assert_eq!(estimate.memory, if index < 3 { 1000 } else { 70 });
+            assert!(estimate.memory_runs.iter().all(|memory| *memory <= 1000));
+            assert!(estimate.duration_runs.len() <= 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_changes_live_queued_budgets_and_does_not_resurrect_a_running_peak() {
+        let (directory, manager, _clock) = fixture();
+        manager.observe_with(&mut sample(), |_| false).unwrap();
+        seed(&manager, "/output/one", 900, 500);
+        let build = ticket(&manager, "one", "/output/one");
+        let mut lease = build.wait(&CancellationToken::new()).await.unwrap();
+        lease.launched(Some(123)).unwrap();
+        let queued = ticket(&manager, "two", "/output/one");
+        let mut observation = sample();
+        observation.process_groups.insert(123, 800);
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        manager.forget_estimate("compile-widget", "/output/one").unwrap();
+        {
+            let state = manager.state.lock().unwrap();
+            assert!(state.saved.estimates.is_empty());
+            assert_eq!(state.queue[0].memory, 100);
+            assert_eq!(state.queue[0].disk, 100);
+        }
+        manager.observe_with(&mut sample(), |_| true).unwrap();
+        assert!(manager.state.lock().unwrap().saved.estimates.is_empty());
+        let persisted: Saved = serde_json::from_slice(&std::fs::read(directory.path().join("build-leases.json")).unwrap()).unwrap();
+        assert!(persisted.estimates.is_empty());
+        let reopened = Manager::with_clock(directory.path(), Arc::new(|| 1000));
+        assert!(reopened.state.lock().unwrap().saved.estimates.is_empty());
+        drop(queued);
+    }
+
+    #[tokio::test]
+    async fn slot_wait_names_actual_occupancy() {
+        let (_directory, manager, _clock) = fixture();
+        let mut observation = sample();
+        observation.cpu_count = 2;
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        let first = ticket(&manager, "one", "/output/one");
+        let _holder = first.wait(&CancellationToken::new()).await.unwrap();
+        let second = ticket(&manager, "two", "/output/two");
+        assert!(second.message().contains("waiting for a slot (1 of 1 in use)"));
+    }
+
+    #[tokio::test]
+    async fn queued_copy_uses_the_estimate_learned_after_it_enqueued() {
+        let (_directory, manager, _clock) = fixture();
+        manager.observe_with(&mut sample(), |_| false).unwrap();
+        let first = ticket(&manager, "one", "/output/shared");
+        let mut holder = first.wait(&CancellationToken::new()).await.unwrap();
+        holder.launched(Some(123)).unwrap();
+        let queued = ticket(&manager, "two", "/output/shared");
+        let mut observation = sample();
+        observation.process_groups.insert(123, 5000);
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        manager.observe_with(&mut sample(), |_| true).unwrap();
+        assert_eq!(manager.state.lock().unwrap().queue[0].memory, 1000);
+        let lease = queued.wait(&CancellationToken::new()).await.unwrap();
+        assert_eq!(lease.notice().as_deref(), Some(CAPACITY_NOTE));
+    }
+
+    #[tokio::test]
+    async fn missing_telemetry_does_not_erase_a_peak_or_age_out_measured_memory() {
+        let (_directory, manager, _clock) = fixture();
+        manager.observe_with(&mut sample(), |_| false).unwrap();
+        let first = ticket(&manager, "one", "/output/shared");
+        let mut holder = first.wait(&CancellationToken::new()).await.unwrap();
+        holder.launched(Some(123)).unwrap();
+        let mut observation = sample();
+        observation.process_groups.insert(123, 400);
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        observation.memory_total = 0;
+        manager.observe_with(&mut observation, |_| true).unwrap();
+        for _ in 0..3 {
+            manager.observe_with(&mut sample(), |_| false).unwrap();
+            let build = ticket(&manager, "one", "/output/shared");
+            let mut lease = build.wait(&CancellationToken::new()).await.unwrap();
+            lease.launched(Some(123)).unwrap();
+            manager.observe_with(&mut sample(), |_| true).unwrap();
+        }
+        let state = manager.state.lock().unwrap();
+        let key = serde_json::to_string(&("compile-widget", "/output/shared")).unwrap();
+        assert_eq!(state.saved.estimates[&key].memory, 400);
+        assert_eq!(state.saved.estimates[&key].memory_runs, VecDeque::from([400]));
+    }
+
+    #[tokio::test]
+    async fn missing_disk_observations_do_not_age_out_a_known_growth_estimate() {
+        let (_directory, manager, _clock) = fixture();
+        seed(&manager, "/output/shared", 0, 500);
+        let mut observation = sample();
+        observation.disks.clear();
+        for _ in 0..3 {
+            manager.observe_with(&mut observation, |_| false).unwrap();
+            let build = ticket(&manager, "one", "/output/shared");
+            let mut lease = build.wait(&CancellationToken::new()).await.unwrap();
+            lease.launched(Some(123)).unwrap();
+            manager.observe_with(&mut observation, |_| true).unwrap();
+        }
+        let state = manager.state.lock().unwrap();
+        let key = serde_json::to_string(&("compile-widget", "/output/shared")).unwrap();
+        assert_eq!(state.saved.estimates[&key].disk, 500);
+        assert_eq!(state.saved.estimates[&key].disk_runs, VecDeque::from([500]));
+    }
+
+    #[tokio::test]
+    async fn oversized_namespace_keeps_separate_worker_disk_reserve_even_with_zero_slots() {
+        let (_directory, manager, _clock) = fixture();
+        let mut observation = sample();
+        observation.disks = vec![
+            MachineDisk { mount: "/".into(), total: 100, available: 9, ..Default::default() },
+            MachineDisk { mount: "/output".into(), total: 1000, available: 1000, ..Default::default() },
+        ];
+        seed(&manager, "/output/large", 0, 2000);
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        assert_eq!(observation.build_slots, 0);
+        let large = ticket(&manager, "one", "/output/large");
+        let cancel = CancellationToken::new();
+        let mut wait = Box::pin(large.wait(&cancel));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert!(large.message().contains("waiting for disk on worker state partition"));
+        observation.disks[0].available = 10;
+        manager.observe_with(&mut observation, |_| false).unwrap();
+        assert_eq!(observation.build_slots, 0);
+        let lease = match futures::poll!(wait.as_mut()) {
+            std::task::Poll::Ready(Ok(lease)) => lease,
+            _ => panic!("absolute reserve is met; impossible budget must not require a derived slot"),
+        };
+        assert_eq!(lease.notice().as_deref(), Some(CAPACITY_NOTE));
+    }
+
     #[tokio::test]
     async fn shared_namespace_waits_visibly_and_runs_when_the_holder_dies() {
         let (_directory, manager, clock) = fixture();
@@ -679,7 +1058,7 @@ mod tests {
         lease.launched(Some(123)).unwrap();
         drop(lease);
         let second = ticket(&manager, "two", "/output/shared");
-        assert!(second.message().contains("queued: build slot busy"));
+        assert!(second.message().contains("waiting for namespace /output/shared (held by session one)"));
         assert!(second.message().contains("position 1"));
         let cancel = CancellationToken::new();
         let mut wait = Box::pin(second.wait(&cancel));
@@ -877,6 +1256,7 @@ mod tests {
         drop(lease);
         let mut busy = sample();
         busy.sessions.push(MachineSessionUsage { session_id: "one".into(), rss: 250, ..Default::default() });
+        busy.process_groups.insert(123, 250);
         busy.disks[0].available -= 300;
         clock.store(61_000, Ordering::Relaxed);
         manager.observe_with(&mut busy, |_| false).unwrap();
