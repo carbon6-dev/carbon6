@@ -332,7 +332,6 @@ pub(crate) enum ActorMsg {
     },
     /// The agent sent you a notification.
     Notice(c6_tools::Notice),
-    MachineCapacity(String),
     CapabilityObservation(c6_proto::CapabilityObservation),
     MachineReclaim(String),
     /// A tool call held for approval, or what became of it.
@@ -1228,12 +1227,6 @@ impl SessionManager {
             }
         }
         anyhow::bail!("cleanup notice has no retained local session")
-    }
-
-    pub(crate) async fn machine_capacity_notice(&self, message: String) {
-        for handle in self.actors.lock().unwrap().values() {
-            let _ = handle.tx.send(ActorMsg::MachineCapacity(message.clone()));
-        }
     }
 
     pub(crate) async fn machine_reclaim_notice(&self, session: &str, folders: &str) -> anyhow::Result<()> {
@@ -5329,12 +5322,6 @@ impl Actor {
                         if let Err(e) = self.writer.append(session_event::Kind::Notice(notice)).await {
                             error!(session = %self.writer.session_id, "recording a notice: {e:#}");
                             return;
-                        }
-                    }
-                    Some(ActorMsg::MachineCapacity(message)) => {
-                        let notice = c6_proto::Notice { title: "Worker capacity changed".into(), message, priority: "low".into(), quiet: true };
-                        if let Err(error) = self.writer.append(session_event::Kind::Notice(notice)).await {
-                            error!(%error, "recording worker capacity change");
                         }
                     }
                     Some(ActorMsg::MachineReclaim(folders)) => {

@@ -26,10 +26,10 @@ impl Manager {
         // Obsolete runtime state must never be recovered or hold admission.
         // Cleanup is best effort, including corrupt and unreadable files.
         for name in ["build-leases.json", "lease.sock"] {
-            if let Err(error) = std::fs::remove_file(directory.join(name)) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(%error, name, "could not remove obsolete build state; ignoring it");
-                }
+            if let Err(error) = std::fs::remove_file(directory.join(name))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, name, "could not remove obsolete build state; ignoring it");
             }
         }
         Arc::new(Self { roles: Mutex::default(), patterns })
