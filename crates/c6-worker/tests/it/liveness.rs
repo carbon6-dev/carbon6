@@ -899,6 +899,24 @@ async fn local_child_loss_settles_the_pending_task_without_canceling_the_shell()
     let project = tempfile::tempdir().unwrap();
     let gate = ShellGate::new(project.path());
     let LocalBackground { parent, child, call, task, child_message } = local_background(&env, &node, project.path(), &gate).await;
+    eventually_or(
+        "the opening progress to be queued before the child is lost",
+        async || {
+            node.worker
+                .journal
+                .events_after(&parent, 0, u32::MAX)
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| {
+                    matches!(&e.kind, Some(c6_proto::session_event::Kind::NoticeQueued(n))
+                    if !n.wake && n.task_notice.as_ref().is_some_and(|notice| notice.session_id == child && notice.status == "progress"))
+                })
+                .then_some(())
+        },
+        || env.mock.log(),
+    )
+    .await;
     node.disconnect(&env).await;
 
     let before = env.events(&child).await;
@@ -921,7 +939,9 @@ async fn local_child_loss_settles_the_pending_task_without_canceling_the_shell()
         "the parent to receive the structured loss after reconnecting",
         async || {
             env.events(&parent).await.into_iter().find_map(|e| match e.kind {
-                EventKind::User { command, text, task_notice: Some(notice), .. } if command == "task-notification" => {
+                EventKind::User { command, text, task_notice: Some(notice), .. }
+                    if command == "task-notification" && notice.status != "progress" =>
+                {
                     assert_eq!((notice.session_id.as_str(), notice.status.as_str()), (child.as_str(), "lost"));
                     assert!(text.contains(cause) && text.contains(&child), "{text}");
                     Some(e.seq)
@@ -943,7 +963,25 @@ async fn local_child_loss_settles_the_pending_task_without_canceling_the_shell()
         .collect();
     assert_eq!(results.len(), 1, "loss releases the original foreground waiter: {results:?}");
     assert!(results[0].1 && results[0].0.contains(cause), "{results:?}");
-    assert_eq!(events.iter().filter(|e| matches!(&e.kind, EventKind::User { command, .. } if command == "task-notification")).count(), 1);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::User { task_notice: Some(notice), .. }
+                if notice.session_id == child && notice.status == "progress" && e.seq < notice_seq))
+            .count(),
+        1,
+        "opening progress precedes the terminal loss without settling the waiter"
+    );
+    // Passive progress from the opening turn can precede the terminal loss.
+    // It neither settles the foreground waiter nor counts as another loss.
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::User { command, task_notice: Some(notice), .. }
+                if command == "task-notification" && notice.status != "progress"))
+            .count(),
+        1
+    );
 
     // This is an observation, not permission to interrupt surviving work.
     assert!(
