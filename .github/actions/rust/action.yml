@@ -28,6 +28,13 @@ runs:
         # A folder of its own: some runners' Rust has no ~/.cargo/bin.
         bin="$RUNNER_TEMP/trunk-bin"
         mkdir -p "$bin"
-        curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v$trunk/trunk-$arch-$os.tar.gz" | tar -xz -C "$bin" trunk
+        # Release redirects can contain expired tokens (HTTP 618). Ordinary
+        # --retry excludes that status; retry all failures with bounded waits.
+        archive="$RUNNER_TEMP/trunk.tar.gz"
+        curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 \
+          --connect-timeout 15 --max-time 120 \
+          "https://github.com/trunk-rs/trunk/releases/download/v$trunk/trunk-$arch-$os.tar.gz?run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+          -o "$archive"
+        tar -xzf "$archive" -C "$bin" trunk
         echo "$bin" >> "$GITHUB_PATH"
         "$bin/trunk" --version
