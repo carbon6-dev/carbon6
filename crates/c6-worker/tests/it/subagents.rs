@@ -544,7 +544,7 @@ async fn a_background_continuation_can_finish_without_a_report() {
 }
 
 async fn background_continuation_report(report: Option<&str>) {
-    use c6_proto::session_event::Kind;
+    use c6_proto::{TurnEndReason, session_event::Kind};
 
     const CONTINUE: &str = "Collect the remaining widget measurements.";
     const OPENING: &str = "The measurements are underway.";

@@ -2215,6 +2215,12 @@ mod ownership_tests {
         let path = dir.path().join("journal.db");
         let journal = Journal::open(&path).await.unwrap();
         journal.create_session("parent", &CreateSession::default(), &event(1)).await.unwrap();
+        let original: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM events WHERE session_id = 'parent' AND seq = 1").fetch_one(&journal.pool).await.unwrap();
+        journal.pool.close().await;
+        // Existing journals use the same schema and protobuf records. Opening
+        // one before the new atomic append must not rewrite its old history.
+        let journal = Journal::open(&path).await.unwrap();
         let events = [
             SessionEvent {
                 seq: 2,
@@ -2248,6 +2254,9 @@ mod ownership_tests {
         journal.append_task_notice_owned("parent", &events, 0).await.unwrap();
         journal.pool.close().await;
         let reopened = Journal::open(&path).await.unwrap();
+        let preserved: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM events WHERE session_id = 'parent' AND seq = 1").fetch_one(&reopened.pool).await.unwrap();
+        assert_eq!(preserved, original, "existing journal records stay byte-for-byte intact");
         assert_eq!(reopened.events_after("parent", 1, 10).await.unwrap(), events);
     }
 

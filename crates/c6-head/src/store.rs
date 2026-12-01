@@ -3527,11 +3527,7 @@ pub(crate) mod tests {
                 &[
                     event(
                         8,
-                        Kind::User(c6_proto::UserMessage {
-                            command_id: id.into(),
-                            command: "task-notification".into(),
-                            ..Default::default()
-                        }),
+                        Kind::User(c6_proto::UserMessage { command_id: id, command: "task-notification".into(), ..Default::default() }),
                     ),
                     event(9, Kind::TurnStarted(c6_proto::TurnStarted { turn: 2, ..Default::default() })),
                     event(
