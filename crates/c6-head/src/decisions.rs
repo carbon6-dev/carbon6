@@ -160,12 +160,14 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
         session_id: (!d.options.is_empty()
             && !reference.starts_with("contract:")
             && !reference.starts_with("line:")
-            && !reference.starts_with("topology:"))
+            && !reference.starts_with("topology:")
+            && !reference.starts_with("settings-proposal:"))
         .then(|| "dc:".to_owned()),
         call_id: (!d.options.is_empty()
             && !reference.starts_with("contract:")
             && !reference.starts_with("line:")
-            && !reference.starts_with("topology:"))
+            && !reference.starts_with("topology:")
+            && !reference.starts_with("settings-proposal:"))
         .then(|| d.id.to_string()),
         labels: Vec::new(),
         path: None,
@@ -320,6 +322,7 @@ pub(crate) async fn answer_as(
     let mut answer = json!({"option": option, "values": a.values});
     // What waits on it first: if that fails, the decision stays open.
     if reference.starts_with("topology:")
+        || (reference.starts_with("settings-proposal:") && d.source == "topology-throughput-setting")
         || (reference.starts_with("contract:")
             && d.source.starts_with("topology-throughput:")
             && d.context["topology_proposal"].is_object())

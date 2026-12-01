@@ -9,11 +9,17 @@
 //! A setting (command, agent, skill, hook) applies to a session when every
 //! label in its `applies_to` matches one of the session's: `folder:` and
 //! `repo:` match a path prefix (`repo:github.com/acme` covers the whole
-//! organization), the rest match exactly. An empty `applies_to` applies
-//! everywhere.
+//! organization), other labels match exactly, and the head's runtime-only
+//! [`VERIFIED_SCOPE_SELECTOR`] matches without a label. An empty `applies_to`
+//! applies everywhere.
 
 /// Label keys the system sets; yours cannot use them.
 pub const AUTO_KEYS: [&str; 5] = ["worker", "repo", "folder", "model", "host"];
+
+/// Runtime-only replacement for a scope selector the head already matched.
+/// It matches any labels but still counts toward specificity. It is not an
+/// authorization check and should not be persisted in settings.
+pub const VERIFIED_SCOPE_SELECTOR: &str = "c6:verified-scope";
 
 /// A session's automatic labels (`ssh`: its SSH target, if any).
 pub fn auto_labels(worker: &str, repo: &str, folder: &str, home: &str, model: &str, ssh: &str) -> Vec<String> {
@@ -48,6 +54,9 @@ pub fn auto_labels(worker: &str, repo: &str, folder: &str, home: &str, model: &s
 /// Whether one selector label matches a session with `labels`. `key:`
 /// alone matches any value (`host:`: every SSH session).
 pub fn label_matches(selector: &str, labels: &[String]) -> bool {
+    if selector == VERIFIED_SCOPE_SELECTOR {
+        return true;
+    }
     let selector = selector.trim();
     if selector.len() > 1 && selector.ends_with(':') && !selector[..selector.len() - 1].contains(':') {
         return labels.iter().any(|l| l.starts_with(selector));

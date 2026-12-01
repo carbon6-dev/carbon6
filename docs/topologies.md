@@ -106,8 +106,9 @@ pair, only the existing deterministic bottleneck checks can request wording.
 Packs retain revision IDs, board history/timings, cycle plans/results and
 trimmed role events, commands, handoffs and existing summaries, not whole
 transcripts. The ledger excerpt is capped at 16,000 serialized bytes, and the
-complete wording input at 64 KiB, a conservative token bound. Oversized setting
-context is rejected, never silently stripped. Tasks are never rerun and no
+complete wording input at 64 KiB, a conservative token bound. Offered settings
+context has its own bound; oversized scoped slices are not offered. An oversized
+complete wording input is rejected, not truncated. Tasks are never rerun and no
 provider evaluation runs.
 
 Every proposal has **topology** or **project** scope. Topology edits are generic
@@ -115,18 +116,57 @@ across projects. Deterministic checks reclassify edits mentioning known project
 commands, paths, branches or repository identifiers into project-contract
 proposals (or reject them when no project contract is available). Project cards
 show a contract diff and use the existing contract-propose and human-acceptance
-path; they never change the shared topology. Outcome samples start at acceptance
-and are restricted to executions whose worker journal confirms the accepted
+path; they never change the shared topology. Project-contract outcome samples
+start at acceptance and are restricted to executions whose worker journal confirms the accepted
 contract's version and unique proposal provenance. Unknown or stale worker specs
 do not count. Cycle metrics require the selected batch cohort and the same
 observed contract on the integrator. A later contract edit ends the sample window;
 too few completed samples are recorded as superseded rather than a gain or loss.
 
-The only supported edits are to a topology definition or a project contract.
-Memory notes, Policies/Hooks, skills and tool-guidance prompts are left out:
-their existing editors do not provide a reusable head-side proposal path with
-human acceptance and trial attribution. The watcher never writes those settings
-directly just because they have an editor.
+### Settings proposals
+
+Besides topology definitions and project contracts, the watcher can propose a
+**memory note**, **policy**, **hook**, **skill**, or an existing **tool-guidance
+prompt key**. A reusable settings decision carries the exact target and
+before/after diff, expected version, expected effect, evidence and trial metadata.
+Rejecting it changes nothing. Acceptance requires a human-origin request and
+calls the same validated write function as the setting's own editor. A stale
+proposal is refused inside that writer's transaction, not just checked before
+the write. The offered settings snapshot is also versioned: if it changes while
+wording is in flight, no card is drafted from the old scoped slice. The accepted
+setting version, proposal ID and trial timestamp commit with the setting change.
+Existing record versions/history are retained; a small
+per-collection generation in the existing settings store detects deletion and
+recreation without adding a second settings store or a table.
+
+Memory notes and changed policy/hook/skill entries must carry an exact
+`project:<id>` or `topology:<id>` selector. The head materializes those selectors
+into start and refresh specs, removing nonmatching entries and leaving ordinary
+label selectors intact. Project membership changes invalidate cached specs for
+lazy workers, including descendants; older workers refresh on attach or durable
+input. Models receive only the editable scoped slices of lists;
+the server preserves unrelated entries and retains full snapshots for exact
+restoration. Cards and their model discussions expose the scoped diff, not those
+unrelated snapshots. `WorkEnded` hook trials are refused because that dispatch
+path does not consume the materialized session spec.
+
+Tool-guidance prompts keep their existing realm-wide semantics: their cards
+explicitly disclose that blast radius and accept only generic topology scope,
+never project-specific instructions. Use a scoped skill or memory note for
+project-specific tool guidance. Accepting a hook changes its configuration; the
+proposal path itself never executes its command.
+
+Settings trials use batches started after acceptance on the recorded topology
+revision; project trials are restricted to their originating project board.
+These are observational samples, not proof that every worker had refreshed its
+spec before every command. A subsequent topology revision, project-membership
+change, or edit to the target collection supersedes the trial instead of
+attributing mixed results to it. A regression opens another
+settings proposal reversing the stored before/after values. That revert has its
+own expected version and needs human approval; it cannot overwrite intervening
+edits. Missing local prompt overrides are restored as inheritance, not copied
+into a new override.
+
 The original decision records the scope, checks, and measured outcome; Settings
 → Topologies lists those lessons newest first, including improvements,
 regressions, and no-change outcomes. Before wording a proposal, it receives the

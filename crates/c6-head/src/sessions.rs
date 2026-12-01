@@ -716,6 +716,53 @@ async fn with_builtin_policies(st: &HeadState, yours: String) -> String {
     serde_json::to_string(&list).unwrap_or(yours)
 }
 
+pub(crate) async fn session_project(
+    st: &HeadState,
+    row: &SessionRow,
+    work: Option<&str>,
+) -> anyhow::Result<(Option<String>, Option<api::project_contract::ProjectContract>)> {
+    // Explicit membership is persisted after creation, so resolve it before
+    // the first turn, even for a project without a contract.
+    if let Some(work) = work.map(str::trim) {
+        let id = match work.strip_prefix("project:") {
+            Some(id) => Some(id.to_owned()),
+            None => crate::work::project_of(st, work).await,
+        };
+        if let Some(id) = id
+            && let Some(project) = crate::projects::load(st, &id).await?.filter(|p| p.realm == row.realm)
+        {
+            return Ok((Some(id), project.fields.contract_history.last().cloned()));
+        }
+    }
+    if let Some((id, contract)) = crate::project_contract::for_row(st, row).await? {
+        return Ok((Some(id), Some(contract)));
+    }
+    // for_row returns no ID for a project that has not adopted a contract.
+    // Use the same direct membership and same-realm ancestry in that case.
+    let mut current = row.clone();
+    let mut seen = std::collections::HashSet::new();
+    while current.realm == row.realm && seen.insert(current.id.clone()) {
+        let mut project = crate::projects::of_session(st, &current.id).await;
+        if project.is_none() {
+            for work in crate::work::holding(st, &format!("session:{}", current.id)).await? {
+                if let Some(id) = crate::work::project_of(st, &work).await {
+                    project = Some(id);
+                    break;
+                }
+            }
+        }
+        if let Some(id) = project
+            && crate::projects::load(st, &id).await?.is_some_and(|p| p.realm == row.realm)
+        {
+            return Ok((Some(id), None));
+        }
+        let Some(parent) = &current.parent_id else { break };
+        let Some(parent) = st.store.session(parent).await? else { break };
+        current = parent;
+    }
+    Ok((None, None))
+}
+
 async fn session_spec(
     st: &HeadState,
     row: &SessionRow,
@@ -723,21 +770,14 @@ async fn session_spec(
     start: Option<&api::CreateSession>,
 ) -> anyhow::Result<CreateSession> {
     let connection = st.store.effective_connection(&row.connection_id).await?.ok_or_else(|| bad_request("no such connection"))?;
-    let mut contract = crate::project_contract::for_row(st, row).await?.map(|(_, contract)| contract);
-    // Explicit work takes precedence when it supplies a contract. Membership
-    // is persisted after creation, so resolve it before validation and the first turn.
-    if let Some(work) = start.and_then(|req| req.work.as_deref())
-        && let Some(explicit) = crate::project_contract::for_work(st, work, &row.realm).await?
-    {
-        contract = Some(explicit);
-    }
-    let (topology_json, topology_role_json, topology_prompt, topology_worktree) = if let Some(req) = start
-        && let Some(id) = req
-            .topology
+    let (project, contract) = session_project(st, row, start.and_then(|req| req.work.as_deref())).await?;
+    let selected = start.and_then(|req| {
+        req.topology
             .as_deref()
             .or_else(|| contract.as_ref().and_then(|c| c.content.default_topology.as_deref()))
             .filter(|id| !id.is_empty())
-    {
+    });
+    let (topology_json, topology_role_json, topology_prompt, topology_worktree) = if let Some(id) = selected {
         let topology = crate::topologies::get(st, &row.realm, id).await?;
         let prompt = crate::topologies::render_lead(st, &row.realm, &topology).await;
         let lead = topology.role("lead");
@@ -758,7 +798,13 @@ async fn session_spec(
             return Err(bad_request("the topology lead requires its own worktree; select a repository folder"));
         }
     }
-    let config = session_config(st, row, contract.as_ref()).await?;
+    let journal_topology = if start.is_none() {
+        original_topology(st, row).await?.map(|(_, spec)| journal_topology(&spec)).transpose()?.map(|topology| topology.id)
+    } else {
+        None
+    };
+    let mut config = session_config(st, row, contract.as_ref()).await?;
+    materialize_runtime_settings(&mut config, project.as_deref(), selected.or(journal_topology.as_deref()));
     let mut spec = CreateSession {
         model: Some(ModelSpec {
             connection_id: row.connection_id.clone(),
@@ -783,6 +829,49 @@ async fn session_spec(
     };
     spec.apply_derived(&config);
     Ok(spec)
+}
+
+/// These selectors refer to real membership, not caller-supplied labels.
+/// The head drops entries with unmatched scopes and replaces matched selectors
+/// on the outgoing copy to preserve specificity. The worker still checks
+/// ordinary label selectors against its own runtime context.
+fn materialize_runtime_settings(spec: &mut CreateSession, project: Option<&str>, topology: Option<&str>) {
+    let matches_scope = |selector: &str| {
+        let (kind, id) = selector.trim().split_once(':')?;
+        let actual = match kind {
+            "project" => project,
+            "topology" => topology,
+            _ => return None,
+        };
+        Some(!id.is_empty() && actual == Some(id))
+    };
+    fn materialize(json: &mut String, retain: impl FnMut(&mut Value) -> bool) {
+        if let Ok(mut entries) = serde_json::from_str::<Vec<Value>>(json) {
+            entries.retain_mut(retain);
+            *json = Value::Array(entries).to_string();
+        }
+    }
+    materialize(&mut spec.memories_json, |note| match note["scope"].as_str().and_then(matches_scope) {
+        Some(false) => false,
+        Some(true) => {
+            note["scope"] = Value::String(String::new());
+            true
+        }
+        None => true,
+    });
+    for list in [&mut spec.skills_json, &mut spec.hooks_json, &mut spec.policies_json] {
+        materialize(list, |entry| {
+            let Some(selectors) = entry.get_mut("applies_to").and_then(Value::as_array_mut) else { return true };
+            for selector in selectors {
+                match selector.as_str().and_then(matches_scope) {
+                    Some(false) => return false,
+                    Some(true) => *selector = Value::String(api::labels::VERIFIED_SCOPE_SELECTOR.to_owned()),
+                    None => {}
+                }
+            }
+            true
+        });
+    }
 }
 
 /// Realm/instance-derived settings, shared by creation and refresh. Session
@@ -877,9 +966,10 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
         kind: Some(session_command::Kind::RefreshSpec(
             crate::store::SETTINGS_REALM
                 .scope(row.realm.clone(), async {
-                    let contract = crate::project_contract::for_row(st, row).await?;
-                    let mut spec = session_config(st, row, contract.as_ref().map(|(_, contract)| contract)).await?;
-                    refresh_topology(st, row, &mut spec).await?;
+                    let (project, contract) = session_project(st, row, None).await?;
+                    let mut spec = session_config(st, row, contract.as_ref()).await?;
+                    let topology = refresh_topology(st, row, &mut spec).await?;
+                    materialize_runtime_settings(&mut spec, project.as_deref(), topology.as_deref());
                     Ok::<_, anyhow::Error>(spec)
                 })
                 .await?
@@ -3739,23 +3829,29 @@ fn started_role(events: &[SessionEvent]) -> Option<&str> {
     }
 }
 
-async fn refresh_topology(st: &HeadState, row: &SessionRow, spec: &mut CreateSession) -> anyhow::Result<()> {
-    let Some((owner, original)) = original_topology(st, row).await? else { return Ok(()) };
-    let original: api::topology::Topology = serde_json::from_str(original.topology_json.as_deref().unwrap_or_default())?;
+fn journal_topology(spec: &CreateSession) -> anyhow::Result<api::topology::Topology> {
+    Ok(serde_json::from_str(spec.topology_json.as_deref().unwrap_or_default())?)
+}
+
+/// The journal's topology still determines membership if a role was removed
+/// and we leave the worker's last applied role unchanged.
+async fn refresh_topology(st: &HeadState, row: &SessionRow, spec: &mut CreateSession) -> anyhow::Result<Option<String>> {
+    let Some((owner, original)) = original_topology(st, row).await? else { return Ok(None) };
+    let original = journal_topology(&original)?;
     let topology = crate::topologies::get(st, &row.realm, &original.id).await?;
     let (role, prompt) = if owner == row.id {
         // A removed lead retains its last applied policy, not unrestricted access.
         if original.role("lead").is_some() && topology.role("lead").is_none() {
-            return Ok(());
+            return Ok(Some(original.id));
         }
         (topology.role("lead"), crate::topologies::render_lead(st, &row.realm, &topology).await)
     } else {
         let events = st.store.events_after(&row.id, 0, 1).await?;
-        let Some(name) = started_role(&events) else { return Ok(()) };
+        let Some(name) = started_role(&events) else { return Ok(Some(original.id)) };
         if name.is_empty() {
             (None, crate::topologies::render_lead(st, &row.realm, &topology).await)
         } else {
-            let Some(role) = topology.role(name) else { return Ok(()) };
+            let Some(role) = topology.role(name) else { return Ok(Some(original.id)) };
             let prompt = crate::topologies::render_role(st, &row.realm, role).await;
             (Some(role), format!("{prompt}\n\n# Topology playbook\n\n{}", topology.playbook))
         }
@@ -3763,7 +3859,7 @@ async fn refresh_topology(st: &HeadState, row: &SessionRow, spec: &mut CreateSes
     spec.topology_json = Some(serde_json::to_string(&topology)?);
     spec.topology_role_json = role.map(serde_json::to_string).transpose()?;
     spec.topology_prompt = Some(prompt);
-    Ok(())
+    Ok(Some(original.id))
 }
 
 /// Local Tasks were created by the worker. Walk only local delegations to
@@ -4380,6 +4476,77 @@ mod input_compatibility_tests {
             .unwrap();
     }
 
+    #[test]
+    fn runtime_settings_consume_only_matching_reserved_scopes() {
+        let notes = json!([
+            {"id":"project", "scope":"project:p"},
+            {"id":"other", "scope":"project:other"},
+            {"id":"topology", "scope":"topology:t"},
+            {"id":"label", "scope":"repo:notes"},
+            {"id":"global", "scope":""}
+        ]);
+        let entries = json!([
+            {"name":"both", "applies_to":["project:p", "repo:notes", "topology:t", "model:m"], "extra":42},
+            {"name":"one mismatch", "applies_to":["project:p", "topology:other"]},
+            {"name":"ordinary", "applies_to":["folder:~/work"]},
+            {"name":"global"}
+        ]);
+        let original = CreateSession {
+            memories_json: notes.to_string(),
+            skills_json: entries.to_string(),
+            hooks_json: entries.to_string(),
+            policies_json: entries.to_string(),
+            ..Default::default()
+        };
+        let mut matching = original.clone();
+        materialize_runtime_settings(&mut matching, Some("p"), Some("t"));
+        let actual: Value = serde_json::from_str(&matching.memories_json).unwrap();
+        assert_eq!(
+            actual,
+            json!([
+                {"id":"project", "scope":""},
+                {"id":"topology", "scope":""},
+                notes[3].clone(),
+                notes[4].clone()
+            ])
+        );
+        for list in [&matching.skills_json, &matching.hooks_json, &matching.policies_json] {
+            let actual: Value = serde_json::from_str(list).unwrap();
+            let verified = api::labels::VERIFIED_SCOPE_SELECTOR;
+            assert_eq!(
+                actual,
+                json!([
+                    {"name":"both", "applies_to":[verified, "repo:notes", verified, "model:m"], "extra":42},
+                    entries[2].clone(),
+                    entries[3].clone()
+                ])
+            );
+        }
+        let mut unrelated = original.clone();
+        unrelated.labels = vec!["project:p".into(), "topology:t".into()];
+        materialize_runtime_settings(&mut unrelated, None, None);
+        let actual: Value = serde_json::from_str(&unrelated.memories_json).unwrap();
+        assert_eq!(actual, json!([notes[3].clone(), notes[4].clone()]));
+        let actual: Value = serde_json::from_str(&unrelated.skills_json).unwrap();
+        assert_eq!(actual, json!([entries[2].clone(), entries[3].clone()]));
+    }
+
+    #[test]
+    fn materialized_project_skill_wins_over_generic_in_either_order() {
+        let generic = json!({"name":"review", "body":"generic", "applies_to":[]});
+        let scoped = json!({"name":"review", "body":"scoped", "applies_to":["project:p"]});
+        for entries in [[generic.clone(), scoped.clone()], [scoped.clone(), generic.clone()]] {
+            for (project, expected_count, expected_body) in [("p", 2, "scoped"), ("other", 1, "generic")] {
+                let mut spec = CreateSession { skills_json: json!(entries).to_string(), ..Default::default() };
+                materialize_runtime_settings(&mut spec, Some(project), None);
+                let skills: Vec<api::SkillDef> = serde_json::from_str(&spec.skills_json).unwrap();
+                assert_eq!(skills.len(), expected_count);
+                let best = api::labels::best(&skills, |skill| &skill.applies_to, &[]).unwrap();
+                assert_eq!(best.body, expected_body);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn disk_recovery_settings_preserve_legacy_defaults_and_explicit_disabled_warnings() {
         let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
@@ -4523,12 +4690,25 @@ mod input_compatibility_tests {
             crate::projects::create(st, &caller, &api::projects::ProjectNew { title: "Widget".into(), ..Default::default() }, "you")
                 .await
                 .unwrap();
+        let work = format!("project:{}", project.id);
+        let skills = json!([
+            {"name":"widget-project", "body":"Project skill.", "applies_to":[work.clone()]},
+            {"name":"widget-review", "body":"Topology skill.", "applies_to":[format!("topology:{}", first.id)]},
+            {"name":"unrelated-project", "body":"Unrelated skill.", "applies_to":["project:other"]}
+        ]);
+        st.store.set_setting(SKILLS, &skills.to_string()).await.unwrap();
+        let has_skill = |spec: &CreateSession, name: &str| {
+            serde_json::from_str::<Vec<Value>>(&spec.skills_json).unwrap().iter().any(|skill| skill["name"] == name)
+        };
+        let plain_row = st.store.session("session").await.unwrap().unwrap();
+        let spec = session_spec(st, &plain_row, Vec::new(), Some(&req(Some(&work), None))).await.unwrap();
+        assert!(has_skill(&spec, "widget-project"), "project membership does not require a contract");
+        assert!(!has_skill(&spec, "widget-review") && !has_skill(&spec, "unrelated-project"));
         let change = api::project_contract::ContractSet {
             expected_version: 0,
             contract: api::project_contract::ContractContent { default_topology: Some(first.id.clone()), ..Default::default() },
         };
         crate::project_contract::set(st, &project.id, &change, &caller).await.unwrap();
-        let work = format!("project:{}", project.id);
         let (tx, _old_rx) = crate::registry::HeadTx::new();
         let _old = st.registry.attach(worker, now_ms(), tx, Vec::new(), "worker").await;
         let error = create(st, req(Some(&work), None)).await.unwrap_err();
@@ -4606,6 +4786,7 @@ mod input_compatibility_tests {
         );
 
         let default = create(st, req(Some(&work), None)).await.unwrap();
+        crate::projects::add_session(st, &project.id, &default.id, "you").await.unwrap();
         assert!(default.topology_models.is_empty());
         let default_row = st.store.session(&default.id).await.unwrap().unwrap();
         assert_eq!(topology_roles(st, &default_row).await.unwrap(), ["reviewer"]);
@@ -4622,6 +4803,8 @@ mod input_compatibility_tests {
         let edited = crate::topologies::save(st, realm, Some(&first.id), &edit, &caller).await.unwrap();
         assert_eq!(edited.revision, first.revision + 1);
         let spec = st.store.created_spec(&default.id).await.unwrap().unwrap();
+        assert!(has_skill(&spec, "widget-project") && has_skill(&spec, "widget-review"));
+        assert!(!has_skill(&spec, "unrelated-project"));
         assert_eq!(serde_json::from_str::<Topology>(spec.topology_json.as_deref().unwrap()).unwrap(), first);
         assert_eq!(serde_json::from_str::<Role>(spec.topology_role_json.as_deref().unwrap()).unwrap().name, "lead");
         let prompt = spec.topology_prompt.unwrap();
@@ -4633,6 +4816,7 @@ mod input_compatibility_tests {
         let explicit = crate::topologies::save(st, realm, None, &edit, &caller).await.unwrap();
         let selected = create(st, req(Some(&work), Some(&explicit.id))).await.unwrap();
         let spec = st.store.created_spec(&selected.id).await.unwrap().unwrap();
+        assert!(has_skill(&spec, "widget-project") && !has_skill(&spec, "widget-review"));
         assert_eq!(serde_json::from_str::<Topology>(spec.topology_json.as_deref().unwrap()).unwrap(), explicit);
         let change = api::project_contract::ContractSet {
             expected_version: 1,
@@ -4640,6 +4824,10 @@ mod input_compatibility_tests {
         };
         crate::project_contract::set(st, &project.id, &change, &caller).await.unwrap();
         let row = st.store.session(&default.id).await.unwrap().unwrap();
+        let refresh = refresh_spec(st, &row).await.unwrap().unwrap();
+        let Some(session_command::Kind::RefreshSpec(refresh)) = refresh.kind else { panic!("expected refresh spec") };
+        assert!(has_skill(&refresh, "widget-project"));
+        assert!(has_skill(&refresh, "widget-review"), "refresh uses journaled topology, not the new project default");
         let mut refreshed = CreateSession::default();
         refresh_topology(st, &row, &mut refreshed).await.unwrap();
         assert_eq!(serde_json::from_str::<Topology>(refreshed.topology_json.as_deref().unwrap()).unwrap(), edited);

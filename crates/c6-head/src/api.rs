@@ -2036,12 +2036,18 @@ fn plain_name(n: &str) -> bool {
 }
 
 async fn put_skills(State(st): State<Arc<HeadState>>, Json(skills): Json<Vec<api::SkillDef>>) -> ApiResult<StatusCode> {
-    check_names("skill", skills.iter().map(|s| (s.name.as_str(), s.applies_to.as_slice())), plain_name)?;
-    if let Some(s) = skills.iter().find(|s| s.body.trim().is_empty()) {
-        return Err(ApiErr(StatusCode::BAD_REQUEST, format!("skill {:?} needs instructions", s.name)));
-    }
-    st.store.set_setting(crate::sessions::SKILLS, &serde_json::to_string(&skills).map_err(anyhow::Error::from)?).await?;
+    write_skills(&st, skills).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The editor and human-accepted proposals share validation and persistence.
+pub(crate) async fn write_skills(st: &HeadState, skills: Vec<api::SkillDef>) -> anyhow::Result<()> {
+    check_names("skill", skills.iter().map(|s| (s.name.as_str(), s.applies_to.as_slice())), plain_name)
+        .map_err(|e| crate::bad_request(e.1))?;
+    if let Some(s) = skills.iter().find(|s| s.body.trim().is_empty()) {
+        return Err(crate::bad_request(format!("skill {:?} needs instructions", s.name)));
+    }
+    st.store.set_setting(crate::sessions::SKILLS, &serde_json::to_string(&skills)?).await
 }
 
 async fn get_commands_setting(State(st): State<Arc<HeadState>>) -> ApiResult<Json<serde_json::Value>> {
@@ -2466,20 +2472,24 @@ async fn get_hooks(State(st): State<Arc<HeadState>>) -> ApiResult<Json<serde_jso
 }
 
 async fn put_hooks(State(st): State<Arc<HeadState>>, Json(hooks): Json<Vec<api::Hook>>) -> ApiResult<StatusCode> {
+    write_hooks(&st, hooks).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn write_hooks(st: &HeadState, hooks: Vec<api::Hook>) -> anyhow::Result<()> {
     for (i, h) in hooks.iter().enumerate() {
         let which = if h.name.trim().is_empty() { format!("hook {}", i + 1) } else { format!("hook {:?}", h.name) };
         if !api::HOOK_EVENTS.contains(&h.event.as_str()) {
-            return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{which}: unknown event {:?}", h.event)));
+            return Err(crate::bad_request(format!("{which}: unknown event {:?}", h.event)));
         }
         if h.command.trim().is_empty() {
-            return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{which} needs a command")));
+            return Err(crate::bad_request(format!("{which} needs a command")));
         }
         if h.timeout_s.is_some_and(|t| t == 0 || t > 3600) {
-            return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{which}: the timeout must be 1 to 3600 seconds")));
+            return Err(crate::bad_request(format!("{which}: the timeout must be 1 to 3600 seconds")));
         }
     }
-    st.store.set_setting(crate::sessions::HOOKS, &serde_json::to_string(&hooks).map_err(anyhow::Error::from)?).await?;
-    Ok(StatusCode::NO_CONTENT)
+    st.store.set_setting(crate::sessions::HOOKS, &serde_json::to_string(&hooks)?).await
 }
 
 async fn send_message(
@@ -3790,9 +3800,13 @@ async fn get_policies(State(st): State<Arc<HeadState>>) -> ApiResult<Json<Vec<ap
 }
 
 async fn put_policies(State(st): State<Arc<HeadState>>, Json(p): Json<Vec<api::Policy>>) -> ApiResult<StatusCode> {
-    crate::sessions::check_policies(&p)?;
-    st.store.set_setting(crate::sessions::POLICIES, &serde_json::to_string(&p).map_err(anyhow::Error::from)?).await?;
+    write_policies(&st, p).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn write_policies(st: &HeadState, p: Vec<api::Policy>) -> anyhow::Result<()> {
+    crate::sessions::check_policies(&p)?;
+    st.store.set_setting(crate::sessions::POLICIES, &serde_json::to_string(&p)?).await
 }
 
 async fn resume_session(

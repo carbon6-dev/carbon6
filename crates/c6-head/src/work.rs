@@ -356,8 +356,16 @@ async fn insert(st: &HeadState, realm: &str, fields: &WorkFields, labels: &[Stri
     .await?;
     history(&mut tx, &id, 1, "create", &value, by, now).await?;
     tx.commit().await?;
+    if project_sessions(fields).next().is_some() {
+        st.registry.config_changed();
+    }
     st.registry.bump();
     Ok(id)
+}
+
+/// Only open work assigned to a project can supply project scope to its sessions.
+fn project_sessions(f: &WorkFields) -> impl Iterator<Item = &str> {
+    f.attached.iter().filter(|_| f.status == "open" && !f.project.is_empty()).filter_map(|a| a.reference.strip_prefix("session:"))
 }
 
 /// Changes a work item: reads it, applies `change`, and writes a new
@@ -377,6 +385,11 @@ async fn modify(
     if !change(&mut f)? && labels.is_none() {
         return Ok(());
     }
+    let membership_changed = if f.project == r.fields.project {
+        project_sessions(&f).ne(project_sessions(&r.fields))
+    } else {
+        project_sessions(&f).next().is_some() || project_sessions(&r.fields).next().is_some()
+    };
     let now = now_ms();
     let value = serde_json::to_value(&f)?;
     let labels = match labels {
@@ -394,6 +407,11 @@ async fn modify(
         .await?;
     history(&mut tx, id, r.version + 1, "update", &value, by, now).await?;
     tx.commit().await?;
+    // Invalidate after the commit so a worker that pulls the new revision sees
+    // the new membership. Descendants can inherit it, so use the global revision.
+    if membership_changed {
+        st.registry.config_changed();
+    }
     st.registry.bump();
     Ok(())
 }
@@ -682,10 +700,17 @@ pub async fn merge(st: &HeadState, id: &str, from: &str, caller: &Caller) -> any
     })
     .await?;
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("DELETE FROM records WHERE collection = ? AND id = ?").bind(WORK).bind(from).execute(&mut *tx).await?;
+    let removed = sqlx::query("DELETE FROM records WHERE collection = ? AND id = ? RETURNING *")
+        .bind(WORK)
+        .bind(from)
+        .fetch_optional(&mut *tx)
+        .await?;
     history(&mut tx, from, other.version + 1, "delete", &serde_json::to_value(&other.fields)?, &crate::agent_ops::by("you"), now_ms())
         .await?;
     tx.commit().await?;
+    if removed.as_ref().is_some_and(|row| project_sessions(&stored(row).fields).next().is_some()) {
+        st.registry.config_changed();
+    }
     refresh(st, id);
     get(st, id, caller).await
 }
@@ -2357,6 +2382,81 @@ pub(crate) mod tests {
         };
         let id = insert(&head.state, crate::realms::HOME, &fields, &[], "you").await.unwrap();
         (dir, head, mock, id)
+    }
+
+    #[tokio::test]
+    async fn project_membership_invalidates_inherited_scoped_specs() {
+        async fn check(st: &HeadState, previous_rev: u64, expected: Option<&str>) -> u64 {
+            let rev = st.registry.config_rev();
+            assert!(rev > previous_rev, "the cached spec must become stale");
+            let child = st.store.session("child").await.unwrap().unwrap();
+            let command = crate::sessions::refresh_spec(st, &child).await.unwrap().unwrap();
+            let Some(c6_proto::session_command::Kind::RefreshSpec(spec)) = command.kind else { panic!("expected spec refresh") };
+            let skills: Vec<Value> = serde_json::from_str(&spec.skills_json).unwrap();
+            assert_eq!(skills.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), expected.into_iter().collect::<Vec<_>>());
+            rev
+        }
+
+        let (_dir, head, _mock, work) = routing_fixture().await;
+        let st = &head.state;
+        let realm = crate::realms::HOME;
+        let caller = Caller::in_realm(realm);
+        let settings = WorkSettings { notes: false, ..Default::default() };
+        st.store.set_setting(SETTING, &serde_json::to_string(&settings).unwrap()).await.unwrap();
+        let mut projects = Vec::new();
+        for title in ["First project", "Second project"] {
+            let n = api::projects::ProjectNew { title: title.into(), ..Default::default() };
+            projects.push(crate::projects::create(st, &caller, &n, "you").await.unwrap().id);
+        }
+        let [first, second] = projects.as_slice() else { unreachable!() };
+        let skills = json!([
+            {"name":"first", "body":"First skill.", "applies_to":[format!("project:{first}")]},
+            {"name":"second", "body":"Second skill.", "applies_to":[format!("project:{second}")]}
+        ]);
+        st.store.set_setting(crate::sessions::SKILLS, &skills.to_string()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm, parent_id) \
+             SELECT 'child', worker_id, 'Child', cwd, connection_id, model, status, 1, 1, realm, id FROM sessions WHERE id = 'session'",
+        )
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+
+        let rev = st.registry.config_rev();
+        crate::projects::add_session(st, first, "session", "you").await.unwrap();
+        let rev = check(st, rev, Some("first")).await;
+        crate::projects::add_session(st, first, "session", "you").await.unwrap();
+        assert_eq!(st.registry.config_rev(), rev, "duplicate quick membership is a no-op");
+        crate::projects::add_session(st, second, "session", "you").await.unwrap();
+        let rev = check(st, rev, Some("second")).await;
+
+        // The fixture's existing work attachment takes over from quick membership.
+        set_project(st, &work, realm, first, "", "you").await.unwrap();
+        let rev = check(st, rev, Some("second")).await;
+        let session = WorkRef { reference: "session:session".into(), ..Default::default() };
+        attach(st, &work, &session, &caller, "you").await.unwrap();
+        let rev = check(st, rev, Some("first")).await;
+        set_project(st, &work, realm, second, "", "you").await.unwrap();
+        let rev = check(st, rev, Some("second")).await;
+        patch(st, &work, &api::work::WorkPatch { status: Some("done".into()), ..Default::default() }, &caller).await.unwrap();
+        let rev = check(st, rev, None).await;
+        patch(st, &work, &api::work::WorkPatch { status: Some("open".into()), ..Default::default() }, &caller).await.unwrap();
+        let rev = check(st, rev, Some("second")).await;
+        detach(st, &work, &session, &caller).await.unwrap();
+        let rev = check(st, rev, None).await;
+        attach(st, &work, &session, &caller, "you").await.unwrap();
+        let rev = check(st, rev, Some("second")).await;
+
+        let outside = insert(st, realm, &WorkFields { title: "Outside".into(), status: "open".into(), ..Default::default() }, &[], "you")
+            .await
+            .unwrap();
+        merge(st, &outside, &work, &caller).await.unwrap();
+        let rev = check(st, rev, None).await;
+        crate::projects::add_session(st, second, "session", "you").await.unwrap();
+        let rev = check(st, rev, Some("second")).await;
+        crate::projects::merge(st, first, &api::projects::ProjectMerge { from: second.clone() }, &caller).await.unwrap();
+        check(st, rev, None).await;
+        head.shutdown().await.unwrap();
     }
 
     pub(crate) async fn note_routes(st: &HeadState, routes: &[(&str, &str)]) {

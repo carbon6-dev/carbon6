@@ -13,6 +13,8 @@ use crate::{HeadState, bad_request, realms::Caller, store::SessionRow};
 
 mod contrast;
 mod scope;
+mod settings;
+pub(crate) mod settings_guard;
 
 const WAIT_MS: u64 = 10 * 60 * 1000;
 const DAY_MS: i64 = 86_400_000;
@@ -278,7 +280,9 @@ fn lessons(cards: &[c6_api::Decision], project: Option<&str>) -> Vec<Value> {
         .filter(|d| {
             let p = &d.context["topology_proposal"];
             (p["scope"] != "project" || p["project"].as_str() == project)
-                && (p["applied_revision"].is_number() || p["applied_contract_version"].is_number())
+                && (p["applied_revision"].is_number()
+                    || p["applied_contract_version"].is_number()
+                    || !p["applied_setting_version"].is_null())
         })
         .collect::<Vec<_>>();
     let mut selected = relevant.iter().take(10).copied().collect::<Vec<_>>();
@@ -377,14 +381,17 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
     }
     st.store.set_setting(&cursor, &serde_json::to_string(&(finished, now))?).await?;
     let project = crate::project_contract::for_session(st, &lead.id).await?;
+    let scope_project = crate::sessions::session_project(st, lead, None).await?.0;
     let cards = proposals(st, &lead.realm, &topology.id).await?;
     if cards.iter().any(|d| {
         let p = &d.context["topology_proposal"];
-        if p["scope"] == "project" && p["project"].as_str() != project.as_ref().map(|(id, _)| id.as_str()) {
+        if p["scope"] == "project" && p["project"].as_str() != scope_project.as_deref() {
             return false;
         }
         matches!(d.state.as_str(), "open" | "snoozed")
-            || ((p["applied_revision"].as_u64() == Some(topology.revision) || p["applied_contract_version"].is_number())
+            || ((p["applied_revision"].as_u64() == Some(topology.revision)
+                || p["applied_contract_version"].is_number()
+                || !p["applied_setting_version"].is_null())
                 && p["measurement"].is_null())
     }) {
         return Ok(());
@@ -411,7 +418,7 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
         .map(|b| crate::batches::batch_detail(b, now))
         .collect();
     let cycles = board_cycles.into_iter().filter(|c| c.topology_id == topology.id).collect();
-    let learned = lessons(&cards, project.as_ref().map(|(id, _)| id.as_str()));
+    let learned = lessons(&cards, scope_project.as_deref());
     let mut evidence = Evidence {
         checks: detected,
         topology,
@@ -428,17 +435,26 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
     let limit = def.contrast_pairs.min(8) as usize;
     let pairs = contrast::pairs(&evidence.details, &evidence.cycles, limit);
     if pairs.is_empty() {
-        let answer = word(&evidence, |data| wording(st, def, lead, &def.agenda, data)).await?;
+        let evidence_ref = &evidence;
+        let answer = word(&evidence, |data| async move {
+            let mut data: Value = serde_json::from_str(&data)?;
+            data["settings"] = settings::context(st, lead, &evidence_ref.topology).await?;
+            let answer = wording(st, def, lead, &def.agenda, serde_json::to_string(&data)?).await?;
+            Ok(json!({"answer":answer,"settings":data["settings"]}))
+        })
+        .await?;
         if let Some(answer) = answer {
-            propose(st, lead, &evidence, &answer, &cards, now).await?;
+            propose(st, lead, &evidence, &answer["answer"], &answer["settings"], &cards, now).await?;
         }
     } else {
         for pair in pairs {
             evidence.contrast = Some(contrast::evidence(st, &pair, &evidence.details, &evidence.cycles, 16_000).await?);
-            let data = serde_json::to_string(&json!({"topology":evidence.topology,"project":evidence.project,
+            let available_settings = settings::context(st, lead, &evidence.topology).await?;
+            let data =
+                serde_json::to_string(&json!({"topology":evidence.topology,"project":evidence.project,"settings":available_settings,
                 "lessons":evidence.lessons,"contrast":evidence.contrast}))?;
             let answer = wording(st, def, lead, "topology.throughput.contrast", data).await?;
-            propose(st, lead, &evidence, &answer, &cards, now).await?;
+            propose(st, lead, &evidence, &answer, &available_settings, &cards, now).await?;
         }
     }
     Ok(())
@@ -470,17 +486,23 @@ async fn propose(
     lead: &SessionRow,
     evidence: &Evidence,
     answer: &Value,
+    offered_settings: &Value,
     cards: &[c6_api::Decision],
     now: i64,
 ) -> anyhow::Result<()> {
     if answer["scope"].as_str().is_some_and(|s| !matches!(s, "topology" | "project"))
-        || answer["kind"].as_str().is_some_and(|s| !matches!(s, "topology" | "project_contract"))
+        || answer["kind"]
+            .as_str()
+            .is_some_and(|s| !matches!(s, "topology" | "project_contract" | "memory" | "policy" | "hook" | "skill" | "tool_guidance"))
     {
-        return Err(bad_request("only topology and project contract throughput edits have a safe proposal path"));
+        return Err(bad_request("unknown throughput edit scope or kind"));
     }
     let effect = answer["effect"].as_str().unwrap_or("");
     if effect.trim().is_empty() {
         return Err(bad_request("a proposal needs its expected effect"));
+    }
+    if settings::propose(st, lead, evidence, answer, offered_settings, now).await? {
+        return Ok(());
     }
     if scope::propose(st, lead, evidence, answer, now).await?.is_some() {
         return Ok(());
@@ -571,7 +593,7 @@ async fn open(
 
 pub(crate) async fn proposals(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<Vec<c6_api::Decision>> {
     let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM decisions WHERE realm=? AND ((ref LIKE 'topology:%' AND source='topology-throughput') OR (ref LIKE 'contract:%' AND source LIKE 'topology-throughput:%')) AND json_extract(context,'$.topology_proposal.before.id')=? ORDER BY id DESC",
+        "SELECT id FROM decisions WHERE realm=? AND ((ref LIKE 'topology:%' AND source='topology-throughput') OR (ref LIKE 'contract:%' AND source LIKE 'topology-throughput:%') OR (ref LIKE 'settings-proposal:%' AND source='topology-throughput-setting')) AND json_extract(context,'$.topology_proposal.before.id')=? ORDER BY id DESC",
     )
     .bind(realm)
     .bind(id)
@@ -589,9 +611,12 @@ pub(crate) async fn proposals(st: &HeadState, realm: &str, id: &str) -> anyhow::
 pub(crate) async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option<&str>, caller: Option<&Caller>) -> anyhow::Result<()> {
     let caller = caller
         .filter(|c| c.human_origin(st.auth.required) && c.sees(&d.realm))
-        .ok_or_else(|| crate::forbidden("only the user may accept topology edits"))?;
+        .ok_or_else(|| crate::forbidden("only the user may accept throughput edits"))?;
     if option == Some("Accept") {
         let p = &d.context["topology_proposal"];
+        if p["setting"].is_object() {
+            return settings::decided(st, d, caller).await;
+        }
         if p["scope"] == "project" {
             if p["applied_contract_version"].is_number() {
                 return Ok(());
@@ -692,7 +717,13 @@ async fn measure(
         let Some(d) = crate::decisions::get(st, d.id).await? else { continue };
         let p = &d.context["topology_proposal"];
         let project_trial = p["scope"] == "project";
-        let revision = if project_trial {
+        let setting_trial = p["setting"].is_object();
+        let revision = if setting_trial {
+            if p["applied_setting_version"].is_null() {
+                continue;
+            }
+            p["before"]["revision"].as_u64().unwrap_or(topology.revision)
+        } else if project_trial {
             if !p["applied_contract_version"].is_number() {
                 continue;
             }
@@ -706,7 +737,23 @@ async fn measure(
         }
         let mut trial_batches = Vec::new();
         let mut trial_end = i64::MAX;
-        if project_trial {
+        let mut setting_current = !setting_trial || (topology.revision == revision && settings::current_matches(st, &d).await?);
+        if setting_trial {
+            let project_matches = if project_trial {
+                match st.store.session(p["board_lead"].as_str().unwrap_or("")).await? {
+                    Some(lead) => crate::sessions::session_project(st, &lead, None).await?.0.as_deref() == p["project"].as_str(),
+                    None => false,
+                }
+            } else {
+                true
+            };
+            setting_current &= project_matches;
+            for b in batches.iter().filter(|b| b.created_at >= p["applied_at"].as_i64().unwrap_or(i64::MAX)) {
+                if !project_trial || (p["board_lead"].as_str() == Some(b.lead.as_str()) && project_matches) {
+                    trial_batches.push(b.clone());
+                }
+            }
+        } else if project_trial {
             let id = p["project"].as_str().ok_or_else(|| bad_request("missing trial project"))?;
             let history = crate::project_contract::history(st, id, &Caller::in_realm(realm)).await?;
             trial_end = history
@@ -722,33 +769,40 @@ async fn measure(
                 }
             }
         }
-        let batches = if project_trial { trial_batches.as_slice() } else { batches };
+        let batches = if project_trial || setting_trial { trial_batches.as_slice() } else { batches };
         let mut trial_cycles = Vec::new();
         for c in cycles {
-            if !project_trial
+            if (!project_trial && !setting_trial)
                 || (c.created_at >= p["applied_at"].as_i64().unwrap_or(i64::MAX)
                     && c.updated_at < trial_end
                     && !c.batches.is_empty()
                     && c.batches.iter().all(|id| batches.iter().any(|b| b.lead == c.lead && b.id == *id))
-                    && scope::observed_contract(
-                        st,
-                        &c.integrator,
-                        &d.source,
-                        p["applied_contract_version"].as_u64().unwrap_or(0),
-                        c.created_at,
-                    )
-                    .await?)
+                    && (setting_trial
+                        || scope::observed_contract(
+                            st,
+                            &c.integrator,
+                            &d.source,
+                            p["applied_contract_version"].as_u64().unwrap_or(0),
+                            c.created_at,
+                        )
+                        .await?))
             {
                 trial_cycles.push(c.clone());
             }
         }
         let mut after = crate::batches::batch_stats(&topology.id, revision, realm, batches, now);
-        if after.finished_batches < n && trial_end == i64::MAX {
+        if after.finished_batches < n && trial_end == i64::MAX && setting_current {
             continue;
         }
         crate::batches::add_cycle_stats(&mut after, batches, &trial_cycles, now);
         let before: TopologyBatchStats = serde_json::from_value(p["baseline"].clone())?;
-        let (result, numbers) = if after.finished_batches < n {
+        let (result, numbers) = if !setting_current {
+            (
+                "superseded",
+                json!({"result":"superseded","before_batches":before.finished_batches,
+                "after_batches":after.finished_batches,"note":"The setting, project membership, or topology revision changed; this trial cannot attribute subsequent outcomes."}),
+            )
+        } else if after.finished_batches < n {
             (
                 "superseded",
                 json!({"result":"superseded","before_batches":before.finished_batches,
@@ -775,7 +829,9 @@ async fn measure(
                 project: None,
                 contrast: None,
             };
-            if project_trial {
+            if setting_trial {
+                settings::revert(st, &d, &evidence, now).await?;
+            } else if project_trial {
                 scope::revert(st, &d, &evidence, now).await?;
             } else {
                 open(st, realm, &evidence, revert, "Restore the previous playbook and roles after a measured regression.", Some(d.id))

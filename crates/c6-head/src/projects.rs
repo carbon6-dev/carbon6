@@ -172,6 +172,7 @@ pub(crate) async fn modify(
     if !change(&mut f)? && labels.is_none() {
         return Ok(());
     }
+    let membership_changed = f.sessions.iter().map(|q| &q.session).ne(r.fields.sessions.iter().map(|q| &q.session));
     let now = now_ms();
     let value = serde_json::to_value(&f)?;
     let labels = match labels {
@@ -189,6 +190,10 @@ pub(crate) async fn modify(
         .await?;
     history(&mut tx, id, r.version + 1, "update", &value, by, now).await?;
     tx.commit().await?;
+    // Quick membership is part of a session's (and its descendants') spec scope.
+    if membership_changed {
+        st.registry.config_changed();
+    }
     st.registry.bump();
     Ok(())
 }
@@ -371,10 +376,17 @@ pub async fn merge(st: &HeadState, id: &str, m: &ProjectMerge, caller: &Caller) 
     })
     .await?;
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("DELETE FROM records WHERE collection = ? AND id = ?").bind(PROJECTS).bind(&m.from).execute(&mut *tx).await?;
+    let removed = sqlx::query("DELETE FROM records WHERE collection = ? AND id = ? RETURNING *")
+        .bind(PROJECTS)
+        .bind(&m.from)
+        .fetch_optional(&mut *tx)
+        .await?;
     history(&mut tx, &m.from, other.version + 1, "delete", &serde_json::to_value(&other.fields)?, &crate::agent_ops::by("you"), now_ms())
         .await?;
     tx.commit().await?;
+    if removed.as_ref().is_some_and(|row| !stored(row).fields.sessions.is_empty()) {
+        st.registry.config_changed();
+    }
     st.registry.bump();
     get(st, id, caller).await
 }

@@ -234,7 +234,7 @@ fn changed_mentions(markers: &Markers, before: &str, after: &str) -> bool {
     counts.into_iter().any(|(line, count)| count != 0 && markers.matches(line))
 }
 
-fn is_project_edit<'a>(
+pub(super) fn is_project_edit<'a>(
     before: &Topology,
     after: &Topology,
     contract: Option<&ContractContent>,

@@ -228,6 +228,7 @@ pub async fn write(pool: &sqlx::SqlitePool, key: &str, realm: &str, entries: &[V
     let Some(l) = list(key) else { anyhow::bail!("{key} is not a system list") };
     let now = c6_core::now_ms();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    crate::throughput::settings_guard::check(&mut tx, realm, key).await?;
     let rows = sqlx::query("SELECT id, fields, version, position FROM records WHERE realm = ? AND collection = ?")
         .bind(realm)
         .bind(key)
@@ -286,6 +287,7 @@ pub async fn write(pool: &sqlx::SqlitePool, key: &str, realm: &str, entries: &[V
         sqlx::query("DELETE FROM records WHERE id = ?").bind(&rid).execute(&mut *tx).await?;
         history(&mut tx, &rid, version + 1, "delete", &fields, by, now).await?;
     }
+    crate::throughput::settings_guard::attributed(&mut tx, realm, key).await?;
     tx.commit().await?;
     Ok(())
 }

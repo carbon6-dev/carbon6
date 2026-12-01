@@ -151,13 +151,17 @@ async fn upsert(
     by: &str,
 ) -> anyhow::Result<()> {
     let now = now_ms();
-    let current: Option<(String, i64)> = sqlx::query_as("SELECT fields, version FROM records WHERE collection = ? AND id = ?")
-        .bind(MEMORY)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let current: Option<(String, i64, String)> =
+        sqlx::query_as("SELECT fields, version, realm FROM records WHERE collection = ? AND id = ?")
+            .bind(MEMORY)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let effective_realm = current.as_ref().map_or_else(|| realm.to_owned(), |(_, _, realm)| realm.clone());
+    let realm = effective_realm.as_str();
+    crate::throughput::settings_guard::check(tx, realm, MEMORY).await?;
     let (fields, version) = match current {
-        Some((old, version)) => {
+        Some((old, version, _)) => {
             let old: Value = serde_json::from_str(&old).unwrap_or(Value::Null);
             let session = session.map(str::to_owned).or_else(|| old["session_id"].as_str().map(str::to_owned));
             let enforced = enforced_by.map(str::to_owned).unwrap_or_else(|| old["enforced_by"].as_str().unwrap_or("").to_owned());
@@ -197,19 +201,25 @@ async fn upsert(
             (fields, 1)
         }
     };
-    history(tx, id, version, if version == 1 { "create" } else { "update" }, &fields, by, now).await
+    history(tx, id, version, if version == 1 { "create" } else { "update" }, &fields, by, now).await?;
+    crate::throughput::settings_guard::attributed(tx, realm, MEMORY).await
 }
 
 async fn remove(tx: &mut sqlx::SqliteConnection, id: &str, by: &str) -> anyhow::Result<()> {
-    let current: Option<(String, i64)> = sqlx::query_as("SELECT fields, version FROM records WHERE collection = ? AND id = ?")
-        .bind(MEMORY)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if let Some((fields, version)) = current {
+    let current: Option<(String, i64, String)> =
+        sqlx::query_as("SELECT fields, version, realm FROM records WHERE collection = ? AND id = ?")
+            .bind(MEMORY)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some((fields, version, realm)) = current {
+        crate::throughput::settings_guard::check(tx, &realm, MEMORY).await?;
         sqlx::query("DELETE FROM records WHERE id = ?").bind(id).execute(&mut *tx).await?;
         let fields: Value = serde_json::from_str(&fields).unwrap_or(Value::Null);
         history(tx, id, version + 1, "delete", &fields, by, now_ms()).await?;
+        crate::throughput::settings_guard::attributed(tx, &realm, MEMORY).await?;
+    } else if crate::throughput::settings_guard::TRIAL.try_with(|_| ()).is_ok() {
+        return Err(crate::conflict("the proposed memory note no longer exists"));
     }
     Ok(())
 }
@@ -267,4 +277,31 @@ pub async fn enforced_by(st: &HeadState, realm: &str, watcher: &str, labels: &[S
     .fetch_all(&st.store.pool)
     .await?;
     Ok(rows.iter().map(row).filter(|m| m.scope.is_empty() || api::labels::label_matches(&m.scope, labels)).collect())
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_note_is_a_noop_for_editors_but_conflicts_for_trials() {
+        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
+        let mut tx = head.state.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        remove(&mut tx, "missing-synthetic-note", "you").await.unwrap();
+        let trial = crate::throughput::settings_guard::Trial {
+            realm: crate::realms::HOME.into(),
+            collection: MEMORY.into(),
+            expected: Value::Null,
+            decision: 1,
+            applied_at: 42,
+        };
+        crate::throughput::settings_guard::TRIAL
+            .scope(trial, async {
+                let error = remove(&mut tx, "missing-synthetic-note", "you").await.unwrap_err();
+                assert!(error.to_string().contains("no longer exists"));
+            })
+            .await;
+        tx.rollback().await.unwrap();
+        head.shutdown().await.unwrap();
+    }
 }
