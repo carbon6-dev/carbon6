@@ -448,6 +448,7 @@ fn BatchRow(batch: Batch) -> impl IntoView {
                 <span class="rounded border px-1.5 text-xs text-muted">{batch_state(batch.state)}</span>
             </div>
             <p class="text-xs text-muted">{format!("Owner: {}", batch.owner)}{batch.branch.map(|b| format!(" · {b}"))}</p>
+            {batch.cycle.map(|cycle| view! { <p class="text-xs text-muted">{format!("Cycle: {cycle}")}</p> })}
             {(!batch.note.is_empty()).then(|| view! { <p class="whitespace-pre-wrap">{batch.note}</p> })}
             {(!batch.commits.is_empty() || !batch.evidence.is_empty() || !batch.history.is_empty() || !batch.findings.is_empty()).then(|| view! {
                 <details>

@@ -1,7 +1,10 @@
 //! A small watcher, not a trial engine: batch evidence gates one wording call,
 //! decisions retain proposals/results, and topology record history owns edits.
-use c6_api::topology::{Batch, BatchDetail, BatchState, Topology, TopologyBatchStats};
+use c6_api::machines::{MachineSample, MachineSamplesQuery};
+use c6_api::topology::{Batch, BatchCycle, BatchDetail, BatchState, CycleBuild, Topology, TopologyBatchStats};
 use c6_api::watchers::WatcherDef;
+use c6_proto::{SessionEvent, session_event};
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -12,25 +15,63 @@ const DAY_MS: i64 = 86_400_000;
 
 /// All thresholds are deterministic. Durations include unfinished batches;
 /// first-pass and review checks need several samples before drawing a conclusion.
-pub(crate) fn checks(stats: &TopologyBatchStats, details: &[BatchDetail]) -> Vec<String> {
+fn checks(
+    stats: &TopologyBatchStats,
+    details: &[BatchDetail],
+    cycles: &[BatchCycle],
+    roles: &RoleActivity,
+    utilization: &[BuildUtilization],
+    now: i64,
+) -> Vec<String> {
     use BatchState::*;
     let mut found = Vec::new();
-    let waiting = |state| {
+    let waiting = |state: BatchState, outside_cycle: bool| {
         details
             .iter()
             .filter(|d| {
                 d.batch.topology_id.as_deref() == Some(stats.topology_id.as_str())
                     && d.batch.topology_revision == Some(stats.topology_revision)
                     && d.batch.state == state
-                    && d.as_of.saturating_sub(d.batch.updated_at) >= WAIT_MS as i64
+                    && (!outside_cycle || d.batch.cycle.is_none())
+                    && now.saturating_sub(d.batch.updated_at) >= WAIT_MS as i64
             })
             .count()
     };
-    if waiting(Accepted) > 0 && !details.iter().any(|d| d.batch.state == Integrating) {
-        found.push(format!("Integrator idle: {} accepted batches waiting at least {WAIT_MS}ms", waiting(Accepted)));
+    let (submitted, accepted) = (waiting(Submitted, false), waiting(Accepted, false));
+    let unplanned_submitted = waiting(Submitted, true);
+    // Activity on any revision of this lead's board masks apparent idleness.
+    let integrating = !roles.running_integrators.is_empty()
+        || details.iter().any(|d| d.batch.state == Integrating)
+        || cycles.iter().flat_map(|c| &c.builds).any(|b| b.started_at.is_some_and(|at| at <= now) && b.ended_at.is_none_or(|at| at > now));
+    if unplanned_submitted + accepted > 0 && !integrating {
+        found
+            .push(format!("Integrator idle: {unplanned_submitted} submitted and {accepted} accepted batches waiting at least {WAIT_MS}ms"));
     }
-    if waiting(Submitted) >= 2 {
-        found.push(format!("Lead review queue: {} submitted batches waiting at least {WAIT_MS}ms", waiting(Submitted)));
+    if submitted >= 2 {
+        found.push(format!("Lead review queue: {submitted} submitted batches waiting at least {WAIT_MS}ms"));
+    }
+    let unplanned_accepted = waiting(Accepted, true);
+    if unplanned_submitted + unplanned_accepted > 0
+        && (!roles.idle_implementers.is_empty() || roles.running_implementers.len() < roles.implementer_default as usize)
+    {
+        found.push(format!(
+            "Implementer capacity available: {}/{} running, {} idle; {unplanned_submitted} submitted and {unplanned_accepted} accepted fixes waiting outside a cycle for at least {WAIT_MS}ms",
+            roles.running_implementers.len(), roles.implementer_default, roles.idle_implementers.len()
+        ));
+    }
+    for cycle in cycles.iter().filter(|c| c.topology_id == stats.topology_id && c.topology_revision == stats.topology_revision) {
+        let started = cycle.builds.iter().filter(|b| b.dropped_batches.is_empty() && b.started_at.is_some_and(|at| at <= now)).count();
+        if started > 2 {
+            found.push(format!("Cycle {}: {started} builds started (more than 2, excluding rebuilds after dropping a batch)", cycle.id));
+        }
+    }
+    for u in utilization {
+        if u.is_low() {
+            found.push(format!(
+                "Possible serial build chain: cycle {}, build {} on {} averaged {:.1}% of machine CPU capacity; observed below 25% for {} of {}ms elapsed",
+                u.cycle, u.build, u.machine, u.average_cpu_percent, u.low_ms, u.elapsed_ms
+            ));
+        }
     }
     if stats.finished_batches >= 3 && stats.first_pass_green_rate.is_some_and(|r| r < 0.7) {
         found.push(format!("Low first-pass green: {}/{}", stats.first_pass_green_batches, stats.finished_batches));
@@ -38,13 +79,171 @@ pub(crate) fn checks(stats: &TopologyBatchStats, details: &[BatchDetail]) -> Vec
     if stats.batches >= 3 && stats.review_rounds_per_batch.is_some_and(|r| r > 2.0) {
         found.push(format!("Many review rounds: {:.2} per batch", stats.review_rounds_per_batch.unwrap_or(0.0)));
     }
-    if waiting(ChangesRequested) > 0 {
+    if waiting(ChangesRequested, false) > 0 {
         found.push(format!(
             "Implementers waiting on findings: {} changes-requested batches waiting at least {WAIT_MS}ms",
-            waiting(ChangesRequested)
+            waiting(ChangesRequested, false)
         ));
     }
     found
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct RoleActivity {
+    implementer_default: u32,
+    running_implementers: Vec<String>,
+    idle_implementers: Vec<String>,
+    running_integrators: Vec<String>,
+}
+
+impl RoleActivity {
+    fn observe(&mut self, id: String, status: &str, started: &[u8]) -> anyhow::Result<()> {
+        if let Some(session_event::Kind::Started(event)) = SessionEvent::decode(started)?.kind {
+            match (event.topology_role.as_str(), status) {
+                ("implementer", "running") => self.running_implementers.push(id),
+                ("implementer", "idle") => self.idle_implementers.push(id),
+                ("integrator", "running") => self.running_integrators.push(id),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn role_activity(st: &HeadState, lead: &SessionRow, topology: &Topology) -> anyhow::Result<RoleActivity> {
+    // Find candidate descendants even when the lead is nested, then use the
+    // same ownership check as the board to exclude independent nested leads.
+    let mut conn = st.store.pool.acquire().await?;
+    let rows: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+        "WITH RECURSIVE roles(id) AS (
+             SELECT ?1 UNION
+             SELECT s.id FROM sessions s JOIN roles r ON s.parent_id=r.id
+             WHERE s.realm=?2 AND s.observed=0
+         ) SELECT s.id,s.status,e.data FROM roles r JOIN sessions s ON s.id=r.id
+           JOIN events e ON e.session_id=s.id AND e.seq=1
+           WHERE s.id<>?1 AND s.parent_call_id IS NOT NULL AND s.archived=0 AND s.status IN ('running','idle') ORDER BY s.id",
+    )
+    .bind(&lead.id)
+    .bind(&lead.realm)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut activity = RoleActivity { implementer_default: topology.role("implementer").map_or(0, |r| r.count), ..Default::default() };
+    for (id, status, started) in rows {
+        let Some(row) = sqlx::query_as("SELECT * FROM sessions WHERE id=?").bind(&id).fetch_optional(&mut *conn).await? else {
+            continue;
+        };
+        match crate::batches::board(&mut conn, &row).await {
+            Ok(owner) if owner.id == lead.id => activity.observe(id, &status, &started)?,
+            Ok(_) => (),
+            Err(error) if matches!(error.downcast_ref::<crate::UserError>(), Some(crate::UserError::Forbidden(_))) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(activity)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BuildUtilization {
+    cycle: String,
+    build: String,
+    machine: String,
+    elapsed_ms: i64,
+    covered_ms: i64,
+    low_ms: i64,
+    average_cpu_percent: f64,
+}
+
+impl BuildUtilization {
+    fn is_low(&self) -> bool {
+        self.low_ms > self.elapsed_ms / 2 && self.average_cpu_percent < 25.0
+    }
+}
+
+fn build_utilization(
+    cycle: &BatchCycle,
+    build: &CycleBuild,
+    machine: &str,
+    points: &[MachineSample],
+    max_gap_ms: i64,
+    now: i64,
+) -> Option<BuildUtilization> {
+    let start = build.started_at?;
+    let end = build.ended_at.unwrap_or(now).min(now);
+    let elapsed_ms = end.saturating_sub(start);
+    if elapsed_ms <= 0 || build.command.is_empty() {
+        return None;
+    }
+    let lease = |p: &MachineSample| {
+        let mut matches = p.build_leases.iter().filter(|l| !l.queued && l.session_id == cycle.integrator && l.command == build.command);
+        let first = matches.next()?;
+        // Multiple identical leases in one sample cannot be distinguished.
+        matches.next().is_none().then(|| (first.since_ms, first.namespace.clone()))
+    };
+    let (mut covered_ms, mut low_ms, mut weighted_cpu) = (0i64, 0i64, 0.0);
+    for pair in points.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let gap = b.at_ms.saturating_sub(a.at_ms);
+        if a.at_ms < start || b.at_ms > end || gap <= 0 || gap > max_gap_ms || a.cpu_count == 0 || b.cpu_count == 0 {
+            continue;
+        }
+        let Some(key) = lease(a) else { continue };
+        if lease(b).as_ref() != Some(&key) || ![a.cpu_percent, b.cpu_percent].iter().all(|cpu| (0.0..=100.0).contains(cpu)) {
+            continue;
+        }
+        // Global CPU is already normalized to all cores, and bounds lease
+        // utilization from above. The sampler has no per-lease CPU counter.
+        let cpu = a.cpu_percent.max(b.cpu_percent);
+        covered_ms += gap;
+        weighted_cpu += cpu * gap as f64;
+        if cpu < 25.0 {
+            low_ms += gap;
+        }
+    }
+    (covered_ms > 0).then(|| BuildUtilization {
+        cycle: cycle.id.clone(),
+        build: build.name.clone(),
+        machine: machine.into(),
+        elapsed_ms,
+        covered_ms,
+        low_ms,
+        average_cpu_percent: weighted_cpu / covered_ms as f64,
+    })
+}
+
+async fn observed_builds(
+    st: &HeadState,
+    lead: &SessionRow,
+    topology: &Topology,
+    cycles: &[BatchCycle],
+    now: i64,
+) -> anyhow::Result<Vec<BuildUtilization>> {
+    let config = &st.machines.config;
+    let oldest =
+        now.saturating_sub(config.raw_retention_secs.min(config.hourly_retention_secs).saturating_mul(1000).min(i64::MAX as u64) as i64);
+    // Tier zero groups observations into fifteen-second buckets; tolerate
+    // normal jitter, but do not credit long gaps or extrapolate endpoints.
+    let max_gap = config.sample_secs.max(15).saturating_mul(2000).min(i64::MAX as u64) as i64;
+    let mut observed = Vec::new();
+    for cycle in cycles.iter().filter(|c| c.topology_id == topology.id && c.topology_revision == topology.revision) {
+        let Some(integrator) = st.store.session(&cycle.integrator).await?.filter(|s| s.realm == lead.realm && !s.worker_id.is_empty())
+        else {
+            continue;
+        };
+        for build in &cycle.builds {
+            let Some(start) = build.started_at else { continue };
+            let end = build.ended_at.unwrap_or(now).min(now);
+            let from = start.max(oldest);
+            if end <= from || end.saturating_sub(from) <= end.saturating_sub(start) / 2 {
+                continue;
+            }
+            let query = MachineSamplesQuery { from_ms: Some(from), to_ms: Some(end), limit: Some(2000) };
+            match st.machines.samples(&integrator.worker_id, query, now).await {
+                Ok(points) => observed.extend(build_utilization(cycle, build, &integrator.worker_id, &points, max_gap, now)),
+                Err(error) => tracing::debug!(%error, cycle = %cycle.id, build = %build.name, "build telemetry unavailable"),
+            }
+        }
+    }
+    Ok(observed)
 }
 
 fn due(finished: usize, last: Option<(usize, i64)>, n: usize, now: i64) -> bool {
@@ -58,6 +257,9 @@ struct Evidence {
     current: TopologyBatchStats,
     previous: Option<TopologyBatchStats>,
     details: Vec<BatchDetail>,
+    cycles: Vec<BatchCycle>,
+    roles: RoleActivity,
+    utilization: Vec<BuildUtilization>,
     checks: Vec<String>,
 }
 
@@ -88,8 +290,14 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
     let Some(latest) = batches.iter().filter(|b| b.lead == lead.id).max_by_key(|b| b.created_at) else { return Ok(()) };
     let Some(topology_id) = latest.topology_id.as_deref() else { return Ok(()) };
     let topology = crate::topologies::get(st, &lead.realm, topology_id).await?;
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT c.data FROM topology_cycles c JOIN sessions s ON s.id=c.lead WHERE s.realm=? ORDER BY c.lead,c.id")
+            .bind(&lead.realm)
+            .fetch_all(&st.store.pool)
+            .await?;
+    let cycles = rows.iter().map(|s| serde_json::from_str(s)).collect::<Result<Vec<BatchCycle>, _>>()?;
     let n = usize::try_from(def.threshold.max(1)).unwrap_or(5);
-    measure(st, &topology, &lead.realm, &batches, n, now).await?;
+    measure(st, &topology, &lead.realm, &batches, &cycles, n, now).await?;
     let finished = batches.iter().filter(|b| b.lead == lead.id && matches!(b.state, BatchState::Green | BatchState::Red)).count();
     let cursor = format!("topology.throughput.look.{}", lead.id);
     let last = st.store.setting(&cursor).await?.and_then(|s| serde_json::from_str::<(usize, i64)>(&s).ok());
@@ -109,12 +317,19 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
     }) {
         return Ok(());
     }
-    let current = crate::batches::batch_stats(&topology.id, topology.revision, &lead.realm, &batches, now);
-    let previous =
-        (topology.revision > 1).then(|| crate::batches::batch_stats(&topology.id, topology.revision - 1, &lead.realm, &batches, now));
+    let stats = |revision| {
+        let mut stats = crate::batches::batch_stats(&topology.id, revision, &lead.realm, &batches, now);
+        crate::batches::add_cycle_stats(&mut stats, &batches, &cycles, now);
+        stats
+    };
+    let current = stats(topology.revision);
+    let previous = (topology.revision > 1).then(|| stats(topology.revision - 1));
     // Detect queue problems on this board only, not across unrelated leads.
     let board: Vec<_> = batches.iter().filter(|b| b.lead == lead.id).cloned().map(|b| crate::batches::batch_detail(b, now)).collect();
-    let detected = checks(&current, &board);
+    let board_cycles: Vec<_> = cycles.into_iter().filter(|c| c.lead == lead.id).collect();
+    let roles = role_activity(st, lead, &topology).await?;
+    let utilization = observed_builds(st, lead, &topology, &board_cycles, now).await?;
+    let detected = checks(&current, &board, &board_cycles, &roles, &utilization, now);
     // Include the samples underlying both aggregate revisions, not just the
     // waking lead's samples. Integration masking still uses every revision.
     let details = batches
@@ -126,7 +341,8 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
         .cloned()
         .map(|b| crate::batches::batch_detail(b, now))
         .collect();
-    let evidence = Evidence { checks: detected, topology, current, previous, details };
+    let cycles = board_cycles.into_iter().filter(|c| c.topology_id == topology.id && c.topology_revision == topology.revision).collect();
+    let evidence = Evidence { checks: detected, topology, current, previous, details, cycles, roles, utilization };
     let answer = word(&evidence, |data| async move {
         if def.daily_tokens > 0 && crate::watchers::spent(st, &def.name).await >= def.daily_tokens as i64 {
             return Err(bad_request("throughput watcher is over its daily budget"));
@@ -188,10 +404,15 @@ async fn open(
             format!("Improve topology: {}", after.name)
         },
         document: format!(
-            "{}\n\nExpected effect: {effect}\n\n{}\n\nBatch evidence:\n```json\n{}\n```",
+            "{}\n\nExpected effect: {effect}\n\n{}\n\nThroughput evidence:\n```json\n{}\n```",
             evidence.checks.join("\n"),
             diff(&evidence.topology, &after)?,
-            serde_json::to_string_pretty(&json!({"current": evidence.current, "previous": evidence.previous}))?
+            serde_json::to_string_pretty(&json!({
+                "current": evidence.current,
+                "previous": evidence.previous,
+                "roles": evidence.roles,
+                "utilization": evidence.utilization.iter().filter(|u| u.is_low()).collect::<Vec<_>>()
+            }))?
         ),
         context: json!({"topology_proposal": {"before": evidence.topology, "after": after, "baseline": evidence.current, "checks": evidence.checks, "reverting": reverting}}),
         source: "topology-throughput".into(),
@@ -239,7 +460,7 @@ pub(crate) async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option
     Ok(())
 }
 
-/// Compare the same five metrics, with a 10% noise band. Any material
+/// Compare batch and cycle metrics with a 10% noise band. Any material
 /// regression wins over an improvement elsewhere; absent samples are neutral.
 fn comparison(before: &TopologyBatchStats, after: &TopologyBatchStats) -> (&'static str, Value) {
     use BatchState::*;
@@ -262,6 +483,9 @@ fn comparison(before: &TopologyBatchStats, after: &TopologyBatchStats) -> (&'sta
             after.median_duration_ms_by_state.get(&ChangesRequested).copied(),
             false,
         ),
+        ("builds per cycle", before.builds_per_cycle, after.builds_per_cycle, false),
+        ("batches per cycle", before.batches_per_cycle, after.batches_per_cycle, true),
+        ("accepted wait for cycle ms", before.accepted_wait_for_cycle_ms, after.accepted_wait_for_cycle_ms, false),
     ];
     let mut better = false;
     let mut worse = false;
@@ -288,7 +512,15 @@ fn comparison(before: &TopologyBatchStats, after: &TopologyBatchStats) -> (&'sta
     )
 }
 
-async fn measure(st: &HeadState, topology: &Topology, realm: &str, batches: &[Batch], n: usize, now: i64) -> anyhow::Result<()> {
+async fn measure(
+    st: &HeadState,
+    topology: &Topology,
+    realm: &str,
+    batches: &[Batch],
+    cycles: &[BatchCycle],
+    n: usize,
+    now: i64,
+) -> anyhow::Result<()> {
     for d in proposals(st, realm, &topology.id).await? {
         let _guard = crate::card_chat::lock(st, d.id).await;
         let Some(d) = crate::decisions::get(st, d.id).await? else { continue };
@@ -297,10 +529,11 @@ async fn measure(st: &HeadState, topology: &Topology, realm: &str, batches: &[Ba
         if !p["measurement"].is_null() {
             continue;
         }
-        let after = crate::batches::batch_stats(&topology.id, revision, realm, batches, now);
+        let mut after = crate::batches::batch_stats(&topology.id, revision, realm, batches, now);
         if after.finished_batches < n {
             continue;
         }
+        crate::batches::add_cycle_stats(&mut after, batches, cycles, now);
         let before: TopologyBatchStats = serde_json::from_value(p["baseline"].clone())?;
         let (result, numbers) = comparison(&before, &after);
         // A revert is another ordinary decision, never an automatic edit.
@@ -313,6 +546,9 @@ async fn measure(st: &HeadState, topology: &Topology, realm: &str, batches: &[Ba
                 current: after.clone(),
                 previous: Some(before),
                 details: vec![],
+                cycles: vec![],
+                roles: RoleActivity::default(),
+                utilization: vec![],
                 checks: vec![format!("Revision {revision} measured worse: {numbers}")],
             };
             open(st, realm, &evidence, revert, "Restore the previous playbook and roles after a measured regression.", Some(d.id)).await?;
@@ -338,6 +574,7 @@ mod tests {
     use super::*;
     use crate::realms::HOME;
     use c6_api::topology::{BatchChange, Role, RoleCapabilities};
+    use prost::Message as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn topology() -> Topology {
@@ -363,6 +600,7 @@ mod tests {
             owner: "producer".into(),
             topology_id: Some(topology.id.clone()),
             topology_revision: Some(topology.revision),
+            cycle: None,
             title: "Widget batch".into(),
             branch: None,
             commits: vec![],
@@ -402,7 +640,220 @@ mod tests {
     fn evidence(topology: Topology, batches: &[Batch], now: i64) -> Evidence {
         let current = stats(&topology, batches, now);
         let details = batches.iter().cloned().map(|b| crate::batches::batch_detail(b, now)).collect::<Vec<_>>();
-        Evidence { checks: checks(&current, &details), topology, current, previous: None, details }
+        let roles = RoleActivity::default();
+        Evidence {
+            checks: checks(&current, &details, &[], &roles, &[], now),
+            topology,
+            current,
+            previous: None,
+            details,
+            cycles: vec![],
+            roles,
+            utilization: vec![],
+        }
+    }
+
+    fn cycle(topology: &Topology) -> BatchCycle {
+        use c6_api::topology::BuildKind;
+        let builds = [BuildKind::Red, BuildKind::Green, BuildKind::Gate]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| CycleBuild {
+                name: format!("build-{i}"),
+                kind,
+                batches: vec!["batch-0".into()],
+                tests: vec!["widget".into()],
+                command: format!("compile-widget {i}"),
+                dropped_batches: vec![],
+                started_at: None,
+                ended_at: None,
+                exit: None,
+                evidence: vec![],
+            })
+            .collect();
+        BatchCycle {
+            id: "cycle-0".into(),
+            lead: "session".into(),
+            topology_id: topology.id.clone(),
+            topology_revision: topology.revision,
+            integrator: "integrator-task".into(),
+            batches: vec!["batch-0".into()],
+            builds,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn only_actual_started_builds_count_and_drop_rebuilds_are_excluded() {
+        let topology = topology();
+        let current = stats(&topology, &[], 100);
+        let mut cycle = cycle(&topology);
+        for (i, build) in cycle.builds.iter_mut().take(2).enumerate() {
+            build.started_at = Some(i as i64);
+        }
+        let check = |cycle: &BatchCycle, now| checks(&current, &[], std::slice::from_ref(cycle), &RoleActivity::default(), &[], now);
+        assert!(check(&cycle, 100).is_empty()); // Last build only planned.
+        cycle.builds[2].started_at = Some(200);
+        assert!(check(&cycle, 199).is_empty());
+        assert!(check(&cycle, 200)[0].contains("3 builds started"));
+        cycle.builds[2].dropped_batches.push("batch-0".into());
+        assert!(check(&cycle, 200).is_empty());
+    }
+
+    fn started_role(role: &str) -> Vec<u8> {
+        SessionEvent {
+            kind: Some(session_event::Kind::Started(c6_proto::SessionStarted { topology_role: role.into(), ..Default::default() })),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn waiting_submitted_or_accepted_is_masked_by_old_revision_or_runtime_integrator() {
+        let topology = topology();
+        let now = WAIT_MS as i64;
+        for state in [BatchState::Submitted, BatchState::Accepted] {
+            let e = evidence(topology.clone(), &[batch(0, &topology, &[(state, 0)])], now);
+            let check = |cycles: &[BatchCycle], roles: &RoleActivity, at| checks(&e.current, &e.details, cycles, roles, &[], at);
+            let mut roles = RoleActivity::default();
+            let role = started_role("integrator");
+            roles.observe("task".into(), "idle", &role).unwrap();
+            assert!(check(&[], &roles, now - 1).is_empty());
+            assert!(check(&[], &roles, now)[0].contains("Integrator idle"));
+            let mut old = cycle(&topology);
+            old.topology_revision -= 1;
+            old.builds[0].started_at = Some(now - 1);
+            assert!(check(std::slice::from_ref(&old), &roles, now).is_empty());
+            old.builds[0].ended_at = Some(now);
+            assert!(check(&[old], &roles, now)[0].contains("Integrator idle"));
+            roles.observe("task".into(), "running", &role).unwrap();
+            assert!(check(&[], &roles, now).is_empty());
+            let mut enrolled = e.details.clone();
+            enrolled[0].batch.cycle = Some("planned-cycle".into());
+            let checks = checks(&e.current, &enrolled, &[], &RoleActivity::default(), &[], now);
+            assert_eq!(checks.iter().any(|s| s.contains("Integrator idle")), state == BatchState::Accepted);
+        }
+    }
+
+    #[test]
+    fn uncycled_fixes_demonstrate_idle_or_below_default_implementers() {
+        let topology = topology();
+        let now = WAIT_MS as i64;
+        let mut roles = RoleActivity { implementer_default: 2, ..Default::default() };
+        let role = started_role("implementer");
+        let mut batches = [batch(0, &topology, &[(BatchState::Submitted, 0)]), batch(1, &topology, &[(BatchState::Accepted, 0)])];
+        let check = |batches: &[Batch], roles: &RoleActivity, at| {
+            let e = evidence(topology.clone(), batches, at);
+            checks(&e.current, &e.details, &[], roles, &[], at).into_iter().find(|s| s.contains("Implementer capacity"))
+        };
+        assert!(check(&batches, &roles, now - 1).is_none());
+        assert!(check(&batches, &roles, now).unwrap().contains("0/2 running, 0 idle; 1 submitted and 1 accepted"));
+        batches[1].cycle = Some("cycle-0".into());
+        roles.observe("first".into(), "running", &role).unwrap();
+        assert!(check(&batches, &roles, now).unwrap().contains("1/2 running, 0 idle; 1 submitted and 0 accepted"));
+        roles.observe("second".into(), "running", &role).unwrap();
+        assert!(check(&batches, &roles, now).is_none());
+        roles.observe("idle".into(), "idle", &role).unwrap();
+        assert!(check(&batches, &roles, now).unwrap().contains("2/2 running, 1 idle"));
+        assert!(check(&batches[1..], &RoleActivity { implementer_default: 2, ..Default::default() }, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn runtime_role_activity_is_scoped_to_the_nearest_board() {
+        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let topology = topology();
+        for (id, parent, status, role) in [
+            ("producer", "session", "running", "implementer"),
+            ("idle-producer", "session", "idle", "implementer"),
+            ("nested-lead", "session", "idle", "lead"),
+            ("nested-integrator", "nested-lead", "running", "integrator"),
+        ] {
+            sqlx::query(
+                "INSERT INTO sessions (id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm,parent_id,parent_call_id) \
+                 VALUES (?, '', 'Widget', '', 'cc', 'opus', ?, 1, 1, ?, ?, 'task')",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(HOME)
+            .bind(parent)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO events (session_id,seq,ts,data) VALUES (?,1,1,?)")
+                .bind(id)
+                .bind(started_role(role))
+                .execute(&st.store.pool)
+                .await
+                .unwrap();
+        }
+        for id in ["session", "nested-lead"] {
+            let command = c6_proto::SessionCommand {
+                session_id: id.into(),
+                kind: Some(c6_proto::session_command::Kind::Create(c6_proto::CreateSession {
+                    topology_json: Some(serde_json::to_string(&topology).unwrap()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            sqlx::query("INSERT INTO commands (id,session_id,worker_id,data,created_at) VALUES (?,?, '',?,1)")
+                .bind(format!("create-{id}"))
+                .bind(id)
+                .bind(command.encode_to_vec())
+                .execute(&st.store.pool)
+                .await
+                .unwrap();
+        }
+        let lead = st.store.session("session").await.unwrap().unwrap();
+        let actual = role_activity(st, &lead, &topology).await.unwrap();
+        assert_eq!(actual.running_implementers, ["producer"]);
+        assert_eq!(actual.idle_implementers, ["idle-producer"]);
+        assert!(actual.running_integrators.is_empty());
+        let nested = st.store.session("nested-lead").await.unwrap().unwrap();
+        let actual = role_activity(st, &nested, &topology).await.unwrap();
+        assert_eq!(actual.running_integrators, ["nested-integrator"]);
+        assert!(actual.running_implementers.is_empty());
+        head.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn serial_build_chain_requires_matching_lease_and_observed_low_cpu_majority() {
+        use c6_api::machines::MachineBuildLease;
+        let topology = topology();
+        let mut cycle = cycle(&topology);
+        cycle.builds[0].started_at = Some(0);
+        let build = &cycle.builds[0];
+        let sample = |at_ms, cpu_percent, queued| MachineSample {
+            at_ms,
+            cpu_percent,
+            cpu_count: 8,
+            build_leases: vec![MachineBuildLease {
+                session_id: cycle.integrator.clone(),
+                command: build.command.clone(),
+                namespace: "/workspace/output".into(),
+                queued,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let points: Vec<_> = [10, 20, 30, 40, 50, 60, 70].into_iter().map(|t| sample(t, 20.0, false)).collect();
+        let check = |p: &[MachineSample], now| build_utilization(&cycle, build, "worker-a", p, 20, now);
+        let evidence = check(&points, 100).unwrap();
+        assert_eq!((evidence.covered_ms, evidence.low_ms, evidence.elapsed_ms), (60, 60, 100));
+        assert_eq!(evidence.average_cpu_percent, 20.0);
+        let current = stats(&topology, &[], 100);
+        let found = checks(&current, &[], &[cycle.clone()], &RoleActivity::default(), &[evidence], 100);
+        assert!(found[0].contains("serial build chain"));
+        assert!(!check(&points, 120).unwrap().is_low()); // Exactly half.
+        assert!(check(&[], 100).is_none());
+        assert!(check(&[sample(10, 1.0, false), sample(70, 1.0, false)], 100).is_none()); // Gap.
+        assert!(check(&[sample(10, 1.0, true), sample(20, 1.0, true)], 100).is_none()); // Queued.
+        let mut wrong = sample(20, 1.0, false);
+        wrong.build_leases[0].command = "other-widget".into();
+        assert!(check(&[sample(10, 1.0, false), wrong], 100).is_none());
+        let busy: Vec<_> = [10, 20, 30, 40, 50, 60, 70].into_iter().map(|t| sample(t, 25.0, false)).collect();
+        assert!(!check(&busy, 100).unwrap().is_low());
     }
 
     #[test]
@@ -461,6 +912,22 @@ mod tests {
         assert!(!due(5, Some((5, 100)), 5, 99));
     }
 
+    #[test]
+    fn cycle_measurement_compares_direction_and_ignores_missing_samples() {
+        let topology = topology();
+        let mut before = stats(&topology, &[], 1000);
+        let mut after = before.clone();
+        after.builds_per_cycle = Some(2.0);
+        after.batches_per_cycle = Some(4.0);
+        after.accepted_wait_for_cycle_ms = Some(200.0);
+        assert_eq!(comparison(&before, &after).0, "no change");
+        before.builds_per_cycle = Some(3.0);
+        before.batches_per_cycle = Some(2.0);
+        before.accepted_wait_for_cycle_ms = Some(300.0);
+        assert_eq!(comparison(&before, &after).0, "improved");
+        assert_eq!(comparison(&after, &before).0, "worse");
+    }
+
     #[tokio::test]
     async fn healthy_evidence_never_calls_model_triggered_evidence_calls_once() {
         let calls = AtomicUsize::new(0);
@@ -515,8 +982,30 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let mut cycle = cycle(&topology);
+        for build in &mut cycle.builds {
+            build.started_at = Some(200);
+            build.ended_at = Some(300);
+            build.exit = Some(0);
+        }
+        cycle.builds[2].dropped_batches.push("batch-0".into());
+        sqlx::query("INSERT INTO topology_cycles(lead,id,data) VALUES (?,?,?)")
+            .bind(&lead.id)
+            .bind(&cycle.id)
+            .bind(serde_json::to_string(&cycle).unwrap())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
         run(st, &def, &lead, 1000).await.unwrap();
-        assert!(mock.requests().is_empty(), "N healthy batches must not ask a model");
+        assert!(mock.requests().is_empty(), "healthy batches and cycles must not ask a model");
+        cycle.builds[2].dropped_batches.clear();
+        sqlx::query("UPDATE topology_cycles SET data=? WHERE lead=? AND id=?")
+            .bind(serde_json::to_string(&cycle).unwrap())
+            .bind(&lead.id)
+            .bind(&cycle.id)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
         for i in 5..7 {
             let batch = batch(i, &topology, &[(BatchState::Submitted, 1000)]);
             sqlx::query("INSERT INTO topology_batches(lead,id,data) VALUES (?,?,?)")
@@ -535,6 +1024,7 @@ mod tests {
         let cards = proposals(st, HOME, &topology.id).await.unwrap();
         assert_eq!(cards.len(), 1);
         assert!(cards[0].document.contains("Lead review queue: 2"));
+        assert!(cards[0].document.contains("cycle-0: 3 builds started"));
         run(st, &def, &lead, 1001 + DAY_MS).await.unwrap();
         assert_eq!(mock.requests().len(), 1, "one call per triggered look, not per tick");
         head.shutdown().await.unwrap();
@@ -597,10 +1087,10 @@ mod tests {
             .unwrap();
             let current = crate::topologies::get(st, HOME, &before.id).await.unwrap();
             let batches = finished(&current, 5, review_ms, green);
-            measure(st, &current, HOME, &batches[..4], 5, 1000).await.unwrap();
+            measure(st, &current, HOME, &batches[..4], &[], 5, 1000).await.unwrap();
             assert!(crate::decisions::get(st, d.id).await.unwrap().unwrap().context["topology_proposal"]["measurement"].is_null());
-            measure(st, &current, HOME, &batches, 5, 1000).await.unwrap();
-            measure(st, &current, HOME, &batches, 5, 2000).await.unwrap();
+            measure(st, &current, HOME, &batches, &[], 5, 1000).await.unwrap();
+            measure(st, &current, HOME, &batches, &[], 5, 2000).await.unwrap();
             let measured = crate::decisions::get(st, d.id).await.unwrap().unwrap();
             assert_eq!(measured.context["topology_proposal"]["measurement"]["result"], expected);
             let thread = crate::card_chat::get(st, d.id).await.unwrap();

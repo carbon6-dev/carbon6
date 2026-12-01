@@ -506,6 +506,65 @@ async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries()
 }
 
 #[tokio::test]
+async fn topology_role_default_does_not_cap_parallel_tasks() {
+    let mut env = Env::new().await;
+    env.http = reqwest::Client::builder()
+        .default_headers([(reqwest::header::HeaderName::from_static("x-c6-realm"), "home".parse().unwrap())].into_iter().collect())
+        .build()
+        .unwrap();
+    env.put("settings/subagent-limits", json!({"max_depth": 1, "max_running": 2})).await;
+    let topology = env
+        .post(
+            "topologies?realm=home",
+            json!({"id":"", "name":"Widget reviews", "kind":"review", "playbook":"Review independent widget labels.",
+                "roles":[{"name":"lead", "count":1, "prompt":"Assign reviews", "capabilities":{}},
+                         {"name":"reviewer", "count":1, "prompt":"Review the assigned widget", "capabilities":{"read_only":true}}]}),
+        )
+        .await;
+    let running = env.worker().await;
+    let task = |prompt: &str, background| {
+        (
+            "task".into(),
+            json!({"description":"Review widget label", "role":"reviewer", "prompt":prompt, "run_in_background":background}).to_string(),
+        )
+    };
+    env.mock.push(Reply::ToolCalls(vec![task("WIDGET-ONE", true), task("WIDGET-TWO", true)]));
+    let try_third = env.mock.push_gated_about(r#""tool_call_id":"call_1_task""#, Reply::ToolCalls(vec![task("WIDGET-THREE", false)]));
+    let prompts = [r#"WIDGET-ONE\n\n---\n"#, r#"WIDGET-TWO\n\n---\n"#];
+    let gates = prompts.map(|prompt| env.mock.push_gated_about(prompt, Reply::Text("Widget review done.".into())));
+    env.mock.push_about("2 subagents are already working", Reply::Text("Both reviewer slots are in use.".into()));
+    let lead: Session = serde_json::from_value(
+        env.post(
+            "sessions",
+            json!({"worker_id":running.worker().identity.meta.worker_id.0, "cwd":env.project.path(),
+                "connection_id":env.connection, "model":"original-model", "prompt":"WIDGET-LEAD", "topology":topology["id"]}),
+        )
+        .await,
+    )
+    .unwrap();
+    // Both role instances must be active before attempting the third. No
+    // fixed delay or model ordering between the two children is assumed.
+    eventually("two reviewers with a count of one to be running", async || {
+        let requests = env.mock.requests();
+        prompts.iter().all(|prompt| requests.iter().any(|r| r["messages"].to_string().contains(prompt))).then_some(())
+    })
+    .await;
+    try_third.notify_one();
+    let events = env.ended(&lead.id, 1).await;
+    assert_eq!(events.iter().filter(|event| matches!(&event.kind, EventKind::SubagentSpawned { .. })).count(), 2);
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::ToolResult { tool, is_error: true, output, .. }
+            if tool == "task" && output.contains("2 subagents are already working")
+    )));
+    for gate in gates {
+        gate.notify_one();
+    }
+    running.stop().await;
+    env.head.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn revoking_catalog_entries_removes_both_their_advertisement_and_execution() {
     let env = Env::new().await;
     env.skills(json!([{"name": "revoked-skill", "description": "SPEC-REVOKED-SKILL", "body": "SPEC-SECRET-BODY"}])).await;

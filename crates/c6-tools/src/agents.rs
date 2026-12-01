@@ -256,7 +256,7 @@ impl Tool for Task {
             "model": {"type": "string", "description": "The model to run it on, when the user asks for one (a model id, or connection/model); omit for the default"},
             "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Its reasoning effort, when the user asks for one; omit for the default"}
         });
-        properties["role"] = json!({"type": "string", "description": "Optional role from the current session's topology (not for template or named-agent Tasks)"});
+        properties["role"] = json!({"type": "string", "description": "Role from the current topology for this one subagent. The role count is a planning default, not a cap; use separate Task calls within the existing subagent limits. Not for template or named-agent Tasks."});
         if self.background {
             properties["run_in_background"] = json!({"type": "boolean", "description": format!("Start it in the background and continue; its report arrives as a notice when it finishes (stop it with {})", self.kill_tool)});
             properties["group"] =

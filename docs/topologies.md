@@ -58,6 +58,22 @@ make no model call. Queue waits must reach ten minutes; quality checks need at
 least three samples. Only a triggered check makes one wording call, using the
 editable `topology.throughput` prompt.
 
+Cycle-aware checks also report more than two started builds in a cycle
+(excluding recorded drop rebuilds), ready/submitted or accepted batches waiting
+while integration is idle, and finished/submitted or accepted fixes outside
+any cycle while implementer capacity is idle or below its default count.
+Waiting checks keep the ten-minute threshold and consider active integration
+on older revisions of the same board, not unrelated leads.
+
+The watcher can report a possible **serial build chain** when Machines samples
+match the integrator's active build lease and command: observed machine CPU
+averages below 25% of all cores and low-CPU intervals cover more than half the
+build's elapsed time. Machine-wide CPU is a conservative upper bound, not a
+per-process attribution. Missing samples, unmatched leases, long gaps, and
+unknown capacity are not evidence of low utilization. These checks only feed
+the existing evidence-and-human-proposal path; none edits prompts or schedules
+work automatically.
+
 The resulting ordinary decision card includes evidence, an exact playbook/role
 diff and the expected effect. Use Discuss to question its reasoning. Only a
 human browser acceptance applies the edit through the normal topology history
@@ -78,19 +94,33 @@ live on existing decisions, not in a trial store. No spending evaluation runs.
 
 **Supervised batch development** (kind `development`) is seeded as JSON data
 on first use. Seeding is idempotent and never replaces an edited record.
-The original, unedited system seed is upgraded once to a new revision granting
-the lead push permission; edited copies are left untouched, including copies
-whose text was later restored. Existing session snapshots keep their revision.
+An original, unedited revision-1 system seed first receives the revision-2
+lead-push permission update. An exact, unedited revision-2 system seed then
+receives the revision-3 parallelism playbook. Edited copies are left untouched,
+including copies whose text was later restored. A fresh record starts at
+revision 1 with the current playbook; existing session snapshots retain their
+applied revision until refreshed.
 
-- **lead** is this session: plan batches, review every implementer diff for
-  architecture and duplication, request changes and keep the work on track.
+- **lead** is this session: start or assign all independent work and fixes
+  simultaneously within the subagent limits. Review every implementer diff for
+  architecture and duplication, request changes from the producer, and keep
+  the integrator supplied with accepted work for fewer, fuller cycles.
   With explicit user approval, the lead may push the integrated branch itself
   (for example, to start CI early), rather than asking a busy integrator to do it;
-- **implementer × 3**: own worktree, never build, submit complete batches and
-  fold the integrator's findings into the next batch;
-- **integrator × 1**: take every accepted batch, run the project contract's
-  validation commands under leases, fix integration-only problems by root
-  cause and push only as the contract's approvals allow.
+- **implementer (default: 3)**: own worktree, never build, submit complete
+  batches, and take the next independent item without waiting for integration.
+  When red/green verification applies, identify the test-only commit, fix
+  commit and named regressions in the hand-off;
+- **integrator (default: 1)**: combine all ready accepted batches in a cycle
+  and record the build plan on the batches board before building. For red,
+  apply all test-only commits to the common base and run every named test in
+  one invocation; attribute assertion failures by test name. If compilation
+  fails, mechanically repair the combination or drop the blocking batch and
+  rebuild the remaining combination, never one batch at a time. For green,
+  apply the production commits, rerun the same tests together and run all
+  contract gates. Run independent tests and benchmarks concurrently within
+  contract and lease limits, and report builds per cycle. Fix integration-only
+  problems by root cause and push only as the contract's approvals allow.
 
 The playbook describes batching, pipelining and routing failures back to the
 producer. Every word is editable data. Project validation commands and approval
@@ -135,6 +165,11 @@ Task's optional `role` names a role of the parent session's topology. The child
 gets that role's instructions and capabilities in its spec; `own_worktree`
 uses the existing subagent worktree option. An unknown role is rejected, not
 silently treated as a plain subagent.
+
+The role's count is a planning default, not a maximum or an automatic launch
+count. Each Task starts one child; issue separate calls to start more than the
+default when work is independent. Every call obeys the existing tree-wide
+subagent concurrency and depth settings.
 
 Unlabelled descendants inherit the caller's restrictions; a non-lead role
 cannot delegate broader permissions to itself. Role Tasks do not combine with
@@ -199,6 +234,42 @@ integrator can send findings to its owner, who addresses them in a **new**
 batch. This guard does not schedule work, attest that review occurred, or
 verify command exits. The session UI keeps the compact read-only list.
 
+### Cycle plans and build records
+
+Before running any build, the integrator takes all ready, accepted batches
+with `batches` action `cycle_create`. Supply `batches` (the ids taken together)
+and `builds`: each planned invocation has a unique `name`, `kind`
+(`red`, `green` or `gate`), the applied `batches`, optional `tests` names, and
+the exact `command`. This links each accepted batch to one durable cycle,
+recording the integrator and its applied topology revision. A batch cannot
+join two cycles; follow-up fixes are new batches, not rewritten history.
+
+Plan **one combined red invocation** with every batch's test-only commits
+applied together and every named regression selected. Attribute each expected
+assertion failure by test name: a compile error or one failed assertion is not
+proof that every regression reproduced. Then plan **one combined green
+invocation** with all fixes, those same regressions and full gates. Repair
+mechanical compile failures or drop the offending batch and rebuild the
+combination; do not switch to per-batch validation. Independent test or
+benchmark steps may run concurrently under the existing leases when cores
+would otherwise be idle.
+
+For each invocation, use `build_start` with `cycle` and `build` (its planned
+name), then `build_finish` with `exit` and nonempty durable `evidence`, including
+test-level results. Head timestamps record the start and end. Finished results
+are immutable. `build_plan` appends revised invocations to the original plan;
+it never erases a failed build. A rebuild's `dropped_batches` must exclude
+exactly those batches from a previous failed build of the same kind. These
+drop rebuilds remain visible but are exempt from the watcher's two-build
+budget. Mechanical rebuilds still count.
+
+Only a role with `may_build` may create a cycle, and only its integrator may
+append plans or record results. Normal leases, approvals and batch handoff
+rules still apply; recording a plan grants no execution permission. The
+`batches` tool's `list` result is `{batches, cycles}`, retaining plans, build
+counts and evidence across restarts. The existing HTTP batch list remains an
+array, and the session UI shows each batch's cycle id.
+
 ### Revision and metrics
 
 Each new batch records the topology id and generic record version applied to
@@ -224,6 +295,15 @@ not silently assigned a revision.
   one submission and no change request, divided by all finished (`green` or
   `red`) batches. Review and change-request means use all batches in the cohort,
   including open ones. Rates with no eligible denominator are null.
+- Cycle statistics include `cycles`, `builds_per_cycle` (started invocations,
+  not unexecuted plans, including failed and drop rebuilds), and
+  `batches_per_cycle`, grouped by the cycle creator's applied revision.
+  `accepted_wait_for_cycle_ms` is the mean time from first acceptance to
+  cycle creation for batches created on the requested revision; accepted batches
+  still waiting contribute through `as_of`. Legacy batches already integrated
+  without a cycle are omitted from this wait mean. A cycle can combine accepted batches
+  from older revisions without changing their provenance. No cycles or no
+  accepted batches produces null means, not fabricated zero waits.
 - Accepted wait without integration is a **board-derived idle proxy**, not
   integrator utilization. On each board, take the union of this revision's
   accepted-wait intervals and subtract periods when any batch on that board
@@ -239,7 +319,10 @@ Written regressions cover validation, seed preservation, old contracts and the
 default field, session snapshots and prompt rendering, Task role propagation,
 build refusal on both agent paths, durable batch changes and owner notices,
 all state-transition pairs and review authorization, revision provenance and
-replication lag, state-duration/statistics arithmetic, live lead/role refresh,
+replication lag, cycle planning/claims/build clocks and immutable results,
+cycle statistics and legacy waits, default role counts below tree limits,
+healthy and unhealthy throughput patterns with injected clocks and lease samples,
+state-duration/statistics arithmetic, live lead/role refresh,
 and catalog routes. The registered browser regression picks a topology for a
 synthetic project at 1440px and 390px on native and Linux navigator platforms.
 These tests are **not run** in the implementing worktree; integration

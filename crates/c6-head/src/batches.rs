@@ -8,8 +8,8 @@ use axum::{
     routing::get,
 };
 use c6_api::topology::{
-    Batch, BatchAction, BatchChange, BatchDetail, BatchFinding, BatchState, Role, Topology, TopologyBatchStats, TopologyQuery,
-    allowed_batch_transition,
+    Batch, BatchAction, BatchChange, BatchCycle, BatchDetail, BatchFinding, BatchState, CycleBuild, CycleBuildPlan, Role, Topology,
+    TopologyBatchStats, TopologyQuery, allowed_batch_transition,
 };
 use c6_core::{WorkerId, now_ms};
 use c6_proto::{SessionCommand, UserInput, session_command, session_event};
@@ -83,7 +83,16 @@ async fn get_stats(
     .await
     .map_err(anyhow::Error::from)?;
     let batches = rows.iter().map(|row| serde_json::from_str(row)).collect::<Result<Vec<Batch>, _>>().map_err(anyhow::Error::from)?;
-    Ok(Json(batch_stats(&id, revision, &realm, &batches, now_ms())))
+    let rows: Vec<String> = sqlx::query_scalar("SELECT c.data FROM topology_cycles c JOIN sessions s ON s.id=c.lead WHERE s.realm=?")
+        .bind(&realm)
+        .fetch_all(&st.store.pool)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let cycles = rows.iter().map(|row| serde_json::from_str(row)).collect::<Result<Vec<BatchCycle>, _>>().map_err(anyhow::Error::from)?;
+    let now = now_ms();
+    let mut stats = batch_stats(&id, revision, &realm, &batches, now);
+    add_cycle_stats(&mut stats, &batches, &cycles, now);
+    Ok(Json(stats))
 }
 
 // HTTP callers can read; only the session-scoped worker RPC writes here.
@@ -106,7 +115,7 @@ pub(crate) async fn for_session(st: &HeadState, worker: WorkerId, from: &Session
 
 /// Match only session topology membership written by the runtime, never a
 /// prompt, label or an agent-supplied lead id.
-async fn board(conn: &mut SqliteConnection, session: &SessionRow) -> anyhow::Result<SessionRow> {
+pub(crate) async fn board(conn: &mut SqliteConnection, session: &SessionRow) -> anyhow::Result<SessionRow> {
     if session.observed {
         return Err(forbidden("observed sessions do not have a batch board"));
     }
@@ -192,6 +201,121 @@ async fn list(conn: &mut SqliteConnection, lead: &str) -> anyhow::Result<Vec<Bat
     let data: Vec<String> =
         sqlx::query_scalar("SELECT data FROM topology_batches WHERE lead = ? ORDER BY id").bind(lead).fetch_all(conn).await?;
     Ok(data.iter().map(|data| serde_json::from_str(data)).collect::<Result<_, _>>()?)
+}
+
+pub(crate) async fn cycles(conn: &mut SqliteConnection, lead: &str) -> anyhow::Result<Vec<BatchCycle>> {
+    let data: Vec<String> =
+        sqlx::query_scalar("SELECT data FROM topology_cycles WHERE lead=? ORDER BY id").bind(lead).fetch_all(conn).await?;
+    Ok(data.iter().map(|data| serde_json::from_str(data)).collect::<Result<_, _>>()?)
+}
+
+async fn load_cycle(conn: &mut SqliteConnection, lead: &str, id: &str) -> anyhow::Result<BatchCycle> {
+    let data: String = sqlx::query_scalar("SELECT data FROM topology_cycles WHERE lead=? AND id=?")
+        .bind(lead)
+        .bind(id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| not_found("no such cycle on this board"))?;
+    Ok(serde_json::from_str(&data)?)
+}
+
+async fn save_batch(conn: &mut SqliteConnection, batch: &Batch) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO topology_batches (lead, id, data) VALUES (?, ?, ?) ON CONFLICT(lead, id) DO UPDATE SET data = excluded.data")
+        .bind(&batch.lead)
+        .bind(&batch.id)
+        .bind(serde_json::to_string(batch)?)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn save_cycle(conn: &mut SqliteConnection, cycle: &BatchCycle) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO topology_cycles (lead,id,data) VALUES (?,?,?) ON CONFLICT(lead,id) DO UPDATE SET data=excluded.data")
+        .bind(&cycle.lead)
+        .bind(&cycle.id)
+        .bind(serde_json::to_string(cycle)?)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+fn plan_builds(cycle: &mut BatchCycle, plans: Vec<CycleBuildPlan>) -> anyhow::Result<()> {
+    if plans.is_empty() || cycle.builds.len().saturating_add(plans.len()) > 64 {
+        return Err(bad_request("plan between 1 and 64 builds per cycle"));
+    }
+    for mut plan in plans {
+        plan.name = checked_text(&plan.name, "build name", 128)?;
+        plan.command = checked_text(&plan.command, "build command", 8_000)?;
+        check_refs(&plan.batches)?;
+        check_refs(&plan.dropped_batches)?;
+        if plan.tests.len() > 128 || plan.tests.iter().any(|test| test.trim().is_empty() || test.len() > 512) {
+            return Err(bad_request("provide at most 128 nonempty test names of at most 512 bytes"));
+        }
+        let applied: std::collections::BTreeSet<_> = plan.batches.iter().collect();
+        let dropped: std::collections::BTreeSet<_> = plan.dropped_batches.iter().collect();
+        if applied.is_empty()
+            || applied.len() != plan.batches.len()
+            || dropped.len() != plan.dropped_batches.len()
+            || !applied.is_disjoint(&dropped)
+            || applied.iter().chain(dropped.iter()).any(|id| !cycle.batches.contains(id))
+            || cycle.builds.iter().any(|build| build.name == plan.name)
+        {
+            return Err(bad_request("build names must be unique; applied and dropped batches must be distinct members of the cycle"));
+        }
+        if !dropped.is_empty()
+            && !cycle.builds.iter().any(|build| {
+                build.kind == plan.kind
+                    && build.exit.is_some_and(|exit| exit != 0)
+                    && dropped.iter().all(|id| build.batches.contains(id))
+                    && build.batches.iter().filter(|id| !dropped.contains(id)).collect::<std::collections::BTreeSet<_>>() == applied
+            })
+        {
+            return Err(bad_request("a drop rebuild must follow a failed build of the same kind, excluding exactly the named batches"));
+        }
+        cycle.builds.push(CycleBuild::from(plan));
+    }
+    Ok(())
+}
+
+fn record_build(cycle: &mut BatchCycle, name: &str, result: Option<(i32, Vec<String>)>, now: i64) -> anyhow::Result<()> {
+    let build = cycle.builds.iter_mut().find(|build| build.name == name).ok_or_else(|| not_found("no such planned build"))?;
+    let now = now.max(cycle.updated_at);
+    if build.ended_at.is_some() {
+        return Err(bad_request("a finished build is immutable; append a new planned build for a rebuild"));
+    }
+    if let Some((exit, evidence)) = result {
+        if build.started_at.is_none() {
+            return Err(bad_request("record build start before its result"));
+        }
+        check_refs(&evidence)?;
+        if evidence.is_empty() {
+            return Err(bad_request("a build result needs evidence"));
+        }
+        build.ended_at = Some(now);
+        build.exit = Some(exit);
+        build.evidence = evidence;
+    } else {
+        if build.started_at.is_some() {
+            return Err(bad_request("this build has already started"));
+        }
+        build.started_at = Some(now);
+    }
+    cycle.updated_at = now;
+    Ok(())
+}
+
+async fn may_integrate(
+    conn: &mut SqliteConnection,
+    from: &SessionRow,
+    lead: &SessionRow,
+    active: Option<(&str, u64)>,
+) -> anyhow::Result<Topology> {
+    let role = if from.id == lead.id { Some("lead".to_owned()) } else { role_name(conn, &from.id).await? };
+    let topology = verified_topology(conn, &from.id, &lead.id, active).await?;
+    if !role.as_deref().and_then(|name| topology.role(name)).is_some_and(|role| role.capabilities.may_build) {
+        return Err(forbidden("only a role with may_build may record integration or its result"));
+    }
+    Ok(topology)
 }
 
 async fn load(conn: &mut SqliteConnection, lead: &str, batch: &str) -> anyhow::Result<Batch> {
@@ -280,10 +404,69 @@ async fn apply(
     let lead = board(&mut tx, &from).await?;
     let mut delivery = None;
     let batch = match action {
+        BatchAction::CycleCreate { batches, builds } => {
+            let topology = may_integrate(&mut tx, &from, &lead, active_topology).await?;
+            check_refs(&batches)?;
+            if batches.is_empty() || batches.iter().collect::<std::collections::BTreeSet<_>>().len() != batches.len() {
+                return Err(bad_request("a cycle takes distinct accepted batches"));
+            }
+            let now = now_ms();
+            let mut cycle = BatchCycle {
+                id: Uuid::now_v7().to_string(),
+                lead: lead.id.clone(),
+                topology_id: topology.id,
+                topology_revision: topology.revision,
+                integrator: from.id.clone(),
+                batches,
+                builds: Vec::new(),
+                created_at: now,
+                updated_at: now,
+            };
+            plan_builds(&mut cycle, builds)?;
+            for id in &cycle.batches {
+                let mut batch = load(&mut tx, &lead.id, id).await?;
+                if batch.state != BatchState::Accepted || batch.cycle.is_some() {
+                    return Err(bad_request("a cycle can take only accepted batches not already in a cycle"));
+                }
+                batch.cycle = Some(cycle.id.clone());
+                save_batch(&mut tx, &batch).await?;
+            }
+            save_cycle(&mut tx, &cycle).await?;
+            tx.commit().await?;
+            return Ok((serde_json::to_value(cycle)?, None));
+        }
+        action @ (BatchAction::BuildPlan { .. } | BatchAction::BuildStart { .. } | BatchAction::BuildFinish { .. }) => {
+            may_integrate(&mut tx, &from, &lead, active_topology).await?;
+            let id = match &action {
+                BatchAction::BuildPlan { cycle, .. } | BatchAction::BuildStart { cycle, .. } | BatchAction::BuildFinish { cycle, .. } => {
+                    cycle
+                }
+                _ => unreachable!(),
+            };
+            let mut cycle = load_cycle(&mut tx, &lead.id, id).await?;
+            if cycle.integrator != from.id {
+                return Err(forbidden("only the cycle's integrator may record its builds"));
+            }
+            match action {
+                BatchAction::BuildPlan { builds, .. } => {
+                    plan_builds(&mut cycle, builds)?;
+                    cycle.updated_at = now_ms().max(cycle.updated_at);
+                }
+                BatchAction::BuildStart { build, .. } => record_build(&mut cycle, &build, None, now_ms())?,
+                BatchAction::BuildFinish { build, exit, evidence, .. } => {
+                    record_build(&mut cycle, &build, Some((exit, evidence)), now_ms())?
+                }
+                _ => unreachable!(),
+            }
+            save_cycle(&mut tx, &cycle).await?;
+            tx.commit().await?;
+            return Ok((serde_json::to_value(cycle)?, None));
+        }
         BatchAction::List => {
             let batches = list(&mut tx, &lead.id).await?;
+            let cycles = cycles(&mut tx, &lead.id).await?;
             tx.commit().await?;
-            return Ok((serde_json::to_value(batches)?, None));
+            return Ok((serde_json::json!({"batches": batches, "cycles": cycles}), None));
         }
         BatchAction::Get { batch } => {
             let detail = batch_detail(load(&mut tx, &lead.id, &batch).await?, now_ms());
@@ -305,6 +488,7 @@ async fn apply(
                 lead: lead.id,
                 topology_id: Some(topology.id),
                 topology_revision: Some(topology.revision),
+                cycle: None,
                 owner: owner.id,
                 title,
                 branch,
@@ -340,10 +524,12 @@ async fn apply(
                     return Err(forbidden("only the board lead may accept a batch or request changes"));
                 }
                 BatchState::Integrating | BatchState::Green | BatchState::Red => {
-                    let role = if from.id == lead.id { Some("lead".to_owned()) } else { role_name(&mut tx, &from.id).await? };
-                    let topology = verified_topology(&mut tx, &from.id, &lead.id, active_topology).await?;
-                    if !role.as_deref().and_then(|name| topology.role(name)).is_some_and(|role| role.capabilities.may_build) {
-                        return Err(forbidden("only a role with may_build may record integration or its result"));
+                    may_integrate(&mut tx, &from, &lead, active_topology).await?;
+                    if let Some(id) = &batch.cycle {
+                        let cycle = load_cycle(&mut tx, &lead.id, id).await?;
+                        if cycle.integrator != from.id {
+                            return Err(forbidden("only the cycle's integrator may record its batches' integration results"));
+                        }
                     }
                 }
                 _ => {}
@@ -369,12 +555,7 @@ async fn apply(
             batch
         }
     };
-    sqlx::query("INSERT INTO topology_batches (lead, id, data) VALUES (?, ?, ?) ON CONFLICT(lead, id) DO UPDATE SET data = excluded.data")
-        .bind(&batch.lead)
-        .bind(&batch.id)
-        .bind(serde_json::to_string(&batch)?)
-        .execute(&mut *tx)
-        .await?;
+    save_batch(&mut tx, &batch).await?;
     tx.commit().await?;
     Ok((serde_json::to_value(batch)?, delivery))
 }
@@ -426,6 +607,10 @@ pub(crate) fn batch_stats(id: &str, revision: u64, realm: &str, batches: &[Batch
         median_duration_ms_by_state: BTreeMap::new(),
         accepted_wait_board_ms: 0,
         accepted_wait_without_integration_board_ms: 0,
+        cycles: 0,
+        builds_per_cycle: None,
+        batches_per_cycle: None,
+        accepted_wait_for_cycle_ms: None,
     };
     let mut samples = BTreeMap::<BatchState, Vec<u64>>::new();
     let mut rounds = 0;
@@ -499,6 +684,37 @@ pub(crate) fn batch_stats(id: &str, revision: u64, realm: &str, batches: &[Batch
         })
         .collect();
     stats
+}
+
+pub(crate) fn add_cycle_stats(stats: &mut TopologyBatchStats, batches: &[Batch], cycles: &[BatchCycle], now: i64) {
+    let selected: Vec<_> = cycles
+        .iter()
+        .filter(|cycle| cycle.topology_id == stats.topology_id && cycle.topology_revision == stats.topology_revision)
+        .collect();
+    stats.cycles = selected.len() as u64;
+    let mean = |sum: u64, count: usize| (count > 0).then(|| sum as f64 / count as f64);
+    stats.builds_per_cycle = mean(
+        selected.iter().map(|cycle| cycle.builds.iter().filter(|build| build.started_at.is_some()).count() as u64).sum(),
+        selected.len(),
+    );
+    stats.batches_per_cycle = mean(selected.iter().map(|cycle| cycle.batches.len() as u64).sum(), selected.len());
+    let waits: Vec<_> = batches
+        .iter()
+        .filter(|batch| {
+            batch.topology_id.as_deref() == Some(stats.topology_id.as_str()) && batch.topology_revision == Some(stats.topology_revision)
+        })
+        .filter_map(|batch| {
+            let accepted = batch.history.iter().find(|change| change.state == BatchState::Accepted)?.at;
+            let end = match &batch.cycle {
+                Some(id) => cycles.iter().find(|cycle| cycle.id == *id && cycle.lead == batch.lead)?.created_at.min(now),
+                None if batch.state == BatchState::Accepted => now,
+                // Legacy integration without cycle records is not an open queue.
+                None => return None,
+            };
+            Some(end.saturating_sub(accepted).max(0) as u64)
+        })
+        .collect();
+    stats.accepted_wait_for_cycle_ms = mean(waits.iter().copied().fold(0u64, u64::saturating_add), waits.len());
 }
 
 fn checked_text(text: &str, field: &str, max: usize) -> anyhow::Result<String> {
@@ -718,7 +934,8 @@ mod tests {
         store.pool.close().await;
         let reopened = Store::open(&path).await.unwrap();
         let (value, _) = apply(&reopened, worker, "producer", BatchAction::List, 1, None).await.unwrap();
-        assert_eq!(serde_json::from_value::<Vec<Batch>>(value).unwrap(), [checked]);
+        assert_eq!(serde_json::from_value::<Vec<Batch>>(value["batches"].clone()).unwrap(), [checked]);
+        assert_eq!(value["cycles"], serde_json::json!([]));
 
         let (to, data, state): (String, Vec<u8>, String) =
             sqlx::query_as("SELECT session_id, data, state FROM commands WHERE id LIKE 'batch-finding:%'")
@@ -743,6 +960,7 @@ mod tests {
             lead: lead.into(),
             topology_id: Some("widget".into()),
             topology_revision: Some(revision),
+            cycle: None,
             title: "Widget".into(),
             owner: "producer".into(),
             branch: None,
@@ -755,6 +973,241 @@ mod tests {
             history: visits.iter().map(|&(state, at)| BatchChange { state, at, note: String::new(), evidence: vec![] }).collect(),
             findings: vec![],
         }
+    }
+
+    fn build_plan(name: &str, kind: c6_api::topology::BuildKind, batches: &[&str]) -> CycleBuildPlan {
+        CycleBuildPlan {
+            name: name.into(),
+            kind,
+            batches: batches.iter().map(|id| (*id).into()).collect(),
+            tests: vec!["widget_label".into(), "widget_width".into()],
+            command: "test-runner widget_label widget_width".into(),
+            dropped_batches: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn cycle_plan_and_results_are_durable_authorized_and_link_all_batches() {
+        use c6_api::topology::BuildKind::{Green, Red};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        let worker = WORKER.parse().unwrap();
+        session(&store, "lead", "home", None, "", true).await;
+        session(&store, "producer", "home", Some("lead"), "implementer", false).await;
+        session(&store, "checker", "home", Some("lead"), "validator", false).await;
+        session(&store, "other-checker", "home", Some("lead"), "validator", false).await;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (batch, _) = apply(&store, worker, "producer", create("producer"), 1, Some(("widget", 2))).await.unwrap();
+            let id = batch["id"].as_str().unwrap().to_owned();
+            for (caller, state) in [("producer", BatchState::Submitted), ("lead", BatchState::Accepted)] {
+                apply(
+                    &store,
+                    worker,
+                    caller,
+                    BatchAction::Set { batch: id.clone(), state, note: "Widget handoff".into(), evidence: vec![] },
+                    1,
+                    Some(("widget", 2)),
+                )
+                .await
+                .unwrap();
+            }
+            ids.push(id);
+        }
+        let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+        let plans = vec![build_plan("combined-red", Red, &refs), build_plan("combined-green", Green, &refs)];
+        for caller in ["lead", "producer"] {
+            assert!(
+                apply(
+                    &store,
+                    worker,
+                    caller,
+                    BatchAction::CycleCreate { batches: ids.clone(), builds: plans.clone() },
+                    1,
+                    Some(("widget", 2))
+                )
+                .await
+                .is_err()
+            );
+        }
+        let invalid_ids = vec![ids[0].clone(), "missing-batch".into()];
+        assert!(
+            apply(
+                &store,
+                worker,
+                "checker",
+                BatchAction::CycleCreate {
+                    batches: invalid_ids.clone(),
+                    builds: vec![build_plan("red", Red, &invalid_ids.iter().map(String::as_str).collect::<Vec<_>>())],
+                },
+                1,
+                Some(("widget", 2))
+            )
+            .await
+            .is_err()
+        );
+        // A failed multi-batch claim must not leave its first batch linked.
+        let (value, _) = apply(
+            &store,
+            worker,
+            "checker",
+            BatchAction::CycleCreate { batches: ids.clone(), builds: plans.clone() },
+            1,
+            Some(("widget", 2)),
+        )
+        .await
+        .unwrap();
+        let cycle: BatchCycle = serde_json::from_value(value).unwrap();
+        assert_eq!(cycle.topology_revision, 2);
+        assert_eq!(cycle.integrator, "checker");
+        assert_eq!(cycle.batches, ids);
+        assert_eq!(cycle.builds.len(), 2);
+        assert!(cycle.builds.iter().all(|build| build.started_at.is_none()));
+        assert!(
+            apply(&store, worker, "checker", BatchAction::CycleCreate { batches: ids.clone(), builds: plans }, 1, Some(("widget", 2)))
+                .await
+                .is_err()
+        );
+        for id in &ids {
+            let (batch, _) = apply(&store, worker, "lead", BatchAction::Get { batch: id.clone() }, 1, None).await.unwrap();
+            assert_eq!(batch["batch"]["cycle"], cycle.id);
+        }
+        assert!(
+            apply(
+                &store,
+                worker,
+                "other-checker",
+                BatchAction::BuildStart { cycle: cycle.id.clone(), build: "combined-red".into() },
+                1,
+                Some(("widget", 2))
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            apply(
+                &store,
+                worker,
+                "other-checker",
+                BatchAction::Set {
+                    batch: ids[0].clone(),
+                    state: BatchState::Integrating,
+                    note: "Wrong integrator".into(),
+                    evidence: vec![],
+                },
+                1,
+                Some(("widget", 2))
+            )
+            .await
+            .is_err()
+        );
+        for name in ["combined-red", "combined-green"] {
+            apply(
+                &store,
+                worker,
+                "checker",
+                BatchAction::BuildStart { cycle: cycle.id.clone(), build: name.into() },
+                1,
+                Some(("widget", 2)),
+            )
+            .await
+            .unwrap();
+            apply(
+                &store,
+                worker,
+                "checker",
+                BatchAction::BuildFinish {
+                    cycle: cycle.id.clone(),
+                    build: name.into(),
+                    exit: if name.ends_with("red") { 1 } else { 0 },
+                    evidence: vec![format!("log:{name}:widget_label,widget_width")],
+                },
+                1,
+                Some(("widget", 2)),
+            )
+            .await
+            .unwrap();
+        }
+        let (board, _) = apply(&store, worker, "lead", BatchAction::List, 1, None).await.unwrap();
+        let recorded: Vec<BatchCycle> = serde_json::from_value(board["cycles"].clone()).unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].builds[0].exit, Some(1));
+        assert_eq!(recorded[0].builds[1].exit, Some(0));
+        assert!(recorded[0].builds.iter().all(|build| build.ended_at >= build.started_at && !build.evidence.is_empty()));
+        let batches: Vec<Batch> = serde_json::from_value(board["batches"].clone()).unwrap();
+        let mut stats = batch_stats("widget", 2, "home", &batches, cycle.created_at + 100);
+        add_cycle_stats(&mut stats, &batches, &recorded, cycle.created_at + 100);
+        assert_eq!(stats.cycles, 1);
+        assert_eq!(stats.builds_per_cycle, Some(2.0));
+        assert_eq!(stats.batches_per_cycle, Some(2.0));
+        assert!(stats.accepted_wait_for_cycle_ms.is_some());
+    }
+
+    #[test]
+    fn build_clock_and_drop_rebuilds_preserve_the_original_plan_and_evidence() {
+        use c6_api::topology::BuildKind::Red;
+        let mut cycle = BatchCycle {
+            id: "cycle-a".into(),
+            lead: "lead".into(),
+            topology_id: "widget".into(),
+            topology_revision: 2,
+            integrator: "checker".into(),
+            batches: vec!["a".into(), "b".into()],
+            builds: vec![],
+            created_at: 10,
+            updated_at: 10,
+        };
+        plan_builds(&mut cycle, vec![build_plan("red", Red, &["a", "b"])]).unwrap();
+        assert!(record_build(&mut cycle, "missing", None, 15).is_err());
+        assert!(record_build(&mut cycle, "red", Some((1, vec!["log:red".into()])), 15).is_err());
+        let mut rebuild = build_plan("red-without-b", Red, &["a"]);
+        rebuild.dropped_batches = vec!["b".into()];
+        assert!(plan_builds(&mut cycle.clone(), vec![rebuild.clone()]).is_err());
+        record_build(&mut cycle, "red", None, 20).unwrap();
+        assert!(record_build(&mut cycle, "red", None, 21).is_err());
+        assert!(record_build(&mut cycle, "red", Some((1, vec![])), 25).is_err());
+        record_build(&mut cycle, "red", Some((1, vec!["log:compile-error".into()])), 30).unwrap();
+        assert!(record_build(&mut cycle, "red", Some((0, vec!["log:replacement".into()])), 40).is_err());
+        plan_builds(&mut cycle, vec![rebuild]).unwrap();
+        record_build(&mut cycle, "red-without-b", None, 40).unwrap();
+        record_build(&mut cycle, "red-without-b", Some((1, vec!["log:assertions".into()])), 50).unwrap();
+        assert_eq!((cycle.builds[0].started_at, cycle.builds[0].ended_at, cycle.builds[0].exit), (Some(20), Some(30), Some(1)));
+        assert_eq!(cycle.builds[0].batches, ["a", "b"]);
+        assert_eq!(cycle.builds[1].dropped_batches, ["b"]);
+        assert_eq!(cycle.updated_at, 50);
+        assert_eq!(serde_json::from_value::<BatchCycle>(serde_json::to_value(&cycle).unwrap()).unwrap(), cycle);
+    }
+
+    #[test]
+    fn cycle_wait_stats_include_open_waits_and_keep_revision_cohorts_separate() {
+        use BatchState::*;
+        let mut first = history("lead", 2, &[(Writing, 0), (Submitted, 5), (Accepted, 10)]);
+        first.cycle = Some("cycle-a".into());
+        let second = history("lead", 2, &[(Writing, 1), (Submitted, 10), (Accepted, 20)]);
+        let old = history("lead", 1, &[(Writing, 2), (Accepted, 3)]);
+        let legacy = history("lead", 2, &[(Writing, 3), (Accepted, 4), (Integrating, 5), (Green, 6)]);
+        let cycles = vec![BatchCycle {
+            id: "cycle-a".into(),
+            lead: "lead".into(),
+            topology_id: "widget".into(),
+            topology_revision: 2,
+            integrator: "checker".into(),
+            batches: vec![first.id.clone()],
+            builds: vec![],
+            created_at: 30,
+            updated_at: 30,
+        }];
+        let batches = vec![first, second, old, legacy];
+        let mut stats = batch_stats("widget", 2, "home", &batches, 60);
+        add_cycle_stats(&mut stats, &batches, &cycles, 60);
+        assert_eq!(stats.accepted_wait_for_cycle_ms, Some(30.0)); // (20 + 40) / 2
+        assert_eq!(stats.batches_per_cycle, Some(1.0));
+        assert_eq!(stats.builds_per_cycle, Some(0.0)); // a plan is not a build
+        let mut old_stats = batch_stats("widget", 1, "home", &batches, 60);
+        add_cycle_stats(&mut old_stats, &batches, &cycles, 60);
+        assert_eq!(old_stats.cycles, 0);
+        assert_eq!(old_stats.batches_per_cycle, None);
+        assert_eq!(old_stats.accepted_wait_for_cycle_ms, Some(57.0));
     }
 
     #[tokio::test]
@@ -903,9 +1356,9 @@ mod tests {
         let (value, _) = apply(&store, worker, "lead", create("valid"), 1, Some(("widget", 2))).await.unwrap();
         let (nested, _) = apply(&store, worker, "nested-lead", create("nested-role"), 1, Some(("widget", 2))).await.unwrap();
         let (nested_board, _) = apply(&store, worker, "nested-role", BatchAction::List, 1, None).await.unwrap();
-        assert_eq!(nested_board, serde_json::json!([nested]));
+        assert_eq!(nested_board, serde_json::json!({"batches": [nested], "cycles": []}));
         let (their_board, _) = apply(&store, worker, "sibling-role", BatchAction::List, 1, None).await.unwrap();
-        assert_eq!(their_board, serde_json::json!([]));
+        assert_eq!(their_board, serde_json::json!({"batches": [], "cycles": []}));
         assert!(
             apply(
                 &store,

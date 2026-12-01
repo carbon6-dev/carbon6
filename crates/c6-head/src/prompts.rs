@@ -36,7 +36,7 @@ pub const DEFAULTS: &[Prompt] = &[
     Prompt {
         name: "topology.lead",
         description: "Wraps a selected topology's playbook and roles. Substitutions: {{name}}, {{playbook}}, {{roles}}.",
-        default: "Topology: {{name}}\n\n{{playbook}}\n\nRoles:\n{{roles}}\n\nYou are the lead session. Start the other roles yourself with Task's role argument; carbon6 does not start them. Use the durable batches board for hand-offs and findings. The project contract supplies validation commands and approvals. Role permissions are enforced for classified build commands; they are not an operating-system sandbox.",
+        default: "Topology: {{name}}\n\n{{playbook}}\n\nRoles (default counts, not caps):\n{{roles}}\n\nYou are the lead session. Start the other roles yourself with Task's role argument, one child per call and subject to the existing subagent limits; carbon6 does not start them. Use the durable batches board for hand-offs and findings. The project contract supplies validation commands and approvals. Role permissions are enforced for classified build commands; they are not an operating-system sandbox.",
     },
     Prompt {
         name: "topology.role",

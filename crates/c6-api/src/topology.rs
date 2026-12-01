@@ -31,7 +31,8 @@ pub const ROLE_MODELS_CAPABILITY: &str = "topology_role_models_v1";
 pub struct Role {
     /// Unique name; Task's role argument refers to this name.
     pub name: String,
-    /// Suggested number of instances, not a runtime scheduling rule.
+    /// Default number of instances for the lead to plan around, not a cap.
+    /// Each Task launches one child, subject to the existing subagent limits.
     pub count: u32,
     /// Editable instructions given to this role.
     pub prompt: String,
@@ -153,6 +154,9 @@ pub struct Batch {
     /// Generic record version of that snapshot; absent if its version was not recorded.
     #[serde(default)]
     pub topology_revision: Option<u64>,
+    /// Integration cycle taking this batch; absent until a cycle is planned.
+    #[serde(default)]
+    pub cycle: Option<String>,
     /// Human-readable batch title.
     pub title: String,
     /// Responsible subagent session; findings are delivered here.
@@ -212,12 +216,115 @@ pub struct TopologyBatchStats {
     pub accepted_wait_board_ms: u64,
     /// Accepted wait with no batch on that board marked integrating.
     pub accepted_wait_without_integration_board_ms: u64,
+    #[serde(default)]
+    pub cycles: u64,
+    #[serde(default)]
+    pub builds_per_cycle: Option<f64>,
+    #[serde(default)]
+    pub batches_per_cycle: Option<f64>,
+    /// Mean accepted-to-cycle wait, including batches still awaiting a cycle.
+    #[serde(default)]
+    pub accepted_wait_for_cycle_ms: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BuildKind {
+    Red,
+    Green,
+    Gate,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CycleBuildPlan {
+    pub name: String,
+    pub kind: BuildKind,
+    /// Batches applied together for this invocation.
+    pub batches: Vec<String>,
+    #[serde(default)]
+    pub tests: Vec<String>,
+    pub command: String,
+    /// Only a rebuild excluding these previously applied batches is exempt
+    /// from the throughput watcher's two-build budget.
+    #[serde(default)]
+    pub dropped_batches: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CycleBuild {
+    pub name: String,
+    pub kind: BuildKind,
+    pub batches: Vec<String>,
+    pub tests: Vec<String>,
+    pub command: String,
+    pub dropped_batches: Vec<String>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub exit: Option<i32>,
+    pub evidence: Vec<String>,
+}
+
+impl From<CycleBuildPlan> for CycleBuild {
+    fn from(plan: CycleBuildPlan) -> Self {
+        Self {
+            name: plan.name,
+            kind: plan.kind,
+            batches: plan.batches,
+            tests: plan.tests,
+            command: plan.command,
+            dropped_batches: plan.dropped_batches,
+            started_at: None,
+            ended_at: None,
+            exit: None,
+            evidence: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BatchCycle {
+    pub id: String,
+    pub lead: String,
+    pub topology_id: String,
+    pub topology_revision: u64,
+    pub integrator: String,
+    pub batches: Vec<String>,
+    pub builds: Vec<CycleBuild>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BatchAction {
+    CycleCreate {
+        batches: Vec<String>,
+        builds: Vec<CycleBuildPlan>,
+    },
+    /// Append a revised plan, retaining the original builds and their evidence.
+    BuildPlan {
+        cycle: String,
+        builds: Vec<CycleBuildPlan>,
+    },
+    BuildStart {
+        cycle: String,
+        build: String,
+    },
+    BuildFinish {
+        cycle: String,
+        build: String,
+        exit: i32,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
     Create {
         title: String,
         owner: String,

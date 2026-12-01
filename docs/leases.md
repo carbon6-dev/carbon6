@@ -225,6 +225,16 @@ like attributed process usage; compacted history retains the latest lease
 snapshot, not a synthetic peak combination. Capacity changes produce a quiet
 session notice and recompute slots.
 
+The throughput watcher can flag a **possible serial build chain** when a
+recorded integration build matches a running lease by session and command,
+and adjacent Machine samples show the entire machine below 25% CPU for more
+than half the build's elapsed time. It also requires the time-weighted average
+over the observed intervals to be below 25%. Machine-wide CPU bounds the
+build's CPU usage from above; it is not a per-lease counter. Queued leases,
+missing samples, indeterminate lease matches and long gaps do not count as
+low CPU. The signal is evidence for a human-reviewed topology proposal, not
+proof of a serial dependency or a change to lease admission.
+
 ## Guardian and cleanup
 
 The guardian forecasts disk and memory from successive samples. It independently
