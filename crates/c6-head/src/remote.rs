@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use c6_api as api;
 use c6_core::WorkerId;
-use c6_proto::{DelegationEnded, SessionCommand, SessionEvent, TurnEndReason, content_block, session_command, session_event};
+use c6_proto::{DelegationEnded, SessionCommand, SessionEvent, TurnEndReason, session_command, session_event};
 use prost::Message;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -310,7 +310,7 @@ async fn relay_snapshot(st: &HeadState, child_id: &str, end_seq: u64, reason: i3
     let mut delegated = false;
     let mut automatic = false;
     let mut wake = false;
-    let mut report = String::new();
+    let mut report = c6_worker::final_assistant_report(&events);
     for e in &events {
         match &e.kind {
             Some(session_event::Kind::User(u)) if u.blocked.is_empty() => {
@@ -329,20 +329,6 @@ async fn relay_snapshot(st: &HeadState, child_id: &str, end_seq: u64, reason: i3
                         u.api_origin.as_ref(),
                         u.human_origin,
                     ));
-                }
-            }
-            Some(session_event::Kind::TurnEnded(_)) if e.seq != end_seq => report.clear(),
-            Some(session_event::Kind::Assistant(a)) => {
-                let text: Vec<&str> = a
-                    .blocks
-                    .iter()
-                    .filter_map(|b| match &b.block {
-                        Some(content_block::Block::Text(t)) if !t.trim().is_empty() => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if !text.is_empty() {
-                    report = text.join("\n");
                 }
             }
             _ => {}

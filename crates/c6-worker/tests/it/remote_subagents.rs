@@ -128,6 +128,133 @@ fn last_seq(events: &[Event]) -> u64 {
     events.last().map_or(0, |e| e.seq)
 }
 
+#[tokio::test]
+async fn final_assistant_reports_complete_locally_and_through_the_relay() {
+    for remote in [false, true] {
+        classified_background_outcome(remote, "report").await;
+    }
+}
+
+#[tokio::test]
+async fn recovered_tool_errors_do_not_fail_a_two_turn_background_run() {
+    for remote in [false, true] {
+        classified_background_outcome(remote, "recovered").await;
+    }
+}
+
+#[tokio::test]
+async fn model_failures_fail_locally_and_through_the_relay() {
+    for remote in [false, true] {
+        classified_background_outcome(remote, "failure").await;
+    }
+}
+
+#[tokio::test]
+async fn no_assistant_output_is_visible_but_not_failed_locally_or_remotely() {
+    for remote in [false, true] {
+        classified_background_outcome(remote, "empty").await;
+    }
+}
+
+async fn classified_background_outcome(remote: bool, case: &str) {
+    use c6_proto::session_event::Kind;
+    const REPORT: &str = "Implemented and committed locally. Commit: 0123456789abcdef";
+    let env = Env::new().await;
+    let (sa, sb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (alpha, stop_a) = env.worker("alpha", sa.path()).await;
+    let (_beta, stop_b) = env.worker("beta", sb.path()).await;
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    env.templates(json!([{
+        "name": "outcome-worker", "workers": ["beta"], "cwd": there.path().canonicalize().unwrap(),
+        "connection": "m", "model": "m", "agents": true, "prompt": "{{input}}"
+    }]))
+    .await;
+    let mut task = json!({"description": "classify outcome", "prompt": "Plan widget work."});
+    if remote {
+        task["template"] = json!("outcome-worker");
+    }
+    env.mock.push(Reply::ToolCalls(vec![("task".into(), task.to_string())]));
+    env.mock.push(Reply::Text("The widget work is planned.".into()));
+    env.mock.push(Reply::Text("Ready to continue.".into()));
+    let id = env.create(&alpha, here.path(), "outcome-parent: delegate widget work").await;
+    assert_eq!(env.turn_ended_after(&id, 0).await, TurnEndReason::Completed);
+    let child = eventually("the child link", async || env.children(&id).await.into_iter().next()).await;
+    let seq = last_seq(&env.events(&id).await);
+    env.mock.push_about(
+        "outcome-parent",
+        Reply::ToolCalls(vec![(
+            "send_message".into(),
+            json!({
+                "to": child.id, "message": "Finish the widget work.", "run_in_background": true
+            })
+            .to_string(),
+        )]),
+    );
+    env.mock.push_about("outcome-parent", Reply::Text("Waiting for the result.".into()));
+    let reply = match case {
+        "recovered" | "failure" => Reply::ToolCalls(vec![("read".into(), json!({"path": "missing-widget-file.txt"}).to_string())]),
+        "empty" => Reply::Text(String::new()),
+        _ => Reply::Text(REPORT.into()),
+    };
+    let gate = env.mock.push_gated(reply);
+    if case == "recovered" {
+        env.mock.push(Reply::Text(REPORT.into()));
+    } else if case == "failure" {
+        env.mock.push(Reply::Status(400));
+    }
+    env.message(&id, "Continue the widget work.", false).await;
+    assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
+    env.mock.push_about("outcome-parent", Reply::Text("Received the outcome.".into()));
+    gate.notify_one();
+    let (task, text) = eventually_or(
+        "the terminal background notice",
+        async || {
+            let events = alpha.journal.events_after(&id, seq, u32::MAX).await.unwrap();
+            let task = events.iter().find_map(|e| match &e.kind {
+                Some(Kind::BackgroundTask(t)) if t.kind == "agent" && t.state != "started" => Some(t.clone()),
+                _ => None,
+            })?;
+            let command = format!("task:{}:{}", task.task_id, task.state);
+            let text = events.iter().find_map(|e| match &e.kind {
+                Some(Kind::NoticeQueued(n)) if n.command_id == command => Some(n.text.clone()),
+                _ => None,
+            })?;
+            Some((task, text))
+        },
+        || env.mock.log(),
+    )
+    .await;
+    assert_eq!(task.exit_code != 0, case == "failure", "{task:?}\n{text}");
+    if case == "failure" {
+        assert!(text.contains("status=\"failed\""), "{text}");
+    } else {
+        assert!(!text.contains("status=\"failed\""), "{text}");
+        if case == "empty" {
+            assert!(text.contains("completed with no output"), "{text}");
+        } else {
+            assert!(text.contains(REPORT), "{text}");
+            assert!(!text.contains("Last message:"), "{text}");
+        }
+        if case == "recovered" {
+            assert!(text.contains("Errors: 1"), "{text}");
+        }
+    }
+    let child_events = eventually("both child turns to replicate", async || {
+        let events = env.events(&child.id).await;
+        let ends = events.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count();
+        (ends == 2).then_some(events)
+    })
+    .await;
+    assert_eq!(child_events.iter().filter(|e| matches!(e.kind, EventKind::TurnStarted { .. })).count(), 2);
+    let reason = child_events.iter().rev().find_map(|e| match e.kind {
+        EventKind::TurnEnded { reason, .. } => Some(reason),
+        _ => None,
+    });
+    assert_eq!(reason, Some(if case == "failure" { TurnEndReason::Error } else { TurnEndReason::Completed }));
+    stop_a.cancel();
+    stop_b.cancel();
+}
+
 /// Continuing in the background joins the new task to the existing child,
 /// including when another child has the same description. A later continuation
 /// may address the child by that new task id, not just its original session id.

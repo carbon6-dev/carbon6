@@ -736,13 +736,13 @@ async fn background_continuation_report(report: Option<&str>) {
     assert_eq!(notices.len(), 1, "{notices:?}");
     let status = if let Some(report) = report {
         assert!(notices[0].contains(&format!("Report:\n{report}")), "{}", notices[0]);
-        assert!(!notices[0].contains(OPENING) && !notices[0].contains("completed without a report"), "{}", notices[0]);
+        assert!(!notices[0].contains(OPENING) && !notices[0].contains("completed with no output"), "{}", notices[0]);
         "completed"
     } else {
         // A successful but empty follow-up really is reportless; the opening
         // text must not turn it into a successful report.
-        assert!(notices[0].contains("completed without a report"), "{}", notices[0]);
-        "completed without a report"
+        assert!(notices[0].contains("completed with no output"), "{}", notices[0]);
+        "completed with no output"
     };
 
     let receipt_seq = eventually_or(

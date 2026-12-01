@@ -3574,22 +3574,10 @@ fn local_report_boundary(sid: &str) -> c6_proto::SubagentReported {
 /// last error.
 fn last_turn_outcome(events: &[SessionEvent]) -> Outcome {
     let start = events.iter().rposition(|e| matches!(e.kind, Some(session_event::Kind::TurnStarted(_)))).unwrap_or(0);
-    let mut out = Outcome { reason: TurnEndReason::Unspecified, report: String::new(), error: String::new() };
+    let mut out =
+        Outcome { reason: TurnEndReason::Unspecified, report: crate::subagent::final_assistant_report(events), error: String::new() };
     for e in &events[start..] {
         match &e.kind {
-            Some(session_event::Kind::Assistant(a)) => {
-                let text: Vec<&str> = a
-                    .blocks
-                    .iter()
-                    .filter_map(|b| match &b.block {
-                        Some(c6_proto::content_block::Block::Text(t)) if !t.trim().is_empty() => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if !text.is_empty() {
-                    out.report = text.join("\n");
-                }
-            }
             Some(session_event::Kind::Error(err)) => out.error = err.message.clone(),
             Some(session_event::Kind::TurnEnded(t)) => out.reason = TurnEndReason::try_from(t.reason).unwrap_or(TurnEndReason::Unspecified),
             _ => {}
@@ -11503,7 +11491,7 @@ mod notice_tests {
             assert_eq!(pending.len(), 1);
             let outcome = local_report_outcome(&events[..=pending[0].1]);
             let status = crate::subagent::status_of(outcome.reason, &outcome.report);
-            assert_eq!(status, if report.is_some() { "completed" } else { "completed without a report" });
+            assert_eq!(status, if report.is_some() { "completed" } else { "completed with no output" });
             let receipt = c6_proto::SubagentReported {
                 command_id: pending[0].0.clone(),
                 child_session_id: "child".into(),

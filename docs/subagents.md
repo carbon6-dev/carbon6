@@ -32,7 +32,7 @@ Not a goal: rewinding a subagent.
 
 - **Subagent:** a child session started by a tool call, rather than by you branching off (that is a side chat). It is still `parent_id` plus `parent_call_id`. Its parent may itself be a subagent. The **main agent** is the top-level session at the root of the tree.
 - **Delegation:** one request that starts a turn in a subagent. It comes from a `Task` call (the first one), a `SendMessage` call from its parent, or a message from you. Each delegation causes one turn.
-- **Report:** the final assistant text of a delegation's turn, if that turn completed.
+- **Report:** the final nonempty assistant message of the final turn. No explicit report tool or special wording is required; local waiters and remote relays use the same extraction.
 - **Outcome:** how a delegation's turn ended: `completed`, `interrupted`, `failed` or `lost` (the existing `TurnEndReason`).
 - **Waiting call:** a foreground `Task` or `SendMessage` call in the parent that has not returned yet. It waits on exactly one delegation.
 
@@ -83,12 +83,19 @@ retries cannot repeat it.
 
 Each delegation/background-task identity receives at most one terminal report.
 The background-task notice carries the last turn's final report, not the opening
-plan. A genuinely empty final response is reported once as `completed without a
-report`. Parent journal notices and child `SubagentReported` receipts survive
+plan. A genuinely empty final response is reported once as `completed with no
+output`. Parent journal notices and child `SubagentReported` receipts survive
 worker recovery; the head claims remote obligations and enqueues their reports
 in one transaction. A terminal background-task event and its notice obligation
 are also journaled together, so a restart cannot mistake the gap before notice
 delivery for completion. Continuing a finished child creates a new delegation.
+
+A normal end with no assistant text is **completed with no output**, not a
+failed background task. Only a real run error, interruption/cancellation, worker
+loss, or an exhausted run limit makes a delegation unsuccessful. Earlier tool
+failures that the agent recovered from never change that outcome; successful
+reports may include `Errors: n (last: …)` as informational diagnostics. The
+terminal background task uses the same success/failure decision as its report.
 
 ```
           Task / SendMessage call, or your message

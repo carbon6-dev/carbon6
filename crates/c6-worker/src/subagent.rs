@@ -1076,8 +1076,12 @@ impl Runner {
         let journal = p.manager.journal();
         match outcome {
             Err(loss) => remote_outcome(&p.spec, &loss, stopped_here),
-            Ok(Some(o)) if o.reason == TurnEndReason::Completed && !o.report.trim().is_empty() => {
-                Ok(format!("{}\n\n[subagent session {child_id}]", o.report))
+            Ok(Some(o)) if o.reason == TurnEndReason::Completed => {
+                if o.report.trim().is_empty() {
+                    Ok(digest(journal, child_id, status_of(o.reason, &o.report), "").await)
+                } else {
+                    Ok(format!("{}\n\n[subagent session {child_id}]", o.report))
+                }
             }
             Ok(Some(o)) => {
                 let status = status_of(o.reason, &o.report);
@@ -1308,10 +1312,50 @@ fn delegation_command_id(background: Option<&str>) -> String {
     }
 }
 
+/// The final turn's last nonempty assistant message is its report. Tool
+/// failures are diagnostics, never an outcome: only TurnEnded classifies it.
+/// Shared by local waiters, recovery and the head's remote relay.
+pub fn final_assistant_report(events: &[SessionEvent]) -> String {
+    use session_event::Kind;
+    let start = events.iter().rposition(|e| matches!(e.kind, Some(Kind::TurnStarted(_)))).unwrap_or(0);
+    let events = &events[start..];
+    let mut report = events
+        .iter()
+        .rev()
+        .find_map(|e| {
+            let Some(Kind::Assistant(a)) = &e.kind else { return None };
+            let text = a
+                .blocks
+                .iter()
+                .filter_map(|b| match &b.block {
+                    Some(c6_proto::content_block::Block::Text(t)) if !t.trim().is_empty() => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!text.is_empty()).then_some(text)
+        })
+        .unwrap_or_default();
+    let errors: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Some(Kind::ToolResult(r)) if r.is_error => Some(format!("{}: {}", r.tool, first_line(&r.output))),
+            _ => None,
+        })
+        .collect();
+    // Diagnostics alone are not assistant output.
+    if !report.is_empty()
+        && let Some(last) = errors.last()
+    {
+        report.push_str(&format!("\n\nErrors: {} (last: {})", errors.len(), clip(last, 200)));
+    }
+    report
+}
+
 /// How a delegation's turn ended, as the digest names it.
 pub fn status_of(reason: TurnEndReason, report: &str) -> &'static str {
     match reason {
-        TurnEndReason::Completed if report.trim().is_empty() => "completed without a report",
+        TurnEndReason::Completed if report.trim().is_empty() => "completed with no output",
         TurnEndReason::Completed => "completed",
         TurnEndReason::Interrupted => "interrupted",
         TurnEndReason::WorkerRestarted => "lost",
@@ -1564,8 +1608,12 @@ fn clip(s: &str, max: usize) -> String {
 /// or (as `Err`) what it did and how to continue it.
 fn remote_outcome(spec: &CreateSession, e: &c6_proto::DelegationEnded, stopped_here: bool) -> Result<String, String> {
     let reason = TurnEndReason::try_from(e.reason).unwrap_or(TurnEndReason::Unspecified);
-    if reason == TurnEndReason::Completed && !e.report.trim().is_empty() {
-        return Ok(format!("{}\n\n[subagent session {}]", e.report, e.child_session_id));
+    if reason == TurnEndReason::Completed {
+        return Ok(if e.report.trim().is_empty() {
+            e.digest.clone()
+        } else {
+            format!("{}\n\n[subagent session {}]", e.report, e.child_session_id)
+        });
     }
     // Stopped from elsewhere than this call: by you.
     let digest = if reason == TurnEndReason::Interrupted && !stopped_here {
@@ -1837,7 +1885,7 @@ mod tests {
         assert!(failed.title.is_empty(), "the UI supplies subagent, not the raw id");
         assert_eq!(failed.markdown, "Subagent failed.\n\nPartial **findings**.");
         for (reason, status) in [
-            (TurnEndReason::Completed, "completed without a report"),
+            (TurnEndReason::Completed, "completed with no output"),
             (TurnEndReason::WorkerRestarted, "lost"),
             (TurnEndReason::Interrupted, "interrupted"),
         ] {
