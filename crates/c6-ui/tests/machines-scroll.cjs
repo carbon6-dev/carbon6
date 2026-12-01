@@ -41,12 +41,17 @@ function sample(at, generation) {
     pressure: {}, disks: [{ mount: '/', filesystem: 'fixturefs', total: 1000,
       used: generation ? 650 : 250, available: generation ? 350 : 750,
       inodes_used: 50 }], sessions: [], build_slots: 4,
-    build_leases: [{ session_id: 'fixture-build', command: 'compile-widget', namespace: '/output/widget',
-      since_ms: at, queued: false, position: 0, disk_headroom_unknown: true }] };
+    build_leases: [{ session_id: 'fixture-build', command: "compile-widget --profile 'demo build'", namespace: '/output/widget target',
+      since_ms: at, queued: false, position: 0, disk_headroom_unknown: true,
+      capacity_note: "estimate exceeds this machine's capacity; running alone" }] };
 }
 
 async function check(browser, origin, engine, viewport) {
   const calls = [], pending = [], arrivals = [];
+  const resets = [];
+  let releaseReset;
+  let resetReady;
+  const pendingReset = new Promise(resolve => { resetReady = resolve; });
   let generation = 0, hold = false;
   const waitHeld = history => pending.some(call => call.history === history)
     ? Promise.resolve() : new Promise(resolve => arrivals.push({ history, resolve }));
@@ -57,6 +62,12 @@ async function check(browser, origin, engine, viewport) {
         await page.addInitScript(polling);
         await context.route('**/api/v1/machines**', async route => {
           const url = new URL(route.request().url());
+          if (url.pathname.endsWith('/build_slots/reset_estimate')) {
+            resets.push({ path: url.pathname, method: route.request().method(), body: route.request().postDataJSON() });
+            if (resets.length === 1) return route.fulfill({ status: 409, json: { error: 'Estimate reset is unavailable.' } });
+            await new Promise(resolve => { releaseReset = resolve; resetReady(); });
+            return route.fulfill({ json: { reset: true } });
+          }
           if (!/^\/api\/v1\/machines(?:\/[^/]+\/samples)?$/.test(url.pathname)) return route.fallback();
           const history = url.pathname.endsWith('/samples');
           const call = { path: url.pathname, history, generation };
@@ -123,6 +134,8 @@ async function check(browser, origin, engine, viewport) {
         .every(path => path.getAttribute('d')));
     await settle(page);
     await page.locator('[data-machine-panel]').getByText('disk headroom unknown · CPU, memory and namespace limits still apply', { exact: true }).waitFor();
+    await page.locator('[data-machine-panel]').getByText("estimate exceeds this machine's capacity; running alone", { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Reset estimate', exact: true }).count(), 0, 'realm views cannot reset estimates');
     assert.equal(countHistory(), 11, 'one history request per card plus the selected machine detail');
     const timers = await page.evaluate(() => __machinesPoll.ids());
     assert(timers.length >= 2, 'inventory and selected-detail polling timers installed');
@@ -210,9 +223,35 @@ async function check(browser, origin, engine, viewport) {
     await assertStable('history response applied');
     assert(await page.evaluate(() => __machineSnapshot.card.querySelector('path').getAttribute('d') !== __machineSnapshot.cardPath),
       'retained card sparkline genuinely updates');
-    assert.deepEqual(f.errors, []);
     const final = await snapshot();
     logGeometry('PASS', final);
+    await page.evaluate(() => { __machineSnapshot.watching = false; });
+
+    f.phase = 'console estimate reset authorization and exact key';
+    await f.navigate(origin + '/admin/machines', { waitUntil: 'domcontentloaded' });
+    await page.locator('[data-machine-panel="head"] figure').first().waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Reset estimate', exact: true }).count(), 0, 'head estimates cannot be reset');
+    await page.locator('[data-machine-card="worker-1"]').click();
+    const reset = page.locator('[data-machine-panel="worker-1"]').getByRole('button', { name: 'Reset estimate', exact: true });
+    await reset.click();
+    const failure = page.getByText('Could not reset build estimate: Estimate reset is unavailable.', { exact: true });
+    await failure.waitFor();
+    assert.deepEqual(resets[0], { path: '/api/v1/machines/worker-1/build_slots/reset_estimate', method: 'POST',
+      body: { command: "compile-widget --profile 'demo build'", namespace: '/output/widget target' } });
+    await page.evaluate(() => __machinesPoll.fire(__machinesPoll.ids()));
+    await settle(page);
+    assert(await failure.isVisible(), 'polling does not erase action errors');
+    await reset.click();
+    await within('held estimate reset request', () => pendingReset);
+    await page.waitForFunction(() => document.querySelector('[data-machine-panel="worker-1"] button[title^="Forget the learned estimate"]')?.disabled);
+    assert.equal(resets.length, 2, 'one request per click');
+    await reset.evaluate(button => button.click());
+    assert.equal(resets.length, 2, 'a pending reset cannot be submitted twice');
+    releaseReset();
+    await page.getByRole('status').filter({ hasText: 'Build estimate reset.' }).waitFor();
+    await page.waitForFunction(() => !document.querySelector('[data-machine-panel="worker-1"] button[title^="Forget the learned estimate"]')?.disabled);
+    assert.equal(await failure.count(), 0);
+    assert.deepEqual(f.errors, []);
     await evidence(true, null, final);
     console.log(`PASS ${engine} ${viewport.width}x${viewport.height}: held polling, scroll geometry, retained DOM, live metadata and chart paths`);
   } catch (error) {
@@ -221,6 +260,7 @@ async function check(browser, origin, engine, viewport) {
     await evidence(false, error, failed);
     throw error;
   } finally {
+    releaseReset?.();
     hold = false;
     release(false);
     release(true);

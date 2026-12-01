@@ -839,6 +839,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_saved_estimates_load_and_age_into_the_three_run_history() {
+        let (directory, manager, _clock) = fixture();
+        drop(manager);
+        let key = serde_json::to_string(&("compile-widget", "/output/legacy")).unwrap();
+        let legacy = serde_json::json!({
+            "active": {},
+            "estimates": {(key.clone()): {"memory": 800, "disk": 700, "duration_ms": 9000}}
+        });
+        std::fs::write(directory.path().join("build-leases.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let manager = Manager::with_clock(directory.path(), Arc::new(|| 1000));
+        assert!(!manager.state.lock().unwrap().storage_fault);
+        for run in 0..3 {
+            let mut machine = sample();
+            manager.observe_with(&mut machine, |_| false).unwrap();
+            let build = ticket(&manager, "one", "/output/legacy");
+            let mut lease = build.wait(&CancellationToken::new()).await.unwrap();
+            lease.launched(Some(123)).unwrap();
+            machine.process_groups.insert(123, 200);
+            machine.disks[0].available -= 100;
+            manager.observe_with(&mut machine, |_| true).unwrap();
+            let saved: Saved = serde_json::from_slice(&std::fs::read(directory.path().join("build-leases.json")).unwrap()).unwrap();
+            let estimate = &saved.estimates[&key];
+            assert_eq!(estimate.memory, if run < 2 { 800 } else { 200 });
+            assert_eq!(estimate.disk, if run < 2 { 700 } else { 100 });
+            assert_eq!(estimate.duration_ms, if run < 2 { 9000 } else { 0 });
+            assert_eq!(estimate.memory_runs.len(), (run + 2).min(3));
+        }
+        let reopened = Manager::with_clock(directory.path(), Arc::new(|| 1000));
+        let state = reopened.state.lock().unwrap();
+        assert!(!state.storage_fault);
+        assert_eq!(state.saved.estimates[&key].memory_runs, VecDeque::from([200, 200, 200]));
+    }
+
+    #[tokio::test]
     async fn impossible_memory_runs_alone_once_and_explains_the_wait() {
         let (_directory, manager, _clock) = fixture();
         let mut machine = sample();
