@@ -3,12 +3,16 @@
 use c6_api::machines::{MachineSample, MachineSamplesQuery};
 use c6_api::topology::{Batch, BatchCycle, BatchDetail, BatchState, CycleBuild, Topology, TopologyBatchStats};
 use c6_api::watchers::WatcherDef;
+use c6_core::now_ms;
 use c6_proto::{SessionEvent, session_event};
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{HeadState, bad_request, realms::Caller, store::SessionRow};
+
+mod contrast;
+mod scope;
 
 const WAIT_MS: u64 = 10 * 60 * 1000;
 const DAY_MS: i64 = 86_400_000;
@@ -261,6 +265,68 @@ struct Evidence {
     roles: RoleActivity,
     utilization: Vec<BuildUtilization>,
     checks: Vec<String>,
+    lessons: Vec<Value>,
+    project: Option<Value>,
+    contrast: Option<Value>,
+}
+
+/// Decisions are the lesson store: retain both successful and failed trials,
+/// without a second mutable copy of their evidence or acceptance history.
+fn lessons(cards: &[c6_api::Decision], project: Option<&str>) -> Vec<Value> {
+    let relevant = cards
+        .iter()
+        .filter(|d| {
+            let p = &d.context["topology_proposal"];
+            (p["scope"] != "project" || p["project"].as_str() == project)
+                && (p["applied_revision"].is_number() || p["applied_contract_version"].is_number())
+        })
+        .collect::<Vec<_>>();
+    let mut selected = relevant.iter().take(10).copied().collect::<Vec<_>>();
+    // A run of recent successes must not evict the latest cautionary lesson,
+    // nor a run of failures the latest successful change.
+    for result in ["worse", "improved"] {
+        if let Some(d) = relevant.iter().find(|d| d.context["topology_proposal"]["measurement"]["result"] == result)
+            && !selected.iter().any(|s| s.id == d.id)
+        {
+            selected.push(d);
+        }
+    }
+    selected.sort_by_key(|d| std::cmp::Reverse(d.id));
+    selected.into_iter().map(|d| {
+        let p = &d.context["topology_proposal"];
+        json!({"decision":d.id,"scope":p["scope"],"diff":p["edit_diff"].as_str().unwrap_or("").chars().take(2000).collect::<String>(),"evidence":p["checks"].to_string().chars().take(2000).collect::<String>(),
+            "outcome":p["measurement"],"reverting":p["reverting"]})
+    }).collect()
+}
+
+fn repeated(cards: &[c6_api::Decision], edit: &str, evidence: &Value, project: Option<&str>, now: i64) -> bool {
+    cards.iter().any(|d| {
+        let p = &d.context["topology_proposal"];
+        p["edit_diff"].as_str() == Some(edit)
+            && p["project"].as_str() == project
+            && p["measurement"]["result"] == "worse"
+            && now.saturating_sub(d.updated_at) <= 30 * DAY_MS
+            && p["evidence_key"] == *evidence
+    })
+}
+
+fn evidence_key(e: &Evidence) -> Value {
+    // New ledger records or a changed result are new evidence. Wall-clock
+    // passage alone must not revive an identical failed recommendation.
+    let contrast = e.contrast.as_ref().map(|pack| {
+        ["good", "bad"].map(|side| {
+            let events = pack[side]["records"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["kind"] == "event")
+                .map(|r| json!([r["session"], r["seq"]]))
+                .collect::<Vec<_>>();
+            json!({"cycle":pack[side]["cycle"],"lead":pack[side]["lead"],"events":events})
+        })
+    });
+    json!({"batches":e.details.iter().map(|d| (&d.batch.lead,&d.batch.id,d.batch.updated_at)).collect::<Vec<_>>(),
+        "cycles":e.cycles.iter().map(|c| (&c.lead,&c.id,c.updated_at)).collect::<Vec<_>>(),"contrast":contrast})
 }
 
 /// Shared with the tests: a healthy board cannot invoke even the wording model.
@@ -310,10 +376,16 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
         return Ok(());
     }
     st.store.set_setting(&cursor, &serde_json::to_string(&(finished, now))?).await?;
-    if proposals(st, &lead.realm, &topology.id).await?.iter().any(|d| {
+    let project = crate::project_contract::for_session(st, &lead.id).await?;
+    let cards = proposals(st, &lead.realm, &topology.id).await?;
+    if cards.iter().any(|d| {
         let p = &d.context["topology_proposal"];
+        if p["scope"] == "project" && p["project"].as_str() != project.as_ref().map(|(id, _)| id.as_str()) {
+            return false;
+        }
         matches!(d.state.as_str(), "open" | "snoozed")
-            || (p["applied_revision"].as_u64() == Some(topology.revision) && p["measurement"].is_null())
+            || ((p["applied_revision"].as_u64() == Some(topology.revision) || p["applied_contract_version"].is_number())
+                && p["measurement"].is_null())
     }) {
         return Ok(());
     }
@@ -334,30 +406,96 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
     // waking lead's samples. Integration masking still uses every revision.
     let details = batches
         .iter()
-        .filter(|b| {
-            b.topology_id.as_deref() == Some(topology.id.as_str())
-                && b.topology_revision.is_some_and(|r| r == topology.revision || r.checked_add(1) == Some(topology.revision))
-        })
+        .filter(|b| b.topology_id.as_deref() == Some(topology.id.as_str()))
         .cloned()
         .map(|b| crate::batches::batch_detail(b, now))
         .collect();
-    let cycles = board_cycles.into_iter().filter(|c| c.topology_id == topology.id && c.topology_revision == topology.revision).collect();
-    let evidence = Evidence { checks: detected, topology, current, previous, details, cycles, roles, utilization };
-    let answer = word(&evidence, |data| async move {
-        if def.daily_tokens > 0 && crate::watchers::spent(st, &def.name).await >= def.daily_tokens as i64 {
-            return Err(bad_request("throughput watcher is over its daily budget"));
+    let cycles = board_cycles.into_iter().filter(|c| c.topology_id == topology.id).collect();
+    let learned = lessons(&cards, project.as_ref().map(|(id, _)| id.as_str()));
+    let mut evidence = Evidence {
+        checks: detected,
+        topology,
+        current,
+        previous,
+        details,
+        cycles,
+        roles,
+        utilization,
+        lessons: learned,
+        project: project.map(|(id, contract)| json!({"id":id,"contract":contract})),
+        contrast: None,
+    };
+    let limit = def.contrast_pairs.min(8) as usize;
+    let pairs = contrast::pairs(&evidence.details, &evidence.cycles, limit);
+    if pairs.is_empty() {
+        let answer = word(&evidence, |data| wording(st, def, lead, &def.agenda, data)).await?;
+        if let Some(answer) = answer {
+            propose(st, lead, &evidence, &answer, &cards, now).await?;
         }
-        let (connection, model) = crate::watchers::model_for(st, def, &lead.realm, Some(lead)).await?;
-        let prompt = crate::prompts::get(st, &def.agenda, &lead.realm).await.replace("{{evidence}}", &data);
-        let (answer, usage) =
-            crate::watchers::ask_json(st, &lead.realm, "topology throughput", &lead.id, &connection, &model, prompt).await?;
-        crate::watchers::spend(st, &def.name, (usage.input_tokens + usage.output_tokens) as i64).await;
-        Ok(answer)
-    })
-    .await?;
-    if let Some(answer) = answer {
-        let after: Topology = serde_json::from_value(answer["topology"].clone())?;
-        open(st, &lead.realm, &evidence, after, answer["effect"].as_str().unwrap_or(""), None).await?;
+    } else {
+        for pair in pairs {
+            evidence.contrast = Some(contrast::evidence(st, &pair, &evidence.details, &evidence.cycles, 16_000).await?);
+            let data = serde_json::to_string(&json!({"topology":evidence.topology,"project":evidence.project,
+                "lessons":evidence.lessons,"contrast":evidence.contrast}))?;
+            let answer = wording(st, def, lead, "topology.throughput.contrast", data).await?;
+            propose(st, lead, &evidence, &answer, &cards, now).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn wording(st: &HeadState, def: &WatcherDef, lead: &SessionRow, agenda: &str, data: String) -> anyhow::Result<Value> {
+    if def.daily_tokens > 0 && crate::watchers::spent(st, &def.name).await >= def.daily_tokens as i64 {
+        return Err(bad_request("throughput watcher is over its daily budget"));
+    }
+    let fallback = crate::watchers::model_for(st, def, &lead.realm, Some(lead)).await;
+    let (connection, model) =
+        match crate::work::model_for_route(st, &lead.realm, "task:throughput", fallback.as_ref().ok().cloned()).await? {
+            Some(route) => route,
+            None => fallback?,
+        };
+    let prompt = crate::prompts::get(st, agenda, &lead.realm).await.replace("{{evidence}}", &data);
+    // Bytes are a conservative token bound, including escaped JSON, lessons,
+    // the current setting and the editable prompt. Never silently drop policy.
+    if prompt.len() > 64 * 1024 {
+        return Err(bad_request("throughput evidence exceeds the 64KiB wording input cap"));
+    }
+    let (answer, usage) = crate::watchers::ask_json(st, &lead.realm, "topology throughput", &lead.id, &connection, &model, prompt).await?;
+    crate::watchers::spend(st, &def.name, (usage.input_tokens + usage.output_tokens) as i64).await;
+    Ok(answer)
+}
+
+async fn propose(
+    st: &HeadState,
+    lead: &SessionRow,
+    evidence: &Evidence,
+    answer: &Value,
+    cards: &[c6_api::Decision],
+    now: i64,
+) -> anyhow::Result<()> {
+    if answer["scope"].as_str().is_some_and(|s| !matches!(s, "topology" | "project"))
+        || answer["kind"].as_str().is_some_and(|s| !matches!(s, "topology" | "project_contract"))
+    {
+        return Err(bad_request("only topology and project contract throughput edits have a safe proposal path"));
+    }
+    let effect = answer["effect"].as_str().unwrap_or("");
+    if effect.trim().is_empty() {
+        return Err(bad_request("a proposal needs its expected effect"));
+    }
+    if scope::propose(st, lead, evidence, answer, now).await?.is_some() {
+        return Ok(());
+    }
+    let after: Topology = serde_json::from_value(answer["topology"].clone())?;
+    let edit = diff(&evidence.topology, &after)?;
+    if proposals(st, &lead.realm, &evidence.topology.id).await?.iter().any(|d| {
+        matches!(d.state.as_str(), "open" | "snoozed")
+            && d.context["topology_proposal"]["scope"] == "topology"
+            && d.context["topology_proposal"]["edit_diff"].as_str() == Some(edit.as_str())
+    }) {
+        return Ok(());
+    }
+    if !repeated(cards, &edit, &evidence_key(evidence), None, now) {
+        open(st, &lead.realm, evidence, after, effect, None).await?;
     }
     Ok(())
 }
@@ -414,7 +552,9 @@ async fn open(
                 "utilization": evidence.utilization.iter().filter(|u| u.is_low()).collect::<Vec<_>>()
             }))?
         ),
-        context: json!({"topology_proposal": {"before": evidence.topology, "after": after, "baseline": evidence.current, "checks": evidence.checks, "reverting": reverting}}),
+        context: json!({"topology_proposal": {"before": evidence.topology, "after": after, "baseline": evidence.current, "checks": evidence.checks,
+            "scope":"topology", "edit_diff":diff(&evidence.topology, &after)?, "evidence_key":evidence_key(evidence),
+            "contrast":evidence.contrast,"reverting": reverting}}),
         source: "topology-throughput".into(),
         options: vec![
             c6_api::DecisionOption { label: "Accept".into(), does: "Apply this edit as a new topology record revision.".into() },
@@ -430,8 +570,13 @@ async fn open(
 }
 
 pub(crate) async fn proposals(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<Vec<c6_api::Decision>> {
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM decisions WHERE realm=? AND ref LIKE 'topology:%' AND json_extract(context,'$.topology_proposal.before.id')=? ORDER BY id DESC")
-        .bind(realm).bind(id).fetch_all(&st.store.pool).await?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM decisions WHERE realm=? AND ((ref LIKE 'topology:%' AND source='topology-throughput') OR (ref LIKE 'contract:%' AND source LIKE 'topology-throughput:%')) AND json_extract(context,'$.topology_proposal.before.id')=? ORDER BY id DESC",
+    )
+    .bind(realm)
+    .bind(id)
+    .fetch_all(&st.store.pool)
+    .await?;
     let mut cards = Vec::new();
     for id in ids {
         if let Some(card) = crate::decisions::get(st, id).await? {
@@ -447,6 +592,27 @@ pub(crate) async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option
         .ok_or_else(|| crate::forbidden("only the user may accept topology edits"))?;
     if option == Some("Accept") {
         let p = &d.context["topology_proposal"];
+        if p["scope"] == "project" {
+            if p["applied_contract_version"].is_number() {
+                return Ok(());
+            }
+            let id = p["project"].as_str().ok_or_else(|| bad_request("missing trial project"))?;
+            if d.context["project"].as_str() != Some(id) {
+                return Err(bad_request("trial project does not match contract destination"));
+            }
+            let history = crate::project_contract::history(st, id, caller).await?;
+            // Recover attribution if the accepted setting was durable but the
+            // following decision update was interrupted. Never apply twice.
+            let already = history.last().is_some_and(|c| c.provenance.suggested_by.as_deref() == d.context["suggested_by"].as_str());
+            if !already {
+                crate::project_contract::decided(st, d, option).await?;
+            }
+            let change: c6_api::project_contract::ContractSet = serde_json::from_value(d.context["contract_change"].clone())?;
+            let applied_at = if already { history.last().map_or(now_ms(), |c| c.provenance.at) } else { now_ms() };
+            sqlx::query("UPDATE decisions SET context=json_set(context,'$.topology_proposal.applied_contract_version',?,'$.topology_proposal.applied_at',?) WHERE id=?")
+                .bind((change.expected_version + 1) as i64).bind(applied_at).bind(d.id).execute(&st.store.pool).await?;
+            return Ok(());
+        }
         // An edit and its attribution commit together. If recording the
         // answer failed afterwards, retrying settles the card, not the edit.
         if p["applied_revision"].as_u64().is_some() {
@@ -525,17 +691,72 @@ async fn measure(
         let _guard = crate::card_chat::lock(st, d.id).await;
         let Some(d) = crate::decisions::get(st, d.id).await? else { continue };
         let p = &d.context["topology_proposal"];
-        let Some(revision) = p["applied_revision"].as_u64() else { continue };
+        let project_trial = p["scope"] == "project";
+        let revision = if project_trial {
+            if !p["applied_contract_version"].is_number() {
+                continue;
+            }
+            p["before"]["revision"].as_u64().unwrap_or(topology.revision)
+        } else {
+            let Some(revision) = p["applied_revision"].as_u64() else { continue };
+            revision
+        };
         if !p["measurement"].is_null() {
             continue;
         }
+        let mut trial_batches = Vec::new();
+        let mut trial_end = i64::MAX;
+        if project_trial {
+            let id = p["project"].as_str().ok_or_else(|| bad_request("missing trial project"))?;
+            let history = crate::project_contract::history(st, id, &Caller::in_realm(realm)).await?;
+            trial_end = history
+                .iter()
+                .find(|c| c.version > p["applied_contract_version"].as_u64().unwrap_or(u64::MAX))
+                .map_or(i64::MAX, |c| c.provenance.at);
+            for b in batches.iter().filter(|b| b.created_at >= p["applied_at"].as_i64().unwrap_or(i64::MAX) && b.updated_at < trial_end) {
+                let version = p["applied_contract_version"].as_u64().unwrap_or(0);
+                if scope::observed_contract(st, &b.lead, &d.source, version, b.created_at).await?
+                    && (b.owner == b.lead || scope::observed_contract(st, &b.owner, &d.source, version, b.created_at).await?)
+                {
+                    trial_batches.push(b.clone());
+                }
+            }
+        }
+        let batches = if project_trial { trial_batches.as_slice() } else { batches };
+        let mut trial_cycles = Vec::new();
+        for c in cycles {
+            if !project_trial
+                || (c.created_at >= p["applied_at"].as_i64().unwrap_or(i64::MAX)
+                    && c.updated_at < trial_end
+                    && !c.batches.is_empty()
+                    && c.batches.iter().all(|id| batches.iter().any(|b| b.lead == c.lead && b.id == *id))
+                    && scope::observed_contract(
+                        st,
+                        &c.integrator,
+                        &d.source,
+                        p["applied_contract_version"].as_u64().unwrap_or(0),
+                        c.created_at,
+                    )
+                    .await?)
+            {
+                trial_cycles.push(c.clone());
+            }
+        }
         let mut after = crate::batches::batch_stats(&topology.id, revision, realm, batches, now);
-        if after.finished_batches < n {
+        if after.finished_batches < n && trial_end == i64::MAX {
             continue;
         }
-        crate::batches::add_cycle_stats(&mut after, batches, cycles, now);
+        crate::batches::add_cycle_stats(&mut after, batches, &trial_cycles, now);
         let before: TopologyBatchStats = serde_json::from_value(p["baseline"].clone())?;
-        let (result, numbers) = comparison(&before, &after);
+        let (result, numbers) = if after.finished_batches < n {
+            (
+                "superseded",
+                json!({"result":"superseded","before_batches":before.finished_batches,
+                "after_batches":after.finished_batches,"note":"A later contract revision ended the trial before enough batches completed."}),
+            )
+        } else {
+            comparison(&before, &after)
+        };
         // A revert is another ordinary decision, never an automatic edit.
         // Do not overwrite later, unrelated human changes with a stale revert.
         if result == "worse" && topology.revision == revision {
@@ -550,8 +771,16 @@ async fn measure(
                 roles: RoleActivity::default(),
                 utilization: vec![],
                 checks: vec![format!("Revision {revision} measured worse: {numbers}")],
+                lessons: vec![],
+                project: None,
+                contrast: None,
             };
-            open(st, realm, &evidence, revert, "Restore the previous playbook and roles after a measured regression.", Some(d.id)).await?;
+            if project_trial {
+                scope::revert(st, &d, &evidence, now).await?;
+            } else {
+                open(st, realm, &evidence, revert, "Restore the previous playbook and roles after a measured regression.", Some(d.id))
+                    .await?;
+            }
         }
         let text = format!("Throughput outcome: {result}\n\n```json\n{}\n```", serde_json::to_string_pretty(&numbers)?);
         let mut tx = st.store.pool.begin().await?;
@@ -649,7 +878,112 @@ mod tests {
             cycles: vec![],
             roles,
             utilization: vec![],
+            lessons: vec![],
+            project: None,
+            contrast: None,
         }
+    }
+
+    #[tokio::test]
+    async fn lessons_are_in_wording_and_keep_successes_and_failures() {
+        let mut cards = (1..=16)
+            .rev()
+            .map(|id| c6_api::Decision {
+                id,
+                context: json!({"topology_proposal": {"scope":"topology","applied_revision":id,
+                "edit_diff":format!("edit {id}"), "checks":["Synthetic queue evidence"],
+                "measurement":{"result":if id == 1 {"worse"} else {"improved"}}}}),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        cards.insert(
+            0,
+            c6_api::Decision {
+                id: 17,
+                context: json!({"topology_proposal":{
+            "scope":"project","project":"other-project","applied_contract_version":2}}),
+                ..Default::default()
+            },
+        );
+        let learned = lessons(&cards, Some("widget-project"));
+        assert!(learned.len() <= 12);
+        assert_eq!(learned[0]["decision"], 16);
+        assert!(learned.iter().any(|l| l["outcome"]["result"] == "worse"));
+        assert!(!learned.iter().any(|l| l["decision"] == 17));
+        let mut e = evidence(topology(), &[], 1000);
+        e.checks.push("Synthetic queue wait".into());
+        e.lessons = learned;
+        let calls = AtomicUsize::new(0);
+        let calls_ref = &calls;
+        word(&e, |input| async move {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            let data: Value = serde_json::from_str(&input).unwrap();
+            assert!(data["lessons"].as_array().unwrap().iter().any(|l| l["outcome"]["result"] == "worse"));
+            Ok(json!({"scope":"topology"}))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reverted_diff_requires_new_ledger_evidence_within_window() {
+        let key = json!({"batches":[["session","batch-0",100]],"cycles":[]});
+        let cards = vec![c6_api::Decision {
+            updated_at: 1000,
+            context: json!({"topology_proposal":{
+                "scope":"topology","edit_diff":"same edit","evidence_key":key,"measurement":{"result":"worse"}
+            }}),
+            ..Default::default()
+        }];
+        assert!(repeated(&cards, "same edit", &key, None, 2000));
+        assert!(!repeated(&cards, "different edit", &key, None, 2000));
+        assert!(!repeated(&cards, "same edit", &json!({"batches":[["session","batch-0",101]],"cycles":[]}), None, 2000));
+        assert!(!repeated(&cards, "same edit", &key, None, 1001 + 30 * DAY_MS));
+        assert!(!repeated(&cards, "same edit", &key, Some("widget-project"), 2000));
+    }
+
+    #[test]
+    fn contrast_cooldown_key_ignores_render_clock_but_tracks_event_ids() {
+        let mut e = evidence(topology(), &finished(&topology(), 1, 100, true), 1000);
+        e.contrast = Some(json!({"good":{"cycle":"good","lead":"session","records":[{"kind":"batch","as_of":1000},
+            {"kind":"event","session":"session","seq":2}]},"bad":{"cycle":"bad","lead":"session","records":[]}}));
+        let key = evidence_key(&e);
+        e.contrast.as_mut().unwrap()["good"]["records"][0]["as_of"] = json!(2000);
+        assert_eq!(evidence_key(&e), key);
+        e.contrast.as_mut().unwrap()["good"]["records"][1]["seq"] = json!(3);
+        assert_ne!(evidence_key(&e), key);
+    }
+
+    #[tokio::test]
+    async fn caller_context_cannot_select_throughput_policy_handler_or_lesson_store() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let human = Caller { browser: true, authenticated_browser: true, ..Caller::in_realm(HOME) };
+        let before = crate::topologies::save(st, HOME, None, &topology(), &human).await.unwrap();
+        let mut after = before.clone();
+        after.playbook.push_str(" Untrusted edit.");
+        let card = c6_api::DecisionIn {
+            kind: "confirm".into(),
+            title: "Synthetic choice".into(),
+            source: "session:session".into(),
+            context: json!({"topology_proposal":{"before":before,"after":after,"scope":"topology"}}),
+            options: vec![c6_api::DecisionOption { label: "Accept".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let d = crate::decisions::open(st, &card, HOME, "").await.unwrap();
+        assert!(proposals(st, HOME, &before.id).await.unwrap().is_empty());
+        crate::decisions::answer_as(
+            st,
+            d.id,
+            &c6_api::DecisionAnswer { option: Some("Accept".into()), ..Default::default() },
+            "browser",
+            Some(&human),
+        )
+        .await
+        .unwrap();
+        assert_eq!(crate::topologies::get(st, HOME, &before.id).await.unwrap(), before);
+        head.shutdown().await.unwrap();
     }
 
     fn cycle(topology: &Topology) -> BatchCycle {
@@ -957,6 +1291,82 @@ mod tests {
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(answer["effect"].as_str().unwrap().contains("queue"));
+    }
+
+    #[tokio::test]
+    async fn oversized_wording_input_never_reaches_the_mock_provider() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        sqlx::query("UPDATE sessions SET connection_id='api',model='wording-model' WHERE id='session'")
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let lead = st.store.session("session").await.unwrap().unwrap();
+        let def = c6_api::watchers::preinstalled().into_iter().find(|d| d.name == "throughput").unwrap();
+        let error = wording(st, &def, &lead, "topology.throughput.contrast", "x".repeat(64 * 1024)).await.unwrap_err();
+        assert!(error.to_string().contains("64KiB"));
+        assert!(mock.requests().is_empty());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn contrast_tick_calls_mock_once_per_pair_up_to_configured_limit() {
+        for limit in [1u32, 2] {
+            let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+            let st = &head.state;
+            let human = Caller { browser: true, authenticated_browser: true, ..Caller::in_realm(HOME) };
+            let topology = crate::topologies::save(st, HOME, None, &topology(), &human).await.unwrap();
+            sqlx::query("UPDATE sessions SET connection_id='api',model='wording-model' WHERE id='session'")
+                .execute(&st.store.pool)
+                .await
+                .unwrap();
+            let lead = st.store.session("session").await.unwrap().unwrap();
+            for i in 0..4 {
+                let mut b = finished(&topology, 1, 100, i == 0).remove(0);
+                b.id = format!("batch-{i}");
+                b.cycle = Some(format!("cycle-{i}"));
+                let mut c = cycle(&topology);
+                c.id = format!("cycle-{i}");
+                c.batches = vec![b.id.clone()];
+                c.builds.truncate(1);
+                c.builds[0].kind = c6_api::topology::BuildKind::Green;
+                c.builds[0].batches = vec![b.id.clone()];
+                c.builds[0].started_at = Some(120);
+                c.builds[0].ended_at = Some(130);
+                c.builds[0].exit = Some(if i == 0 { 0 } else { 1 });
+                sqlx::query("INSERT INTO topology_batches(lead,id,data) VALUES (?,?,?)")
+                    .bind(&lead.id)
+                    .bind(&b.id)
+                    .bind(serde_json::to_string(&b).unwrap())
+                    .execute(&st.store.pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO topology_cycles(lead,id,data) VALUES (?,?,?)")
+                    .bind(&lead.id)
+                    .bind(&c.id)
+                    .bind(serde_json::to_string(&c).unwrap())
+                    .execute(&st.store.pool)
+                    .await
+                    .unwrap();
+            }
+            let mut def = c6_api::watchers::preinstalled().into_iter().find(|d| d.name == "throughput").unwrap();
+            def.enabled = true;
+            def.threshold = 1;
+            def.contrast_pairs = limit;
+            let mut after = topology.clone();
+            after.playbook.push_str(" Pass findings to the owner before the next cycle.");
+            for _ in 0..limit {
+                mock.push(c6_testkit::Reply::Text(
+                    json!({"scope":"topology","topology":after,"effect":"Reduce repeat build failures."}).to_string(),
+                ));
+            }
+            run(st, &def, &lead, 1000).await.unwrap();
+            assert_eq!(mock.requests().len(), limit as usize, "three bad cycles, but the configured pair cap bounds calls");
+            assert_eq!(proposals(st, HOME, &topology.id).await.unwrap().len(), 1, "identical edits coalesce into one actionable card");
+            run(st, &def, &lead, 1001).await.unwrap();
+            assert_eq!(mock.requests().len(), limit as usize, "no repeated calls between looks");
+            head.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -96,17 +96,96 @@ fn TopologyProposals(topology_id: String, realm: StoredValue<String>) -> impl In
     view! {
         <section class=PANEL aria-label="Topology throughput proposals">
             <h3 class="font-medium">"Throughput proposals and outcomes"</h3>
-            <p class="text-muted">"Proposals never edit a topology until you accept. Outcomes appear after enough completed batches on the accepted revision."</p>
+            <p class="text-muted">"Proposals never apply edits until you accept. Lessons appear after enough completed batches for a measured outcome."</p>
             <button class=BUTTON_QUIET on:click=move |_| refresh.run(())>"Refresh proposals"</button>
             {move || match cards.get() {
-                None => ().into_any(),
+                None => view! { <p class="text-muted">"Loading proposals…"</p> }.into_any(),
                 Some(Err(e)) => view! { <ErrorBox message=e /> }.into_any(),
-                Some(Ok(items)) if items.is_empty() => view! { <p class="text-muted">"No proposals yet."</p> }.into_any(),
-                Some(Ok(items)) => items.into_iter().map(|d| view! {
-                    <crate::decisions::DecisionCard d refresh discussions discussion_errors />
-                }).collect_view().into_any(),
+                Some(Ok(items)) => {
+                    let no_proposals = items.is_empty();
+                    let mut lessons = items.iter().filter(|d| throughput_measurement(d).is_object()).collect::<Vec<_>>();
+                    lessons.sort_by_key(|d| std::cmp::Reverse((
+                        throughput_measurement(d)["measured_at"].as_i64().unwrap_or(d.updated_at), d.id,
+                    )));
+                    let lessons = if lessons.is_empty() {
+                        view! { <p class="text-muted">"No measured lessons yet."</p> }.into_any()
+                    } else {
+                        view! { <ul class="space-y-2">{lessons.into_iter().map(throughput_lesson).collect_view()}</ul> }.into_any()
+                    };
+                    view! {
+                        <section class="space-y-2" aria-label="Throughput lessons">
+                            <h4 class="font-medium">"Lessons"</h4>
+                            {lessons}
+                        </section>
+                        {no_proposals.then(|| view! { <p class="text-muted">"No proposals yet."</p> })}
+                        {items.into_iter().map(|d| view! {
+                            <crate::decisions::DecisionCard d refresh discussions discussion_errors />
+                        }).collect_view()}
+                    }.into_any()
+                },
             }}
         </section>
+    }
+}
+
+fn throughput_measurement(d: &c6_api::Decision) -> &serde_json::Value {
+    &d.context["topology_proposal"]["measurement"]
+}
+
+fn throughput_lesson(d: &c6_api::Decision) -> impl IntoView + use<> {
+    let proposal = &d.context["topology_proposal"];
+    let measurement = throughput_measurement(d);
+    let result = measurement["result"].as_str().unwrap_or("Outcome recorded").to_owned();
+    let scope = match proposal["scope"].as_str() {
+        Some("project") => proposal["project"].as_str().map_or_else(|| "Project".into(), |p| format!("Project · {p}")),
+        Some("topology") | None => "Topology".to_owned(), // Older decisions were topology-wide.
+        Some(scope) => scope.to_owned(),
+    };
+    let sample_counts = measurement["before_batches"].as_u64().zip(measurement["after_batches"].as_u64());
+    let metrics = measurement["metrics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let name = m["metric"].as_str()?;
+            let before = evidence_text(&m["before"]);
+            let after = evidence_text(&m["after"]);
+            Some(format!("{name}: {before} → {after}"))
+        })
+        .collect::<Vec<_>>();
+    let checks = match &proposal["checks"] {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::Array(checks) => checks.iter().map(evidence_text).collect(),
+        check => vec![evidence_text(check)],
+    };
+    view! {
+        <li class="space-y-1 rounded border p-2 wrap-anywhere">
+            <p><strong>{result}</strong>{format!(" · {} (decision #{})", d.title, d.id)}</p>
+            <p class="text-muted">{format!("Scope: {scope}")}</p>
+            {sample_counts.map(|(before, after)| view! { <p class="text-muted">{format!("Completed batches: {before} before, {after} after")}</p> })}
+            <details>
+                <summary class="cursor-pointer">"Measurement and check evidence"</summary>
+                {(!metrics.is_empty()).then(|| view! {
+                    <ul class="list-disc pl-5">{metrics.into_iter().map(|m| view! { <li>{m}</li> }).collect_view()}</ul>
+                })}
+                {if checks.is_empty() {
+                    view! { <p class="text-muted">"No checks recorded."</p> }.into_any()
+                } else {
+                    view! {
+                        <p class="font-medium">"Checks"</p>
+                        <ul class="list-disc pl-5">{checks.into_iter().map(|check| view! { <li>{check}</li> }).collect_view()}</ul>
+                    }.into_any()
+                }}
+            </details>
+        </li>
+    }
+}
+
+fn evidence_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "—".to_owned(),
+        serde_json::Value::String(text) => text.clone(),
+        _ => value.to_string(),
     }
 }
 

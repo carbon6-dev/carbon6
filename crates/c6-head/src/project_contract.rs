@@ -231,10 +231,23 @@ pub async fn failure(st: &HeadState, session: &crate::store::SessionRow, p: &Val
 }
 
 pub async fn propose(st: &HeadState, id: &str, change: &ContractSet, caller: &Caller, source: &str) -> anyhow::Result<c6_api::Decision> {
+    propose_with_evidence(st, id, change, caller, source, None).await
+}
+
+/// Throughput uses the ordinary contract proposal/acceptance path, but its
+/// trial metadata must be durable before the card can be answered or announced.
+pub(crate) async fn propose_with_evidence(
+    st: &HeadState,
+    id: &str,
+    change: &ContractSet,
+    caller: &Caller,
+    source: &str,
+    evidence: Option<(Value, String)>,
+) -> anyhow::Result<c6_api::Decision> {
     let previous = history(st, id, caller).await?;
     revision(change, previous.last(), Some(source))?;
     let p = crate::projects::load(st, id).await?.ok_or_else(|| not_found("no project"))?;
-    let d = c6_api::DecisionIn {
+    let mut d = c6_api::DecisionIn {
         kind: "confirm".into(),
         title: "Update project contract?".into(),
         document: serde_json::to_string_pretty(&change.contract)?,
@@ -246,6 +259,10 @@ pub async fn propose(st: &HeadState, id: &str, change: &ContractSet, caller: &Ca
         ],
         ..Default::default()
     };
+    if let Some((proposal, document)) = evidence {
+        d.context["topology_proposal"] = proposal;
+        d.document = document;
+    }
     crate::decisions::open(st, &d, &p.realm, &format!("contract:{id}:{}", uuid::Uuid::now_v7())).await
 }
 

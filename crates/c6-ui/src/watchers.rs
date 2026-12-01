@@ -118,6 +118,11 @@ fn Row(w: Watcher, save: Callback<WatcherDef>, reset: Callback<String>, run: Cal
                         <input type="number" min="1" class=format!("{INPUT} w-20! py-0.5") prop:value=w.def.threshold.to_string()
                             on:change=move |ev| { if let Ok(n) = event_target_value(&ev).trim().parse::<u32>() { with(&|d| d.threshold = n.max(1)) } } />
                     </label>
+                    <label class="flex items-center gap-1">
+                        "Contrast pairs per look"
+                        <input type="number" min="0" max="8" class=format!("{INPUT} w-20! py-0.5") prop:value=w.def.contrast_pairs.to_string()
+                            on:change=move |ev| { if let Ok(n) = event_target_value(&ev).trim().parse::<u32>() { with(&|d| d.contrast_pairs = n.min(8)) } } />
+                    </label>
                 })}
                 <label class="flex items-center gap-1">
                     "Tokens a day"

@@ -59,6 +59,9 @@ pub struct WatcherDef {
     /// between looks (shipped default 5).
     #[serde(default)]
     pub threshold: u32,
+    /// Throughput: maximum real-execution contrast pairs per look (0 disables).
+    #[serde(default = "two")]
+    pub contrast_pairs: u32,
     #[serde(default)]
     pub enabled: bool,
 }
@@ -71,6 +74,9 @@ fn important() -> String {
 }
 fn three() -> u32 {
     3
+}
+fn two() -> u32 {
+    2
 }
 
 /// `GET /api/v1/watchers`: a watcher as it is, with how it's doing today.
@@ -176,6 +182,7 @@ fn def(
         daily_tokens,
         pattern: String::new(),
         threshold: 0,
+        contrast_pairs: 2,
         enabled,
     }
 }

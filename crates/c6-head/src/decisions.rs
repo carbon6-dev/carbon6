@@ -319,7 +319,11 @@ pub(crate) async fn answer_as(
     }
     let mut answer = json!({"option": option, "values": a.values});
     // What waits on it first: if that fails, the decision stays open.
-    if reference.starts_with("topology:") {
+    if reference.starts_with("topology:")
+        || (reference.starts_with("contract:")
+            && d.source.starts_with("topology-throughput:")
+            && d.context["topology_proposal"].is_object())
+    {
         crate::throughput::decided(st, &d, option, caller).await?;
     } else {
         act(st, &d, &reference, option, &a.values, &a.note).await?;

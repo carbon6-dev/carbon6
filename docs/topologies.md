@@ -90,6 +90,50 @@ later human edit prevents proposing a stale revert. Settings → Topologies show
 open and past cards with their measured outcomes. Proposals and measurements
 live on existing decisions, not in a trial store. No spending evaluation runs.
 
+### Contrast pairs and lessons
+
+On a due board look, the watcher selects at most two contrast pairs by default.
+Adjust the throughput watcher's `contrast_pairs` in Settings → Watchers
+(0 disables contrast; maximum 8). Selection is deterministic: completed,
+first-pass-green cycles with short waits and few builds contrast with red,
+repeated-review, long-wait or excessive-build cycles of the same topology and
+at most twice the batch count. The current board keeps project ownership
+comparable; topology revisions and models may differ. Each pair gets one
+wording call, routed through `task:throughput` (otherwise the watcher route),
+recorded in Usage and Activity and charged to the watcher's budget. Without a
+pair, only the existing deterministic bottleneck checks can request wording.
+
+Packs retain revision IDs, board history/timings, cycle plans/results and
+trimmed role events, commands, handoffs and existing summaries, not whole
+transcripts. The ledger excerpt is capped at 16,000 serialized bytes, and the
+complete wording input at 64 KiB, a conservative token bound. Oversized setting
+context is rejected, never silently stripped. Tasks are never rerun and no
+provider evaluation runs.
+
+Every proposal has **topology** or **project** scope. Topology edits are generic
+across projects. Deterministic checks reclassify edits mentioning known project
+commands, paths, branches or repository identifiers into project-contract
+proposals (or reject them when no project contract is available). Project cards
+show a contract diff and use the existing contract-propose and human-acceptance
+path; they never change the shared topology. Outcome samples start at acceptance
+and are restricted to executions whose worker journal confirms the accepted
+contract's version and unique proposal provenance. Unknown or stale worker specs
+do not count. Cycle metrics require the selected batch cohort and the same
+observed contract on the integrator. A later contract edit ends the sample window;
+too few completed samples are recorded as superseded rather than a gain or loss.
+
+The only supported edits are to a topology definition or a project contract.
+Memory notes, Policies/Hooks, skills and tool-guidance prompts are left out:
+their existing editors do not provide a reusable head-side proposal path with
+human acceptance and trial attribution. The watcher never writes those settings
+directly just because they have an editor.
+The original decision records the scope, checks, and measured outcome; Settings
+→ Topologies lists those lessons newest first, including improvements,
+regressions, and no-change outcomes. Before wording a proposal, it receives the
+most recent relevant adopted lessons (at most 12), preserving both successful
+and failed examples. An identical measured-worse diff with unchanged ledger
+evidence is suppressed for 30 days; new board/cycle evidence can reopen it.
+
 ## Starter playbook
 
 **Supervised batch development** (kind `development`) is seeded as JSON data
