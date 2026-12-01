@@ -476,6 +476,7 @@ pub(super) async fn revert(st: &HeadState, d: &c6_api::Decision, evidence: &Evid
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open(
     st: &HeadState,
     realm: &str,

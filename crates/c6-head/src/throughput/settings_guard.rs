@@ -61,10 +61,10 @@ fn trial_for(realm: &str, collection: &str) -> anyhow::Result<Option<Trial>> {
 /// Check before mutation, using the writer's `BEGIN IMMEDIATE` transaction.
 /// With no trial in scope, the ordinary writer proceeds unchanged.
 pub(crate) async fn check(conn: &mut SqliteConnection, realm: &str, collection: &str) -> anyhow::Result<()> {
-    if let Ok((expected_realm, expected_collection, expected)) = EDIT_SNAPSHOT.try_with(Clone::clone) {
-        if realm != expected_realm || collection != expected_collection || version(&mut *conn, realm, collection).await? != expected {
-            return Err(conflict("this setting changed while the editor was preparing its update; retry the edit"));
-        }
+    if let Ok((expected_realm, expected_collection, expected)) = EDIT_SNAPSHOT.try_with(Clone::clone)
+        && (realm != expected_realm || collection != expected_collection || version(&mut *conn, realm, collection).await? != expected)
+    {
+        return Err(conflict("this setting changed while the editor was preparing its update; retry the edit"));
     }
     if let Some(trial) = trial_for(realm, collection)?
         && version(conn, realm, collection).await? != trial.expected
