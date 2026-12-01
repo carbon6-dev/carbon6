@@ -533,6 +533,301 @@ async fn the_parent_continues_a_stopped_subagent() {
     stop.cancel();
 }
 
+#[tokio::test]
+async fn a_background_continuation_reports_only_after_its_own_background_notice_turn() {
+    background_continuation_report(Some("The widget measurements are complete.")).await;
+}
+
+#[tokio::test]
+async fn a_background_continuation_can_finish_without_a_report() {
+    background_continuation_report(None).await;
+}
+
+async fn background_continuation_report(report: Option<&str>) {
+    use c6_proto::session_event::Kind;
+
+    const CONTINUE: &str = "Collect the remaining widget measurements.";
+    const OPENING: &str = "The measurements are underway.";
+    const LEAF_PROMPT: &str = "Measure the widget panel.";
+    const LEAF_REPORT: &str = "The panel measures six units.";
+    const STATUS_PROMPT: &str = "Give a brief update while the panel is being measured.";
+    const STATUS_REPORT: &str = "The panel measurement is still pending.";
+    const BARRIER: &str = "Confirm the parent resumed after restart.";
+    const BARRIER_ACK: &str = "The parent resumed.";
+
+    let env = Env::new().await;
+    let state = tempfile::tempdir().unwrap();
+    env.enroll(state.path()).await;
+    let worker = crate::open_worker(state.path()).await;
+    let worker_id = worker.identity.meta.worker_id;
+    let (tx, mut rx) = watch::channel(ConnState::Connecting);
+    let stop_first = CancellationToken::new();
+    let first_conn = tokio::spawn(conn::run(worker.clone(), tx, stop_first.clone()));
+    c6_testkit::within("the worker to attach", rx.wait_for(|s| matches!(s, ConnState::Attached { .. }))).await.unwrap();
+    let project = tempfile::tempdir().unwrap();
+
+    env.mock.push(Reply::ToolCalls(vec![("task".into(), r#"{"description":"measure widgets","prompt":"Make a plan."}"#.into())]));
+    env.mock.push(Reply::Text("The measurements are planned.".into()));
+    env.mock.push(Reply::Text("The plan is ready.".into()));
+    let id = env.create(&worker, project.path(), "Plan the widget measurements.").await;
+    let parent_seq = eventually_or(
+        "the initial foreground delegation to finish in the parent journal",
+        async || {
+            let events = worker.journal.events_after(&id, 0, u32::MAX).await.unwrap();
+            events
+                .into_iter()
+                .find_map(|e| matches!(e.kind, Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::Completed as i32).then_some(e.seq))
+        },
+        || env.mock.log(),
+    )
+    .await;
+    let child_id = eventually("the child link to reach the head", async || env.children(&id).await.into_iter().next().map(|s| s.id)).await;
+    let child_seq = worker.journal.events_after(&child_id, 0, u32::MAX).await.unwrap().last().unwrap().seq;
+
+    env.mock.push(Reply::ToolCalls(vec![(
+        "send_message".into(),
+        json!({"to": child_id, "message": CONTINUE, "run_in_background": true}).to_string(),
+    )]));
+    // The root and the continued child can make their requests in either order.
+    env.mock.push_about(r#""tool_call_id":"call_0_send_message""#, Reply::Text("The measurement task was queued.".into()));
+    env.mock.push_about(
+        CONTINUE,
+        Reply::ToolCalls(vec![(
+            "task".into(),
+            json!({"description": "measure the panel", "prompt": LEAF_PROMPT, "run_in_background": true}).to_string(),
+        )]),
+    );
+    let leaf_gate = env.mock.push_gated_about(&format!(r"{LEAF_PROMPT}\n\n---\n"), Reply::Text(LEAF_REPORT.into()));
+    env.mock.push_about_all(&[CONTINUE, r#""tool_call_id":"call_0_task""#], Reply::Text(OPENING.into()));
+    let final_gate = env.mock.push_gated_about(&format!(r"Report:\n{LEAF_REPORT}"), Reply::Text(report.unwrap_or_default().into()));
+    let parent_task = format!("continue {child_id}");
+    env.mock.push_about(&format!("Task: {parent_task}"), Reply::Text("I received the measurement outcome.".into()));
+
+    env.http
+        .post(format!("{}/sessions/{id}/messages", env.api))
+        .json(&json!({"text": "Continue the measurements in the background."}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let (inner_task, opening_end) = eventually_or(
+        "the child to end its opening turn with its own task still running",
+        async || {
+            let events = worker.journal.events_after(&child_id, child_seq, u32::MAX).await.unwrap();
+            let end =
+                events.iter().find(|e| matches!(&e.kind, Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::Completed as i32))?.seq;
+            let task = events.into_iter().find_map(|e| match e.kind {
+                Some(Kind::BackgroundTask(t)) if t.kind == "agent" && t.state == "started" && t.notify => Some(t.task_id),
+                _ => None,
+            })?;
+            Some((task, end))
+        },
+        || env.mock.log(),
+    )
+    .await;
+    let progress_prefix = format!("subagent:progress:{child_id}:");
+    let opening_progress = format!("{progress_prefix}{opening_end}");
+    eventually_or(
+        "the opening progress to be durable before starting the next turn",
+        async || {
+            let events = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
+            events.iter().any(|e| matches!(&e.kind, Some(Kind::NoticeQueued(n)) if n.command_id == opening_progress)).then_some(())
+        },
+        || env.mock.log(),
+    )
+    .await;
+
+    // A second foreground turn while the same leaf is gated produces another
+    // update, not a completion. Progress identities belong to each turn.
+    env.mock.push_about(STATUS_PROMPT, Reply::Text(STATUS_REPORT.into()));
+    env.http
+        .post(format!("{}/sessions/{child_id}/messages", env.api))
+        .json(&json!({"text": STATUS_PROMPT}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let status_end = eventually_or(
+        "the child to finish its second turn while the leaf is still gated",
+        async || {
+            let events = worker.journal.events_after(&child_id, opening_end, u32::MAX).await.unwrap();
+            events
+                .into_iter()
+                .find_map(|e| matches!(e.kind, Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::Completed as i32).then_some(e.seq))
+        },
+        || env.mock.log(),
+    )
+    .await;
+    let progress_ids = [opening_progress, format!("{progress_prefix}{status_end}")];
+    assert_ne!(progress_ids[0], progress_ids[1]);
+    let progress = eventually_or(
+        "two distinct child progress notices to be durable in the parent journal",
+        async || {
+            let events = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
+            progress_ids
+                .iter()
+                .map(|id| {
+                    events.iter().find_map(|e| match &e.kind {
+                        Some(Kind::NoticeQueued(n)) if &n.command_id == id => Some(n.clone()),
+                        _ => None,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()
+        },
+        || env.mock.log(),
+    )
+    .await;
+    for (notice, expected) in progress.iter().zip([OPENING, STATUS_REPORT]) {
+        assert!(!notice.wake, "progress must not wake the parent: {notice:?}");
+        let task_notice = notice.task_notice.as_ref().unwrap();
+        assert_eq!(task_notice.session_id, child_id);
+        assert_eq!(task_notice.status, "progress");
+        assert_eq!(task_notice.markdown, expected);
+    }
+    leaf_gate.notify_one();
+
+    let inner_notice = format!("task:{inner_task}:finished");
+    let followup = eventually_or(
+        "the child to take its own durable waking notice and start the gated turn",
+        async || {
+            let events = worker.journal.events_after(&child_id, child_seq, u32::MAX).await.unwrap();
+            let queued =
+                events.iter().find(|e| matches!(&e.kind, Some(Kind::NoticeQueued(n)) if n.command_id == inner_notice && n.wake))?;
+            let user =
+                events.iter().find(|e| e.seq > queued.seq && matches!(&e.kind, Some(Kind::User(u)) if u.command_id == inner_notice))?;
+            events.iter().find(|e| e.seq > user.seq && matches!(e.kind, Some(Kind::TurnStarted(_)))).map(|e| e.seq)
+        },
+        || env.mock.log(),
+    )
+    .await;
+    let parent = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
+    assert!(
+        !parent.iter().any(|e| matches!(&e.kind, Some(Kind::BackgroundTask(t)) if t.description == parent_task && t.state != "started")),
+        "the original waiter must stay open through the child's follow-up turn"
+    );
+    final_gate.notify_one();
+
+    let parent = eventually_or(
+        "the parent to consume the continuation's background notice and end its turn",
+        async || {
+            let events = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
+            let terminal = events.iter().find_map(|e| match &e.kind {
+                Some(Kind::BackgroundTask(t)) if t.description == parent_task && t.state != "started" => Some(t),
+                _ => None,
+            })?;
+            let command_id = format!("task:{}:{}", terminal.task_id, terminal.state);
+            let delivered = events.iter().find(|e| matches!(&e.kind, Some(Kind::User(u)) if u.command_id == command_id))?;
+            let ended = events.iter().any(|e| e.seq > delivered.seq && matches!(e.kind, Some(Kind::TurnEnded(_))));
+            ended.then_some((terminal.task_id.clone(), command_id, events))
+        },
+        || env.mock.log(),
+    )
+    .await;
+    let (task_id, command_id, parent) = parent;
+    let notices: Vec<_> = parent
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Some(Kind::User(u)) if u.command_id == command_id => Some(u.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let status = if let Some(report) = report {
+        assert!(notices[0].contains(&format!("Report:\n{report}")), "{}", notices[0]);
+        assert!(!notices[0].contains(OPENING) && !notices[0].contains("completed without a report"), "{}", notices[0]);
+        "completed"
+    } else {
+        // A successful but empty follow-up really is reportless; the opening
+        // text must not turn it into a successful report.
+        assert!(notices[0].contains("completed without a report"), "{}", notices[0]);
+        "completed without a report"
+    };
+
+    let receipt_seq = eventually_or(
+        "the final child turn's report receipt to acknowledge durable parent delivery",
+        async || {
+            let events = worker.journal.events_after(&child_id, followup, u32::MAX).await.unwrap();
+            let end = events.iter().find(|e| matches!(&e.kind, Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::Completed as i32))?;
+            let receipt = format!("subagent:local:{child_id}:{}", end.seq);
+            events.iter().find_map(|e| {
+                matches!(&e.kind, Some(Kind::SubagentReported(r)) if r.command_id == receipt && r.status == status).then_some(e.seq)
+            })
+        },
+        || env.mock.log(),
+    )
+    .await;
+    let parent = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
+    let terminals =
+        parent.iter().filter(|e| matches!(&e.kind, Some(Kind::BackgroundTask(t)) if t.task_id == task_id && t.state != "started"));
+    assert_eq!(terminals.count(), 1);
+    for progress_id in &progress_ids {
+        let delivered = parent.iter().filter(|e| matches!(&e.kind, Some(Kind::User(u)) if &u.command_id == progress_id));
+        assert_eq!(delivered.count(), 1, "progress {progress_id} should be delivered once by the end of the parent's final notice turn");
+    }
+    let detached_prefix = format!("subagent:local:{child_id}:");
+    assert!(
+        !parent.iter().any(|e| matches!(&e.kind, Some(Kind::NoticeQueued(n)) if n.command_id.starts_with(&detached_prefix))),
+        "the final report must not also be queued as a detached completion"
+    );
+    let parent_before_restart = parent.last().unwrap().seq;
+
+    stop_first.cancel();
+    c6_testkit::within("the worker connection to stop", first_conn).await.unwrap().unwrap();
+    eventually("the head to see the worker offline", async || env.head.state.registry.get(worker_id).is_none().then_some(())).await;
+    drop(worker);
+    let (second, stop_second) = run_worker(state.path()).await;
+
+    // Reopening runs the recovery scan. A completed, explicit parent turn
+    // provides a delivery barrier for any notices recovery might have queued.
+    env.mock.push_about(BARRIER, Reply::Text(BARRIER_ACK.into()));
+    env.http
+        .post(format!("{}/sessions/{id}/messages", env.api))
+        .json(&json!({"text": BARRIER}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let recovered = eventually_or(
+        "the restarted parent to record its barrier acknowledgement and finish",
+        async || {
+            let events = second.journal.events_after(&id, parent_before_restart, u32::MAX).await.unwrap();
+            let barrier = events.iter().find(|e| matches!(&e.kind, Some(Kind::User(u)) if u.text == BARRIER))?;
+            let ack = events.iter().find(|e| {
+                e.seq > barrier.seq
+                    && matches!(&e.kind, Some(Kind::Assistant(a)) if a.blocks.iter().any(|b| {
+                        matches!(&b.block, Some(c6_proto::content_block::Block::Text(text)) if text == BARRIER_ACK)
+                    }))
+            })?;
+            events
+                .iter()
+                .any(|e| e.seq > ack.seq && matches!(&e.kind, Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::Completed as i32))
+                .then_some(events)
+        },
+        || env.mock.log(),
+    )
+    .await;
+    let task_prefix = format!("task:{task_id}:");
+    let is_replay = |id: &str| id.starts_with(&task_prefix) || id.starts_with(&detached_prefix) || id.starts_with(&progress_prefix);
+    assert!(
+        !recovered.iter().any(|e| match &e.kind {
+            Some(Kind::BackgroundTask(t)) => t.task_id == task_id,
+            Some(Kind::NoticeQueued(n)) => is_replay(&n.command_id),
+            Some(Kind::User(u)) => is_replay(&u.command_id),
+            _ => false,
+        }),
+        "recovery must not replay the child's task, completion or progress notices: {recovered:?}"
+    );
+    let child_after = second.journal.events_after(&child_id, receipt_seq, u32::MAX).await.unwrap();
+    assert!(
+        !child_after.iter().any(|e| matches!(&e.kind, Some(Kind::SubagentReported(r)) if r.command_id.starts_with(&detached_prefix))),
+        "the reopened child journal must not record another completion: {child_after:?}"
+    );
+    stop_second.cancel();
+}
+
 /// You message a subagent directly: its report reaches the idle parent
 /// with the parent's next input, or at once with wake.
 #[tokio::test]

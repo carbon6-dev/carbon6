@@ -1160,6 +1160,32 @@ fn logged_state(events: &[SessionEvent]) -> &'static str {
     }
 }
 
+/// A foreground end with counted work or an unconsumed waking notice is
+/// progress. Its turn sequence gives that progress a replay-stable identity.
+pub(crate) fn local_progress_end(events: &[SessionEvent]) -> Option<u64> {
+    use session_event::Kind;
+    let mut notices = HashSet::new();
+    let mut end = None;
+    for event in events {
+        match &event.kind {
+            Some(Kind::Started(_)) => {
+                notices.clear();
+                end = None;
+            }
+            Some(Kind::NoticeQueued(n)) if (n.wake || n.reason.starts_with("collecting reports")) && n.command == "task-notification" => {
+                notices.insert(n.command_id.as_str());
+            }
+            Some(Kind::User(u)) => {
+                notices.remove(u.command_id.as_str());
+            }
+            Some(Kind::TurnStarted(_)) => end = None,
+            Some(Kind::TurnEnded(t)) => end = (t.reason == TurnEndReason::Completed as i32).then_some(event.seq),
+            _ => {}
+        }
+    }
+    end.filter(|_| !open_counted_tasks(events).is_empty() || !notices.is_empty())
+}
+
 /// A delegation reports at quiescence, not merely at the foreground turn
 /// boundary. Replay the same boundaries after a restart; don't let a task's
 /// final notice turn turn the original wait into a second detached report.
@@ -1175,13 +1201,18 @@ pub(crate) fn local_report_windows(
     let mut inputs = Vec::new();
     let mut turn_inputs = Vec::new();
     let mut end = None;
+    let mut follow_ups = HashSet::new();
+    let mut task_notices = HashSet::new();
     for (i, e) in events.iter().enumerate() {
         // A task's start and its foreground turn end come through different
         // callbacks. Allow a start written just after TurnEnded to keep the
         // report open, but close historical work before the next idle input.
         if !foreground
             && tasks.is_empty()
-            && matches!(&e.kind, Some(Kind::User(_) | Kind::TurnStarted(_)))
+            && follow_ups.is_empty()
+            && turn_inputs.is_empty()
+            && (matches!(&e.kind, Some(Kind::TurnStarted(_)))
+                || matches!(&e.kind, Some(Kind::User(u)) if !task_notices.contains(&u.command_id)))
             && let Some(seq) = end.take()
         {
             pending.push((seq, i - 1, std::mem::take(&mut inputs)));
@@ -1189,15 +1220,27 @@ pub(crate) fn local_report_windows(
         match &e.kind {
             Some(Kind::Started(_)) => {
                 tasks.clear();
+                follow_ups.clear();
+                task_notices.clear();
                 foreground = false;
+            }
+            Some(Kind::NoticeQueued(n)) if (n.wake || n.reason.starts_with("collecting reports")) && n.command == "task-notification" => {
+                follow_ups.insert(n.command_id.as_str());
+                task_notices.insert(n.command_id.clone());
             }
             Some(Kind::BackgroundTask(t)) if t.state == "started" && counted_background(t.notify, &t.kind) => {
                 tasks.insert(t.task_id.as_str());
             }
             Some(Kind::BackgroundTask(t)) if t.state != "started" => {
                 tasks.remove(t.task_id.as_str());
+                if counted_background(t.notify, &t.kind) {
+                    task_notices.insert(format!("task:{}:{}", t.task_id, t.state));
+                }
             }
-            Some(Kind::User(u)) if i >= tracking_start && u.blocked.is_empty() && u.command != "compact" => turn_inputs.push(u),
+            Some(Kind::User(u)) if i >= tracking_start && u.blocked.is_empty() && u.command != "compact" => {
+                follow_ups.remove(u.command_id.as_str());
+                turn_inputs.push(u);
+            }
             Some(Kind::TurnStarted(_)) => foreground = true,
             Some(Kind::TurnEnded(_)) => {
                 foreground = false;
@@ -1216,6 +1259,8 @@ pub(crate) fn local_report_windows(
     }
     if !foreground
         && tasks.is_empty()
+        && follow_ups.is_empty()
+        && turn_inputs.is_empty()
         && let Some(seq) = end
     {
         pending.push((seq, events.len() - 1, inputs));

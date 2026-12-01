@@ -73,6 +73,23 @@ No new turn-end reasons are needed.
 
 ## 5. Lifecycle
 
+### Notice semantics
+
+A delegation finishes only after its foreground turn, counted background work,
+and the follow-up turn consuming waking task notices have settled. A turn that
+ends while that work remains may send a **progress** notice; it is not a
+completion or a reportless failure. Progress is keyed by the child's turn so
+retries cannot repeat it.
+
+Each delegation/background-task identity receives at most one terminal report.
+The background-task notice carries the last turn's final report, not the opening
+plan. A genuinely empty final response is reported once as `completed without a
+report`. Parent journal notices and child `SubagentReported` receipts survive
+worker recovery; the head claims remote obligations and enqueues their reports
+in one transaction. A terminal background-task event and its notice obligation
+are also journaled together, so a restart cannot mistake the gap before notice
+delivery for completion. Continuing a finished child creates a new delegation.
+
 ```
           Task / SendMessage call, or your message
                         │

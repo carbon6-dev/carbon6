@@ -1129,6 +1129,24 @@ impl Journal {
         Ok(())
     }
 
+    /// A terminal task and its report obligation must survive together.
+    pub(crate) async fn append_task_notice_owned(&self, session_id: &str, events: &[SessionEvent], epoch: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(events, [task, notice]
+            if matches!(&task.kind, Some(session_event::Kind::BackgroundTask(t)) if t.state != "started")
+                && matches!(&notice.kind, Some(session_event::Kind::NoticeQueued(_)))),
+            "expected task end and notice"
+        );
+        let mut tx = self.begin_write().await?;
+        check_ownership_in(&mut tx, session_id, epoch).await?;
+        for event in events {
+            append_in(&mut tx, session_id, event).await?;
+        }
+        tx.commit().await?;
+        self.appended.notify_one();
+        Ok(())
+    }
+
     /// Admit initial Claude inputs and their turn together, before any stdin
     /// writes. A failed boundary must not leave receipts for unsent inputs.
     pub(crate) async fn append_turn_owned(&self, session_id: &str, events: &[SessionEvent], epoch: u64) -> anyhow::Result<()> {
@@ -2189,6 +2207,48 @@ mod ownership_tests {
 
     fn event(seq: u64) -> SessionEvent {
         SessionEvent { seq, ts_ms: 0, kind: Some(session_event::Kind::Started(c6_proto::SessionStarted::default())) }
+    }
+
+    #[tokio::test]
+    async fn terminal_task_and_final_notice_commit_together_and_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let journal = Journal::open(&path).await.unwrap();
+        journal.create_session("parent", &CreateSession::default(), &event(1)).await.unwrap();
+        let events = [
+            SessionEvent {
+                seq: 2,
+                kind: Some(session_event::Kind::BackgroundTask(c6_proto::BackgroundTask {
+                    task_id: "bg1".into(),
+                    kind: "agent".into(),
+                    state: "finished".into(),
+                    notify: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            SessionEvent {
+                seq: 3,
+                kind: Some(session_event::Kind::NoticeQueued(c6_proto::NoticeQueued {
+                    command_id: "task:bg1:finished".into(),
+                    text: "Final report.".into(),
+                    wake: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        ];
+        sqlx::query("CREATE TRIGGER fail_notice BEFORE INSERT ON events WHEN NEW.seq = 3 BEGIN SELECT RAISE(ABORT, 'notice fault'); END")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        assert!(journal.append_task_notice_owned("parent", &events, 0).await.is_err());
+        assert_eq!(journal.events_after("parent", 0, 10).await.unwrap(), [event(1)], "no reportless terminal prefix");
+        sqlx::query("DROP TRIGGER fail_notice").execute(&journal.pool).await.unwrap();
+        journal.append_task_notice_owned("parent", &events, 0).await.unwrap();
+        journal.pool.close().await;
+        let reopened = Journal::open(&path).await.unwrap();
+        assert_eq!(reopened.events_after("parent", 1, 10).await.unwrap(), events);
     }
 
     #[tokio::test]

@@ -3,11 +3,11 @@
 //! worker. The head holds the link: it sends the subagent its parent's
 //! messages, and the parent how each of the subagent's turns ended.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use c6_api as api;
 use c6_core::WorkerId;
-use c6_proto::{DelegationEnded, SessionCommand, TurnEndReason, content_block, session_command, session_event};
+use c6_proto::{DelegationEnded, SessionCommand, SessionEvent, TurnEndReason, content_block, session_command, session_event};
 use prost::Message;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -209,6 +209,13 @@ pub(crate) async fn background_ended(st: &HeadState, session_id: &str) {
     if let Err(e) = crate::project_contract::observe(st, session_id).await {
         warn!(session = %session_id, "recording a capability's background completion: {e:#}");
     }
+    revisit_pending_turn(st, session_id).await;
+}
+
+/// A terminal notice can be uploaded separately from its task event, even
+/// when the worker journaled both together. It can resolve the gap without
+/// starting a turn when it is explicitly waiting for the next message.
+pub(crate) async fn revisit_pending_turn(st: &HeadState, session_id: &str) {
     if let Err(e) = flush_pending_turn(st, session_id).await {
         warn!(session = %session_id, "checking a remote subagent's deferred report: {e:#}");
     }
@@ -262,26 +269,41 @@ pub async fn recover(st: &HeadState) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn relay(st: &HeadState, child_id: &str, end_seq: u64, reason: i32) -> anyhow::Result<()> {
-    let Some(child) = st.store.session(child_id).await? else { return Ok(()) };
-    let Some(parent_id) = child.parent_id.clone().filter(|_| !child.remote_template.is_empty()) else { return Ok(()) };
+/// Returns false if delivery lost a race with ingest or another reporter.
+async fn relay_snapshot(st: &HeadState, child_id: &str, end_seq: u64, reason: i32) -> anyhow::Result<bool> {
+    let Some(child) = st.store.session(child_id).await? else { return Ok(true) };
+    let Some(parent_id) = child.parent_id.as_deref().filter(|_| !child.remote_template.is_empty()) else { return Ok(true) };
     if child.status == "running" || has_counted_background(st, child_id).await? {
         // Keep the turn marker and the inputs it took. An ended foreground
         // turn is not the end of a child with outstanding background work.
-        return Ok(());
+        return Ok(true);
     }
     let pending = st.store.waiting_delegations(child_id).await?;
     let mut earlier: Vec<_> = pending.iter().filter_map(|(id, _)| turn_report_seq(child_id, id)).collect();
     if earlier.iter().any(|&seq| seq > end_seq) {
         // Ingest commits an entire batch before running its hooks. Only the
         // newest end should flush this group if several landed together.
-        return Ok(());
+        return Ok(true);
     }
     earlier.retain(|&seq| seq < end_seq);
     earlier.sort_unstable();
     let mut events = Vec::new();
     for seq in earlier.iter().copied().chain(std::iter::once(end_seq)) {
         events.extend(st.store.since_last_turn(child_id, seq).await?);
+    }
+    let mut tail = st.store.events_after(child_id, end_seq, i64::MAX).await?;
+    // The transaction rechecks the snapshot sequence before enqueueing.
+    tail.retain(|e| e.seq <= child.last_seq as u64);
+    let (follow_up, missing) = pending_background_turn(&events, &tail);
+    if follow_up {
+        return Ok(true);
+    }
+    if !missing.is_empty() {
+        let mut log = st.store.events_after(child_id, 0, i64::MAX).await?;
+        log.retain(|e| e.seq <= child.last_seq as u64);
+        if missing.iter().any(|task| !completion_notice_suppressed(task, &log)) {
+            return Ok(true);
+        }
     }
     let mut taken = Vec::new();
     let mut said = Vec::new();
@@ -291,7 +313,7 @@ async fn relay(st: &HeadState, child_id: &str, end_seq: u64, reason: i32) -> any
     let mut report = String::new();
     for e in &events {
         match &e.kind {
-            Some(session_event::Kind::User(u)) => {
+            Some(session_event::Kind::User(u)) if u.blocked.is_empty() => {
                 taken.push(u.command_id.clone());
                 delegated |= !u.delegated_by.is_empty();
                 automatic |= u.command == "task-notification";
@@ -330,29 +352,27 @@ async fn relay(st: &HeadState, child_id: &str, end_seq: u64, reason: i32) -> any
     taken.extend(earlier.iter().map(|seq| turn_report_id(child_id, *seq)));
     let settled: Vec<(String, String)> = pending.into_iter().filter(|(cmd, _)| taken.contains(cmd)).collect();
     if settled.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let mut reason = TurnEndReason::try_from(reason).unwrap_or(TurnEndReason::Unspecified);
     // If the last background task finished without another foreground turn,
     // don't tell the parent only what the child said before that task ended.
     let mut task_outcomes = Vec::new();
-    if child.last_seq as u64 > end_seq {
-        for e in st.store.events_after(child_id, end_seq, i64::MAX).await? {
-            if let Some(session_event::Kind::BackgroundTask(t)) = e.kind
-                && t.state != "started"
-                && (t.notify || t.kind == "claude_code")
-            {
-                if reason == TurnEndReason::Completed {
-                    reason = match t.state.as_str() {
-                        "lost" => TurnEndReason::WorkerRestarted,
-                        "stopped" | "stopped_by_user" => TurnEndReason::Interrupted,
-                        "failed" => TurnEndReason::Error,
-                        _ if t.exit_code != 0 => TurnEndReason::Error,
-                        _ => reason,
-                    };
-                }
-                task_outcomes.push(format!("{} ({}): {}", t.description, t.task_id, t.state));
+    for e in tail {
+        if let Some(session_event::Kind::BackgroundTask(t)) = e.kind
+            && t.state != "started"
+            && (t.notify || t.kind == "claude_code")
+        {
+            if reason == TurnEndReason::Completed {
+                reason = match t.state.as_str() {
+                    "lost" => TurnEndReason::WorkerRestarted,
+                    "stopped" | "stopped_by_user" => TurnEndReason::Interrupted,
+                    "failed" => TurnEndReason::Error,
+                    _ if t.exit_code != 0 => TurnEndReason::Error,
+                    _ => reason,
+                };
             }
+            task_outcomes.push(format!("{} ({}): {}", t.description, t.task_id, t.state));
         }
     }
     let task_outcomes = (!task_outcomes.is_empty()).then(|| format!("Background work ended:\n{}", task_outcomes.join("\n")));
@@ -384,29 +404,179 @@ async fn relay(st: &HeadState, child_id: &str, end_seq: u64, reason: i32) -> any
         wake,
         task_notice: Some(c6_worker::task_report_notice(&child.title, child_id, reason, &report)),
     };
-    let (steers, calls) = group_obligations(settled);
+    let (mut inputs, calls) = group_obligations(settled);
+    let mut reports = Vec::new();
     if calls.is_empty() {
         let id = format!("subagent:{child_id}:{end_seq}:notice");
         let wake = wake || delegated || automatic || said.is_empty();
-        send(st, &parent_id, &id, &steers, ended("", said, wake)).await?;
+        reports.push((id, ended("", said, wake)));
     }
-    let last_call = calls.keys().next_back().cloned();
-    let mut steers = steers;
-    for (call_id, mut inputs) in calls {
+    for (call_id, call_inputs) in calls {
         let id = format!("subagent:{child_id}:{end_seq}:{call_id}");
-        // A turn's normal waiter also covers steers it took. Steers still
-        // queued for the next turn retain their own obligations.
-        // Retire the turn markers with the last waiter, so a crash sending
-        // the preceding reports leaves the turns discoverable on startup.
-        if Some(&call_id) == last_call.as_ref() {
-            inputs.append(&mut steers);
-        }
-        send(st, &parent_id, &id, &inputs, ended(&call_id, Vec::new(), false)).await?;
+        inputs.extend(call_inputs);
+        reports.push((id, ended(&call_id, Vec::new(), false)));
+    }
+    if !send_turn_reports(st, &child, parent_id, &inputs, reports).await? {
+        return Ok(false);
     }
     clear_delivery_failure(st, child_id, &end_seq.to_string()).await;
     for seq in earlier {
         clear_delivery_failure(st, child_id, &seq.to_string()).await;
     }
+    Ok(true)
+}
+
+pub(crate) fn is_completion_notice(id: &str) -> bool {
+    id.starts_with("subagent:liveness:lost:")
+        || id
+            .strip_prefix("task:")
+            .and_then(|id| id.rsplit_once(':'))
+            .is_some_and(|(_, state)| matches!(state, "finished" | "failed" | "lost" | "stopped_by_user"))
+}
+
+/// The terminal task record and its notice can replicate separately. Keep
+/// the preceding turn's obligation until the waking notice's turn ends.
+fn pending_background_turn<'a>(turns: &'a [SessionEvent], tail: &'a [SessionEvent]) -> (bool, Vec<&'a c6_proto::BackgroundTask>) {
+    use session_event::Kind;
+    let mut pending = HashSet::new();
+    let mut recorded = HashSet::new();
+    let mut taken = HashSet::new();
+    for event in turns.iter().chain(tail) {
+        match &event.kind {
+            Some(Kind::NoticeQueued(n)) if is_completion_notice(&n.command_id) => {
+                recorded.insert(n.command_id.as_str());
+                if !taken.contains(n.command_id.as_str()) && (n.wake || n.reason.starts_with("collecting reports")) {
+                    pending.insert(n.command_id.as_str());
+                } else {
+                    pending.remove(n.command_id.as_str());
+                }
+            }
+            Some(Kind::User(u)) if u.blocked.is_empty() && is_completion_notice(&u.command_id) => {
+                taken.insert(u.command_id.as_str());
+                recorded.insert(u.command_id.as_str());
+                pending.remove(u.command_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    let follow_up = !pending.is_empty()
+        || tail.iter().any(|e| matches!(&e.kind, Some(Kind::User(u)) if u.blocked.is_empty() && is_completion_notice(&u.command_id)));
+    let missing = tail
+        .iter()
+        .filter_map(|e| {
+            let Some(Kind::BackgroundTask(t)) = &e.kind else { return None };
+            let id = format!("task:{}:{}", t.task_id, t.state);
+            ((t.notify || (t.kind == "claude_code" && t.state == "lost")) && is_completion_notice(&id) && !recorded.contains(id.as_str()))
+                .then_some(t)
+        })
+        .collect();
+    (follow_up, missing)
+}
+
+/// The worker does not queue a completion for a withdrawn task or a loss
+/// already represented by a structured report for the same background call.
+fn completion_notice_suppressed(task: &c6_proto::BackgroundTask, log: &[SessionEvent]) -> bool {
+    use session_event::Kind;
+    if log.iter().any(|e| matches!(e.kind, Some(Kind::Rewound(_)))) {
+        let kept: HashSet<_> = c6_agent::effective_events(log).into_iter().map(|e| e.seq).collect();
+        if log.iter().any(|e| {
+            !kept.contains(&e.seq) && matches!(&e.kind, Some(Kind::BackgroundTask(t)) if t.state == "started" && t.task_id == task.task_id)
+        }) {
+            return true;
+        }
+    }
+    if task.kind != "agent" {
+        return false;
+    }
+    log.iter().any(|e| {
+        let Some(Kind::SubagentSpawned(s)) = &e.kind else { return false };
+        if s.background_task_id != task.task_id || s.call_id.is_empty() {
+            return false;
+        }
+        let prefix = format!("liveness:lost:{}:", s.child_session_id);
+        log.iter()
+            .filter_map(|e| match &e.kind {
+                Some(Kind::SubagentReported(r))
+                    if r.child_session_id == s.child_session_id && r.call_id == s.call_id && r.status == "lost" =>
+                {
+                    r.command_id.strip_prefix(&prefix)?.split(':').next()
+                }
+                _ => None,
+            })
+            .any(|incident| {
+                let id = format!("subagent:{prefix}{incident}");
+                log.iter().any(|e| matches!(&e.kind, Some(Kind::NoticeQueued(n)) if n.command_id == id))
+            })
+    })
+}
+
+/// Claim the whole group before inserting any of its reports. Stable command
+/// IDs dedupe retries of the same end, not competing ends or the call-less
+/// fallback another relay could select after one of the calls was settled.
+async fn send_turn_reports(
+    st: &HeadState,
+    child: &SessionRow,
+    parent_id: &str,
+    inputs: &[String],
+    reports: Vec<(String, DelegationEnded)>,
+) -> anyhow::Result<bool> {
+    let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ? AND last_seq = ? AND ownership_epoch = ? AND status = ? AND parent_id = ?)",
+    )
+    .bind(&child.id)
+    .bind(child.last_seq)
+    .bind(child.ownership_epoch)
+    .bind(&child.status)
+    .bind(parent_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !current {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    for input in inputs {
+        let claimed =
+            sqlx::query("UPDATE remote_delegations SET state = 'reported' WHERE command_id = ? AND child_id = ? AND state = 'waiting'")
+                .bind(input)
+                .bind(&child.id)
+                .execute(&mut *tx)
+                .await?;
+        if claimed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+    }
+    let worker: String = sqlx::query_scalar("SELECT worker_id FROM sessions WHERE id = ?")
+        .bind(parent_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("parent session {parent_id} is missing"))?;
+    let worker_id: WorkerId = worker.parse()?;
+    for (id, ended) in reports {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?)").bind(&id).fetch_one(&mut *tx).await?;
+        if !exists {
+            let cmd = SessionCommand {
+                command_id: id.clone(),
+                session_id: parent_id.to_owned(),
+                ownership_epoch: 0,
+                kind: Some(session_command::Kind::DelegationEnded(ended)),
+            };
+            crate::store::insert_command(
+                &mut tx,
+                &NewCommand { id: &id, session_id: parent_id, worker_id, data: cmd.encode_to_vec(), text: None },
+                false,
+            )
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    st.registry.deliver(worker_id);
+    Ok(true)
+}
+
+async fn relay(st: &HeadState, child_id: &str, end_seq: u64, reason: i32) -> anyhow::Result<()> {
+    while !relay_snapshot(st, child_id, end_seq, reason).await? {}
     Ok(())
 }
 
@@ -721,6 +891,55 @@ mod tests {
         assert_eq!(turn_report_seq("other", &turn_report_id("child", 42)), None);
         assert_eq!(turn_report_seq("child", "subagent:turn:child:0"), None);
         assert_eq!(turn_report_seq("child", "subagent:input:child:42"), None);
+    }
+
+    #[tokio::test]
+    async fn an_old_relay_snapshot_cannot_enqueue_a_second_report_under_a_different_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        let worker = WorkerId::new();
+        for id in ["parent", "child"] {
+            sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at) VALUES (?, ?, '', '', '', '', 'idle', 0, 0)")
+                .bind(id)
+                .bind(worker.to_string())
+                .execute(st.store.pool())
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE sessions SET parent_id = 'parent', last_seq = 8 WHERE id = 'child'").execute(st.store.pool()).await.unwrap();
+        let inputs = ["input".into(), turn_report_id("child", 8)];
+        for id in &inputs {
+            st.store.add_remote_delegation(id, "child", "parent", "").await.unwrap();
+        }
+        let old_snapshot = st.store.session("child").await.unwrap().unwrap();
+        sqlx::query("UPDATE sessions SET last_seq = 9 WHERE id = 'child'").execute(st.store.pool()).await.unwrap();
+        assert!(
+            !send_turn_reports(st, &old_snapshot, "parent", &inputs, vec![("subagent:child:8:notice".into(), DelegationEnded::default())])
+                .await
+                .unwrap()
+        );
+        assert_eq!(st.store.waiting_delegations("child").await.unwrap().len(), inputs.len());
+        let snapshot = st.store.session("child").await.unwrap().unwrap();
+        for (command, sent) in [("subagent:child:9:call", true), ("subagent:child:9:notice", false)] {
+            assert_eq!(
+                send_turn_reports(st, &snapshot, "parent", &inputs, vec![(command.into(), DelegationEnded::default())]).await.unwrap(),
+                sent
+            );
+        }
+        let commands = st.store.pending_commands(worker, 0).await.unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].id, "subagent:child:9:call");
+        head.shutdown().await.unwrap();
     }
 
     #[test]

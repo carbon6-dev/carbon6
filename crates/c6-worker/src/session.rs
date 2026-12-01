@@ -5709,24 +5709,27 @@ impl Actor {
     /// call waited on goes to its parent as a notice.
     async fn settle_delegations(&mut self) -> anyhow::Result<()> {
         let Some(d) = self.spec.delegation.clone() else { return Ok(()) };
-        if self.running_flag.load(std::sync::atomic::Ordering::SeqCst)
-            || self
-                .session_tools
-                .background
-                .list()
-                .iter()
-                .any(|task| task.running && crate::subagent::counted_background(task.notify, task.kind.as_str()))
+        if self.running_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let sid = self.writer.session_id.clone();
+        let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
+        self.report_delegation_progress(&d.parent_session_id, &events).await?;
+        if self
+            .session_tools
+            .background
+            .list()
+            .iter()
+            .any(|task| task.running && crate::subagent::counted_background(task.notify, task.kind.as_str()))
         {
             // Live tasks can precede their durable start callback. The turn
             // end or terminal task event will recheck locally, without polling.
             self.local_report_retry_at = None;
             return Ok(());
         }
-        let sid = self.writer.session_id.clone();
         // Recheck a handoff even if this actor never runs another turn, and
         // retry any journal operation below that failed transiently.
         self.local_report_retry_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
-        let events = self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await?;
         let pending = pending_local_reports(&sid, &events);
         if pending.is_empty() {
             self.local_report_retry_at = None;
@@ -5837,6 +5840,71 @@ impl Actor {
         if remaining == 0 {
             self.local_report_retry_at = None;
         }
+        Ok(())
+    }
+
+    async fn report_delegation_progress(&mut self, parent_id: &str, events: &[SessionEvent]) -> anyhow::Result<()> {
+        let sid = self.writer.session_id.clone();
+        let prefix = format!("subagent:progress:{sid}:");
+        // An acknowledgement can arrive after the next turn has started.
+        // Retire earlier progress too, rather than retaining one channel per turn.
+        let mut recorded = HashSet::new();
+        let mut closed = Vec::new();
+        for (id, ack) in &mut self.local_report_acks {
+            if !id.starts_with(&prefix) {
+                continue;
+            }
+            match ack.try_recv() {
+                Ok(()) => {
+                    recorded.insert(id.clone());
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => closed.push(id.clone()),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        for id in &recorded {
+            self.writer
+                .append(session_event::Kind::SubagentReported(c6_proto::SubagentReported {
+                    command_id: id.clone(),
+                    child_session_id: sid.clone(),
+                    status: "progress".into(),
+                    ..Default::default()
+                }))
+                .await?;
+            self.local_report_acks.remove(id);
+        }
+        for id in closed {
+            self.local_report_acks.remove(&id);
+        }
+        let Some(seq) = crate::subagent::local_progress_end(events) else { return Ok(()) };
+        let command_id = format!("{prefix}{seq}");
+        if recorded.contains(&command_id)
+            || self.local_report_acks.contains_key(&command_id)
+            || events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::SubagentReported(r)) if r.command_id == command_id))
+        {
+            return Ok(());
+        }
+        let outcome = last_turn_outcome(events);
+        let report = if outcome.report.trim().is_empty() { "Waiting for background work." } else { &outcome.report };
+        let text = format!("Subagent {sid} progress (still waiting on background work):\n{report}");
+        let mut task_notice = crate::subagent::task_report_notice(&self.started.title, &sid, TurnEndReason::Completed, report);
+        task_notice.status = "progress".into();
+        let (recorded, ack) = tokio::sync::oneshot::channel();
+        self.local_report_acks.insert(command_id.clone(), ack);
+        let manager = self.manager.clone();
+        let parent_id = parent_id.to_owned();
+        tokio::spawn(async move {
+            if let Ok(Some(parent)) = manager.actor_for(&parent_id).await {
+                let _ = parent.send(ActorMsg::ChildReport {
+                    command_id,
+                    text,
+                    wake: false,
+                    task_notice: Some(task_notice),
+                    inline: None,
+                    recorded,
+                });
+            }
+        });
         Ok(())
     }
 
@@ -6535,16 +6603,31 @@ impl Actor {
         let task_notice = (!withdrawn && !covered).then(|| background_task_notice(&record, &pending.output));
         let notice = pending.notice.clone();
         let wake = pending.wake;
+        let input = notice.filter(|_| !withdrawn && !covered).map(|text| PendingInput {
+            command_id,
+            text,
+            command: "task-notification".into(),
+            task_notice,
+            ..Default::default()
+        });
+        let mut queued = false;
         if !pending.logged {
-            self.writer.append(session_event::Kind::BackgroundTask(record)).await?;
+            if let Some(input) = input.as_ref().filter(|input| !self.noticed.contains(&input.command_id)) {
+                let reason = if wake || busy { "collecting reports for delivery" } else { "waiting for your next message" };
+                self.writer.append_task_notice(record, Self::queued_notice(input, wake, reason.into(), 0)).await?;
+                self.noticed.insert(input.command_id.clone());
+                queued = true;
+            } else {
+                self.writer.append(session_event::Kind::BackgroundTask(record)).await?;
+            }
             self.pending_task_event.as_mut().expect("retained callback").logged = true;
         }
-        if !withdrawn
-            && !covered
-            && let Some(text) = notice
-        {
-            let input = PendingInput { command_id, text, command: "task-notification".into(), task_notice, ..Default::default() };
-            self.notice(input, busy, wake).await?;
+        if let Some(input) = input {
+            if queued {
+                self.deliver_notice(input, busy, wake, true).await?;
+            } else {
+                self.notice(input, busy, wake).await?;
+            }
         }
         self.pending_task_event = None;
         if completed && !busy {
@@ -9401,6 +9484,23 @@ impl CacheObservation {
 }
 
 impl Writer {
+    async fn append_task_notice(&self, task: BackgroundTask, notice: c6_proto::NoticeQueued) -> anyhow::Result<()> {
+        let mut next = self.next_seq.lock().await;
+        self.link.flush_ephemeral();
+        let events: Vec<_> = [session_event::Kind::BackgroundTask(task), session_event::Kind::NoticeQueued(notice)]
+            .into_iter()
+            .enumerate()
+            .map(|(offset, kind)| SessionEvent { seq: *next + offset as u64, ts_ms: self.now_ms(), kind: Some(kind) })
+            .collect();
+        self.journal_result(self.journal.append_task_notice_owned(&self.session_id, &events, self.ownership_epoch).await).await?;
+        for event in &events {
+            self.cache_observation.lock().unwrap().observe(event);
+        }
+        *next += events.len() as u64;
+        self.logged.store(*next, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
     /// A writer whose next event is `next_seq`.
     pub fn new(session_id: String, journal: Arc<Journal>, link: Arc<HeadLink>, next_seq: u64) -> Self {
         Writer {
@@ -11294,6 +11394,125 @@ mod notice_tests {
             assert_eq!(liveness_activity(state, Activity::Model as i32), (Activity::Model as i32, false));
         }
         assert_eq!(liveness_activity(State::Idle, Activity::Subagent as i32), (Activity::Unspecified as i32, false));
+    }
+
+    #[test]
+    fn a_background_notice_and_its_final_turn_are_one_durable_local_report() {
+        use session_event::Kind;
+        let mut events = Vec::new();
+        let push = |events: &mut Vec<SessionEvent>, kind| {
+            events.push(ev(events.len() as u64 + 1, 0, kind));
+        };
+        let text = |text: &str| {
+            Kind::Assistant(c6_proto::AssistantMessage {
+                blocks: vec![c6_proto::ContentBlock {
+                    block: Some(c6_proto::content_block::Block::Text(text.into())),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        let task = |state: &str| {
+            Kind::BackgroundTask(BackgroundTask {
+                task_id: "bg1".into(),
+                kind: "shell".into(),
+                notify: true,
+                state: state.into(),
+                ..Default::default()
+            })
+        };
+        let end = || Kind::TurnEnded(TurnEnded { reason: TurnEndReason::Completed as i32, ..Default::default() });
+        push(&mut events, Kind::SubagentReported(local_report_boundary("child")));
+        push(
+            &mut events,
+            Kind::User(c6_proto::UserMessage { command_id: "continue".into(), delegated_by: "call".into(), ..Default::default() }),
+        );
+        push(&mut events, Kind::TurnStarted(Default::default()));
+        push(&mut events, text("Opening plan, not a report."));
+        push(&mut events, task("started"));
+        push(&mut events, end());
+        assert!(pending_local_reports("child", &events).is_empty());
+        assert_eq!(crate::subagent::local_progress_end(&events), Some(6));
+        push(&mut events, task("finished"));
+        push(
+            &mut events,
+            Kind::NoticeQueued(c6_proto::NoticeQueued {
+                command_id: "task:bg1:finished".into(),
+                command: "task-notification".into(),
+                wake: true,
+                ..Default::default()
+            }),
+        );
+        assert!(pending_local_reports("child", &events).is_empty(), "queued completion is still work");
+        assert_eq!(crate::subagent::local_progress_end(&events), Some(6), "same progress identity");
+        push(
+            &mut events,
+            Kind::User(c6_proto::UserMessage {
+                command_id: "task:bg1:finished".into(),
+                command: "task-notification".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(pending_local_reports("child", &events).is_empty(), "receipt before TurnStarted is not quiescence");
+        push(&mut events, Kind::TurnStarted(Default::default()));
+        push(&mut events, text("Final report."));
+        push(&mut events, end());
+        let pending = pending_local_reports("child", &events);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].2.len(), 2, "the waiter owns both turns");
+        let outcome = local_report_outcome(&events[..=pending[0].1]);
+        assert_eq!(outcome.report, "Final report.");
+        assert_eq!(crate::subagent::status_of(outcome.reason, &outcome.report), "completed");
+        let command_id = pending[0].0.clone();
+        push(
+            &mut events,
+            Kind::SubagentReported(c6_proto::SubagentReported {
+                command_id,
+                child_session_id: "child".into(),
+                status: "completed".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(pending_local_reports("child", &events).is_empty(), "recovery must honor the final marker");
+    }
+
+    #[test]
+    fn a_reportless_run_has_one_report_and_its_receipt_prevents_replay() {
+        use session_event::Kind;
+        for report in [None, Some("Final report.")] {
+            let mut events = vec![
+                ev(1, 0, Kind::SubagentReported(local_report_boundary("child"))),
+                ev(2, 0, Kind::User(c6_proto::UserMessage { command_id: "run".into(), ..Default::default() })),
+                ev(3, 0, Kind::TurnStarted(Default::default())),
+            ];
+            if let Some(report) = report {
+                events.push(ev(
+                    4,
+                    0,
+                    Kind::Assistant(c6_proto::AssistantMessage {
+                        blocks: vec![c6_proto::ContentBlock {
+                            block: Some(c6_proto::content_block::Block::Text(report.into())),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                ));
+            }
+            events.push(ev(5, 0, Kind::TurnEnded(TurnEnded { reason: TurnEndReason::Completed as i32, ..Default::default() })));
+            let pending = pending_local_reports("child", &events);
+            assert_eq!(pending.len(), 1);
+            let outcome = local_report_outcome(&events[..=pending[0].1]);
+            let status = crate::subagent::status_of(outcome.reason, &outcome.report);
+            assert_eq!(status, if report.is_some() { "completed" } else { "completed without a report" });
+            let receipt = c6_proto::SubagentReported {
+                command_id: pending[0].0.clone(),
+                child_session_id: "child".into(),
+                status: status.into(),
+                ..Default::default()
+            };
+            events.push(ev(6, 0, Kind::SubagentReported(receipt)));
+            assert!(pending_local_reports("child", &events).is_empty());
+        }
     }
 
     #[test]

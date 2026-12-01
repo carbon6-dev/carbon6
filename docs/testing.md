@@ -2,6 +2,15 @@
 
 ## Push-oriented workflows
 
+Subagent completion regressions in worker `session`/`journal` tests and
+`tests/it/subagents.rs` distinguish waiting-turn progress from terminal reports,
+including a continued background child whose opening text is not its report.
+Mock-model gates and durable notice/report receipts order the checks; no sleeps
+stand in for delivery. Journal fault injection checks that a terminal task and
+its notice commit together, and receipt replay checks completed/reportless runs.
+Head remote/store tests split terminal events, notices and follow-up turns across
+ingest batches and retry stale delivery snapshots against the durable claim.
+
 `subscriptions::tests` cover duplicate registration without extending the
 deadline, replacement, expiry, condition resolution and message wakes on
 observed commands. Worker session tests cover recovery without resurrecting

@@ -3536,8 +3536,14 @@ async fn ingest_batch(
             }
         }
     }
-    if ing.events.iter().any(|e| matches!(&e.kind, Some(c6_proto::session_event::Kind::BackgroundTask(t)) if t.state != "started")) {
+    if ing.events.iter().any(|e| matches!(&e.kind, Some(Kind::BackgroundTask(t)) if t.state != "started")) {
         crate::remote::background_ended(st, &batch.session_id).await;
+    } else if ing
+        .events
+        .iter()
+        .any(|e| matches!(&e.kind, Some(Kind::NoticeQueued(n)) if crate::remote::is_completion_notice(&n.command_id)))
+    {
+        crate::remote::revisit_pending_turn(st, &batch.session_id).await;
     }
     if ing.events.iter().any(|e| matches!(e.kind, Some(c6_proto::session_event::Kind::Usage(_)))) {
         crate::usage::after_calls(st, &batch.session_id).await;

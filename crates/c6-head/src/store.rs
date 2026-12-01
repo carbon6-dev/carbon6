@@ -3417,6 +3417,156 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn remote_report_waits_for_the_background_notice_turn_across_batches() {
+        remote_report_after_split_background_completion(true).await;
+    }
+
+    #[tokio::test]
+    async fn remote_report_finishes_when_a_separate_passive_completion_notice_arrives() {
+        remote_report_after_split_background_completion(false).await;
+    }
+
+    async fn remote_report_after_split_background_completion(wake: bool) {
+        use c6_proto::{SessionEvent, SessionEventBatch, TurnEndReason, content_block, session_command, session_event::Kind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        let w = WorkerId::new();
+        st.store.create_session(&session("parent", w), &[], false).await.unwrap();
+        let mut child = session("child", w);
+        child.parent_id = Some("parent".into());
+        child.remote_template = "probe".into();
+        st.store.create_session(&child, &[], false).await.unwrap();
+        st.store.add_remote_delegation("input", "child", "parent", "call").await.unwrap();
+        st.store.add_remote_delegation("steer", "child", "parent", "").await.unwrap();
+        let event = |seq, kind| SessionEvent { seq, ts_ms: c6_core::now_ms(), kind: Some(kind) };
+        let ingest = |events| crate::sessions::ingest(st, w, SessionEventBatch { session_id: "child".into(), ownership_epoch: 0, events });
+        let task = |state: &str| {
+            Kind::BackgroundTask(c6_proto::BackgroundTask {
+                task_id: "bg1".into(),
+                kind: if wake { "command" } else { "claude_code" }.into(),
+                state: state.into(),
+                notify: wake,
+                ..Default::default()
+            })
+        };
+        let reason = TurnEndReason::Completed as i32;
+        let end = |turn| Kind::TurnEnded(c6_proto::TurnEnded { turn, reason });
+        st.store
+            .ingest(
+                w,
+                "child",
+                &[
+                    event(1, Kind::Started(Default::default())),
+                    input_event(2, "input"),
+                    event(3, Kind::TurnStarted(c6_proto::TurnStarted { turn: 1, ..Default::default() })),
+                    event(4, task("started")),
+                    event(5, end(1)),
+                ],
+            )
+            .await
+            .unwrap();
+        crate::remote::turn_ended(st, "child", 5, reason).await;
+
+        // A replicator can split the terminal record from its NoticeQueued.
+        let terminal_state = if wake { "finished" } else { "lost" };
+        assert_eq!(ingest(vec![event(6, task(terminal_state))]).await.unwrap(), Some(6));
+        assert!(st.store.pending_commands(w, 0).await.unwrap().is_empty());
+
+        let id = format!("task:bg1:{terminal_state}");
+        let notice = event(
+            7,
+            Kind::NoticeQueued(c6_proto::NoticeQueued {
+                command_id: id.clone(),
+                wake,
+                reason: if wake { "collecting reports for delivery" } else { "waiting for your next message" }.into(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(ingest(vec![notice.clone()]).await.unwrap(), Some(7));
+        if !wake {
+            // The notice-only batch must finalize without a turn or a head
+            // restart; its receipt then survives replay and recovery.
+            for _ in 0..2 {
+                let reports = st.store.pending_commands(w, 0).await.unwrap();
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].id, "subagent:child:5:call");
+                let Some(session_command::Kind::DelegationEnded(report)) = c6_proto::decode_stored_command(&reports[0].data).unwrap().kind
+                else {
+                    panic!("expected a delegation report");
+                };
+                assert_eq!(report.reason, TurnEndReason::WorkerRestarted as i32);
+                assert!(report.report.contains("bg1): lost"));
+                assert_eq!(st.store.waiting_delegations("child").await.unwrap(), [("steer".to_owned(), String::new())]);
+                ingest(vec![notice.clone()]).await.unwrap();
+                crate::remote::recover(st).await.unwrap();
+            }
+            head.shutdown().await.unwrap();
+            return;
+        }
+
+        assert!(st.store.pending_commands(w, 0).await.unwrap().is_empty());
+        // Startup replay sees the notice, but not the turn that takes it.
+        crate::remote::recover(st).await.unwrap();
+        assert!(st.store.pending_commands(w, 0).await.unwrap().is_empty());
+
+        st.store
+            .ingest(
+                w,
+                "child",
+                &[
+                    event(
+                        8,
+                        Kind::User(c6_proto::UserMessage {
+                            command_id: id.into(),
+                            command: "task-notification".into(),
+                            ..Default::default()
+                        }),
+                    ),
+                    event(9, Kind::TurnStarted(c6_proto::TurnStarted { turn: 2, ..Default::default() })),
+                    event(
+                        10,
+                        Kind::Assistant(c6_proto::AssistantMessage {
+                            blocks: vec![c6_proto::ContentBlock {
+                                block: Some(content_block::Block::Text("Final answer after background work.".into())),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                    ),
+                    event(11, end(2)),
+                ],
+            )
+            .await
+            .unwrap();
+        crate::remote::turn_ended(st, "child", 5, reason).await;
+        assert!(st.store.pending_commands(w, 0).await.unwrap().is_empty(), "stale hook must defer to the newest end");
+        crate::remote::turn_ended(st, "child", 11, reason).await;
+        crate::remote::turn_ended(st, "child", 5, reason).await;
+        crate::remote::recover(st).await.unwrap();
+
+        let reports = st.store.pending_commands(w, 0).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].id, "subagent:child:11:call");
+        let Some(session_command::Kind::DelegationEnded(report)) = c6_proto::decode_stored_command(&reports[0].data).unwrap().kind else {
+            panic!("expected a delegation report");
+        };
+        assert_eq!(report.report, "Final answer after background work.");
+        assert_eq!(st.store.waiting_delegations("child").await.unwrap(), [("steer".to_owned(), String::new())]);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_missing_parent_leaves_a_visible_report_failure_and_pending_obligation() {
         recover_report_after_ingest("", "steering-call", true).await;
     }
