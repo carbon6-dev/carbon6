@@ -574,7 +574,6 @@ mod tests {
     use super::*;
     use crate::realms::HOME;
     use c6_api::topology::{BatchChange, Role, RoleCapabilities};
-    use prost::Message as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn topology() -> Topology {
