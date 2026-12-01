@@ -60,6 +60,10 @@ async function check(browser, origin, engine, viewport) {
       path: '/machines', ready: '[data-machine-card="head"]', layout, instrumentation: false,
       setup: async ({ page, context }) => {
         await page.addInitScript(polling);
+        // The shared file server serves realm routes. Use the identical
+        // production document for this console navigation as well.
+        await context.route('**/admin/machines', route => route.fulfill({ contentType: 'text/html',
+          body: fs.readFileSync(path.resolve(process.env.ROOT || path.join(__dirname, '../dist'), 'index.html'), 'utf8') }));
         await context.route('**/api/v1/machines**', async route => {
           const url = new URL(route.request().url());
           if (url.pathname.endsWith('/build_slots/reset_estimate')) {
