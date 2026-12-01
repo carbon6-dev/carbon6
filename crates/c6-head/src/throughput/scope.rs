@@ -725,7 +725,6 @@ mod tests {
             details: batches.into_iter().map(|b| crate::batches::batch_detail(b, 30)).collect(),
             cycles: vec![],
             roles: Default::default(),
-            utilization: vec![],
             checks: vec!["Review queue".into()],
             lessons: vec![],
             project: None,

@@ -715,7 +715,6 @@ mod tests {
             details: vec![],
             cycles: vec![],
             roles: Default::default(),
-            utilization: vec![],
             checks: vec!["Synthetic queue wait".into()],
             lessons: vec![],
             project: None,

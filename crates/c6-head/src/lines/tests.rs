@@ -207,7 +207,6 @@ fn injected_event_times_and_failure_rules_preserve_unknowns() {
     assert!(!gates(&run, &snapshot.content.lines[0].value.stages[0], &snapshot, &[]).0);
     assert!(commands(&events, 3, "owner", &rules).is_empty());
     let times = Timings::default();
-    assert_eq!(times.lease_wait_ms, None);
     assert_eq!(times.review_interaction_ms, None);
 }
 

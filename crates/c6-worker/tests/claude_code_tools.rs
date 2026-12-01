@@ -241,9 +241,9 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     assert_eq!(settings["effortLevel"], "high");
     assert_eq!(settings["disableAllHooks"], false);
     let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-    assert_eq!(pre.len(), 2, "lease rewriting and advisory polling stay independent in native-all mode");
+    assert_eq!(pre.len(), 2, "role checks and advisory polling stay independent in native-all mode");
     assert_eq!(pre[0]["matcher"], "Bash");
-    assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().contains(" lease-hook --cli "));
+    assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().contains(" claude-role "));
     assert_eq!(pre[1]["matcher"], "Bash");
     assert!(pre[1]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
     assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");

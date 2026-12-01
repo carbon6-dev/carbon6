@@ -44,7 +44,7 @@ pub struct Role {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct RoleCapabilities {
-    /// May run commands classified as builds, subject to normal leases.
+    /// May run commands classified as builds and record integration builds and results.
     pub may_build: bool,
     /// May push, subject to the project's approval policy.
     pub may_push: bool,

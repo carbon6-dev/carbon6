@@ -1,17 +1,77 @@
 //! Deterministic forecasts and ownership-separated reclamation plans.
 //! Planning never authorizes deletion of an agent's or an external directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
-use c6_api::machines::{MachineBuildFolder, MachineSample};
+use c6_api::machines::{MachineBuildFolder, MachineDisk, MachineSample};
+use serde::Deserialize;
 
-use crate::build_leases::Config;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Config {
+    pub memory_reserve: u64,
+    pub warning_percent: f64,
+    pub warning_bytes: u64,
+    pub critical_percent: f64,
+    pub forecast_secs: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { memory_reserve: 2 * GIB, warning_percent: 15.0, warning_bytes: 30 * GIB, critical_percent: 5.0, forecast_secs: 120 }
+    }
+}
+
+impl Config {
+    fn load(state_dir: &Path) -> anyhow::Result<Self> {
+        let config: Self = match std::fs::read(state_dir.join("resource-guardian.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let legacy = match std::fs::read(state_dir.join("build-slots.json")) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+                    Err(error) => return Err(error.into()),
+                };
+                // Preserve guardian thresholds only. The role guard may still
+                // read the old patterns, so do not rewrite the legacy file.
+                let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&legacy)?;
+                for key in ["patterns", "cores_per_slot", "memory_per_slot", "disk_per_slot", "disk_reserve"] {
+                    fields.remove(key);
+                }
+                serde_json::from_value(serde_json::Value::Object(fields))?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(
+            (0.0..=100.0).contains(&config.warning_percent) && (0.0..=config.warning_percent).contains(&config.critical_percent),
+            "invalid resource thresholds"
+        );
+        anyhow::ensure!(config.forecast_secs <= 3600, "forecast horizon must not exceed one hour");
+        Ok(config)
+    }
+}
+
+pub(crate) fn disk_for<'a>(sample: &'a MachineSample, path: &Path) -> Option<&'a MachineDisk> {
+    sample.disks.iter().filter(|disk| disk.total > 0 && path.starts_with(&disk.mount)).max_by_key(|disk| disk.mount.len())
+}
+
+/// Ignore unrelated mounts: the guardian advises on worker and live session storage.
+pub(crate) fn scoped_sample(sample: &MachineSample, paths: &[PathBuf]) -> MachineSample {
+    let mounts: BTreeSet<_> = paths.iter().filter_map(|path| disk_for(sample, path).map(|disk| disk.mount.as_str())).collect();
+    let mut scoped = sample.clone();
+    scoped.disks.retain(|disk| mounts.contains(disk.mount.as_str()));
+    scoped
+}
 
 #[derive(Default)]
 pub(crate) struct Guardian {
+    config: Config,
     previous: Option<MachineSample>,
     previous_folders: Option<(i64, u64)>,
-    noticed: std::collections::BTreeSet<String>,
+    noticed: BTreeSet<String>,
 }
 
 #[derive(Default, Debug)]
@@ -29,7 +89,16 @@ fn projected(available: u64, prior: u64, elapsed_ms: i64, horizon_secs: u64) -> 
 }
 
 impl Guardian {
-    pub(crate) fn sample(&mut self, sample: &MachineSample, config: &Config) -> Forecast {
+    pub(crate) fn open(state_dir: &Path) -> Self {
+        let config = Config::load(state_dir).unwrap_or_else(|error| {
+            tracing::warn!(%error, "resource guardian settings are unreadable; using default warning thresholds");
+            Config::default()
+        });
+        Self { config, ..Self::default() }
+    }
+
+    pub(crate) fn sample(&mut self, sample: &MachineSample) -> Forecast {
+        let config = &self.config;
         let mut forecast = Forecast::default();
         for disk in sample.disks.iter().filter(|d| d.total > 0) {
             let predicted = self
@@ -43,7 +112,7 @@ impl Guardian {
                 })
                 .unwrap_or(disk.available);
             forecast.warning |= predicted < config.warning_bytes || (predicted as f64) < disk.total as f64 * config.warning_percent / 100.0;
-            // Forecasts warn, but observed critical pressure holds admission.
+            // Distinguish measured critical pressure from a projected warning.
             forecast.critical |= (disk.available as f64) < disk.total as f64 * config.critical_percent / 100.0;
         }
         let predicted_memory = self
@@ -74,7 +143,8 @@ impl Guardian {
 
     /// Independent folder growth can warn sooner than a noisy partition
     /// sample (other processes may free space while build folders grow).
-    pub(crate) fn folders(&mut self, now: i64, folders: &[MachineBuildFolder], available: Option<u64>, config: &Config) -> bool {
+    pub(crate) fn folders(&mut self, now: i64, folders: &[MachineBuildFolder], available: Option<u64>) -> bool {
+        let config = &self.config;
         let bytes = folders.iter().fold(0u64, |sum, folder| sum.saturating_add(folder.bytes));
         let warning = available.is_some_and(|available| {
             self.previous_folders.is_some_and(|(then, prior)| {
@@ -136,7 +206,41 @@ pub(crate) fn listing(folders: &[MachineBuildFolder]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use c6_api::machines::MachineDisk;
+
+    #[test]
+    fn legacy_config_preserves_only_guardian_thresholds_without_rewriting_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("build-slots.json");
+        let contents =
+            r#"{"patterns":[{"command":"cargo build"}],"cores_per_slot":0,"disk_reserve":123,"warning_percent":20,"memory_reserve":42}"#;
+        std::fs::write(&legacy, contents).unwrap();
+        let guardian = Guardian::open(dir.path());
+        assert_eq!(guardian.config.warning_percent, 20.0);
+        assert_eq!(guardian.config.memory_reserve, 42);
+        assert_eq!(guardian.config.forecast_secs, 120);
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), contents);
+
+        let settings = dir.path().join("resource-guardian.json");
+        std::fs::write(&settings, r#"{"warning_percent":25}"#).unwrap();
+        assert_eq!(Guardian::open(dir.path()).config.warning_percent, 25.0);
+        std::fs::write(&settings, r#"{"warning_percent":25,"patterns":[]}"#).unwrap();
+        assert!(Config::load(dir.path()).is_err());
+        assert_eq!(Guardian::open(dir.path()).config.warning_percent, Config::default().warning_percent);
+    }
+
+    #[test]
+    fn disk_observation_uses_the_most_specific_mount_for_worker_and_session_paths() {
+        let sample = MachineSample {
+            disks: ["/", "/external", "/external/workspace", "/unrelated"]
+                .into_iter()
+                .map(|mount| MachineDisk { mount: mount.into(), total: 1000, ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+        let scoped = scoped_sample(&sample, &["/worker/state".into(), "/external/workspace/session".into()]);
+        assert_eq!(scoped.disks.iter().map(|disk| disk.mount.as_str()).collect::<Vec<_>>(), ["/", "/external/workspace"]);
+        assert_eq!(sample.disks.len(), 4);
+    }
 
     #[test]
     fn reclaim_plan_never_leaks_another_sessions_folders_or_deletes_foreign_output() {
@@ -206,42 +310,42 @@ mod tests {
 
     #[test]
     fn reclaim_notices_are_once_per_session_per_pressure_episode() {
-        let mut guardian = Guardian::default();
+        let config = Config { warning_bytes: 0, memory_reserve: 0, ..Default::default() };
+        let mut guardian = Guardian { config, ..Default::default() };
         assert!(guardian.needs_notice("one"));
         guardian.noticed("one");
         assert!(!guardian.needs_notice("one"));
         assert!(guardian.needs_notice("two"));
-        let config = Config { warning_bytes: 0, memory_reserve: 0, ..Default::default() };
-        guardian.sample(&MachineSample::default(), &config);
+        guardian.sample(&MachineSample::default());
         assert!(guardian.needs_notice("one"));
     }
 
     #[test]
     fn unknown_disk_headroom_does_not_trigger_a_zero_space_growth_forecast() {
-        let mut guardian = Guardian::default();
         let config = Config { warning_bytes: 100, forecast_secs: 10, ..Default::default() };
+        let mut guardian = Guardian { config, ..Default::default() };
         let folders = |bytes| vec![MachineBuildFolder { bytes, ..Default::default() }];
-        assert!(!guardian.folders(1000, &folders(100), Some(1000), &config));
-        assert!(!guardian.folders(2000, &folders(500), None, &config));
-        assert!(!guardian.folders(3000, &folders(900), None, &config));
-        assert!(!guardian.folders(4000, &folders(1300), Some(1000), &config), "returning telemetry starts a measured baseline");
-        assert!(guardian.folders(5000, &folders(1700), Some(1000), &config), "known headroom still forecasts growth");
+        assert!(!guardian.folders(1000, &folders(100), Some(1000)));
+        assert!(!guardian.folders(2000, &folders(500), None));
+        assert!(!guardian.folders(3000, &folders(900), None));
+        assert!(!guardian.folders(4000, &folders(1300), Some(1000)), "returning telemetry starts a measured baseline");
+        assert!(guardian.folders(5000, &folders(1700), Some(1000)), "known headroom still forecasts growth");
     }
 
     #[test]
     fn forecast_warns_before_critical_and_recovers_with_injected_sample_times() {
-        let mut guardian = Guardian::default();
         let config = Config { warning_bytes: 0, memory_reserve: 0, forecast_secs: 10, ..Default::default() };
+        let mut guardian = Guardian { config, ..Default::default() };
         let sample = |at_ms, available| MachineSample {
             at_ms,
             disks: vec![MachineDisk { mount: "/".into(), total: 1000, available, ..Default::default() }],
             ..Default::default()
         };
-        assert!(!guardian.sample(&sample(1000, 400), &config).warning);
-        let forecast = guardian.sample(&sample(11000, 250), &config);
+        assert!(!guardian.sample(&sample(1000, 400)).warning);
+        let forecast = guardian.sample(&sample(11000, 250));
         assert!(forecast.warning);
         assert!(!forecast.critical);
-        assert!(guardian.sample(&sample(21000, 40), &config).critical);
-        assert!(!guardian.sample(&sample(31000, 500), &config).critical);
+        assert!(guardian.sample(&sample(21000, 40)).critical);
+        assert!(!guardian.sample(&sample(31000, 500)).critical);
     }
 }

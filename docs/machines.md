@@ -1,13 +1,10 @@
 # Machines
 
-Worker build slots, queued/running leases and the deterministic resource guardian
-are described in [leases.md](leases.md). The current inventory sample includes
-each visible lease's command, namespace, owning session and start time. Build
-admission is opt-in through console-only per-worker settings; no command patterns
-are built in. Lease/session attribution is realm-filtered. Capacity changes are
-announced quietly, while warning-level reclamation goes to each owning session
-with its own attributed folders only. Unowned external or uncertain output needs
-a user cleanup card; the guardian never treats a warning as deletion authority.
+Machines reports worker resource use and headroom; it does not schedule builds
+or reserve capacity for commands. Build commands run directly: build systems
+manage their own locking (including Cargo's target-directory lock), and the
+operating system schedules CPU and memory. The worker's resource checks for new
+subagents and kit jobs are described under Warnings and admission below.
 
 ## Purpose and layout
 

@@ -65,14 +65,9 @@ any cycle while implementer capacity is idle or below its default count.
 Waiting checks keep the ten-minute threshold and consider active integration
 on older revisions of the same board, not unrelated leads.
 
-The watcher can report a possible **serial build chain** when Machines samples
-match the integrator's active build lease and command: observed machine CPU
-averages below 25% of all cores and low-CPU intervals cover more than half the
-build's elapsed time. Machine-wide CPU is a conservative upper bound, not a
-per-process attribution. Missing samples, unmatched leases, long gaps, and
-unknown capacity are not evidence of low utilization. These checks only feed
-the existing evidence-and-human-proposal path; none edits prompts or schedules
-work automatically.
+The watcher does not infer build utilization from machine-wide CPU. Its
+checks feed the evidence-and-human-proposal path; none edits prompts or
+schedules work automatically.
 
 The resulting ordinary decision card includes evidence, an exact playbook/role
 diff and the expected effect. Use Discuss to question its reasoning. Only a
@@ -202,9 +197,10 @@ applied revision until refreshed.
   fails, mechanically repair the combination or drop the blocking batch and
   rebuild the remaining combination, never one batch at a time. For green,
   apply the production commits, rerun the same tests together and run all
-  contract gates. Run independent tests and benchmarks concurrently within
-  contract and lease limits, and report builds per cycle. Fix integration-only
-  problems by root cause and push only as the contract's approvals allow.
+  contract gates. Run independent tests and benchmarks concurrently when the
+  contract permits and the worker has capacity. Report builds per cycle. Fix
+  integration-only problems by root cause and push only as the contract's
+  approvals allow.
 
 The playbook describes batching, pipelining and routing failures back to the
 producer. Every word is editable data. Project validation commands and approval
@@ -262,13 +258,12 @@ remote place fails explicitly rather than silently sharing the parent's tree.
 The standalone template-start path is also refused for topology sessions;
 read-only roles do not receive writable kit tools.
 
-A role without `may_build` is refused commands recognized by the existing build
-lease classifier. The refusal names the role. This applies on both the built-in
-agent path and the native tool-hook path. Roles that may build still need normal
-resource leases. Prompts do not bypass these checks.
-
-The classifier is opt-in and pattern-based (docs/leases.md): unclassified
-commands are not magically identified as builds. Role capabilities are not an
+A role needs `may_build` to run classified build commands and to record
+integration builds and results. The deny-only guard recognizes common Cargo,
+Make, Trunk and Docker build commands, plus custom command patterns retained
+from legacy settings. It applies to built-in shell tools and native Claude Code
+Bash calls without rewriting them or scheduling builds. Arbitrary shell
+programs cannot be fully classified; role capabilities are not an
 operating-system sandbox. Project approvals still apply even to a role with
 `may_push`; a role permission is not user approval for an external action.
 Direct pushes and known mutating tools/commands are also checked against
@@ -335,8 +330,8 @@ proof that every regression reproduced. Then plan **one combined green
 invocation** with all fixes, those same regressions and full gates. Repair
 mechanical compile failures or drop the offending batch and rebuild the
 combination; do not switch to per-batch validation. Independent test or
-benchmark steps may run concurrently under the existing leases when cores
-would otherwise be idle.
+benchmark steps may run concurrently when the contract permits and the
+worker has capacity.
 
 For each invocation, use `build_start` with `cycle` and `build` (its planned
 name), then `build_finish` with `exit` and nonempty durable `evidence`, including
@@ -348,7 +343,7 @@ drop rebuilds remain visible but are exempt from the watcher's two-build
 budget. Mechanical rebuilds still count.
 
 Only a role with `may_build` may create a cycle, and only its integrator may
-append plans or record results. Normal leases, approvals and batch handoff
+append plans or record results. Normal approvals and batch handoff
 rules still apply; recording a plan grants no execution permission. The
 `batches` tool's `list` result is `{batches, cycles}`, retaining plans, build
 counts and evidence across restarts. The existing HTTP batch list remains an
@@ -395,17 +390,17 @@ not silently assigned a revision.
   milliseconds. Multiple concurrent waits on one board are not double-counted;
   separate boards contribute separately. These intervals include any currently
   open wait or integration through `as_of`. The metric cannot see other work,
-  staffing, leases, delayed annotations, or how many integrators are free.
+  staffing, delayed annotations, or how many integrators are free.
 
 ## Verification
 
 Written regressions cover validation, seed preservation, old contracts and the
 default field, session snapshots and prompt rendering, Task role propagation,
-build refusal on both agent paths, durable batch changes and owner notices,
+durable batch changes and owner notices,
 all state-transition pairs and review authorization, revision provenance and
 replication lag, cycle planning/claims/build clocks and immutable results,
 cycle statistics and legacy waits, default role counts below tree limits,
-healthy and unhealthy throughput patterns with injected clocks and lease samples,
+healthy and unhealthy throughput patterns with injected clocks,
 state-duration/statistics arithmetic, live lead/role refresh,
 and catalog routes. The registered browser regression picks a topology for a
 synthetic project at 1440px and 390px on native and Linux navigator platforms.

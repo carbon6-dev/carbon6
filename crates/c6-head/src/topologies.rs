@@ -17,8 +17,9 @@ use crate::{HeadState, bad_request, conflict, forbidden, not_found};
 
 pub const COLLECTION: &str = "topologies";
 const STARTER: &str = include_str!("topologies/supervised.json");
-// Frozen baselines for recognizing unedited system seeds and recording their
-// original migration history. Do not update them with the current starter.
+// Frozen baselines for exact migration matching and preserving migration history.
+// Their historical "build leases" wording is intentional; the current starter
+// describes direct execution without leases.
 const ORIGINAL_STARTER: &str = include_str!("topologies/supervised-v1.json");
 const SECOND_STARTER: &str = include_str!("topologies/supervised-v2.json");
 

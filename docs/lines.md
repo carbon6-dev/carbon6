@@ -50,8 +50,7 @@ Checks use a `kind` discriminator:
 Validation-command gates additionally require the stage's build permission and,
 when the command declares roles, the stage's template in that allowed list.
 This is a gate check, not a shell sandbox: arbitrary commands are not classified
-as builds by their spelling or intercepted by this feature. Worker leases and
-process admission remain separate scheduling work.
+as builds by their spelling or intercepted by this feature.
 
 Missing evidence waits. A recorded failure returns the item to its stage owner
 as a notice naming the evidence; the stage does not advance and its slot is not
@@ -84,7 +83,7 @@ Each record retains the accepted contract snapshot plus:
 - external CI references from `details.ci_run_id` or `details.ci_run_ids`, when
   supplied by an accepted capability result;
 - gate failures, per-command failure class and stage failure class;
-- separate nullable queue, lease-wait, run, and review/interaction timings.
+- separate nullable queue, run, and review/interaction timings.
 
 Work-item API responses include `line_state`: the current stage run (if any)
 and the complete stage-run history. These are derived from the head ledger,
@@ -102,9 +101,8 @@ Queue time is admission minus arrival. Run time is the union of observed command
 intervals, so overlapping commands are not double-counted; it is not wall-clock
 stage duration or model generation time. Foreground call start is the durable
 tool-call observation, not an invented process-start timestamp. Review/interaction
-time is card-open to answer. Lease wait is currently unknown because this slice
-has no authoritative lease interval events. Branch identity also remains unknown
-unless a future authoritative event provides it. Unknown is JSON `null`, not zero.
+time is card-open to answer. Branch identity remains unknown unless a future
+authoritative event provides it. Unknown is JSON `null`, not zero.
 
 Foreground shell results carry a new optional worker-recorded exit code and log
 path. Background shell events carry an optional process exit code, separate
@@ -132,5 +130,4 @@ bearer links. The head reconciles current runs at restart to repair pending card
 or return-notice delivery.
 
 This is the simple line view, not the richer board, metrics, machine strip or
-timeline. Automatic role-session creation, build interception and lease-wait
-measurements belong to subsequent scheduler integration.
+timeline. It does not automatically create role sessions or schedule builds.

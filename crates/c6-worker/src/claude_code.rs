@@ -237,15 +237,18 @@ fn locked_settings(hooks: Option<&str>, guard_cmd: &str) -> String {
     v.to_string()
 }
 
-/// Installed only for local worker sessions. The hook uses the documented
-/// PreToolUse input-update protocol, not provider-owned Bash implementation.
-fn lease_settings(settings: Option<&str>, cli: &Path) -> String {
+/// Check native Bash against topology roles without changing tool input.
+fn role_settings(settings: Option<&str>, socket: &str, session: &str) -> String {
     let mut value: Value =
         settings.and_then(|s| serde_json::from_str(s).ok()).filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("c6w"));
     let exe = exe.to_string_lossy();
-    let command =
-        format!("{} lease-hook --cli {}", shell_quote(exe.strip_suffix(" (deleted)").unwrap_or(&exe)), shell_quote(&cli.to_string_lossy()));
+    let command = format!(
+        "{} claude-role {} {}",
+        shell_quote(exe.strip_suffix(" (deleted)").unwrap_or(&exe)),
+        shell_quote(socket),
+        shell_quote(session)
+    );
     let hook = serde_json::json!({"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]});
     match value["hooks"]["PreToolUse"].as_array_mut() {
         Some(groups) => groups.push(hook),
@@ -255,8 +258,7 @@ fn lease_settings(settings: Option<&str>, cli: &Path) -> String {
     value.to_string()
 }
 
-/// Separate hook group: permission preflight and command rewriting must not
-/// have to share a matcher or verdict with advisory polling feedback.
+/// Advisory polling feedback has its own matcher and verdict.
 fn polling_settings(settings: Option<&str>, command: &str) -> String {
     let mut v: Value =
         settings.and_then(|s| serde_json::from_str(s).ok()).filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
@@ -2603,8 +2605,8 @@ impl Process {
             }
         };
         let mut cmd = c6_tools::process::session_command(bin);
-        launch.compile_cache_env_fingerprint =
-            compile_cache_env_fingerprint(&observer.as_ref().map(|o| o.tools.command_defaults()).unwrap_or_default());
+        let defaults = observer.as_ref().map(|o| o.tools.command_defaults()).unwrap_or_default();
+        launch.compile_cache_env_fingerprint = compile_cache_env_fingerprint(&defaults);
         if let Some(observer) = &observer {
             cmd.envs(observer.tools.command_env());
         }
@@ -2625,10 +2627,11 @@ impl Process {
         if let Some(e) = &launch.effort {
             cmd.args(["--effort", e]);
         }
-        let mut settings = launch.settings.clone();
-        if observer.as_ref().is_some_and(|o| o.tools.command_defaults().iter().any(|(key, _)| key == crate::lease_bridge::SOCKET_ENV)) {
-            settings = Some(lease_settings(settings.as_deref(), bin));
-        }
+        let default = |name: &str| defaults.iter().rev().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
+        let settings = match (default(crate::role_guard_bridge::SOCKET_ENV), default(crate::role_guard_bridge::SESSION_ENV)) {
+            (Some(socket), Some(session)) => Some(role_settings(launch.settings.as_deref(), socket, session)),
+            _ => launch.settings.clone(),
+        };
         let settings = match &launch.native {
             Some(native) => {
                 let settings = locked_settings(settings.as_deref(), &guard_command(native));
@@ -6512,7 +6515,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{"i
             "capabilities":[{"value":{"name":"inspect widget","description":"inspect","location":{"kind":"template","name":"inspect"},
                 "inputs":{},"result_schema":{},"trigger_phrases":["widget status"],"command_patterns":["widget-check"]}}]}});
         let spec = c6_proto::CreateSession { project_contract_json: Some(contract.to_string()), ..Default::default() };
-        let hooks = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"lease-check"}]}]}}"#;
+        let hooks = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"custom-check"}]}]}}"#;
         let launch = Launch {
             conversation: "widget-native".into(),
             native: Some(vec!["Bash".into(), "WebFetch".into()]),
@@ -6524,8 +6527,8 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{"i
         assert_eq!(run(&mut process, 1, &[input("widget-input", "widget status")], &sink).await.reason, Some(TurnEndReason::Completed));
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("hook-settings.txt")).unwrap()).unwrap();
         let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 4, "native allowlist, lease entry, capability entry, polling feedback");
-        assert!(pre.iter().any(|group| group["hooks"][0]["command"] == "lease-check"));
+        assert_eq!(pre.len(), 4, "native allowlist, custom entry, capability entry, polling feedback");
+        assert!(pre.iter().any(|group| group["hooks"][0]["command"] == "custom-check"));
         assert!(pre.iter().any(|group| group["hooks"][0]["command"].as_str().is_some_and(|s| s.contains(" claude-capability "))));
         assert!(pre.iter().any(|group| group["hooks"][0]["command"].as_str().is_some_and(|s| s.contains(" claude-polling "))));
         assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
@@ -6536,17 +6539,15 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{"i
         assert!(path.parent().unwrap().is_dir());
     }
 
-    /// Local native-tool sessions receive admission independently of whether
-    /// their tool profile restricts Claude Code's own tool set.
+    /// A native-all policy still checks topology roles without replacing Bash.
     #[tokio::test]
-    async fn local_native_bash_gets_the_lease_hook_and_endpoint_environment() {
+    async fn local_native_bash_keeps_the_role_check_beside_other_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let bin = script(
             dir.path(),
             "claude",
             r#"#!/bin/sh
 read -r prompt
-printf '%s\n%s' "$C6_LEASE_SOCKET" "$C6_LEASE_SESSION" > lease-env.txt
 printf '%s' "$C6_CAPABILITY_HOOK_STATE" > capability-state.txt
 while [ $# -gt 0 ]; do [ "$1" = "--settings" ] && printf '%s' "$2" > settings.txt; shift; done
 cat <<'EOF'
@@ -6557,8 +6558,8 @@ EOF
         );
         let tools = Arc::new(c6_tools::SessionTools::new(dir.path().to_path_buf()));
         tools.set_command_env(vec![
-            (crate::lease_bridge::SOCKET_ENV.into(), "/worker/lease.sock".into()),
-            (crate::lease_bridge::SESSION_ENV.into(), "owner".into()),
+            (crate::role_guard_bridge::SOCKET_ENV.into(), "/worker/role.sock".into()),
+            (crate::role_guard_bridge::SESSION_ENV.into(), "owner".into()),
         ]);
         let contract = serde_json::json!({"version":1,"provenance":{"by":"you","at":1},"content":{
             "capabilities":[{"value":{"name":"compile widget","description":"compile","location":{"kind":"template","name":"compile"},
@@ -6566,7 +6567,7 @@ EOF
         let spec = c6_proto::CreateSession { project_contract_json: Some(contract.to_string()), ..Default::default() };
         let existing = r#"{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"check"}]}]}}"#;
         let launch = Launch {
-            conversation: "lease-hook".into(),
+            conversation: "role-hook".into(),
             settings: Some(crate::session::claude_code_settings(&spec, Some(existing))),
             ..Default::default()
         };
@@ -6576,7 +6577,7 @@ EOF
         assert_eq!(run(&mut process, 1, &[input("c1", "hi")], &sink).await.reason, Some(TurnEndReason::Completed));
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.txt")).unwrap()).unwrap();
         let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(hooks.len(), 4, "existing, capability, lease and polling hooks coexist");
+        assert_eq!(hooks.len(), 4, "existing, capability, role and polling hooks coexist");
         assert_eq!(hooks[0]["matcher"], "Read", "preserve existing hooks");
         assert!(hooks[1]["hooks"][0]["command"].as_str().unwrap().contains(" claude-capability "));
         assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
@@ -6585,12 +6586,10 @@ EOF
         assert_ne!(state.parent(), Some(dir.path()));
         assert_eq!(hooks[2]["matcher"], "Bash");
         let command = hooks[2]["hooks"][0]["command"].as_str().unwrap();
-        assert!(command.contains(" lease-hook --cli "));
-        assert!(command.ends_with(&shell_quote(&bin.to_string_lossy())));
+        assert!(command.ends_with(" claude-role /worker/role.sock owner"));
         assert!(hooks[3]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
         assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
         assert_eq!(settings["disableAllHooks"], false);
-        assert_eq!(std::fs::read_to_string(dir.path().join("lease-env.txt")).unwrap(), "/worker/lease.sock\nowner");
     }
 
     /// A restricted process keeps its guard beside the head's hooks.

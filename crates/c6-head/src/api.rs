@@ -23,8 +23,6 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/machines/{id}/samples", get(machine_samples))
         .route("/api/v1/machines/{id}/disk_scan", post(machine_disk_scan))
         .route("/api/v1/machines/{id}/compile_cache", get(machine_compile_cache_status).put(machine_compile_cache_configure))
-        .route("/api/v1/machines/{id}/build_slots", get(machine_build_slots).put(machine_build_slots_configure))
-        .route("/api/v1/machines/{id}/build_slots/reset_estimate", post(machine_build_slots_reset_estimate))
         .route("/api/v1/machines/{id}/build_folders/remove", post(machine_build_folder_remove))
         .route("/api/v1/workers", get(list_workers))
         .route("/api/v1/workers/enrollments", post(create_enrollment))
@@ -465,55 +463,6 @@ async fn machine_compile_cache_status(
     let result = st
         .registry
         .call(worker, "machine.compile_cache.status", serde_json::json!({}), Duration::from_secs(15))
-        .await
-        .map_err(|e| ApiErr(StatusCode::CONFLICT, e))?;
-    Ok(Json(result))
-}
-
-async fn machine_build_slots(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let worker = machine_console_worker(&st, &caller, &id).await?;
-    let result = st
-        .registry
-        .call(worker, "machine.build_slots.status", serde_json::json!({}), Duration::from_secs(15))
-        .await
-        .map_err(|e| ApiErr(StatusCode::CONFLICT, e))?;
-    Ok(Json(result))
-}
-
-async fn machine_build_slots_configure(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-    Json(config): Json<serde_json::Value>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let worker = machine_console_worker(&st, &caller, &id).await?;
-    let result = st
-        .registry
-        .call(worker, "machine.build_slots.configure", config, Duration::from_secs(15))
-        .await
-        .map_err(|e| ApiErr(StatusCode::CONFLICT, e))?;
-    Ok(Json(result))
-}
-
-async fn machine_build_slots_reset_estimate(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-    Json(key): Json<api::machines::BuildEstimateReset>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let worker = machine_console_worker(&st, &caller, &id).await?;
-    let result = st
-        .registry
-        .call(
-            worker,
-            "machine.build_slots.reset_estimate",
-            serde_json::to_value(key).map_err(anyhow::Error::from)?,
-            Duration::from_secs(15),
-        )
         .await
         .map_err(|e| ApiErr(StatusCode::CONFLICT, e))?;
     Ok(Json(result))
@@ -5768,14 +5717,6 @@ mod tests {
         for (method, suffix, params, rpc_method) in [
             (reqwest::Method::GET, "compile_cache", json!({}), "machine.compile_cache.status"),
             (reqwest::Method::PUT, "compile_cache", config, "machine.compile_cache.configure"),
-            (reqwest::Method::GET, "build_slots", json!({}), "machine.build_slots.status"),
-            (reqwest::Method::PUT, "build_slots", json!({"patterns": []}), "machine.build_slots.configure"),
-            (
-                reqwest::Method::POST,
-                "build_slots/reset_estimate",
-                json!({"command": "compile-widget  --profile 'demo build'", "namespace": "/work/widget output/target"}),
-                "machine.build_slots.reset_estimate",
-            ),
             (reqwest::Method::POST, "build_folders/remove", removal, "machine.build_folders.remove"),
         ] {
             for id in ["head".to_owned(), WorkerId::new().to_string(), worker.to_string()] {
@@ -5820,14 +5761,15 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(rx.try_recv().is_err(), "unconfirmed removal must not reach the worker");
-        let response = client
-            .post(format!("{base}/{worker}/build_slots/reset_estimate"))
-            .json(&json!({"command": "compile-widget"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(rx.try_recv().is_err(), "a reset without an exact key must not reach the worker");
+        for (method, suffix) in [
+            (reqwest::Method::GET, "build_slots"),
+            (reqwest::Method::PUT, "build_slots"),
+            (reqwest::Method::POST, "build_slots/reset_estimate"),
+        ] {
+            let response = client.request(method, format!("{base}/{worker}/{suffix}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        assert!(rx.try_recv().is_err(), "retired build scheduling routes must not reach the worker");
         let error = crate::agent_ops::ACTOR
             .scope("session:test".into(), machine_console_worker(&head.state, &Caller::root(), &worker.to_string()))
             .await

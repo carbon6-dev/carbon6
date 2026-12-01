@@ -41,7 +41,7 @@ pub struct SessionManager {
     /// Delegations running per top-level session (for its limit).
     working: Arc<Mutex<HashMap<String, usize>>>,
     pub(crate) launch_pressure: Arc<crate::resource_pressure::Gate>,
-    pub(crate) build_leases: Arc<crate::build_leases::Manager>,
+    pub(crate) role_guard: Arc<crate::role_guard::Manager>,
     pub(crate) disk: Arc<crate::disk::Monitor>,
     /// The MCP server that gives Claude Code sessions carbon6's subagents
     /// (started on first use; `None` if it could not start).
@@ -869,7 +869,7 @@ impl SessionManager {
             journal,
             link,
             worktrees,
-            build_leases: crate::build_leases::Manager::open(&state_dir),
+            role_guard: crate::role_guard::Manager::open(&state_dir),
             state_dir,
             actors: Arc::default(),
             loads: Arc::default(),
@@ -2429,20 +2429,19 @@ impl SessionManager {
         configure_batch_topology(&session_tools, &spec);
         let role = crate::subagent::saved_role(&spec);
         if let Some(role) = role {
-            self.build_leases.register_role(session_id, role);
+            self.role_guard.register_role(session_id, role);
         }
         if !remote {
             let mut env = crate::compile_cache::session_environment(self.state_dir.clone()).await;
             env.push((
-                crate::lease_bridge::SOCKET_ENV.into(),
-                crate::lease_bridge::socket_path(&self.state_dir).to_string_lossy().into_owned(),
+                crate::role_guard_bridge::SOCKET_ENV.into(),
+                crate::role_guard_bridge::socket_path(&self.state_dir).to_string_lossy().into_owned(),
             ));
-            env.push((crate::lease_bridge::SESSION_ENV.into(), session_id.into()));
+            env.push((crate::role_guard_bridge::SESSION_ENV.into(), session_id.into()));
             session_tools.set_command_env(env);
-            self.build_leases.register_secrets(session_id, session_tools.secrets().clone());
-            session_tools.background.set_command_scheduler(self.build_leases.scheduler(session_id));
+            session_tools.background.set_command_guard(self.role_guard.guard(session_id));
         } else if spec.topology_json.is_some() {
-            session_tools.background.set_command_scheduler(self.build_leases.remote_role_guard(session_id));
+            session_tools.background.set_command_guard(self.role_guard.guard(session_id));
         }
         session_tools.set_kit_admission(launch_pressure.clone());
         configure_subscriptions(&session_tools, &spec);
@@ -7453,7 +7452,7 @@ impl Actor {
         self.spec = spec;
         configure_batch_topology(&self.session_tools, &self.spec);
         if topology_changed && let Some(role) = crate::subagent::saved_role(&self.spec) {
-            self.manager.build_leases.register_role(&sid, role);
+            self.manager.role_guard.register_role(&sid, role);
         }
         self.started.system_prompt = prompt;
         self.started.tools = names;
@@ -7850,10 +7849,10 @@ impl Actor {
             if !remote_session {
                 let mut env = crate::compile_cache::session_environment(manager.state_dir.clone()).await;
                 env.push((
-                    crate::lease_bridge::SOCKET_ENV.into(),
-                    crate::lease_bridge::socket_path(&manager.state_dir).to_string_lossy().into_owned(),
+                    crate::role_guard_bridge::SOCKET_ENV.into(),
+                    crate::role_guard_bridge::socket_path(&manager.state_dir).to_string_lossy().into_owned(),
                 ));
-                env.push((crate::lease_bridge::SESSION_ENV.into(), writer.session_id.clone()));
+                env.push((crate::role_guard_bridge::SESSION_ENV.into(), writer.session_id.clone()));
                 session_tools.set_command_env(env);
             }
             // Clear revoked secrets too; an empty catalog must not retain
@@ -10282,13 +10281,6 @@ mod route_tool_tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
         let manager = SessionManager::new(journal.clone(), Arc::new(HeadLink::default()), dir.path().join("worktrees"));
-        manager
-            .build_leases
-            .configure(crate::build_leases::Config {
-                patterns: vec![crate::build_leases::Pattern { command: "^compile-widget$".into(), namespace: None }],
-                ..Default::default()
-            })
-            .unwrap();
         let assignment = |revision, may_build, read_only| {
             let role = serde_json::json!({"name":"reviewer", "count":1, "prompt":"Review widgets", "capabilities":{"may_build":may_build,"read_only":read_only}});
             c6_proto::TopologyAssignment {
@@ -10321,8 +10313,8 @@ mod route_tool_tests {
             .await
             .unwrap();
         manager.actor("reviewer").await.unwrap().unwrap();
-        let guard = manager.build_leases.scheduler("reviewer");
-        assert!(guard.refusal("compile-widget", dir.path()).is_none());
+        let guard = manager.role_guard.guard("reviewer");
+        assert!(guard.refusal("cargo check", dir.path()).is_none());
         spec.set_topology_assignment(assignment(2u64, false, true));
         manager
             .handle(SessionCommand {
@@ -10332,7 +10324,7 @@ mod route_tool_tests {
             })
             .await
             .unwrap();
-        c6_testkit::eventually("role guard installed", async || guard.refusal("compile-widget", dir.path()).map(|_| ())).await;
+        c6_testkit::eventually("role guard installed", async || guard.refusal("cargo check", dir.path()).map(|_| ())).await;
         let (_, events) = journal.load_session("reviewer").await.unwrap().unwrap();
         let applied = events
             .iter()
@@ -14390,10 +14382,10 @@ trace(dict(kind='eof'))
         let session_tools = Arc::new(SessionTools::new(cwd.to_path_buf()));
         let mut env = crate::compile_cache::session_environment(manager.state_dir.clone()).await;
         env.push((
-            crate::lease_bridge::SOCKET_ENV.into(),
-            crate::lease_bridge::socket_path(&manager.state_dir).to_string_lossy().into_owned(),
+            crate::role_guard_bridge::SOCKET_ENV.into(),
+            crate::role_guard_bridge::socket_path(&manager.state_dir).to_string_lossy().into_owned(),
         ));
-        env.push((crate::lease_bridge::SESSION_ENV.into(), "s".into()));
+        env.push((crate::role_guard_bridge::SESSION_ENV.into(), "s".into()));
         session_tools.set_command_env(env);
         let events = manager.journal.events_after("s", 0, u32::MAX).await.unwrap();
         let started = events

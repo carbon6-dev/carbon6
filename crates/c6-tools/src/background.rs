@@ -97,28 +97,10 @@ pub struct TaskEvent {
 pub type TaskSink = tokio::sync::mpsc::UnboundedSender<TaskEvent>;
 
 /// Worker-supplied policy. Tools do not hard-code any build commands or paths.
-pub trait CommandScheduler: Send + Sync {
+pub trait CommandGuard: Send + Sync {
     fn refusal(&self, _command: &str, _cwd: &std::path::Path) -> Option<String> {
         None
     }
-    fn namespace(&self, command: &str, cwd: &std::path::Path) -> Option<String>;
-    fn enqueue(&self, command: &str, namespace: String) -> Box<dyn CommandTicket>;
-}
-
-#[async_trait]
-pub trait CommandTicket: Send + Sync {
-    fn message(&self) -> String;
-    async fn wait(&self, cancel: &CancellationToken) -> std::io::Result<Box<dyn CommandLease>>;
-}
-
-pub trait CommandLease: Send {
-    /// A visible admission caveat retained beside the command's output.
-    fn notice(&self) -> Option<String> {
-        None
-    }
-    /// Called as soon as the held shell has a process identity. A missing
-    /// identity must not silently release a possibly running command.
-    fn launched(&mut self, pgid: Option<i32>) -> std::io::Result<()>;
 }
 
 /// Worker-local writer ownership, independent of asynchronous task notices.
@@ -263,7 +245,7 @@ pub struct Background {
     next: std::sync::atomic::AtomicU64,
     sink: Arc<crate::subscriptions::Subscriptions>,
     shell_owner: Mutex<Option<Arc<dyn ShellOwner>>>,
-    scheduler: Mutex<Option<Arc<dyn CommandScheduler>>>,
+    guard: Mutex<Option<Arc<dyn CommandGuard>>>,
     shell_contexts: Mutex<Vec<CancellationToken>>,
     secrets: crate::Secrets,
     /// Non-secret local defaults, shared with the session's foreground tools.
@@ -530,22 +512,12 @@ impl Background {
         *self.shell_owner.lock().unwrap() = Some(owner);
     }
 
-    pub fn set_command_scheduler(&self, scheduler: Arc<dyn CommandScheduler>) {
-        *self.scheduler.lock().unwrap() = Some(scheduler);
+    pub fn set_command_guard(&self, guard: Arc<dyn CommandGuard>) {
+        *self.guard.lock().unwrap() = Some(guard);
     }
 
-    pub(crate) fn command_scheduler(&self) -> Option<Arc<dyn CommandScheduler>> {
-        self.scheduler.lock().unwrap().clone()
-    }
-
-    pub(crate) fn queued_command(&self, command: &str, message: &str, notify: bool) -> (String, CancellationToken) {
-        let id = self.new_id();
-        let cancel = CancellationToken::new();
-        let proc = Arc::new(BackgroundProc::new(command, TaskKind::Shell, notify, None, Some(cancel.clone())));
-        proc.push_output(message.as_bytes(), false);
-        self.procs.lock().unwrap().insert(id.clone(), proc.clone());
-        emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
-        (id, cancel)
+    pub(crate) fn command_guard(&self) -> Option<Arc<dyn CommandGuard>> {
+        self.guard.lock().unwrap().clone()
     }
 
     /// Register before exposing a worker turn's tools, including MCP calls.
@@ -911,28 +883,16 @@ impl Background {
     /// Starts a shell command in the background; `notify`: tell the agent
     /// when it ends.
     pub async fn spawn(&self, command: &str, cwd: &std::path::Path, notify: bool, cancel: &CancellationToken) -> std::io::Result<String> {
-        self.spawn_with_id(command, cwd, notify, cancel, None).await
-    }
-
-    pub(crate) async fn spawn_with_id(
-        &self,
-        command: &str,
-        cwd: &std::path::Path,
-        notify: bool,
-        cancel: &CancellationToken,
-        scheduled: Option<(String, Box<dyn CommandLease>)>,
-    ) -> std::io::Result<String> {
-        let already_announced = scheduled.is_some();
         if cancel.is_cancelled() {
             return Err(std::io::Error::other("Shell launch canceled"));
         }
         let held = self.held.lock().unwrap().clone();
         if let (Some(held), None) = (held, &self.ssh) {
-            return self.spawn_held(&held, command, cwd, notify, cancel, scheduled).await;
+            return self.spawn_held(&held, command, cwd, notify, cancel).await;
         }
         let (stdout, stdout_writer) = std::io::pipe()?;
         let (stderr, stderr_writer) = std::io::pipe()?;
-        let (id, mut lease) = scheduled.map_or_else(|| (self.new_id(), None), |(id, lease)| (id, Some(lease)));
+        let id = self.new_id();
         let owner = self.shell_owner.lock().unwrap().clone();
         let reservation = match &owner {
             Some(owner) => Some(owner.reserve(&id).await?),
@@ -986,9 +946,6 @@ impl Background {
                 return Err(error);
             }
         };
-        if let Some(lease) = &mut lease {
-            lease.launched(child.id().map(|id| id as i32))?;
-        }
         if let (Some(owner), Some(reservation)) = (&owner, &reservation) {
             // An SSH proxy's local group is not the remote writer's identity.
             let local_pgid = if remote_launch.is_none() { child.id().map(|id| id as i32) } else { None };
@@ -1005,9 +962,6 @@ impl Background {
         let mut proc = BackgroundProc::new(command, TaskKind::Shell, notify, child.id().map(|p| Pid::from_raw(p as i32)), None);
         proc.remote = remote_pidfile;
         let proc = Arc::new(proc);
-        if let Some(note) = lease.as_ref().and_then(|lease| lease.notice()) {
-            proc.push_output(format!("{note}\n").as_bytes(), false);
-        }
         // Keep the combined incremental view in pipe-read order, while also
         // retaining each stream independently for non-destructive inspection.
         for (mut reader, is_stderr) in [(stdout, false), (stderr, true)] {
@@ -1024,9 +978,7 @@ impl Background {
             });
         }
         self.procs.lock().unwrap().insert(id.clone(), proc.clone());
-        if !already_announced {
-            emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
-        }
+        emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
         let (sink, secrets, task_id) = (self.sink.clone(), self.secrets.clone(), id.clone());
         tokio::spawn(async move {
             let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
@@ -1055,10 +1007,8 @@ impl Background {
         cwd: &std::path::Path,
         notify: bool,
         cancel: &CancellationToken,
-        scheduled: Option<(String, Box<dyn CommandLease>)>,
     ) -> std::io::Result<String> {
-        let already_announced = scheduled.is_some();
-        let (id, mut lease) = scheduled.map_or_else(|| (self.new_id(), None), |(id, lease)| (id, Some(lease)));
+        let id = self.new_id();
         let dir = held.join(&id);
         std::fs::create_dir_all(&dir)?;
         let (out, err, code) = (dir.join("out"), dir.join("err"), dir.join("code"));
@@ -1104,9 +1054,6 @@ impl Background {
             }
         };
         let pgid = child.id().map(|p| Pid::from_raw(p as i32));
-        if let Some(lease) = &mut lease {
-            lease.launched(pgid.map(|p| p.as_raw()))?;
-        }
         if let (Some(owner), Some(reservation)) = (&owner, &reservation) {
             // This detached wrapper owns the writers' group, not a proxy.
             // Keep its reservation even if registration fails or is dropped:
@@ -1116,15 +1063,10 @@ impl Background {
         let meta = HeldMeta { command: command.to_owned(), notify, pgid: pgid.map_or(0, |p| p.as_raw()) };
         std::fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap_or_default())?;
         let proc = Arc::new(BackgroundProc::new(command, TaskKind::Shell, notify, pgid, None));
-        if let Some(note) = lease.as_ref().and_then(|lease| lease.notice()) {
-            proc.push_output(format!("{note}\n").as_bytes(), false);
-        }
         follow(out, code.clone(), pgid, proc.clone(), false);
         follow(err, code.clone(), pgid, proc.clone(), true);
         self.procs.lock().unwrap().insert(id.clone(), proc.clone());
-        if !already_announced {
-            emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
-        }
+        emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
         let (sink, secrets, task_id) = (self.sink.clone(), self.secrets.clone(), id.clone());
         tokio::spawn(async move {
             // Its exit code is in the file; none: it was stopped.

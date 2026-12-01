@@ -28,37 +28,6 @@ pub struct MachineSample {
     /// pages more than once; this is not proportional set size (PSS).
     #[serde(skip)]
     pub process_groups: BTreeMap<i32, u64>,
-    #[serde(default)]
-    pub build_slots: usize,
-    #[serde(default)]
-    pub build_leases: Vec<MachineBuildLease>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct MachineBuildLease {
-    pub session_id: String,
-    pub command: String,
-    pub namespace: String,
-    pub since_ms: i64,
-    pub queued: bool,
-    pub position: usize,
-    /// CPU, memory and namespace admission still apply when this partition
-    /// is absent from disk telemetry; no disk-headroom guarantee is made.
-    #[serde(default)]
-    pub disk_headroom_unknown: bool,
-    /// Worker-provided explanation of this lease's capacity or admission state.
-    #[serde(default)]
-    pub capacity_note: Option<String>,
-}
-
-/// Exact key of a learned build lease estimate on a worker.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct BuildEstimateReset {
-    pub command: String,
-    pub namespace: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -194,6 +163,29 @@ pub struct MachineSamplesQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_ignores_legacy_build_lease_data() {
+        let sample = MachineSample {
+            at_ms: 100,
+            cpu_percent: 32.0,
+            sessions: vec![MachineSessionUsage { session_id: "active".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let current = serde_json::to_value(&sample).unwrap();
+        assert!(current.get("build_slots").is_none());
+        assert!(current.get("build_leases").is_none());
+        let mut legacy = current.clone();
+        legacy["build_slots"] = serde_json::json!(4);
+        legacy["build_leases"] = serde_json::json!([{
+            "session_id": "legacy", "command": "compile-widget", "namespace": "/work/target",
+            "since_ms": 42, "queued": true, "position": 1
+        }]);
+
+        let decoded: MachineSample = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded, sample);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), current);
+    }
 
     #[test]
     fn inventory_sampling_interval_defaults_for_older_heads_and_roundtrips() {

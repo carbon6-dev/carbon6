@@ -19,8 +19,13 @@ wait result in one turn. Deadline and notice-window assertions advance a paused
 clock; the mailbox tests use a mock model and journal acknowledgements.
 
 The starter topology tests in `topologies.rs` cover seeding and migration without
-overwriting user edits. The lease tests in `build_leases.rs` cover role-based
-validation and push eligibility with synthetic command and role names.
+overwriting user edits.
+`role_guard.rs` covers build, push and read-only restrictions, live role refresh,
+and best-effort removal of obsolete build state. Shell and native-hook tests
+cover direct build execution without command rewriting or an admission queue.
+Guardian tests retain advisory forecasts, cleanup notices and cards without
+holding commands. Machine telemetry and line timing tests accept old peer JSON
+while omitting retired scheduling fields from new output.
 The decision regressions cover trusted lead-chat context, sibling decision
 visibility, different branch/SHA and unrelated-tree exclusion, and rejection
 of API-token answers and agent-authored messages as user evidence.

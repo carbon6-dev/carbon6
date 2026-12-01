@@ -91,8 +91,6 @@ impl Sampler {
             disks,
             sessions,
             process_groups,
-            build_slots: 0,
-            build_leases: Vec::new(),
         }
     }
 

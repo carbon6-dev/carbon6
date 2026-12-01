@@ -123,7 +123,6 @@ pub struct CommandEvidence {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Timings {
     pub queue_ms: Option<i64>,
-    pub lease_wait_ms: Option<i64>,
     pub run_ms: Option<i64>,
     pub review_interaction_ms: Option<i64>,
 }
@@ -206,4 +205,21 @@ pub struct LineView {
 pub struct WorkLineState {
     pub current: Option<StageRun>,
     pub history: Vec<StageRun>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timings_ignore_legacy_lease_wait() {
+        let timings: Timings = serde_json::from_value(serde_json::json!({
+            "queue_ms": 10, "lease_wait_ms": 20, "run_ms": 30, "review_interaction_ms": null
+        }))
+        .unwrap();
+        assert_eq!(timings.queue_ms, Some(10));
+        assert_eq!(timings.run_ms, Some(30));
+        assert_eq!(timings.review_interaction_ms, None);
+        assert!(serde_json::to_value(timings).unwrap().get("lease_wait_ms").is_none());
+    }
 }

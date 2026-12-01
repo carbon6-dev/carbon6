@@ -146,7 +146,8 @@ message SpecPull {
 }
 
 // Observational, best-effort telemetry; JSON c6_api::machines::MachineSample.
-// Old peers ignore this fresh tag rather than blocking event ingestion.
+// Peers without this message ignore the enclosing oneof tag.
+// JSON evolution must tolerate unknown and omitted fields across peer versions.
 message MachineSample {
   bytes sample_json = 1;
 }

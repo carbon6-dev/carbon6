@@ -1,7 +1,6 @@
 //! A small watcher, not a trial engine: batch evidence gates one wording call,
 //! decisions retain proposals/results, and topology record history owns edits.
-use c6_api::machines::{MachineSample, MachineSamplesQuery};
-use c6_api::topology::{Batch, BatchCycle, BatchDetail, BatchState, CycleBuild, Topology, TopologyBatchStats};
+use c6_api::topology::{Batch, BatchCycle, BatchDetail, BatchState, Topology, TopologyBatchStats};
 use c6_api::watchers::WatcherDef;
 use c6_core::now_ms;
 use c6_proto::{SessionEvent, session_event};
@@ -21,14 +20,7 @@ const DAY_MS: i64 = 86_400_000;
 
 /// All thresholds are deterministic. Durations include unfinished batches;
 /// first-pass and review checks need several samples before drawing a conclusion.
-fn checks(
-    stats: &TopologyBatchStats,
-    details: &[BatchDetail],
-    cycles: &[BatchCycle],
-    roles: &RoleActivity,
-    utilization: &[BuildUtilization],
-    now: i64,
-) -> Vec<String> {
+fn checks(stats: &TopologyBatchStats, details: &[BatchDetail], cycles: &[BatchCycle], roles: &RoleActivity, now: i64) -> Vec<String> {
     use BatchState::*;
     let mut found = Vec::new();
     let waiting = |state: BatchState, outside_cycle: bool| {
@@ -69,14 +61,6 @@ fn checks(
         let started = cycle.builds.iter().filter(|b| b.dropped_batches.is_empty() && b.started_at.is_some_and(|at| at <= now)).count();
         if started > 2 {
             found.push(format!("Cycle {}: {started} builds started (more than 2, excluding rebuilds after dropping a batch)", cycle.id));
-        }
-    }
-    for u in utilization {
-        if u.is_low() {
-            found.push(format!(
-                "Possible serial build chain: cycle {}, build {} on {} averaged {:.1}% of machine CPU capacity; observed below 25% for {} of {}ms elapsed",
-                u.cycle, u.build, u.machine, u.average_cpu_percent, u.low_ms, u.elapsed_ms
-            ));
         }
     }
     if stats.finished_batches >= 3 && stats.first_pass_green_rate.is_some_and(|r| r < 0.7) {
@@ -148,110 +132,6 @@ async fn role_activity(st: &HeadState, lead: &SessionRow, topology: &Topology) -
     Ok(activity)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct BuildUtilization {
-    cycle: String,
-    build: String,
-    machine: String,
-    elapsed_ms: i64,
-    covered_ms: i64,
-    low_ms: i64,
-    average_cpu_percent: f64,
-}
-
-impl BuildUtilization {
-    fn is_low(&self) -> bool {
-        self.low_ms > self.elapsed_ms / 2 && self.average_cpu_percent < 25.0
-    }
-}
-
-fn build_utilization(
-    cycle: &BatchCycle,
-    build: &CycleBuild,
-    machine: &str,
-    points: &[MachineSample],
-    max_gap_ms: i64,
-    now: i64,
-) -> Option<BuildUtilization> {
-    let start = build.started_at?;
-    let end = build.ended_at.unwrap_or(now).min(now);
-    let elapsed_ms = end.saturating_sub(start);
-    if elapsed_ms <= 0 || build.command.is_empty() {
-        return None;
-    }
-    let lease = |p: &MachineSample| {
-        let mut matches = p.build_leases.iter().filter(|l| !l.queued && l.session_id == cycle.integrator && l.command == build.command);
-        let first = matches.next()?;
-        // Multiple identical leases in one sample cannot be distinguished.
-        matches.next().is_none().then(|| (first.since_ms, first.namespace.clone()))
-    };
-    let (mut covered_ms, mut low_ms, mut weighted_cpu) = (0i64, 0i64, 0.0);
-    for pair in points.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
-        let gap = b.at_ms.saturating_sub(a.at_ms);
-        if a.at_ms < start || b.at_ms > end || gap <= 0 || gap > max_gap_ms || a.cpu_count == 0 || b.cpu_count == 0 {
-            continue;
-        }
-        let Some(key) = lease(a) else { continue };
-        if lease(b).as_ref() != Some(&key) || ![a.cpu_percent, b.cpu_percent].iter().all(|cpu| (0.0..=100.0).contains(cpu)) {
-            continue;
-        }
-        // Global CPU is already normalized to all cores, and bounds lease
-        // utilization from above. The sampler has no per-lease CPU counter.
-        let cpu = a.cpu_percent.max(b.cpu_percent);
-        covered_ms += gap;
-        weighted_cpu += cpu * gap as f64;
-        if cpu < 25.0 {
-            low_ms += gap;
-        }
-    }
-    (covered_ms > 0).then(|| BuildUtilization {
-        cycle: cycle.id.clone(),
-        build: build.name.clone(),
-        machine: machine.into(),
-        elapsed_ms,
-        covered_ms,
-        low_ms,
-        average_cpu_percent: weighted_cpu / covered_ms as f64,
-    })
-}
-
-async fn observed_builds(
-    st: &HeadState,
-    lead: &SessionRow,
-    topology: &Topology,
-    cycles: &[BatchCycle],
-    now: i64,
-) -> anyhow::Result<Vec<BuildUtilization>> {
-    let config = &st.machines.config;
-    let oldest =
-        now.saturating_sub(config.raw_retention_secs.min(config.hourly_retention_secs).saturating_mul(1000).min(i64::MAX as u64) as i64);
-    // Tier zero groups observations into fifteen-second buckets; tolerate
-    // normal jitter, but do not credit long gaps or extrapolate endpoints.
-    let max_gap = config.sample_secs.max(15).saturating_mul(2000).min(i64::MAX as u64) as i64;
-    let mut observed = Vec::new();
-    for cycle in cycles.iter().filter(|c| c.topology_id == topology.id && c.topology_revision == topology.revision) {
-        let Some(integrator) = st.store.session(&cycle.integrator).await?.filter(|s| s.realm == lead.realm && !s.worker_id.is_empty())
-        else {
-            continue;
-        };
-        for build in &cycle.builds {
-            let Some(start) = build.started_at else { continue };
-            let end = build.ended_at.unwrap_or(now).min(now);
-            let from = start.max(oldest);
-            if end <= from || end.saturating_sub(from) <= end.saturating_sub(start) / 2 {
-                continue;
-            }
-            let query = MachineSamplesQuery { from_ms: Some(from), to_ms: Some(end), limit: Some(2000) };
-            match st.machines.samples(&integrator.worker_id, query, now).await {
-                Ok(points) => observed.extend(build_utilization(cycle, build, &integrator.worker_id, &points, max_gap, now)),
-                Err(error) => tracing::debug!(%error, cycle = %cycle.id, build = %build.name, "build telemetry unavailable"),
-            }
-        }
-    }
-    Ok(observed)
-}
-
 fn due(finished: usize, last: Option<(usize, i64)>, n: usize, now: i64) -> bool {
     let (seen, at) = last.unwrap_or((0, now));
     finished.saturating_sub(seen) >= n || now.saturating_sub(at) >= DAY_MS
@@ -265,7 +145,6 @@ struct Evidence {
     details: Vec<BatchDetail>,
     cycles: Vec<BatchCycle>,
     roles: RoleActivity,
-    utilization: Vec<BuildUtilization>,
     checks: Vec<String>,
     lessons: Vec<Value>,
     project: Option<Value>,
@@ -407,8 +286,7 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
     let board: Vec<_> = batches.iter().filter(|b| b.lead == lead.id).cloned().map(|b| crate::batches::batch_detail(b, now)).collect();
     let board_cycles: Vec<_> = cycles.into_iter().filter(|c| c.lead == lead.id).collect();
     let roles = role_activity(st, lead, &topology).await?;
-    let utilization = observed_builds(st, lead, &topology, &board_cycles, now).await?;
-    let detected = checks(&current, &board, &board_cycles, &roles, &utilization, now);
+    let detected = checks(&current, &board, &board_cycles, &roles, now);
     // Include the samples underlying both aggregate revisions, not just the
     // waking lead's samples. Integration masking still uses every revision.
     let details = batches
@@ -427,7 +305,6 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
         details,
         cycles,
         roles,
-        utilization,
         lessons: learned,
         project: project.map(|(id, contract)| json!({"id":id,"contract":contract})),
         contrast: None,
@@ -570,8 +447,7 @@ async fn open(
             serde_json::to_string_pretty(&json!({
                 "current": evidence.current,
                 "previous": evidence.previous,
-                "roles": evidence.roles,
-                "utilization": evidence.utilization.iter().filter(|u| u.is_low()).collect::<Vec<_>>()
+                "roles": evidence.roles
             }))?
         ),
         context: json!({"topology_proposal": {"before": evidence.topology, "after": after, "baseline": evidence.current, "checks": evidence.checks,
@@ -823,7 +699,6 @@ async fn measure(
                 details: vec![],
                 cycles: vec![],
                 roles: RoleActivity::default(),
-                utilization: vec![],
                 checks: vec![format!("Revision {revision} measured worse: {numbers}")],
                 lessons: vec![],
                 project: None,
@@ -858,7 +733,7 @@ async fn measure(
 mod tests {
     use super::*;
     use crate::realms::HOME;
-    use c6_api::topology::{BatchChange, Role, RoleCapabilities};
+    use c6_api::topology::{BatchChange, CycleBuild, Role, RoleCapabilities};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn topology() -> Topology {
@@ -926,14 +801,13 @@ mod tests {
         let details = batches.iter().cloned().map(|b| crate::batches::batch_detail(b, now)).collect::<Vec<_>>();
         let roles = RoleActivity::default();
         Evidence {
-            checks: checks(&current, &details, &[], &roles, &[], now),
+            checks: checks(&current, &details, &[], &roles, now),
             topology,
             current,
             previous: None,
             details,
             cycles: vec![],
             roles,
-            utilization: vec![],
             lessons: vec![],
             project: None,
             contrast: None,
@@ -1081,7 +955,7 @@ mod tests {
         for (i, build) in cycle.builds.iter_mut().take(2).enumerate() {
             build.started_at = Some(i as i64);
         }
-        let check = |cycle: &BatchCycle, now| checks(&current, &[], std::slice::from_ref(cycle), &RoleActivity::default(), &[], now);
+        let check = |cycle: &BatchCycle, now| checks(&current, &[], std::slice::from_ref(cycle), &RoleActivity::default(), now);
         assert!(check(&cycle, 100).is_empty()); // Last build only planned.
         cycle.builds[2].started_at = Some(200);
         assert!(check(&cycle, 199).is_empty());
@@ -1104,7 +978,7 @@ mod tests {
         let now = WAIT_MS as i64;
         for state in [BatchState::Submitted, BatchState::Accepted] {
             let e = evidence(topology.clone(), &[batch(0, &topology, &[(state, 0)])], now);
-            let check = |cycles: &[BatchCycle], roles: &RoleActivity, at| checks(&e.current, &e.details, cycles, roles, &[], at);
+            let check = |cycles: &[BatchCycle], roles: &RoleActivity, at| checks(&e.current, &e.details, cycles, roles, at);
             let mut roles = RoleActivity::default();
             let role = started_role("integrator");
             roles.observe("task".into(), "idle", &role).unwrap();
@@ -1120,7 +994,7 @@ mod tests {
             assert!(check(&[], &roles, now).is_empty());
             let mut enrolled = e.details.clone();
             enrolled[0].batch.cycle = Some("planned-cycle".into());
-            let checks = checks(&e.current, &enrolled, &[], &RoleActivity::default(), &[], now);
+            let checks = checks(&e.current, &enrolled, &[], &RoleActivity::default(), now);
             assert_eq!(checks.iter().any(|s| s.contains("Integrator idle")), state == BatchState::Accepted);
         }
     }
@@ -1134,7 +1008,7 @@ mod tests {
         let mut batches = [batch(0, &topology, &[(BatchState::Submitted, 0)]), batch(1, &topology, &[(BatchState::Accepted, 0)])];
         let check = |batches: &[Batch], roles: &RoleActivity, at| {
             let e = evidence(topology.clone(), batches, at);
-            checks(&e.current, &e.details, &[], roles, &[], at).into_iter().find(|s| s.contains("Implementer capacity"))
+            checks(&e.current, &e.details, &[], roles, at).into_iter().find(|s| s.contains("Implementer capacity"))
         };
         assert!(check(&batches, &roles, now - 1).is_none());
         assert!(check(&batches, &roles, now).unwrap().contains("0/2 running, 0 idle; 1 submitted and 1 accepted"));
@@ -1204,45 +1078,6 @@ mod tests {
         assert_eq!(actual.running_integrators, ["nested-integrator"]);
         assert!(actual.running_implementers.is_empty());
         head.shutdown().await.unwrap();
-    }
-
-    #[test]
-    fn serial_build_chain_requires_matching_lease_and_observed_low_cpu_majority() {
-        use c6_api::machines::MachineBuildLease;
-        let topology = topology();
-        let mut cycle = cycle(&topology);
-        cycle.builds[0].started_at = Some(0);
-        let build = &cycle.builds[0];
-        let sample = |at_ms, cpu_percent, queued| MachineSample {
-            at_ms,
-            cpu_percent,
-            cpu_count: 8,
-            build_leases: vec![MachineBuildLease {
-                session_id: cycle.integrator.clone(),
-                command: build.command.clone(),
-                namespace: "/workspace/output".into(),
-                queued,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let points: Vec<_> = [10, 20, 30, 40, 50, 60, 70].into_iter().map(|t| sample(t, 20.0, false)).collect();
-        let check = |p: &[MachineSample], now| build_utilization(&cycle, build, "worker-a", p, 20, now);
-        let evidence = check(&points, 100).unwrap();
-        assert_eq!((evidence.covered_ms, evidence.low_ms, evidence.elapsed_ms), (60, 60, 100));
-        assert_eq!(evidence.average_cpu_percent, 20.0);
-        let current = stats(&topology, &[], 100);
-        let found = checks(&current, &[], &[cycle.clone()], &RoleActivity::default(), &[evidence], 100);
-        assert!(found[0].contains("serial build chain"));
-        assert!(!check(&points, 120).unwrap().is_low()); // Exactly half.
-        assert!(check(&[], 100).is_none());
-        assert!(check(&[sample(10, 1.0, false), sample(70, 1.0, false)], 100).is_none()); // Gap.
-        assert!(check(&[sample(10, 1.0, true), sample(20, 1.0, true)], 100).is_none()); // Queued.
-        let mut wrong = sample(20, 1.0, false);
-        wrong.build_leases[0].command = "other-widget".into();
-        assert!(check(&[sample(10, 1.0, false), wrong], 100).is_none());
-        let busy: Vec<_> = [10, 20, 30, 40, 50, 60, 70].into_iter().map(|t| sample(t, 25.0, false)).collect();
-        assert!(!check(&busy, 100).unwrap().is_low());
     }
 
     #[test]

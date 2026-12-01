@@ -71,42 +71,12 @@ impl Tool for Bash {
             Ok(i) => i,
             Err(e) => return e,
         };
-        let scheduler = ctx.session.background.command_scheduler();
-        if let Some(reason) = scheduler.as_ref().and_then(|s| s.refusal(&input.command, &ctx.session.cwd())) {
+        let guard = ctx.session.background.command_guard();
+        if let Some(reason) = guard.as_ref().and_then(|guard| guard.refusal(&input.command, &ctx.session.cwd())) {
             return ToolOutput::err(reason);
         }
         if ctx.session.polling.lock().unwrap().check(&input.command) {
             return ToolOutput::err(ctx.session.polling_note());
-        }
-        // A scheduled command always returns a background handle, including
-        // while queued. Waiting must never occupy the agent's tool turn.
-        if let Some(scheduler) = scheduler
-            && let Some(namespace) = scheduler.namespace(&input.command, &ctx.session.cwd())
-        {
-            if ctx.cancel.is_cancelled() {
-                return ToolOutput::err("Shell launch canceled");
-            }
-            // The scheduler persists command descriptions and exposes them
-            // in machine telemetry, never the secret-bearing launch script.
-            let ticket = scheduler.enqueue(&ctx.session.secrets().redact(&input.command), namespace);
-            let message = ticket.message();
-            (ctx.output)(&message);
-            let (id, cancel) = ctx.session.background.queued_command(&input.command, &message, input.notify);
-            let session = ctx.session.clone();
-            let task_id = id.clone();
-            let cwd = session.cwd();
-            let completion = if input.notify { "You will be told when it finishes" } else { "Read its output with the output tool" };
-            tokio::spawn(async move {
-                let result = async {
-                    let lease = ticket.wait(&cancel).await?;
-                    session.background.spawn_with_id(&input.command, &cwd, input.notify, &cancel, Some((task_id.clone(), lease))).await
-                }
-                .await;
-                if let Err(error) = result {
-                    session.background.finish_agent(&task_id, Err(format!("Build did not start: {error}")));
-                }
-            });
-            return ToolOutput::ok(format!("{message}\nBackground task: {id}. {completion}; keep working meanwhile."));
         }
         if input.run_in_background {
             return match ctx.session.background.spawn(&input.command, &ctx.session.cwd(), input.notify, &ctx.cancel).await {
@@ -487,116 +457,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduler_refusal_blocks_builtin_shell_before_queue_or_launch() {
-        use crate::background::{CommandScheduler, CommandTicket};
+    async fn role_guard_refusal_blocks_builtin_shell_before_launch() {
+        use crate::background::CommandGuard;
 
         struct Restricted;
-        impl CommandScheduler for Restricted {
+        impl CommandGuard for Restricted {
             fn refusal(&self, command: &str, _: &std::path::Path) -> Option<String> {
                 (command == "compile-widget").then(|| "Topology role writer may not run classified build commands.".into())
-            }
-            fn namespace(&self, _: &str, _: &std::path::Path) -> Option<String> {
-                panic!("a refused shell command must not be scheduled")
-            }
-            fn enqueue(&self, _: &str, _: String) -> Box<dyn CommandTicket> {
-                panic!("a refused shell command must not be queued")
             }
         }
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path(), Arc::new(Mutex::new(String::new())));
-        ctx.session.background.set_command_scheduler(Arc::new(Restricted));
+        ctx.session.background.set_command_guard(Arc::new(Restricted));
         let result = Bash.call(&ctx, json!({"command": "compile-widget"})).await;
         assert!(result.is_error && result.content.contains("role writer"), "{result:?}");
     }
 
     #[tokio::test]
-    async fn scheduled_build_returns_a_visible_cancelable_queue_without_launching_a_shell() {
-        use crate::background::{CommandLease, CommandScheduler, CommandTicket};
-        struct Pending;
-        impl CommandScheduler for Pending {
-            fn namespace(&self, _: &str, _: &std::path::Path) -> Option<String> {
-                Some("/output/shared".into())
-            }
-            fn enqueue(&self, _: &str, _: String) -> Box<dyn CommandTicket> {
-                Box::new(Pending)
-            }
-        }
-        #[async_trait]
-        impl CommandTicket for Pending {
-            fn message(&self) -> String {
-                "queued: build slot busy on worker, position 2, ~40 min".into()
-            }
-            async fn wait(&self, cancel: &tokio_util::sync::CancellationToken) -> std::io::Result<Box<dyn CommandLease>> {
-                cancel.cancelled().await;
-                Err(std::io::Error::other("canceled before launch"))
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let streamed = Arc::new(Mutex::new(String::new()));
-        let ctx = ctx(dir.path(), streamed.clone());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        ctx.session.background.set_sink(Some(tx));
-        ctx.session.background.set_command_scheduler(Arc::new(Pending));
-        let result = Bash.call(&ctx, json!({"command": "compile-widget"})).await;
-        assert!(!result.is_error);
-        assert!(result.content.contains("position 2, ~40 min"));
-        assert!(result.content.contains("bg1"));
-        assert!(streamed.lock().unwrap().contains("queued:"));
-        let snapshot = ctx.session.background.snapshot("bg1").unwrap();
-        assert!(snapshot.running);
-        assert!(snapshot.stdout.text.contains("position 2"));
-        let started = c6_testkit::within("the queued build start notice", rx.recv()).await.unwrap();
-        assert_eq!(started.kind, crate::TaskKind::Shell);
-        assert!(started.pgid.is_none());
-        assert_eq!(ctx.session.background.kill("bg1"), Some(true));
-        let finished = c6_testkit::within("a queued build cancellation without a process", rx.recv()).await.unwrap();
-        assert_eq!(finished.state, crate::TaskState::Stopped);
-        assert!(finished.pgid.is_none());
-        assert!(!ctx.session.background.snapshot("bg1").unwrap().running);
-    }
+    async fn a_build_command_runs_directly_and_can_still_emit_background_notices() {
+        use std::os::unix::fs::PermissionsExt;
 
-    #[tokio::test]
-    async fn admitted_build_caveat_is_retained_in_live_and_held_background_output() {
-        use crate::background::{CommandLease, CommandScheduler, CommandTicket};
-        struct Ready;
-        impl CommandScheduler for Ready {
-            fn namespace(&self, _: &str, _: &std::path::Path) -> Option<String> {
-                Some("/output/shared".into())
-            }
-            fn enqueue(&self, _: &str, _: String) -> Box<dyn CommandTicket> {
-                Box::new(Ready)
-            }
-        }
-        #[async_trait]
-        impl CommandTicket for Ready {
-            fn message(&self) -> String {
-                "queued".into()
-            }
-            async fn wait(&self, _: &tokio_util::sync::CancellationToken) -> std::io::Result<Box<dyn CommandLease>> {
-                Ok(Box::new(Ready))
-            }
-        }
-        impl CommandLease for Ready {
-            fn notice(&self) -> Option<String> {
-                Some("disk headroom unknown".into())
-            }
-            fn launched(&mut self, pgid: Option<i32>) -> std::io::Result<()> {
-                assert!(pgid.is_some());
-                Ok(())
-            }
-        }
         for held in [false, true] {
             let dir = tempfile::tempdir().unwrap();
+            let cargo = dir.path().join("cargo");
+            std::fs::write(&cargo, "#!/bin/sh\n[ \"$1\" = build ] || exit 1\nprintf done\n").unwrap();
+            std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
             let ctx = ctx(dir.path(), Default::default());
             if held {
                 ctx.session.background.set_held_dir(dir.path().join("held"));
             }
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             ctx.session.background.set_sink(Some(tx));
-            ctx.session.background.set_command_scheduler(Arc::new(Ready));
-            let result = Bash.call(&ctx, json!({"command":"printf done"})).await;
+            let result = Bash.call(&ctx, json!({"command":"./cargo build"})).await;
+            assert!(!result.is_error, "{result:?}");
+            assert_eq!(result.content, "done");
+            assert!(ctx.session.background.list().is_empty());
+            assert!(rx.try_recv().is_err(), "foreground builds must not emit a queued task");
+
+            let result = Bash.call(&ctx, json!({"command":"./cargo build", "run_in_background":true})).await;
             assert!(!result.is_error);
-            c6_testkit::within("the admitted build to finish", async {
+            assert!(result.content.contains("Started in the background as bg1"));
+            let started = c6_testkit::within("the real shell start notice", rx.recv()).await.unwrap();
+            assert_eq!(started.state, crate::TaskState::Started);
+            assert_eq!(started.kind, crate::TaskKind::Shell);
+            assert!(started.pgid.is_some());
+            c6_testkit::within("the background shell to finish", async {
                 loop {
                     let event = rx.recv().await.unwrap();
                     if event.state == crate::TaskState::Finished {
@@ -606,8 +511,7 @@ mod tests {
             })
             .await;
             let output = ctx.session.background.snapshot("bg1").unwrap();
-            assert!(output.stdout.text.contains("disk headroom unknown\n"));
-            assert!(output.stdout.text.ends_with("done"));
+            assert_eq!(output.stdout.text, "done");
         }
     }
 

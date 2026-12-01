@@ -2,7 +2,6 @@
 //! runs agent sessions on this machine.
 
 mod attachments;
-mod build_leases;
 pub mod checkpoint;
 mod checkpoint_process;
 pub mod claude_capability;
@@ -21,7 +20,6 @@ pub mod identity;
 pub mod imports;
 pub mod journal;
 mod keep_warm;
-pub mod lease_bridge;
 pub mod link;
 mod machines;
 mod mcp_bridge;
@@ -34,6 +32,8 @@ pub mod policy;
 pub mod pty;
 mod resource_guardian;
 mod resource_pressure;
+mod role_guard;
+pub mod role_guard_bridge;
 pub use resource_pressure::Measurement as ResourceMeasurement;
 pub mod rpc;
 pub mod session;
@@ -93,7 +93,7 @@ pub struct Overrides {
 
 /// Everything a running worker shares between its connection and sessions.
 pub struct Worker {
-    _lease_server: lease_bridge::Server,
+    _role_guard_server: role_guard_bridge::Server,
     resource_guardian: Mutex<resource_guardian::Guardian>,
     machine_sampler: Arc<Mutex<machines::SampleFn>>,
     machine_sampling: Arc<tokio::sync::Semaphore>,
@@ -155,9 +155,8 @@ impl Worker {
         c6_tools::kits::set_owner(&identity.meta.worker_id.to_string());
         let link = Arc::new(link::HeadLink::default());
         let mut sessions = session::SessionManager::new(journal.clone(), link.clone(), state_dir.join("worktrees"));
-        sessions.build_leases.set_worker_label(identity.meta.worker_id.to_string());
-        let lease_server = lease_bridge::start(sessions.build_leases.clone(), &lease_bridge::socket_path(state_dir))
-            .context("opening worker lease socket (Unix socket path limits require a short worker state directory)")?;
+        let role_guard_server = role_guard_bridge::start(sessions.role_guard.clone(), &role_guard_bridge::socket_path(state_dir))
+            .context("opening worker role guard socket (Unix socket path limits require a short worker state directory)")?;
         sessions.launch_pressure = Arc::new(gate);
         sessions.await_initial_specs();
         sessions.recover().await?;
@@ -175,8 +174,8 @@ impl Worker {
             tracing::warn!(?error, "could not clean up evicted sessions' attachments");
         }
         Ok(Arc::new(Self {
-            _lease_server: lease_server,
-            resource_guardian: Mutex::default(),
+            _role_guard_server: role_guard_server,
+            resource_guardian: Mutex::new(resource_guardian::Guardian::open(state_dir)),
             machine_sampler: Arc::new(Mutex::new(machines::sampler())),
             machine_sampling: Arc::new(tokio::sync::Semaphore::new(1)),
             machine_sample_secs: std::sync::atomic::AtomicU64::new(0),

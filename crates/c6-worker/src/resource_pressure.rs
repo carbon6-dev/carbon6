@@ -113,7 +113,6 @@ struct Scope {
 type DiskMeasure = dyn Fn(&Path, f64) -> bool + Send + Sync;
 
 struct Shared {
-    guardian_hold: std::sync::atomic::AtomicBool,
     state: Mutex<State>,
     global: Arc<Probe>,
     disk_percent: Arc<std::sync::atomic::AtomicU64>,
@@ -210,10 +209,6 @@ impl Gate {
         self.shared.disk_percent.store(percent.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn guardian_hold(&self, hold: bool) {
-        self.shared.guardian_hold.store(hold, std::sync::atomic::Ordering::Relaxed);
-    }
-
     #[cfg(test)]
     pub(crate) async fn wait_disk(&self, cancel: &CancellationToken) -> Result<(), String> {
         self.wait_disk_with(cancel, || {}).await
@@ -244,7 +239,6 @@ impl Gate {
     pub(crate) fn new(measure: impl Fn() -> Measurement + Send + Sync + 'static) -> Self {
         Self {
             shared: Arc::new(Shared {
-                guardian_hold: std::sync::atomic::AtomicBool::new(false),
                 state: Mutex::default(),
                 global: Arc::new(Probe {
                     cache: Mutex::default(),
@@ -269,9 +263,6 @@ impl Gate {
     }
 
     fn measurement(&self) -> Result<Measurement, Pressure> {
-        if self.shared.guardian_hold.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(Measurement { disk_nearly_full: true, ..Default::default() });
-        }
         let version = self.shared.disk_percent.load(std::sync::atomic::Ordering::Relaxed);
         let global = self.shared.global.snapshot(version);
         let scoped = self.scope.as_ref().map(|scope| scope.probe.snapshot(version));

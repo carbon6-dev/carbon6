@@ -67,41 +67,31 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
             return;
         }
         let sampler = worker.machine_sampler.clone();
-        let leases = worker.sessions.build_leases.clone();
         // Hold the permit inside the closure, including while queued on the
         // blocking pool. Cancelling this async wait cannot abort a blocking
         // syscall, but reconnects cannot enqueue more probes behind it.
         let sample = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut sample = (sampler.lock().unwrap())(&roots);
-            let capacity_notice = match leases.observe(&mut sample) {
-                Ok(notice) => notice,
-                Err(error) => {
-                    tracing::warn!(%error, "observing build leases");
-                    None
-                }
-            };
-            (sample, capacity_notice)
+            (sampler.lock().unwrap())(&roots)
         });
         let sample = tokio::select! {
             biased;
             _ = stop.cancelled() => return,
             sample = sample => sample,
         };
-        if let Ok((sample, capacity_notice)) = sample {
-            let scoped = worker.sessions.build_leases.scoped_sample(&sample);
-            let forecast = worker.resource_guardian.lock().unwrap().sample(&scoped, &worker.sessions.build_leases.config());
-            worker.sessions.launch_pressure.guardian_hold(forecast.critical);
-            if let Some(notice) = capacity_notice {
-                worker.sessions.machine_capacity_notice(notice).await;
-            }
+        if let Ok(sample) = sample {
+            let mut paths = worker.sessions.launch_pressure.disk_paths();
+            paths.push(worker.state_dir.clone());
+            let scoped = crate::resource_guardian::scoped_sample(&sample, &paths);
+            let forecast = worker.resource_guardian.lock().unwrap().sample(&scoped);
             send_sample(&tx, &sample);
             if last_cleanup.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(300)) {
                 last_cleanup = Some(tokio::time::Instant::now());
+                let available = crate::resource_guardian::disk_for(&scoped, &worker.state_dir).map(|disk| disk.available);
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return,
-                    result = maintain_build_folders(&worker, &scoped, forecast.warning) => {
+                    result = maintain_build_folders(&worker, available, forecast.warning || forecast.critical) => {
                         if let Err(error) = result { tracing::debug!(%error, "build folder maintenance skipped"); }
                     }
                 }
@@ -270,7 +260,7 @@ pub(crate) async fn remove_build_folders(worker: &Worker, params: serde_json::Va
     Ok(serde_json::to_value(result)?)
 }
 
-async fn maintain_build_folders(worker: &Worker, sample: &MachineSample, forecast_warning: bool) -> anyhow::Result<()> {
+async fn maintain_build_folders(worker: &Worker, available: Option<u64>, pressure_warning: bool) -> anyhow::Result<()> {
     // Archive state belongs to the head, not the worker event stream. Refresh
     // before lifecycle exclusion so a slow head cannot block session starts.
     // A disconnected worker must not trust an old archive after an unarchive.
@@ -293,8 +283,6 @@ async fn maintain_build_folders(worker: &Worker, sample: &MachineSample, forecas
     let (references, partial) = build_context(worker).await?;
     let state = worker.state_dir.clone();
     let warning_percent = worker.disk_warning_percent();
-    let config = worker.sessions.build_leases.config();
-    let sample = sample.clone();
     let result = tokio::task::spawn_blocking(move || {
         let (_permit, _lifecycle) = (permit, lifecycle);
         let grace = crate::compile_cache::load(&state).map(|c| Duration::from_secs(u64::from(c.archived_grace_days) * 86_400))?;
@@ -313,18 +301,14 @@ async fn maintain_build_folders(worker: &Worker, sample: &MachineSample, forecas
             }
         }
         let reclaim = crate::resource_guardian::plan(&scan.folders);
-        let mut guardian = crate::resource_guardian::Guardian::default();
-        let warning = guardian.sample(&sample, &config).warning;
         let (planned, pressure) = maintenance_plan(scan.folders.clone(), warning_percent, c6_core::now_ms(), grace, crate::disk::sample);
         let notice_sessions: Vec<_> = planned.iter().flat_map(|f| f.session_ids.clone()).collect();
         let result = build_folders::cleanup_with(&planned, pressure, |_| false, build_folders::remove_local);
-        Ok::<_, anyhow::Error>((result, notice_sessions, reclaim, warning, scan.folders))
+        Ok::<_, anyhow::Error>((result, notice_sessions, reclaim, scan.folders))
     })
     .await??;
-    let available = worker.sessions.build_leases.available_disk();
-    let growth_warning =
-        worker.resource_guardian.lock().unwrap().folders(c6_core::now_ms(), &result.4, available, &worker.sessions.build_leases.config());
-    if forecast_warning || result.3 || growth_warning {
+    let growth_warning = worker.resource_guardian.lock().unwrap().folders(c6_core::now_ms(), &result.3, available);
+    if pressure_warning || growth_warning {
         for (session, folders) in &result.2.sessions {
             if worker.resource_guardian.lock().unwrap().needs_notice(session) {
                 match worker.sessions.machine_reclaim_notice(session, &crate::resource_guardian::listing(folders)).await {
@@ -654,6 +638,78 @@ mod tests {
         assert_eq!(result["removed"], serde_json::json!([incremental]));
         assert!(!incremental.exists());
         assert!(external_target.join("triple/debug/app").exists(), "explicit incremental removal must preserve external sibling output");
+    }
+
+    #[tokio::test]
+    async fn critical_guardian_sample_requests_cleanup_without_holding_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let repository = root.join("external");
+        let target = repository.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir(repository.join(".git")).unwrap();
+        std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+        let identity = crate::Identity {
+            meta: crate::identity::IdentityMeta {
+                worker_id: c6_core::WorkerId::new(),
+                worker_name: "guardian".into(),
+                head_url: "https://localhost:1".into(),
+                tls_domain: None,
+            },
+            key_pem: String::new(),
+            cert_pem: String::new(),
+            ca_pem: String::new(),
+        };
+        let worker = Worker::open_with_resource_sampler(&state, identity, crate::ResourceMeasurement::default).await.unwrap();
+        worker
+            .journal
+            .create_session(
+                "external",
+                &c6_proto::CreateSession::default(),
+                &c6_proto::SessionEvent {
+                    seq: 1,
+                    kind: Some(c6_proto::session_event::Kind::Started(c6_proto::SessionStarted {
+                        cwd: repository.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        worker.set_machine_sampler(|| MachineSample {
+            disks: vec![c6_api::machines::MachineDisk { mount: "/".into(), total: 1000, available: 1, ..Default::default() }],
+            ..Default::default()
+        });
+        let (tx, mut rx) = crate::link::WorkerTx::new();
+        worker.link.connected(tx.clone());
+        let stop = CancellationToken::new();
+        let sampling = tokio::spawn(run(worker.clone(), tx, stop.clone()));
+
+        let telemetry = c6_testkit::within("critical machine telemetry", rx.recv()).await.unwrap();
+        assert!(matches!(telemetry.msg, Some(worker_msg::Msg::MachineSample(_))));
+        let request = c6_testkit::within("the build folder archive refresh", rx.recv()).await.unwrap();
+        let Some(worker_msg::Msg::HeadCall(request)) = request.msg else { panic!("expected the archive refresh") };
+        assert_eq!(request.method, "build_folders.context");
+        worker.link.on_call_reply(c6_proto::HeadCallReply {
+            id: request.id,
+            result_json: serde_json::to_vec(&serde_json::json!({"sessions": [{"session_id": "external", "archived_at_ms": 1}]})).unwrap(),
+            ..Default::default()
+        });
+        let card = c6_testkit::within("an advisory cleanup card", rx.recv()).await.unwrap();
+        let Some(worker_msg::Msg::HeadCall(card)) = card.msg else { panic!("expected a cleanup card") };
+        assert_eq!(card.method, "build_folders.cleanup_card");
+        let params: serde_json::Value = serde_json::from_slice(&card.params_json).unwrap();
+        assert_eq!(params["folders"][0]["path"], serde_json::json!(target));
+        assert!(target.exists(), "advisory cards never delete external output");
+        assert!(worker.sessions.role_guard.guard("ordinary").refusal("cargo build", &repository).is_none());
+        c6_testkit::within("ordinary disk admission despite the advisory forecast", worker.sessions.launch_pressure.wait_disk(&stop))
+            .await
+            .unwrap();
+
+        stop.cancel();
+        c6_testkit::within("the telemetry task to stop", sampling).await.unwrap();
     }
 
     #[tokio::test]
