@@ -604,6 +604,8 @@ struct Written {
     input: PendingInput,
     /// Its `UserMessage` is in the log already (it started the turn).
     recorded: bool,
+    /// While joining this turn, it may be promoted once to Send now.
+    auto_now: Option<u64>,
 }
 
 /// How a turn on the process ended.
@@ -2730,6 +2732,7 @@ impl Process {
             interrupted: false,
             observer,
             calls: HashMap::new(),
+            main_calls: HashSet::new(),
             mcp_calls: HashSet::new(),
             children: HashMap::new(),
             backgrounded: HashSet::new(),
@@ -3086,6 +3089,7 @@ impl Process {
             interrupted: false,
             observer,
             calls: HashMap::new(),
+            main_calls: HashSet::new(),
             mcp_calls: HashSet::new(),
             children: HashMap::new(),
             backgrounded: HashSet::new(),
@@ -3857,7 +3861,8 @@ impl Process {
         }
         // Track ownership before selecting cancellation: a joining input has
         // left the inbox and must remain available to take_unsent on failure.
-        self.unconfirmed.push_back(Written { uuid: uuid.clone(), input, recorded });
+        let auto_now = (!recorded && !input.send_now && is_yours(&input)).then_some(self.mapper.turn);
+        self.unconfirmed.push_back(Written { uuid: uuid.clone(), input, recorded, auto_now });
         self.write_in_turn(&line, cancel).await?;
         Ok(uuid)
     }
@@ -3909,6 +3914,10 @@ impl Process {
     /// either way its background agents run on, which a plain interrupt
     /// would stop (docs/background.md §1).
     async fn deliver_now(&mut self, uuid: &str, cancel: &CancellationToken) -> std::io::Result<()> {
+        if let Some(w) = self.unconfirmed.iter_mut().find(|w| w.uuid == uuid) {
+            // An explicit Send now also satisfies the automatic request.
+            w.auto_now = None;
+        }
         let request_id = uuid::Uuid::now_v7().to_string();
         let request = serde_json::json!({
             "type": "control_request",
@@ -4115,6 +4124,7 @@ impl Process {
         self.native_reply_pending = false;
         self.mapper.result = None;
         self.mapper.interrupted = false;
+        self.mapper.main_calls.clear();
         // One it started by itself right after your stop (`idle_line`).
         let quiet = std::mem::take(&mut self.quiet) && inputs.is_empty() && !opened;
         self.turn_tasks.clear();
@@ -4151,6 +4161,25 @@ impl Process {
         }
         let mut interrupted_at: Option<tokio::time::Instant> = None;
         while alive {
+            // stdin can win the race against the assistant's tool-use frame.
+            // Check after either event, but let buffered stdout say first if
+            // the call ended or the CLI took the input. Don't overlap requests.
+            if !quiet
+                && !self.mapper.interrupted
+                && !cancel.is_cancelled()
+                && !self.old_send_now
+                && !self.send_now.as_ref().is_some_and(|s| s.turn == turn)
+                && self.warm_lines.is_empty()
+                && self.pending.is_none()
+                && self.keep_warm.as_ref().is_none_or(|warm| warm.pending_result.is_none())
+                && self.lines.is_empty()
+                && self.mapper.blocked_on_carbon6()
+                && let Some(uuid) = self.unconfirmed.iter().find(|w| w.auto_now == Some(turn)).map(|w| w.uuid.clone())
+            {
+                if self.deliver_now(&uuid, cancel).await.is_err() {
+                    break;
+                }
+            }
             let mut v = match self
                 .warm_lines
                 .pop_front()
@@ -4179,7 +4208,7 @@ impl Process {
                             let (command_id, send_now) = (input.command_id.clone(), input.send_now);
                             let sent = self.send_in_turn(input, None, false, cancel).await;
                             alive &= sent.is_ok();
-                            // It is with the agent now: it reads it at its next step.
+                            // It is with the agent now, not yet confirmed.
                             if sent.is_ok() && !command_id.is_empty() {
                                 sink.append(session_event::Kind::InputDelivered(c6_proto::InputDelivered { command_id })).await?;
                             }
@@ -4801,6 +4830,9 @@ struct Mapper {
     /// Tool calls seen, by id: the subagent they were made in (`None`: the
     /// session itself), tool name and input.
     calls: HashMap<String, (Option<String>, String, Value)>,
+    /// Outstanding calls of the main turn, not calls in native subagents.
+    /// `calls` itself also retains metadata after a tool result.
+    main_calls: HashSet<String>,
     /// Calls of carbon6's own tools over its MCP server: what Claude Code
     /// says under them is not one of its subagents (carbon6 shows a
     /// subagent such a call starts itself).
@@ -4964,11 +4996,27 @@ impl Mapper {
             if let Some(id) = b["id"].as_str() {
                 self.calls
                     .insert(id.to_owned(), (made_in.map(str::to_owned), b["name"].as_str().unwrap_or("").to_owned(), b["input"].clone()));
+                if made_in.is_none() {
+                    self.main_calls.insert(id.to_owned());
+                }
                 if b["name"].as_str().is_some_and(|n| n.starts_with("mcp__")) {
                     self.mcp_calls.insert(id.to_owned());
                 }
             }
         }
+    }
+
+    /// Send now acts on whatever holds the main turn, so do not issue it if
+    /// even one of the outstanding calls is outside this narrow allowlist.
+    fn blocked_on_carbon6(&self) -> bool {
+        !self.main_calls.is_empty()
+            && self.main_calls.iter().all(|id| {
+                self.calls.get(id).is_some_and(|(_, tool, input)| match tool.as_str() {
+                    "mcp__carbon6__Task" | "mcp__carbon6__SendMessage" => input["run_in_background"].as_bool() != Some(true),
+                    "mcp__carbon6__wait_for" => true,
+                    _ => false,
+                })
+            })
     }
 
     /// The subagent started by call `call`, mirrored from now on.
@@ -5207,6 +5255,7 @@ impl Mapper {
                     }
                     let r = tool_result(b);
                     let (call_id, is_error) = (r.call_id.clone(), r.is_error);
+                    self.main_calls.remove(&call_id);
                     sink.append(session_event::Kind::ToolResult(r)).await?;
                     self.ended(&call_id, is_error).await?;
                 }
@@ -5393,6 +5442,7 @@ pub(crate) mod tests {
                 interrupted: false,
                 observer: None,
                 calls: HashMap::new(),
+                main_calls: HashSet::new(),
                 mcp_calls: HashSet::new(),
                 children: HashMap::new(),
                 backgrounded: HashSet::new(),
@@ -5554,6 +5604,7 @@ pub(crate) mod tests {
             interrupted: false,
             observer: Some(observer),
             calls: HashMap::new(),
+            main_calls: HashSet::new(),
             mcp_calls: HashSet::new(),
             children: HashMap::new(),
             backgrounded: HashSet::new(),
@@ -5684,6 +5735,7 @@ pub(crate) mod tests {
                 interrupted: false,
                 observer: Some(observer),
                 calls: HashMap::new(),
+                main_calls: HashSet::new(),
                 mcp_calls: HashSet::new(),
                 children: HashMap::new(),
                 backgrounded: HashSet::new(),
@@ -5795,6 +5847,7 @@ pub(crate) mod tests {
                 interrupted: false,
                 observer: Some(Arc::new(observer)),
                 calls: HashMap::new(),
+                main_calls: HashSet::new(),
                 mcp_calls: HashSet::new(),
                 children: HashMap::new(),
                 backgrounded: HashSet::new(),
@@ -10610,6 +10663,7 @@ while True:
             interrupted: false,
             observer: Some(observer(dir.path(), tools).await),
             calls: HashMap::new(),
+            main_calls: HashSet::new(),
             mcp_calls: HashSet::new(),
             children: HashMap::new(),
             backgrounded: HashSet::new(),
@@ -10629,9 +10683,37 @@ while True:
         assert_eq!(kinds(&vec_sink), ["assistant", "tool_result"]);
     }
 
+    #[tokio::test]
+    async fn only_outstanding_main_turn_carbon6_blockers_qualify_for_auto_send_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = send_now_claude(dir.path());
+        let mut p = spawn(&bin, dir.path(), "s", false, None);
+        let sink: Arc<dyn EventSink> = Arc::new(VecSink::default());
+        let call = |id: &str, tool: &str, background: bool| serde_json::json!([{"type":"tool_use", "id":id, "name":tool, "input":{"run_in_background":background}}]);
+        for tool in ["Bash", "Task", "mcp__carbon6__doc", "mcp__other__wait_for"] {
+            p.mapper.note_calls(&call("other", tool, false), None);
+            assert!(!p.mapper.blocked_on_carbon6(), "{tool}");
+        }
+        for tool in ["mcp__carbon6__Task", "mcp__carbon6__SendMessage"] {
+            p.mapper.note_calls(&call("other", tool, true), None);
+            assert!(!p.mapper.blocked_on_carbon6(), "background {tool}");
+        }
+        p.mapper.note_calls(&call("nested", "mcp__carbon6__wait_for", false), Some("native-child"));
+        p.mapper.note_calls(&call("wait", "mcp__carbon6__wait_for", false), None);
+        assert!(!p.mapper.blocked_on_carbon6(), "another parallel tool may hold the turn");
+        for (id, blocked) in [("other", true), ("wait", false)] {
+            let line =
+                serde_json::json!({"type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":id, "content":"done"}]}});
+            p.mapper.handle(&line, &sink).await.unwrap();
+            assert_eq!(p.mapper.blocked_on_carbon6(), blocked);
+        }
+        p.close().await;
+    }
+
     /// A stand-in `claude` for Send now. It records every line it reads
     /// (`stdin.txt`). Its first message starts a turn that waits on a
-    /// foreground command; a message written then waits for a Send now,
+    /// foreground command (or `auto-tool.txt`'s MCP call); a message written
+    /// then waits for a Send now,
     /// which it answers as the first message asks: `delivering` (the command
     /// goes to the background and the message joins the turn), `stopped`
     /// (only the turn stops; the message starts the next), or as an older
@@ -10649,8 +10731,11 @@ answer() { printf '{"type":"control_response","response":{"subtype":"success","r
 init() { printf '%s\n' '{"type":"system","subtype":"init"}'; }
 done_ok() { printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{}}'; }
 stopped() { printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{}}'; }
+tool_call() { printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_fg","name":"%s","input":{}}],"stop_reason":"tool_use"},"parent_tool_use_id":null}\n' "$1"; }
 mode=""
 waiting=""
+tool=""
+late=""
 while read -r line; do
   printf '%s\n' "$line" >> stdin.txt
   case "$line" in
@@ -10684,15 +10769,33 @@ while read -r line; do
     *'"control_request"'*) continue;;
   esac
   if [ -n "$mode" ] && [ "$mode" != quick ]; then
+    if [ "$mode" = queued ] && [ -n "$waiting" ]; then
+      printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_fg","content":"Finished normally."}]},"parent_tool_use_id":null}'
+      echo_of "$waiting"
+      echo_of "$(uuid_of "$line")"
+      say "Got both messages."
+      done_ok
+      continue
+    fi
     waiting=$(uuid_of "$line")
+    if [ "$late" = yes ]; then
+      late=""
+      tool_call "$tool"
+    fi
     continue
   fi
-  case "$line" in *delivering*) mode=delivering;; *stopped*) mode=stopped;; *quick*) mode=quick;; *) mode=old;; esac
+  case "$line" in *delivering*) mode=delivering;; *stopped*) mode=stopped;; *quick*) mode=quick;; *queued*) mode=queued;; *) mode=old;; esac
+  case "$line" in *late*) late=yes;; esac
   init
   echo_of "$(uuid_of "$line")"
   if [ "$mode" = quick ]; then
     say "Done."
     done_ok
+    continue
+  fi
+  if [ -f auto-tool.txt ]; then
+    tool=$(cat auto-tool.txt)
+    if [ "$late" != yes ]; then tool_call "$tool"; else say "About to call the tool."; fi
     continue
   fi
   printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_fg","name":"Bash","input":{"command":"make"}}],"stop_reason":"tool_use"},"parent_tool_use_id":null}'
@@ -10707,9 +10810,8 @@ done
         std::fs::read_to_string(dir.join("stdin.txt")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
-    /// Runs a turn that waits on a foreground command; once it does, your
-    /// message is sent with Send now.
-    async fn send_now_turn(p: &mut Process, first: &str, sink: &Arc<dyn EventSink>, vec_sink: &VecSink, next: PendingInput) -> TurnEnd {
+    /// Joins a test turn as soon as the peer's first assistant event is logged.
+    async fn joined_input_turn(p: &mut Process, first: &str, sink: &Arc<dyn EventSink>, vec_sink: &VecSink, next: PendingInput) -> TurnEnd {
         let queue = Mutex::new(Vec::new());
         let more = tokio::sync::Notify::new();
         let feed = || Joining { inputs: std::mem::take(&mut *queue.lock().unwrap()), now: Vec::new() };
@@ -10717,11 +10819,113 @@ done
         let turn = p.turn(1, vec![input("c1", first)], false, None, "opus", sink, &feed, &more, &cancel);
         let send = async {
             replied(vec_sink).await;
-            queue.lock().unwrap().push(PendingInput { send_now: true, ..next });
+            queue.lock().unwrap().push(next);
             more.notify_one();
         };
         let (end, ()) = tokio::join!(turn, send);
         end.unwrap()
+    }
+
+    async fn send_now_turn(p: &mut Process, first: &str, sink: &Arc<dyn EventSink>, vec_sink: &VecSink, next: PendingInput) -> TurnEnd {
+        joined_input_turn(p, first, sink, vec_sink, PendingInput { send_now: true, ..next }).await
+    }
+
+    #[tokio::test]
+    async fn human_send_uses_send_now_during_blocking_carbon6_mcp_calls() {
+        for (tool, first) in [
+            ("mcp__carbon6__Task", "delivering"),
+            ("mcp__carbon6__SendMessage", "delivering"),
+            // The peer emits this tool call only after reading the waiting
+            // input: left as a normal Send, it would never reach the model.
+            ("mcp__carbon6__wait_for", "delivering late"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("auto-tool.txt"), tool).unwrap();
+            let bin = send_now_claude(dir.path());
+            let vec_sink = Arc::new(VecSink::default());
+            let sink: Arc<dyn EventSink> = vec_sink.clone();
+            let mut p = spawn(&bin, dir.path(), "s", false, None);
+            let end = tokio::time::timeout(
+                Duration::from_secs(10),
+                joined_input_turn(&mut p, first, &sink, &vec_sink, input("c2", "Steer the turn")),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("Send now never reached the peer for {tool}"));
+            assert_eq!(end, TurnEnd { reason: Some(TurnEndReason::Completed), alive: true, no_conversation: false });
+            let lines = read_lines(dir.path());
+            assert_eq!(lines.len(), 3, "two inputs and one automatic control request: {lines:?}");
+            assert_eq!(lines[1]["origin"], serde_json::json!({"kind":"human"}));
+            assert_eq!(lines[2]["request"]["send_now"], true);
+            assert_eq!(lines[2]["request"]["message_uuid"], lines[1]["uuid"]);
+            {
+                let events = vec_sink.0.lock().unwrap();
+                let delivered =
+                    events.iter().position(|e| matches!(&e.kind, Some(session_event::Kind::InputDelivered(d)) if d.command_id == "c2"));
+                let confirmed = events.iter().position(|e| matches!(&e.kind, Some(session_event::Kind::User(u)) if u.command_id == "c2"));
+                assert!(delivered.unwrap() < confirmed.unwrap(), "placement still requires confirmation");
+            }
+            p.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn human_send_stays_queued_behind_other_claude_code_tools() {
+        for tool in ["Bash", "mcp__other__wait_for", "mcp__carbon6__doc"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("auto-tool.txt"), tool).unwrap();
+            let bin = send_now_claude(dir.path());
+            let vec_sink = Arc::new(VecSink::default());
+            let sink: Arc<dyn EventSink> = vec_sink.clone();
+            let mut p = spawn(&bin, dir.path(), "s", false, None);
+            let queue = Mutex::new(Vec::new());
+            let more = tokio::sync::Notify::new();
+            let feed = || Joining { inputs: std::mem::take(&mut *queue.lock().unwrap()), now: Vec::new() };
+            let cancel = CancellationToken::new();
+            let turn = p.turn(1, vec![input("c1", "queued")], false, None, "opus", &sink, &feed, &more, &cancel);
+            let send = async {
+                replied(&vec_sink).await;
+                queue.lock().unwrap().push(input("c2", "Steer the turn"));
+                more.notify_one();
+                c6_testkit::eventually("the first joining input is written", async || {
+                    vec_sink
+                        .0
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|e| matches!(&e.kind, Some(session_event::Kind::InputDelivered(d)) if d.command_id == "c2"))
+                        .then_some(())
+                })
+                .await;
+                // The peer waits for this second input before emitting any
+                // more stdout: the worker has an opportunity to auto-send
+                // the first input while the tool is still holding the turn.
+                queue.lock().unwrap().push(input("c3", "Release the fixture"));
+                more.notify_one();
+            };
+            let (end, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(turn, send) }).await.unwrap();
+            assert_eq!(end.unwrap().reason, Some(TurnEndReason::Completed));
+            let lines = read_lines(dir.path());
+            assert_eq!(lines.len(), 3, "{tool}: only the three user inputs are written: {lines:?}");
+            assert!(lines.iter().all(|v| v["type"] == "user"), "{tool}: no Send now control request: {lines:?}");
+            assert_eq!(
+                kinds(&vec_sink),
+                [
+                    "user",
+                    "turn_started",
+                    "assistant",
+                    "input_delivered",
+                    "input_delivered",
+                    "tool_result",
+                    "user",
+                    "user",
+                    "assistant",
+                    "usage",
+                    "turn_ended",
+                ],
+                "{tool}: neither message is placed before the tool result"
+            );
+            p.close().await;
+        }
     }
 
     /// Send now writes your message (as a person's), then asks Claude Code
@@ -10931,6 +11135,7 @@ done
             interrupted: false,
             observer: Some(observer),
             calls: HashMap::new(),
+            main_calls: HashSet::new(),
             mcp_calls: HashSet::new(),
             children: HashMap::new(),
             backgrounded: HashSet::new(),

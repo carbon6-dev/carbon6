@@ -48,14 +48,17 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
             // Every input owns a durable report obligation, including a
             // steer. The running snapshot can already be stale, and the
             // background task that owned the previous turn may have ended.
-            // A steer has no waiter: its report must arrive as a waking notice.
+            // An ordinary steer has no waiter. A background SendMessage
+            // owns its own report even when it joins an existing turn.
             let running = child.status == "running";
-            st.store.add_remote_delegation(&id, &child.id, &parent.id, if running { "" } else { &call_id }).await?;
+            let background = params["background"].as_str().is_some_and(|task| !task.trim().is_empty());
+            let report_call = message_report_call(running, background, &call_id);
+            st.store.add_remote_delegation(&id, &child.id, &parent.id, report_call).await?;
             if let Err(e) = crate::sessions::send_input_as(st, &child.id, &req, id.clone(), &call_id, None, false).await {
                 st.store.delegation_reported(&id).await?;
                 return Err(e);
             }
-            Ok(json!({"running": running}))
+            Ok(json!({"running": running, "report_waiter": !report_call.is_empty()}))
         }
         "interrupt" => {
             let child = own_child(st, parent, &s("to")).await?;
@@ -407,6 +410,10 @@ async fn relay(st: &HeadState, child_id: &str, end_seq: u64, reason: i32) -> any
     Ok(())
 }
 
+fn message_report_call(running: bool, background: bool, call_id: &str) -> &str {
+    if running && !background { "" } else { call_id }
+}
+
 fn group_obligations(pending: Vec<(String, String)>) -> (Vec<String>, BTreeMap<String, Vec<String>>) {
     let mut steers = Vec::new();
     let mut calls = BTreeMap::<String, Vec<String>>::new();
@@ -727,5 +734,25 @@ mod tests {
         assert_eq!(steers, ["turn-1", "turn-2"]);
         assert_eq!(calls["call-a"], ["input-1", "input-3"]);
         assert_eq!(calls["call-b"], ["input-2"]);
+    }
+
+    #[test]
+    fn a_remote_background_steer_has_its_own_report_obligation() {
+        let (steers, calls) = group_obligations(
+            [
+                ("original", message_report_call(false, false, "foreground-call")),
+                ("ordinary-steer", message_report_call(true, false, "unwaited-call")),
+                ("background-steer", message_report_call(true, true, "background-call")),
+                ("background-continuation", message_report_call(false, true, "continuation-call")),
+                ("no-call-id", message_report_call(true, true, "")),
+            ]
+            .into_iter()
+            .map(|(input, call)| (input.into(), call.into()))
+            .collect(),
+        );
+        assert_eq!(steers, ["ordinary-steer", "no-call-id"]);
+        assert_eq!(calls["foreground-call"], ["original"]);
+        assert_eq!(calls["background-call"], ["background-steer"]);
+        assert_eq!(calls["continuation-call"], ["background-continuation"]);
     }
 }

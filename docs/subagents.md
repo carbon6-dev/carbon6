@@ -133,8 +133,18 @@ Stopping one subagent is the main new control: you can stop one that has gone of
 A new tool, `SendMessage` in the Claude tool set and `send_message` in the others, with `to` (a subagent id) and `message`:
 
 - **The subagent is idle:** the message starts a new delegation, and its whole conversation continues with the same tools, agent and model. It also keeps the same cache key, so continuing it soon after reuses the prompt cache. The call waits for the report, unless `run_in_background` is set (then it is tracked like a background `Task`).
-- **The subagent is running in the background:** the message goes into its inbox and arrives at its next model boundary. The call returns at once. This is how a parent steers its own background subagents.
+- **The subagent is running:** the message goes into its inbox and arrives at its next model boundary. The call returns at once, whether `run_in_background` is omitted, false or true; its report arrives as a background notice when it finishes. Steering never waits for a running child's validation command or current turn.
 - **Allowed targets:** an agent can message only its own children (`parent_id` = caller). Messaging any other session is refused.
+
+A user message also releases an idle-child foreground `Task` or `SendMessage`
+wait: the same delegation continues in the background and its result arrives
+later as a notice. The built-in agent uses its existing task-notice path;
+Claude Code automatically applies **Send now** to carbon6-owned blocking MCP
+calls (`Task`, `SendMessage`, `wait_for`). Neither mechanism interrupts the
+child. Other Claude Code tools retain their normal queued-message behavior.
+Remote background steers need an updated head and worker for call-specific
+report notices. A worker talking to an older head falls back to that head's
+ordinary report-notice path rather than keeping a waiter the head cannot settle.
 
 **Report ownership survives the task (2026-11-07).** A running child may
 already be on a later turn, resumed by its own shell notices after its original

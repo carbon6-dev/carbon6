@@ -197,6 +197,7 @@ pub struct SessionTools {
     cwd: Mutex<PathBuf>,
     pub background: Background,
     subagents: Mutex<Option<Arc<dyn Subagents>>>,
+    delegation_messages: tokio::sync::watch::Sender<u64>,
     hooks: Mutex<Option<Arc<dyn Hooks>>>,
     /// Secrets: environment variables for shell commands, redacted from
     /// their output.
@@ -238,6 +239,7 @@ impl SessionTools {
             seen: Mutex::default(),
             background: Background::with_secrets(secrets.clone(), ssh.clone()),
             subagents: Mutex::default(),
+            delegation_messages: tokio::sync::watch::channel(0).0,
             hooks: Mutex::default(),
             secrets,
             ssh,
@@ -253,6 +255,15 @@ impl SessionTools {
 
     pub fn set_memory(&self, m: Option<MemorySink>) {
         *self.memory.lock().unwrap() = m;
+    }
+
+    /// Release foreground delegation waits without stopping their children.
+    pub fn wake_delegations_for_message(&self) {
+        self.delegation_messages.send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    pub(crate) fn delegation_messages(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.delegation_messages.subscribe()
     }
 
     pub fn set_polling_note(&self, note: String) {

@@ -3257,6 +3257,14 @@ fn call_invocation<'a>(kind: Option<&'a session_event::Kind>, call: &str) -> Opt
 fn background_report_task(output: &str) -> Option<&str> {
     let task = if let Some(rest) = output.strip_prefix("Started the subagent in the background as ") {
         rest.strip_suffix(". Its report will arrive as a notice when it finishes; continue with other work meanwhile.")?
+    } else if let Some(rest) = output.strip_prefix("Sent: subagent ") {
+        let (target, task) = rest.strip_suffix(").")?.rsplit_once(
+            " is running and will see your message at its next step. Its report will arrive as a notice when it finishes (task ",
+        )?;
+        if target.is_empty() || target.contains(['\n', '\r']) {
+            return None;
+        }
+        task
     } else {
         output
             .strip_prefix("Continuing the subagent in the background as ")?
@@ -6439,6 +6447,10 @@ impl Actor {
     }
 
     async fn wake_wait_for_message(&mut self, busy: bool) -> anyhow::Result<()> {
+        // Claude Code backgrounds its MCP call through Send now instead.
+        if !self.runs_claude_code() {
+            self.session_tools.wake_delegations_for_message();
+        }
         let Some(event) = self.session_tools.background.subscriptions().wake_for_message() else { return Ok(()) };
         let input = PendingInput {
             command_id: event.id,
@@ -11519,6 +11531,42 @@ mod notice_tests {
     }
 
     #[test]
+    fn a_running_send_receipt_waits_for_its_exact_background_notice() {
+        use session_event::Kind;
+        let output = |task| {
+            format!(
+                "Sent: subagent child is running and will see your message at its next step. Its report will arrive as a notice when it finishes (task {task})."
+            )
+        };
+        assert_eq!(background_report_task(&output("bg2")), Some("bg2"));
+        for invalid in [output("bg"), output("bg-2"), output("other2"), format!("{} Extra prose.", output("bg2"))] {
+            assert_eq!(background_report_task(&invalid), None);
+        }
+        let mut events = vec![
+            ev(1, 1, Kind::ToolResult(c6_proto::ToolResult { call_id: "steer".into(), output: output("bg2"), ..Default::default() })),
+            ev(
+                2,
+                2,
+                Kind::SubagentSpawned(c6_proto::SubagentSpawned {
+                    call_id: "steer".into(),
+                    child_session_id: "child".into(),
+                    background_task_id: "bg2".into(),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        assert!(!report_recorded(&events, "steer", "child", "completed"), "the launch result is not a receipt");
+        let notice = |seq, command_id: &str| {
+            ev(seq, seq as i64, Kind::NoticeQueued(c6_proto::NoticeQueued { command_id: command_id.into(), ..Default::default() }))
+        };
+        events.push(notice(3, "task:bg3:finished"));
+        assert!(!report_recorded(&events, "steer", "child", "completed"), "a different task does not settle this waiter");
+        events.push(notice(4, "task:bg2:finished"));
+        assert!(report_recorded(&events, "steer", "child", "completed"));
+        assert!(!report_recorded(&events, "steer", "different-child", "completed"));
+    }
+
+    #[test]
     fn failed_background_handoff_waits_for_its_exact_notice_without_a_placeholder() {
         let dir = tempfile::tempdir().unwrap();
         let tools = Arc::new(SessionTools::new(dir.path().into()));
@@ -16251,5 +16299,78 @@ mod rewind_queue_tests {
     fn native_recovery_keeps_retained_rewinds_in_order() {
         let retained = VecDeque::from([("a".into(), 7, true), ("b".into(), 3, false)]);
         assert_eq!(recover_rewind_queue(false, retained.clone(), None), retained);
+    }
+}
+
+#[cfg(test)]
+mod steering_wait_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn running_steer_owns_a_late_notice_without_acquiring_another_tree_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+        let link = Arc::new(HeadLink::default());
+        let manager = SessionManager::new(journal.clone(), link.clone(), dir.path().join("worktrees"));
+        let spec = CreateSession { max_subagent_depth: 5, max_running_subagents: 1, ..Default::default() };
+        let spawn = c6_proto::SubagentSpawned { child_session_id: "child".into(), call_id: "original".into(), ..Default::default() };
+        let events = [
+            SessionEvent { seq: 1, kind: Some(session_event::Kind::Started(SessionStarted::default())), ..Default::default() },
+            SessionEvent { seq: 2, kind: Some(session_event::Kind::SubagentSpawned(spawn)), ..Default::default() },
+        ];
+        journal.import("parent", &spec, &events).await.unwrap();
+        let (tx, mut child) = mpsc::unbounded_channel();
+        manager.actors.lock().unwrap().insert(
+            "child".into(),
+            Handle {
+                tx,
+                recovery: Arc::default(),
+                tools: Arc::new(SessionTools::new(dir.path().into())),
+                running: Arc::new(AtomicBool::new(true)),
+                claude_code: Arc::default(),
+                inbox: Arc::default(),
+            },
+        );
+        // The existing child already consumes the only tree permit. A steer
+        // must reach its mailbox even though another launch would be refused.
+        let _working = manager.working("parent", 1).unwrap();
+        assert!(manager.working("parent", 1).is_none());
+        let runner = crate::subagent::Runner::new(
+            crate::subagent::Parent {
+                session_id: "parent".into(),
+                spec: spec.clone(),
+                started: SessionStarted::default(),
+                log: Arc::new(Writer::new("parent".into(), journal.clone(), link, 3)),
+                manager,
+                default: Default::default(),
+                catalog: Default::default(),
+                limits: Arc::new(Mutex::new(crate::subagent::LaunchLimits::of(&spec))),
+            },
+            &[],
+        );
+        let tools = Arc::new(SessionTools::new(dir.path().into()));
+        tools.set_subagents(Some(Arc::new(runner)));
+        let (tx, mut notices) = mpsc::unbounded_channel();
+        tools.background.set_sink(Some(tx));
+        let ctx = c6_tools::ToolCtx { session: tools, cancel: Default::default(), output: Arc::new(|_| {}), call_id: "steer".into() };
+        let output = c6_tools::SendMessage::generic().call(&ctx, serde_json::json!({"to":"child", "message":"Update the summary."})).await;
+        assert!(!output.is_error);
+        assert!(output.content.contains("next step"));
+        let started = notices.recv().await.unwrap();
+        assert_eq!(started.state, c6_tools::TaskState::Started);
+        let Some(ActorMsg::Delegate(input, Some(done), admission)) = child.recv().await else { panic!("expected a report-owning steer") };
+        assert!(admission.is_none(), "the running turn is already admitted");
+        assert_eq!(input.text, "Update the summary.");
+        assert_eq!(input.delegated_by, "steer");
+        assert!(notices.try_recv().is_err(), "the report has not arrived yet");
+        let events = journal.events_after("parent", 0, u32::MAX).await.unwrap();
+        assert!(events.iter().any(|event| matches!(&event.kind, Some(session_event::Kind::SubagentSpawned(spawn))
+            if spawn.call_id == "steer" && spawn.background_task_id == started.id && spawn.child_session_id == "child")));
+        done.send(Outcome { reason: TurnEndReason::Completed, report: "Validation finished.".into(), error: String::new() }).unwrap();
+        let report = notices.recv().await.unwrap();
+        assert_eq!(report.id, started.id);
+        assert!(report.notify);
+        assert!(report.output.contains("Validation finished."));
+        assert!(child.try_recv().is_err(), "steering never interrupted the child");
     }
 }

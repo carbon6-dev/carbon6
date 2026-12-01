@@ -719,7 +719,7 @@ impl Subagents for Runner {
             delegated_by: parent_call_id.to_owned(),
             ..Default::default()
         };
-        self.delegate(&child_id, &child, input, cancel, admission).await
+        self.delegate(&child_id, &child, input, cancel, Some(admission)).await
     }
 
     async fn running(&self, to: &str) -> Result<bool, String> {
@@ -729,6 +729,37 @@ impl Subagents for Runner {
             return Ok(v["running"].as_bool().unwrap_or(false));
         }
         Ok(self.parent.manager.is_running(&child))
+    }
+
+    async fn background_call(&self, call_id: &str, task: &str) -> Result<(), String> {
+        let events =
+            self.parent.manager.journal().events_after(&self.parent.session_id, 0, u32::MAX).await.map_err(|e| format!("{e:#}"))?;
+        // A provider may reuse tool IDs. While this invocation is still
+        // waiting for admission, do not attach its task to an older child.
+        let invocation = events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                Some(session_event::Kind::Assistant(message))
+                    if message
+                        .blocks
+                        .iter()
+                        .any(|block| matches!(&block.block, Some(c6_proto::content_block::Block::ToolUse(tool)) if tool.id == call_id)) =>
+                {
+                    Some(event.seq)
+                }
+                _ => None,
+            })
+            .unwrap_or(0);
+        let spawn = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                Some(session_event::Kind::SubagentSpawned(spawn)) if e.seq > invocation && spawn.call_id == call_id => Some(spawn),
+                _ => None,
+            })
+            .ok_or_else(|| "the delegation has not started yet".to_owned())?;
+        self.link_continuation(spawn, call_id, Some(task)).await
     }
 
     async fn run_template(
@@ -800,7 +831,7 @@ impl Subagents for Runner {
         let spawn = self.resolve_spawn(to).await?;
         let child_id = &spawn.child_session_id;
         if spawn.remote.is_some() {
-            // The head sends it; an idle subagent's turn reports to this call.
+            // Register before the head sends it: the report can race the reply.
             let rx = p.manager.wait_remote(&p.session_id, call_id);
             let params = serde_json::json!({"to": child_id, "message": message, "call_id": call_id, "background": background});
             let sent = match self.head("session.subagent_message", params).await {
@@ -810,12 +841,16 @@ impl Subagents for Runner {
                     return Err(e);
                 }
             };
-            if sent["running"].as_bool() == Some(true) {
+            // Older heads register a waiter only when they see an idle
+            // child. A running steer on such a head can still report as a
+            // generic notice, but will never send to this call's waiter.
+            let report_waiter = sent["report_waiter"].as_bool().unwrap_or(sent["running"].as_bool() == Some(false));
+            if !report_waiter {
                 p.manager.take_remote_wait(&p.session_id, call_id);
                 return Ok(None);
             }
-            // The head has accepted a new run, not a steer (or a refused
-            // input). Its RPC enqueues before replying, unlike local Delegate.
+            // The head registered this call's report. Its RPC enqueues
+            // before replying, unlike local Delegate.
             if let Err(e) = self.link_continuation(&spawn, call_id, background).await {
                 p.manager.take_remote_wait(&p.session_id, call_id);
                 return Err(e);
@@ -839,6 +874,12 @@ impl Subagents for Runner {
             child.send(crate::session::ActorMsg::Delegate(Box::new(input), None, None)).map_err(|_| format!("subagent {to} stopped"))?;
             return Ok(None);
         }
+        if running {
+            // Steering joins already admitted work: it needs a report waiter,
+            // not another launch permit or a second resource admission.
+            self.link_continuation(&spawn, call_id, background).await?;
+            return self.delegate(child_id, &child, input, cancel, None).await.map(Some);
+        }
         let root = p.spec.delegation.as_ref().map_or(p.session_id.as_str(), |d| d.root_session_id.as_str()).to_owned();
         let admission = self.wait_for_headroom(&cancel, false).await?;
         let limits = self.check_depth()?;
@@ -846,7 +887,7 @@ impl Subagents for Runner {
         // A background invocation has its own waiter even if the child
         // became busy since the tool checked. Link that waiter before input.
         self.link_continuation(&spawn, call_id, background).await?;
-        self.delegate(child_id, &child, input, cancel, admission).await.map(Some)
+        self.delegate(child_id, &child, input, cancel, Some(admission)).await.map(Some)
     }
 
     async fn peek(&self, to: &str) -> Result<String, String> {
@@ -920,13 +961,13 @@ impl Runner {
             .ok_or_else(|| format!("no subagent {to:?} was started in this session"))
     }
 
-    /// A new background run of the same child has a new task/call identity.
-    /// Keep earlier links intact so either task id still resolves to it.
+    /// A continuation of the same child has a new call identity. Keep its
+    /// foreground link too: a message may later move that wait to a task.
+    /// Earlier background task ids still resolve to this child.
     async fn link_continuation(&self, spawn: &SubagentSpawned, call_id: &str, background: Option<&str>) -> Result<(), String> {
-        let Some(background) = background else { return Ok(()) };
         let mut link = spawn.clone();
         link.call_id = call_id.to_owned();
-        link.background_task_id = background.to_owned();
+        link.background_task_id = background.unwrap_or_default().to_owned();
         // SendMessage is a new task, not another member of Task's fan-out.
         link.group.clear();
         link.wake.clear();
@@ -984,7 +1025,7 @@ impl Runner {
         child: &tokio::sync::mpsc::UnboundedSender<crate::session::ActorMsg>,
         input: PendingInput,
         cancel: CancellationToken,
-        admission: crate::resource_pressure::Admission,
+        admission: Option<crate::resource_pressure::Admission>,
     ) -> Result<String, String> {
         let p = &self.parent;
         let call_id = input.delegated_by.clone();
@@ -1007,7 +1048,7 @@ impl Runner {
             .map_err(|e| format!("could not record the local subagent wait: {e:#}"))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         child
-            .send(crate::session::ActorMsg::Delegate(Box::new(input), Some(tx), Some(admission)))
+            .send(crate::session::ActorMsg::Delegate(Box::new(input), Some(tx), admission))
             .map_err(|_| "the subagent stopped before it started".to_owned())?;
         // Stopping the parent's turn (or this background task) stops the
         // subagent's turn; its log keeps what it did. The delegation's
