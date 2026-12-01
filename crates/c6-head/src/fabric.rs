@@ -2,6 +2,7 @@
 //! memex through here, with their session's scope stamped on by the head;
 //! the memex asks for its settings and to notify you.
 
+use c6_api::machines::MachineBuildFolder;
 use c6_core::WorkerId;
 use serde_json::{Value, json};
 
@@ -122,6 +123,7 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
     // Sessions this worker imports from Claude Code and Codex (docs/imports.md).
     match method {
         "disk.pressure" => return disk_pressure(st, from, &params).await,
+        "resource_guardian.pressure" => return resource_guardian_pressure(st, from, &params).await,
         "build_folders.context" => return build_folder_context(st, from, &params).await,
         "build_folders.cleaned" => return build_folders_cleaned(st, from, &params).await,
         "build_folders.cleanup_card" => return build_folder_cleanup_card(st, from, &params).await,
@@ -323,13 +325,23 @@ async fn build_folder_context(st: &HeadState, from: WorkerId, params: &Value) ->
     if ids.len() > 512 || ids.iter().any(|id| id.is_empty() || id.len() > 128) {
         return Err(bad_request("invalid build folder session ids"));
     }
-    let rows = sqlx::query("SELECT id, CASE WHEN archived != 0 THEN archived_at_ms END AS archived_at_ms FROM sessions WHERE worker_id = ? AND id IN (SELECT value FROM json_each(?))")
-        .bind(from.to_string()).bind(serde_json::to_string(&ids)?).fetch_all(&st.store.pool).await?;
+    let rows =
+        sqlx::query("SELECT id, archived, archived_at_ms FROM sessions WHERE worker_id = ? AND id IN (SELECT value FROM json_each(?))")
+            .bind(from.to_string())
+            .bind(serde_json::to_string(&ids)?)
+            .fetch_all(&st.store.pool)
+            .await?;
     let sessions: Vec<_> = ids
         .into_iter()
         .map(|id| {
-            let archived =
-                rows.iter().find(|row| row.get::<String, _>("id") == id).and_then(|row| row.get::<Option<i64>, _>("archived_at_ms"));
+            // Null means a verified unarchived local owner. An unavailable
+            // owner is not actionable, and its archive age is unknown: use a
+            // future timestamp so neither waking nor automatic cleanup is safe.
+            let archived = match rows.iter().find(|row| row.get::<String, _>("id") == id) {
+                Some(row) if row.get::<i64, _>("archived") == 0 => None,
+                Some(row) => Some(row.get::<Option<i64>, _>("archived_at_ms").unwrap_or(i64::MAX)),
+                None => Some(i64::MAX),
+            };
             json!({"session_id": id, "archived_at_ms": archived})
         })
         .collect();
@@ -361,31 +373,217 @@ async fn build_folders_cleaned(st: &HeadState, from: WorkerId, params: &Value) -
     Ok(Value::Null)
 }
 
-async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Value) -> anyhow::Result<Value> {
-    let worker = require_build_folder_worker(st, from).await?;
-    let folders: Vec<c6_api::machines::MachineBuildFolder> = serde_json::from_value(params["folders"].clone())?;
-    if folders.is_empty() || folders.len() > 256 || serde_json::to_vec(&folders)?.len() > 64 * 1024 {
+fn guardian_folders(params: &Value) -> anyhow::Result<Vec<MachineBuildFolder>> {
+    let folders = &params["folders"];
+    if folders.as_array().is_none_or(|items| items.len() > 256) || serde_json::to_vec(folders)?.len() > 64 * 1024 {
         return Err(bad_request("invalid cleanup inventory"));
     }
+    let folders: Vec<MachineBuildFolder> = serde_json::from_value(folders.clone()).map_err(|_| bad_request("invalid cleanup inventory"))?;
+    if folders.iter().any(|f| f.path.is_empty() || f.path.len() > 4096) {
+        return Err(bad_request("invalid cleanup inventory path"));
+    }
+    Ok(folders)
+}
+
+async fn resource_guardian_pressure(st: &HeadState, from: WorkerId, params: &Value) -> anyhow::Result<Value> {
+    let worker = require_build_folder_worker(st, from).await?;
+    let critical = params["critical"].as_bool().ok_or_else(|| bad_request("critical must be a boolean"))?;
+    if !critical {
+        if st.machines.clear_guardian_pressure(from) {
+            st.registry.bump();
+        }
+        return Ok(Value::Null);
+    }
+    let notify =
+        params.get("notify").map(|v| v.as_bool().ok_or_else(|| bad_request("notify must be a boolean"))).transpose()?.unwrap_or(true);
+    let message = params["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && m.len() <= 4096)
+        .ok_or_else(|| bad_request("pressure message is required"))?;
+    let folders = guardian_folders(params)?;
+    let onset = st.machines.report_guardian_pressure(from, message.to_owned(), folders);
+    if onset {
+        st.registry.bump();
+    }
+    if onset && notify {
+        st.notifier.send(crate::notify::Note {
+            event: "failed",
+            title: format!("Critical disk pressure on {}", worker.name),
+            message: message.to_owned(),
+            priority: "high",
+            labels: serde_json::from_str(&worker.labels).unwrap_or_default(),
+            path: Some("/machines".into()),
+            ..Default::default()
+        });
+    }
+    Ok(Value::Null)
+}
+
+pub(crate) const CLEANUP_REFERENCE: &str = "worker-cleanup:";
+const CLEANUP_REMOVE: &str = "Remove selected folders";
+const CLEANUP_KEEP: &str = "Keep folders";
+const CLEANUP_FIELD: &str = "folder_numbers";
+const CLEANUP_MAX_SELECTED: usize = 5;
+
+fn offered_for_cleanup(folder: &MachineBuildFolder) -> bool {
+    !folder.partial
+        && !folder.active
+        && folder.path.starts_with('/')
+        && folder.path.len() > 1
+        && folder.path.split('/').skip(1).all(|part| !matches!(part, "" | "." | ".."))
+        && !folder.path.chars().any(char::is_control)
+}
+
+fn cleanup_selection<'a>(folders: &'a [MachineBuildFolder], numbers: &str) -> anyhow::Result<Vec<&'a MachineBuildFolder>> {
+    let mut selected: Vec<&MachineBuildFolder> = Vec::new();
+    for number in numbers.split(',') {
+        let folder = number
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| folders.get(i))
+            .filter(|f| offered_for_cleanup(f))
+            .ok_or_else(|| bad_request("enter only folder numbers marked removable"))?;
+        let path = std::path::Path::new(&folder.path);
+        if selected.iter().any(|f| {
+            let other = std::path::Path::new(&f.path);
+            path.starts_with(other) || other.starts_with(path)
+        }) {
+            return Err(bad_request("select distinct, non-overlapping folders"));
+        }
+        if selected.len() >= CLEANUP_MAX_SELECTED {
+            return Err(bad_request(format!("select no more than {CLEANUP_MAX_SELECTED} folders at a time")));
+        }
+        selected.push(folder);
+    }
+    Ok(selected)
+}
+
+async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Value) -> anyhow::Result<Value> {
+    let worker = require_build_folder_worker(st, from).await?;
+    let folders = guardian_folders(params)?;
+    if folders.is_empty() {
+        return Err(bad_request("invalid cleanup inventory"));
+    }
+    let actionable = folders.iter().any(offered_for_cleanup);
+    let instructions = if actionable {
+        "To permanently remove specific Cargo build output, enter the numbers marked **removable** and choose **Remove selected folders**. The worker checks the paths and whether they are in use again before removing them."
+    } else {
+        "No folders in this report qualify for removal from this card."
+    };
     let document = format!(
-        "Unattributed or external build output needs review. Nothing listed here was automatically deleted. Check ownership and live processes before removing anything.\n\n{}",
+        "Worker storage needs review. Nothing listed here was automatically deleted. {instructions}\n\n{}",
         folders
             .iter()
-            .map(|f| format!("- {}: {} bytes; last used {:?}", serde_json::to_string(&f.path).unwrap_or_default(), f.bytes, f.last_used_ms))
+            .enumerate()
+            .map(|(i, f)| format!(
+                "- **{}**: `{}` — {} bytes; {}",
+                i + 1,
+                serde_json::to_string(&f.path).unwrap_or_default().replace('`', "\\u0060"),
+                f.bytes,
+                if offered_for_cleanup(f) { "removable" } else { "review only (active, unidentified, or partial)" }
+            ))
             .collect::<Vec<_>>()
             .join("\n")
     );
+    let mut options = Vec::new();
+    let mut form = Vec::new();
+    if actionable {
+        options.push(c6_api::DecisionOption {
+            label: CLEANUP_REMOVE.into(),
+            does: "Permanently remove only the selected Cargo output after the worker rechecks each path.".into(),
+        });
+        form.push(c6_api::FormField {
+            // An already rendered card must never select a different folder
+            // by its old number when the worker publishes an updated scan.
+            name: cleanup_field_name(&folders)?,
+            label: format!("Removable folder numbers, separated by commas (up to {CLEANUP_MAX_SELECTED})"),
+            kind: "text".into(),
+            ..Default::default()
+        });
+    }
+    options.push(c6_api::DecisionOption { label: CLEANUP_KEEP.into(), does: "Leave every folder untouched.".into() });
+    // A worker can report separate subsets (e.g. one owner's inventory and
+    // unattributed output); refreshing one must not overwrite another.
+    let reference = match params.get("group") {
+        None => format!("{CLEANUP_REFERENCE}{from}"),
+        Some(group) => {
+            let group =
+                group.as_str().filter(|g| !g.is_empty() && g.len() <= 256).ok_or_else(|| bad_request("invalid cleanup inventory group"))?;
+            format!("{CLEANUP_REFERENCE}{from}:{}", c6_core::sha256_hex(group.as_bytes()))
+        }
+    };
     let decision = c6_api::DecisionIn {
         kind: "follow_up".into(),
         title: format!("Review worker storage: {}", worker.name),
         document,
         source: "resource guardian".into(),
-        group: format!("worker-cleanup:{from}"),
+        group: reference.clone(),
         context: json!({"worker_id": from.to_string(), "folders": folders}),
+        options,
+        form,
         ..Default::default()
     };
-    let card = crate::decisions::open(st, &decision, crate::realms::ROOT, "").await?;
+    let card = crate::decisions::open(st, &decision, crate::realms::ROOT, &reference).await?;
     Ok(json!({"id": card.id}))
+}
+
+fn cleanup_field_name(folders: &[MachineBuildFolder]) -> anyhow::Result<String> {
+    let selection: Vec<_> = folders.iter().map(|f| (&f.path, offered_for_cleanup(f), f.incremental)).collect();
+    Ok(format!("{CLEANUP_FIELD}_{}", c6_core::sha256_hex(&serde_json::to_vec(&selection)?)))
+}
+
+pub(crate) async fn answer_build_folder_cleanup(
+    st: &HeadState,
+    d: &c6_api::Decision,
+    reference: &str,
+    option: Option<&str>,
+    answer: &c6_api::DecisionAnswer,
+    caller: Option<&crate::realms::Caller>,
+) -> anyhow::Result<Option<String>> {
+    if option != Some(CLEANUP_REMOVE) {
+        return Ok(None);
+    }
+    if !caller.is_some_and(|c| c.realm.is_none() && c.human_origin(st.auth.required)) || crate::agent_ops::actor().is_some() {
+        return Err(crate::forbidden("only the user in the console may remove build folders"));
+    }
+    let worker: WorkerId = reference
+        .strip_prefix(CLEANUP_REFERENCE)
+        .and_then(|r| r.split(':').next())
+        .ok_or_else(|| bad_request("invalid cleanup card"))?
+        .parse()?;
+    require_build_folder_worker(st, worker).await?;
+    let folders = guardian_folders(&d.context)?;
+    let selected =
+        cleanup_selection(&folders, answer.values.get(&cleanup_field_name(&folders)?).and_then(Value::as_str).unwrap_or_default())?;
+    let mut outcomes = Vec::new();
+    for folder in selected {
+        let result = st
+            .registry
+            .call(
+                worker,
+                "machine.build_folders.remove",
+                json!({"path": folder.path, "incremental_only": folder.incremental, "confirmed": true}),
+                std::time::Duration::from_secs(120),
+            )
+            .await;
+        let outcome = match result {
+            Ok(value)
+                if value["removed"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|path| path.as_str() == Some(folder.path.as_str())))
+                    && value["errors"].as_array().is_some_and(Vec::is_empty) =>
+            {
+                "removed".to_owned()
+            }
+            Ok(value) => format!("removal not confirmed: {}", value["errors"].to_string().chars().take(512).collect::<String>()),
+            Err(e) => format!("removal not confirmed: {}", e.to_string().chars().take(512).collect::<String>()),
+        };
+        outcomes.push(format!("{}: {outcome}", folder.path));
+    }
+    Ok(Some(outcomes.join("\n")))
 }
 
 /// The scope a read grant allows: its kinds, else what the session may see.
@@ -457,6 +655,150 @@ pub async fn get_granted(st: &HeadState, realm: &str, by: &str, params: Value) -
 mod tests {
     use super::*;
 
+    fn synthetic_folder(path: &str, bytes: u64, partial: bool, active: bool) -> MachineBuildFolder {
+        MachineBuildFolder { path: path.into(), bytes, partial, active, ..Default::default() }
+    }
+
+    async fn guardian_worker(st: &HeadState) -> WorkerId {
+        let worker = WorkerId::new();
+        st.store
+            .insert_worker(
+                &crate::store::NewWorker {
+                    id: worker,
+                    name: "synthetic-worker",
+                    hostname: "synthetic-host",
+                    os: "test",
+                    arch: "test",
+                    version: "test",
+                    cert_serial: "synthetic-cert",
+                },
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        worker
+    }
+
+    #[tokio::test]
+    async fn cleanup_card_refresh_binds_choices_to_inventory_and_only_forwards_selected_targets() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = guardian_worker(st).await;
+        let (tx, mut rx) = crate::registry::HeadTx::new();
+        let live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
+        let target = synthetic_folder("/synthetic/scope/cargo-a", 40, false, false);
+        let other = synthetic_folder("/synthetic/scope/cargo-b", 30, false, false);
+        let generic = synthetic_folder("/synthetic/scope/unidentified", 100, true, false);
+        let active = synthetic_folder("/synthetic/scope/active", 20, false, true);
+        let first = handle(st, worker, "build_folders.cleanup_card", json!({"folders":[generic, target]})).await.unwrap();
+        let id = first["id"].as_i64().unwrap();
+        let old = crate::decisions::get(st, id).await.unwrap().unwrap();
+        assert_eq!(old.options[0].label, CLEANUP_REMOVE);
+        let refreshed =
+            handle(st, worker, "build_folders.cleanup_card", json!({"folders":[target, other, generic, active]})).await.unwrap();
+        assert_eq!(refreshed["id"], id);
+        let updated = crate::decisions::get(st, id).await.unwrap().unwrap();
+        assert_ne!(old.form[0].name, updated.form[0].name);
+        let console = crate::realms::Caller { browser: true, authenticated_browser: true, ..crate::realms::Caller::root() };
+        let answer = |name: &str, numbers: &str| c6_api::DecisionAnswer {
+            option: Some(CLEANUP_REMOVE.into()),
+            values: [(name.to_owned(), json!(numbers))].into_iter().collect(),
+            ..Default::default()
+        };
+        for a in [
+            answer(&old.form[0].name, "2"),
+            answer(&updated.form[0].name, "3"),
+            answer(&updated.form[0].name, "4"),
+            answer(&updated.form[0].name, "1,1"),
+        ] {
+            assert!(crate::decisions::answer_as(st, id, &a, "test", Some(&console)).await.is_err());
+        }
+        let a = answer(&updated.form[0].name, "2");
+        assert!(crate::decisions::answer_as(st, id, &a, "test", Some(&crate::realms::Caller::root())).await.is_err());
+        assert!(rx.try_recv().is_err());
+        let respond = async {
+            let message = rx.recv().await.unwrap().unwrap();
+            let Some(c6_proto::head_msg::Msg::RpcRequest(request)) = message.msg else { panic!("expected removal RPC") };
+            assert_eq!(request.method, "machine.build_folders.remove");
+            let params: Value = serde_json::from_slice(&request.params_json).unwrap();
+            assert_eq!(params, json!({"path": other.path, "incremental_only": false, "confirmed": true}));
+            live.rpc_response(c6_proto::RpcResponse {
+                id: request.id,
+                result_json: serde_json::to_vec(&json!({"removed": [other.path], "errors": []})).unwrap(),
+                error: String::new(),
+            });
+        };
+        let (answered, ()) = c6_testkit::within("synthetic selected cleanup", async {
+            tokio::join!(crate::decisions::answer_as(st, id, &a, "test", Some(&console)), respond)
+        })
+        .await;
+        assert!(answered.unwrap().note.contains("cargo-b: removed"));
+        assert!(rx.try_recv().is_err(), "unselected folders must not receive RPCs");
+    }
+
+    #[tokio::test]
+    async fn critical_pressure_is_worker_fenced_private_in_realms_and_clearable() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = guardian_worker(st).await;
+        let mut report = json!({"critical": true, "message": "Synthetic threshold", "folders": [
+            synthetic_folder("/synthetic/first", 5, false, false), synthetic_folder("/synthetic/largest", 20, true, false)
+        ]});
+        assert!(handle(st, worker, "resource_guardian.pressure", report.clone()).await.is_err());
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        let _live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let hook = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(value): axum::Json<Value>| {
+                let sent = sent.clone();
+                async move {
+                    sent.send(value).unwrap();
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async { axum::serve(listener, hook).await.unwrap() });
+        st.store
+            .set_setting(
+                crate::notify::CHANNELS,
+                &json!([{"name":"synthetic-guardian", "kind":"webhook", "url":url, "events":["failed"]}]).to_string(),
+            )
+            .await
+            .unwrap();
+        handle(st, worker, "resource_guardian.pressure", report.clone()).await.unwrap();
+        let onset = c6_testkit::within("critical guardian notification", received.recv()).await.unwrap();
+        assert_eq!(onset["title"], "Critical disk pressure on synthetic-worker");
+        assert_eq!(onset["priority"], "high");
+        let console = crate::realms::Caller::root();
+        let warnings = async |caller: &crate::realms::Caller| {
+            crate::machines::inventory(st, caller).await.unwrap().into_iter().find(|m| m.id == worker.to_string()).unwrap().warnings
+        };
+        let displayed = warnings(&console).await;
+        assert!(displayed[2].contains("/synthetic/largest"));
+        let scoped = warnings(&crate::realms::Caller::in_realm(crate::realms::HOME)).await;
+        assert_eq!(scoped.len(), 1);
+        assert!(!scoped[0].contains("Synthetic threshold"));
+        assert!(crate::api::workers_snapshot(st).await.unwrap().iter().any(|w| w.id == worker.0 && w.guardian_warning.is_some()));
+        handle(st, worker, "resource_guardian.pressure", report.clone()).await.unwrap();
+        report["message"] = json!("Refreshed synthetic inventory");
+        report["notify"] = json!(false);
+        handle(st, worker, "resource_guardian.pressure", report.clone()).await.unwrap();
+        assert!(warnings(&console).await.iter().any(|w| w == "Refreshed synthetic inventory"));
+        handle(st, worker, "resource_guardian.pressure", json!({"critical": false})).await.unwrap();
+        assert!(warnings(&console).await.is_empty());
+        assert!(st.machines.guardian_warning(worker).is_none());
+        report["message"] = json!("Second synthetic episode");
+        report["notify"] = json!(true);
+        handle(st, worker, "resource_guardian.pressure", report).await.unwrap();
+        let next = c6_testkit::within("guardian notification after recovery", received.recv()).await.unwrap();
+        assert_eq!(next["message"], "Second synthetic episode", "neither duplicate nor silent refresh produced a notification");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn topology_lead_and_local_role_cannot_escape_through_template_start() {
         use prost::Message as _;
@@ -509,7 +851,8 @@ mod tests {
         let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
         let st = &head.state;
         let worker = WorkerId::new();
-        let params = json!({"session_ids": ["session", "foreign"]});
+        let params =
+            json!({"session_ids": ["session", "synthetic-foreign", "synthetic-missing", "synthetic-active", "synthetic-unknown-archive"]});
         assert!(handle(st, worker, "build_folders.context", params.clone()).await.is_err());
         st.store
             .insert_worker(
@@ -535,11 +878,17 @@ mod tests {
             .execute(&st.store.pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, archived, archived_at_ms) VALUES ('foreign', 'other', 'foreign', '', 'cc', 'opus', 'idle', 1, 1, 1, 999)")
-            .execute(&st.store.pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, archived, archived_at_ms) VALUES \
+            ('synthetic-foreign', 'other', 'Foreign', '', 'cc', 'opus', 'idle', 1, 1, 1, 999), \
+            ('synthetic-active', ?, 'Active', '', 'cc', 'opus', 'idle', 1, 1, 0, NULL), \
+            ('synthetic-unknown-archive', ?, 'Archived', '', 'cc', 'opus', 'idle', 1, 1, 1, NULL)")
+            .bind(worker.to_string()).bind(worker.to_string()).execute(&st.store.pool).await.unwrap();
         let context = handle(st, worker, "build_folders.context", params.clone()).await.unwrap();
         assert_eq!(context["sessions"][0]["archived_at_ms"], 123);
-        assert!(context["sessions"][1]["archived_at_ms"].is_null(), "foreign archive state is not disclosed");
+        assert_eq!(context["sessions"][1]["archived_at_ms"], json!(i64::MAX), "foreign archive state is not disclosed");
+        assert_eq!(context["sessions"][2]["archived_at_ms"], json!(i64::MAX), "missing is indistinguishable from foreign");
+        assert!(context["sessions"][3]["archived_at_ms"].is_null(), "a verified local unarchived owner is available");
+        assert_eq!(context["sessions"][4]["archived_at_ms"], json!(i64::MAX), "unknown archive age is protected");
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let hook = axum::Router::new().route(
             "/",

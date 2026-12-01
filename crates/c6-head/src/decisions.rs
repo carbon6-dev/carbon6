@@ -98,18 +98,42 @@ pub async fn open(st: &HeadState, d: &api::DecisionIn, realm: &str, reference: &
         None
     };
     if let Some(id) = same {
-        sqlx::query(
-            "UPDATE decisions SET count = count + 1, updated_at = ?, document = CASE WHEN ? = '' THEN document ELSE ? END WHERE id = ?",
-        )
-        .bind(now)
-        .bind(&d.document)
-        .bind(&d.document)
-        .bind(id)
-        .execute(&st.store.pool)
-        .await?;
-        st.registry.bump();
-        st.attention.changed();
-        return get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"));
+        if reference.starts_with(crate::fabric::CLEANUP_REFERENCE) {
+            // Keep the display, inventory, and selection revision together.
+            // An answer uses the same lock while it spends the selection.
+            let _guard = crate::card_chat::lock(st, id).await;
+            let updated = sqlx::query(
+                "UPDATE decisions SET count = count + 1, updated_at = ?, document = ?, context = ?, options = ?, form = ? \
+                 WHERE id = ? AND state IN ('open', 'snoozed')",
+            )
+            .bind(now)
+            .bind(&d.document)
+            .bind(d.context.to_string())
+            .bind(serde_json::to_string(&d.options)?)
+            .bind(serde_json::to_string(&d.form)?)
+            .bind(id)
+            .execute(&st.store.pool)
+            .await?;
+            if updated.rows_affected() > 0 {
+                st.registry.bump();
+                st.attention.changed();
+                return get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"));
+            }
+            // This card was answered while the refresh waited; open a new one.
+        } else {
+            sqlx::query(
+                "UPDATE decisions SET count = count + 1, updated_at = ?, document = CASE WHEN ? = '' THEN document ELSE ? END WHERE id = ?",
+            )
+            .bind(now)
+            .bind(&d.document)
+            .bind(&d.document)
+            .bind(id)
+            .execute(&st.store.pool)
+            .await?;
+            st.registry.bump();
+            st.attention.changed();
+            return get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"));
+        }
     }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO decisions (kind, title, document, context, source, priority, grp, created_at, updated_at, realm, options, form, \
@@ -150,25 +174,26 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
     if reference.starts_with("approval:") || reference.starts_with("workflow:") || reference.starts_with("task:") || d.source == "you" {
         return;
     }
+    let cleanup = reference.starts_with(crate::fabric::CLEANUP_REFERENCE);
+    let actionable = !d.options.is_empty()
+        && !cleanup
+        && !reference.starts_with("contract:")
+        && !reference.starts_with("line:")
+        && !reference.starts_with("topology:")
+        && !reference.starts_with("settings-proposal:");
     st.notifier.send(crate::notify::Note {
         event: "decision",
         title: format!("Decision needed: {}", d.title),
-        message: d.document.chars().take(600).collect(),
+        message: if cleanup {
+            "Review the storage inventory in Decisions in your console.".into()
+        } else {
+            d.document.chars().take(600).collect()
+        },
         priority: if d.priority == "high" { "high" } else { "normal" },
         // Policy acceptance needs the browser's authenticated origin, not
         // an actionable notification bearer link.
-        session_id: (!d.options.is_empty()
-            && !reference.starts_with("contract:")
-            && !reference.starts_with("line:")
-            && !reference.starts_with("topology:")
-            && !reference.starts_with("settings-proposal:"))
-        .then(|| "dc:".to_owned()),
-        call_id: (!d.options.is_empty()
-            && !reference.starts_with("contract:")
-            && !reference.starts_with("line:")
-            && !reference.starts_with("topology:")
-            && !reference.starts_with("settings-proposal:"))
-        .then(|| d.id.to_string()),
+        session_id: actionable.then(|| "dc:".to_owned()),
+        call_id: actionable.then(|| d.id.to_string()),
         labels: Vec::new(),
         path: None,
     });
@@ -247,6 +272,12 @@ pub async fn edit(st: &HeadState, id: i64, e: &api::DecisionEdit) -> anyhow::Res
         {
             return Err(bad_request("a document cleanup approval is one-use and cannot be reopened; ask for a new exact selection"));
         }
+        if d.state == "answered" && matches!(s.as_str(), "open" | "snoozed") {
+            let reference: String = sqlx::query_scalar("SELECT ref FROM decisions WHERE id = ?").bind(id).fetch_one(&st.store.pool).await?;
+            if reference.starts_with(crate::fabric::CLEANUP_REFERENCE) {
+                return Err(bad_request("a build-folder cleanup card is one-use; review the next inventory instead"));
+            }
+        }
         if !matches!(s.as_str(), "open" | "snoozed" | "dismissed") {
             return Err(bad_request("a decision is opened, snoozed or dismissed here; answer it with …/answer"));
         }
@@ -320,8 +351,16 @@ pub(crate) async fn answer_as(
         return Err(bad_request("answer only the fields it asks for"));
     }
     let mut answer = json!({"option": option, "values": a.values});
+    let mut note = a.note.clone();
     // What waits on it first: if that fails, the decision stays open.
-    if reference.starts_with("topology:")
+    if reference.starts_with(crate::fabric::CLEANUP_REFERENCE) {
+        if let Some(outcome) = crate::fabric::answer_build_folder_cleanup(st, &d, &reference, option, a, caller).await? {
+            if !note.is_empty() {
+                note.push_str("\n\n");
+            }
+            note.push_str(&outcome);
+        }
+    } else if reference.starts_with("topology:")
         || (reference.starts_with("settings-proposal:") && d.source == "topology-throughput-setting")
         || (reference.starts_with("contract:")
             && d.source.starts_with("topology-throughput:")
@@ -336,7 +375,7 @@ pub(crate) async fn answer_as(
         // a token named `carbon6`. Unlike the display note it is immutable.
         answer["_browser_note"] = json!(a.note);
     }
-    record(st, id, "answered", &answer, &a.note, via).await?;
+    record(st, id, "answered", &answer, &note, via).await?;
     info!(decision = id, ?option, via, "decision answered");
     get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"))
 }

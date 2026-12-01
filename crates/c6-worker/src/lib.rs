@@ -69,6 +69,9 @@ pub trait Extension: Send + Sync {
 pub struct Overrides {
     /// Machine telemetry cadence; production defaults to 15 seconds.
     pub machine_every: Option<std::time::Duration>,
+    /// Synthetic pressure inventories must not inspect the test host's home.
+    pub guardian_home: Option<PathBuf>,
+    pub guardian_temp: Option<PathBuf>,
     /// Session imports: whose home to read, how often, and how long a file
     /// must be unchanged.
     pub import_home: Option<PathBuf>,

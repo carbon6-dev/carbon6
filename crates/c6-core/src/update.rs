@@ -176,24 +176,39 @@ impl Method {
 
 /// How `exe` was installed. `dev_build` (a debug build) is `Source`.
 pub fn method(exe: &Path, dev_build: bool) -> Method {
+    method_for_update(exe, dev_build).unwrap_or(Method::Tarball)
+}
+
+/// Unlike the best-effort method label, preserve disk-full errors when
+/// actually attempting an update.
+pub fn method_for_update(exe: &Path, dev_build: bool) -> std::io::Result<Method> {
     if dev_build {
-        return Method::Source;
+        return Ok(Method::Source);
     }
     let s = exe.to_string_lossy();
     if let Some(i) = s.find("/Cellar/") {
         let prefix = PathBuf::from(&s[..i]);
-        return Method::Brew { brew: prefix.join("bin/brew"), prefix };
+        return Ok(Method::Brew { brew: prefix.join("bin/brew"), prefix });
     }
     if cfg!(target_os = "linux") && exe.starts_with("/usr/bin") {
-        return Method::Deb;
+        return Ok(Method::Deb);
     }
-    let writable = exe.parent().is_some_and(|d| {
-        let probe = d.join(format!(".c6-update-probe-{}", std::process::id()));
-        let ok = std::fs::write(&probe, b"").is_ok();
-        let _ = std::fs::remove_file(&probe);
-        ok
-    });
-    if writable { Method::Tarball } else { Method::Source }
+    let Some(dir) = exe.parent() else { return Ok(Method::Source) };
+    static NEXT_PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = dir.join(format!(".c6-update-probe-{}-{n}", std::process::id()));
+    method_from_probe(std::fs::File::create_new(&probe).map(|file| {
+        drop(file);
+        let _ = std::fs::remove_file(probe);
+    }))
+}
+
+fn method_from_probe(probe: std::io::Result<()>) -> std::io::Result<Method> {
+    match probe {
+        Ok(()) => Ok(Method::Tarball),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => Err(e),
+        Err(_) => Ok(Method::Source),
+    }
 }
 
 /// What restarts the process after an install.
@@ -276,13 +291,20 @@ pub fn install(
                     .args(["-xzf", "-", "-C"])
                     .arg(&work)
                     .stdin(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("running tar: {e}"))?;
-                std::io::Write::write_all(tar.stdin.as_mut().ok_or("tar's stdin")?, bytes).map_err(|e| format!("unpacking: {e}"))?;
-                drop(tar.stdin.take());
-                if !tar.wait().map_err(|e| e.to_string())?.success() {
-                    return Err("the archive doesn't unpack".to_owned());
+                let mut stdin = tar.stdin.take().ok_or("tar's stdin")?;
+                let (output, written) = std::thread::scope(|scope| {
+                    let writer = scope.spawn(move || std::io::Write::write_all(&mut stdin, bytes));
+                    (tar.wait_with_output(), writer.join())
+                });
+                let output = output.map_err(|e| format!("waiting for tar: {e}"))?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(format!("unpacking the archive ({}): {}", output.status, stderr.trim()));
                 }
+                written.map_err(|_| "the archive writer panicked")?.map_err(|e| format!("sending the archive to tar: {e}"))?;
                 let new = work.join(bin);
                 if !new.is_file() {
                     return Err(format!("the archive has no {bin}"));
@@ -425,8 +447,12 @@ impl Pending {
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let tmp = dir.join("pending.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
-        std::fs::rename(tmp, Self::path(dir))
+        let result =
+            std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default()).and_then(|()| std::fs::rename(&tmp, Self::path(dir)));
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
     }
 
     pub fn clear(dir: &Path) {
@@ -492,6 +518,14 @@ pub fn healthy(dir: &Path) -> Option<Pending> {
 mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn a_full_install_filesystem_is_not_a_source_install() {
+        let full = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        assert_eq!(method_from_probe(Err(full)).unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(method_from_probe(Err(std::io::ErrorKind::PermissionDenied.into())).unwrap(), Method::Source);
+        assert_eq!(method_from_probe(Ok(())).unwrap(), Method::Tarball);
+    }
 
     fn key() -> (Ed25519KeyPair, String) {
         let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();

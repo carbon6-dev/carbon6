@@ -17,11 +17,20 @@ pub(crate) struct Config {
     pub warning_bytes: u64,
     pub critical_percent: f64,
     pub forecast_secs: u64,
+    /// Delay before unanswered or ineffective reclamation becomes a user card.
+    pub reclaim_followup_secs: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { memory_reserve: 2 * GIB, warning_percent: 15.0, warning_bytes: 30 * GIB, critical_percent: 5.0, forecast_secs: 120 }
+        Self {
+            memory_reserve: 2 * GIB,
+            warning_percent: 15.0,
+            warning_bytes: 30 * GIB,
+            critical_percent: 5.0,
+            forecast_secs: 120,
+            reclaim_followup_secs: 300,
+        }
     }
 }
 
@@ -72,12 +81,16 @@ pub(crate) struct Guardian {
     previous: Option<MachineSample>,
     previous_folders: Option<(i64, u64)>,
     noticed: BTreeSet<String>,
+    followups: BTreeMap<String, (i64, u64)>,
+    cards: BTreeSet<String>,
+    critical_notified: bool,
 }
 
 #[derive(Default, Debug)]
 pub(crate) struct Forecast {
     pub warning: bool,
     pub critical: bool,
+    pub disk_critical: bool,
 }
 
 fn projected(available: u64, prior: u64, elapsed_ms: i64, horizon_secs: u64) -> u64 {
@@ -113,7 +126,7 @@ impl Guardian {
                 .unwrap_or(disk.available);
             forecast.warning |= predicted < config.warning_bytes || (predicted as f64) < disk.total as f64 * config.warning_percent / 100.0;
             // Distinguish measured critical pressure from a projected warning.
-            forecast.critical |= (disk.available as f64) < disk.total as f64 * config.critical_percent / 100.0;
+            forecast.disk_critical |= disk.available == 0 || (disk.available as f64) < disk.total as f64 * config.critical_percent / 100.0;
         }
         let predicted_memory = self
             .previous
@@ -126,9 +139,13 @@ impl Guardian {
             forecast.warning |= predicted_memory < config.memory_reserve;
             forecast.critical |= sample.memory_available < config.memory_reserve;
         }
+        forecast.critical |= forecast.disk_critical;
         self.previous = Some(sample.clone());
         if !forecast.warning && !forecast.critical {
             self.noticed.clear();
+            self.followups.clear();
+            self.cards.clear();
+            self.critical_notified = false;
         }
         forecast
     }
@@ -139,6 +156,33 @@ impl Guardian {
 
     pub(crate) fn noticed(&mut self, session: &str) {
         self.noticed.insert(session.into());
+    }
+
+    pub(crate) fn begin_followup(&mut self, session: &str, now_ms: i64, available: u64) {
+        self.noticed(session);
+        self.followups.insert(session.into(), (now_ms, available));
+    }
+
+    /// Injected observation time, not sleeps or a model's reply, determines escalation.
+    pub(crate) fn followup_due(&self, session: &str, now_ms: i64, available: u64) -> bool {
+        self.followups.get(session).is_some_and(|&(sent, before)| {
+            now_ms.saturating_sub(sent) >= self.config.reclaim_followup_secs.saturating_mul(1000).min(i64::MAX as u64) as i64
+                && available <= before
+                && !self.cards.contains(session)
+        })
+    }
+
+    pub(crate) fn needs_card(&self, key: &str) -> bool {
+        !self.cards.contains(key)
+    }
+    pub(crate) fn card_sent(&mut self, key: &str) {
+        self.cards.insert(key.into());
+    }
+    pub(crate) fn needs_critical_notice(&self) -> bool {
+        !self.critical_notified
+    }
+    pub(crate) fn critical_notified(&mut self) {
+        self.critical_notified = true;
     }
 
     /// Independent folder growth can warn sooner than a noisy partition
@@ -191,10 +235,12 @@ pub(crate) fn listing(folders: &[MachineBuildFolder]) -> String {
         .map(|f| {
             // JSON quoting keeps paths from becoming instructions/Markdown syntax.
             format!(
-                "- {}: {} bytes; last used {} ms; active {}; partial {}",
+                "- {}: {} bytes; last used {} ms; modified {} ms; owners {}; active {}; partial {}",
                 serde_json::to_string(&f.path).unwrap_or_default(),
                 f.bytes,
                 f.last_used_ms.map_or_else(|| "unknown".into(), |ms| ms.to_string()),
+                f.modified_ms.map_or_else(|| "unknown".into(), |ms| ms.to_string()),
+                serde_json::to_string(&f.session_ids).unwrap_or_default(),
                 f.active,
                 f.partial
             )
@@ -206,6 +252,40 @@ pub(crate) fn listing(folders: &[MachineBuildFolder]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn followup_uses_injected_time_and_actual_space_not_session_replies() {
+        let mut guardian = Guardian::default();
+        guardian.config.reclaim_followup_secs = 10;
+        guardian.begin_followup("owner", 1_000, 100);
+        assert!(!guardian.needs_notice("owner"));
+        assert!(!guardian.followup_due("owner", 10_999, 100));
+        assert!(guardian.followup_due("owner", 11_000, 100));
+        assert!(!guardian.followup_due("owner", 11_000, 101));
+        guardian.card_sent("owner");
+        assert!(!guardian.followup_due("owner", 12_000, 100));
+    }
+
+    #[test]
+    fn zero_space_is_critical_even_with_zero_percent_threshold() {
+        let mut guardian = Guardian::default();
+        guardian.config.critical_percent = 0.0;
+        let mut sample = MachineSample {
+            at_ms: 1,
+            disks: vec![MachineDisk { mount: "/".into(), total: 100, available: 0, ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(guardian.sample(&sample).critical);
+        assert!(guardian.needs_critical_notice());
+        guardian.critical_notified();
+        assert!(!guardian.needs_critical_notice());
+        guardian.sample(&sample);
+        assert!(!guardian.needs_critical_notice());
+        sample.disks[0].total = 100 * GIB;
+        sample.disks[0].available = 100 * GIB;
+        guardian.sample(&sample);
+        assert!(guardian.needs_critical_notice());
+    }
 
     #[test]
     fn legacy_config_preserves_only_guardian_thresholds_without_rewriting_patterns() {

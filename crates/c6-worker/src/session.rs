@@ -16386,6 +16386,31 @@ mod inbox_tests {
         assert_eq!(inbox.drain(), vec![input("switch", "fourth")]);
     }
 
+    #[tokio::test]
+    async fn reclaim_notice_wakes_an_idle_owner_without_a_new_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+        let manager = SessionManager::new(journal.clone(), Arc::new(HeadLink::default()), dir.path().join("worktrees"));
+        let cwd = dir.path().display().to_string();
+        let spec = CreateSession { cwd: cwd.clone(), ..Default::default() };
+        let started = SessionEvent {
+            seq: 1,
+            kind: Some(session_event::Kind::Started(SessionStarted { cwd, tool_profile: "generic".into(), ..Default::default() })),
+            ..Default::default()
+        };
+        journal.create_session("idle-owner", &spec, &started).await.unwrap();
+        manager.machine_reclaim_notice("idle-owner", "synthetic Cargo output; preserve adjacent results").await.unwrap();
+        c6_testkit::eventually("idle owner takes the reclaim notice as an ordinary turn", async || {
+            let events = journal.events_after("idle-owner", 0, u32::MAX).await.unwrap();
+            let wake = events
+                .iter()
+                .any(|e| matches!(&e.kind, Some(session_event::Kind::NoticeQueued(n)) if n.command == "machine-reclaim" && n.wake));
+            let turn = events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::TurnStarted(_))));
+            (wake && turn).then_some(())
+        })
+        .await;
+    }
+
     async fn delegated_append_failure(fail_turn_start: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal.db");

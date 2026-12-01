@@ -96,6 +96,36 @@ retain their proven worktree/repository scope; unresolved attribution refuses
 cleanup rather than silently dropping an idle or active reference. A provably
 absent managed worktree top may be ignored only when its reference is idle.
 
+## Resource pressure and external targets
+
+Automatic pressure investigation includes targets referenced by worker-local
+session settings/environment and recent journaled shell commands, not just
+managed worktrees. `CARGO_TARGET_DIR` and `--target-dir` references provide
+ownership; subagent output is addressed to its root lead. An idle owner can be
+woken for reclamation. Archived/ended owners are not woken; an available root
+lead is used instead, otherwise the output is unowned.
+
+A read-only, incremental sweep searches direct home directories and temporary
+storage for Cargo markers. Each sample spends at most 20,000 traversal steps
+and 150 ms, retaining traversal progress; complete sweeps are cached for five
+minutes. Discovery depth is 12, with recognized Cargo output sized to depth 64;
+directory tracking is bounded to 100,000 paths. Symlinks and other devices are
+not followed. Sizes use allocated blocks and unfinished sizes are lower bounds.
+Generic directories remain informational, not deletion candidates. A Cargo tag
+must identify Cargo, not just an arbitrary cache; `.rustc_info.json` also
+identifies a target without a cache tag. A nested `target` is independently
+selected: its parent and adjacent evidence/results are never selected with it.
+
+The guardian asks owners to reclaim only unused output, preserving evidence.
+Unowned space becomes a cleanup card. Acceptance chooses exact Cargo target
+paths; the worker revalidates markers, canonical paths and existing live-writer
+barriers before bounded no-follow removal. No scan or notice authorizes deletion.
+An ineffective notice escalates after `reclaim_followup_secs` in the worker's
+`resource-guardian.json` (default 300 seconds); a reply does not count as freed
+space. Notices reset after pressure ends. Critical pressure, including zero
+free bytes, raises urgent attention and session warnings and names consumers
+on Machines. Cleanup is never build admission, queueing, or a lease.
+
 ## Shared compile cache
 
 Each worker's Machines detail has a **Shared compile cache** panel in the
@@ -167,6 +197,19 @@ Below 5% free on relevant writable disks, new subagents and kit jobs wait with
 “queued: disk nearly full”; existing work is not killed. Waiting is cancellable
 and admission resumes when space returns. Thresholds and sampling interval are
 settings, not predictions or guarantees against resource exhaustion.
+
+## Self-updates
+
+Console Machines shows the latest self-update for each head or worker. A
+failed or rolled-back update appears on its card and in details, with the
+target version and reported reason (for example, no space left on device).
+The inventory API exposes this as `update.state`, `update.version` and
+`update.detail`; the older `head.update` value is unchanged. Per-machine
+update details are available to the console and root API callers, not
+realm-scoped callers, because reasons may include local paths.
+If the head database cannot write a failure, it can still report it from
+memory until the head restarts. Retry updates from Settings → System → Updates
+after resolving the cause.
 
 ## API and verification
 

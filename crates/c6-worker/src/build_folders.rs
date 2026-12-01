@@ -506,6 +506,17 @@ pub(crate) fn remove_local(path: &Path) -> io::Result<()> {
     let started = Instant::now();
     let mut remaining = 1_000_000;
     remove_contents(&root, root.metadata()?.dev(), 0, &mut remaining, &started)?;
+    // Retain identity until output removal succeeds. A bounded cleanup of a
+    // very large target may need another accepted attempt; removing its Rust
+    // marker first would strand the remaining output as unidentified data.
+    for marker in [c".rustc_info.json", c"CACHEDIR.TAG"] {
+        if unsafe { nix::libc::unlinkat(root.as_raw_fd(), marker.as_ptr(), 0) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+    }
     unlink_directory(&parent, &name, &root)
 }
 
@@ -588,6 +599,9 @@ fn remove_contents(directory: &std::fs::File, device: u64, depth: usize, remaini
         if name == c"." || name == c".." {
             continue;
         }
+        if depth == 0 && (name == c".rustc_info.json" || name == c"CACHEDIR.TAG") {
+            continue;
+        }
         *remaining = remaining.checked_sub(1).ok_or_else(|| io::Error::other("build folder cleanup entry limit reached"))?;
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         if unsafe { libc::fstatat(directory.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
@@ -606,6 +620,25 @@ fn remove_contents(directory: &std::fs::File, device: u64, depth: usize, remaini
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_large_target_removal_keeps_marker_for_explicit_retry() {
+        use std::os::unix::fs::MetadataExt;
+        let tree = tempfile::tempdir().unwrap();
+        let target = tree.path().join("target");
+        let evidence = tree.path().join("evidence");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&evidence).unwrap();
+        std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+        std::fs::write(target.join("output"), "regenerable").unwrap();
+        std::fs::write(evidence.join("result"), "keep").unwrap();
+        let directory = std::fs::File::open(&target).unwrap();
+        assert!(remove_contents(&directory, directory.metadata().unwrap().dev(), 0, &mut 0, &Instant::now()).is_err());
+        assert!(target.join(".rustc_info.json").exists());
+        remove_local(&target).unwrap();
+        assert!(!target.exists());
+        assert!(evidence.join("result").exists());
+    }
 
     #[derive(Default)]
     struct FakeFs(BTreeMap<PathBuf, Entry>);

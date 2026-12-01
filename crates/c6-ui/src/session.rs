@@ -1278,6 +1278,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         <Show when=own_strip>
             <SessionStrip chrome />
         </Show>
+        <GuardianPressureBanner session=Signal::derive(move || own_session.get()) />
         <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <div class="relative flex min-h-0 flex-1 flex-col">
         // This overlay is outside ScrollBox: refreshing history cannot change
@@ -3309,6 +3310,7 @@ fn Transcript(
     let Feed { events, usage, spawns, streaming, queued, recovery, secrets, from, to, .. } = feed;
     let id = StoredValue::new(session.id.clone());
     let live = api::live();
+    let inline_session = chrome.is_none().then(|| StoredValue::new(session.clone()));
     let initially_lost = session.liveness_loss.is_some();
     let notice_blocked = Signal::derive(move || {
         !feed.synced.get()
@@ -3590,6 +3592,9 @@ fn Transcript(
     view! {
         // A long unbroken string (a path, a URL) wraps instead of widening it.
         <div class="flex flex-col gap-4 [overflow-wrap:anywhere]">
+            {inline_session.map(|initial| view! {
+                <GuardianPressureBanner session=Signal::derive(move || live.session(&id.get_value()).or_else(|| Some(initial.get_value()))) />
+            })}
             // Events are append-only: keyed by seq, each renders once, so
             // expanded cards stay open while the turn continues (a folded
             // turn's row too, as it opens and folds).
@@ -4326,6 +4331,21 @@ fn waiting_notices(evs: &[Event], now: i64) -> Vec<WaitingNotice> {
             })
         })
         .collect()
+}
+
+#[component]
+fn GuardianPressureBanner(session: Signal<Option<Session>>) -> impl IntoView {
+    let live = api::live();
+    let warning = Memo::new(move |_| {
+        let s = session.get().filter(|s| !s.on_head)?;
+        live.workers.with(|workers| workers.iter().find(|w| w.id == s.worker_id).and_then(|w| w.guardian_warning.clone()))
+    });
+    view! {
+        {move || warning.get().map(|message| view! {
+            <p class="shrink-0 border-b border-red-300 bg-red-50 px-4 py-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200"
+                role="alert" data-resource-guardian-warning="true">{message}</p>
+        })}
+    }
 }
 
 #[component]

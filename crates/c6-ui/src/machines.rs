@@ -129,6 +129,11 @@ fn update_summary(update: &serde_json::Value) -> String {
     if parts.is_empty() { "no update activity reported".into() } else { parts.join(" · ") }
 }
 
+fn machine_update_summary(update: &c6_api::MachineUpdate) -> String {
+    let state = if update.state == "rolled_back" { "rolled back" } else { &update.state };
+    [state, update.version.as_str(), update.detail.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
 fn oom_markers(samples: &[MachineSample]) -> Vec<i64> {
     samples
         .windows(2)
@@ -301,6 +306,9 @@ fn MachineCard(machine: Signal<Machine>, selected: RwSignal<String>) -> impl Int
             <div class="flex min-w-0 items-center gap-2"><span class=move || if machine.with(|m| m.online) { "h-2 w-2 shrink-0 rounded-full bg-emerald-500" } else { "h-2 w-2 shrink-0 rounded-full bg-zinc-400" }></span><span class="min-w-0 break-words font-medium">{move || machine.with(|m| m.name.clone())}</span><span class="ml-auto text-xs text-muted">{move || machine.with(|m| m.role.clone())}</span></div>
             <p class="text-xs text-muted">{move || if machine.with(|m| m.online) { "online" } else { "offline" }}" · "{move || machine.with(|m| m.version.clone().unwrap_or_else(|| "version unknown".into()))}</p>
             <p class="break-all text-xs text-muted">{move || machine.with(|m| m.hostname.clone())}</p>
+            {move || machine.with(|m| m.update.as_ref().filter(|u| matches!(u.state.as_str(), "failed" | "rolled_back")).map(|u| view! {
+                <p class="break-words text-xs text-red-700 dark:text-red-400">"Update "{machine_update_summary(u)}</p>
+            }))}
             {move || machine.with(|m| (!m.warnings.is_empty()).then(|| view! { <span class="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900 dark:bg-amber-950 dark:text-amber-300" role="status">{icon(Icon::TriangleAlert, Size::S14)}{format!("{} warning{}", m.warnings.len(), if m.warnings.len() == 1 { "" } else { "s" })}</span> }))}
             <div class="space-y-2">{["CPU", "Memory", "Fullest disk"].into_iter().map(|label| view! {
                 <div><div class="flex justify-between gap-2 text-xs"><span class="shrink-0 text-muted">{label}</span><span class="min-w-0 break-all text-right">{move || machine.with(|m| m.last_sample.as_ref().map(|s| match label {
@@ -372,6 +380,7 @@ pub fn MachineDetails(machine_id: String) -> impl IntoView {
 #[component]
 fn MachineInfo(machine: Machine) -> impl IntoView {
     let head = machine.role == "head";
+    let update = machine.update.as_ref().map(machine_update_summary).or_else(|| machine.head.as_ref().map(|h| update_summary(&h.update)));
     view! {
         <div class="space-y-2 text-sm"><div class="flex flex-wrap items-center gap-2"><strong class="break-all">{machine.name}</strong><span class="text-muted">{machine.role}" · "{if machine.online { "online" } else { "offline" }}</span>
             {(!head).then(|| view! { <Go to=View::Worker { id: machine.id.clone() } class="text-sky-700 hover:underline dark:text-sky-400">"Files & terminals "{icon(Icon::ArrowRight, Size::S14)}</Go> })}
@@ -381,8 +390,10 @@ fn MachineInfo(machine: Machine) -> impl IntoView {
             <span class="font-mono">{machine.id.clone()}</span><crate::components::CopyButton text=machine.id.clone() label="Copy machine ID" />
             <crate::components::CopyButton text=machine.version.clone().unwrap_or_default() label="Copy version" />
         </div>
+        {update.map(|update| view! { <dl class="text-xs">
+            <dt class="text-muted">"Version / update"</dt><dd class="break-words">{machine.version.unwrap_or_else(|| "unknown".into())}" · "{update}</dd>
+        </dl> })}
         {machine.head.map(|h| view! { <dl class="grid min-w-0 gap-x-6 gap-y-1 text-xs sm:grid-cols-2">
-            <div><dt class="text-muted">"Version / update"</dt><dd class="break-all">{machine.version.unwrap_or_else(|| "unknown".into())}" · "{update_summary(&h.update)}</dd></div>
             <div><dt class="text-muted">"Uptime / connected workers"</dt><dd>{crate::tasks::elapsed(h.uptime_secs.saturating_mul(1000).min(i64::MAX as u64) as i64)}" / "{h.connected_workers}</dd></div>
             <div class="min-w-0"><dt class="text-muted">"Data directory"</dt><dd class="break-all font-mono"><crate::components::CopyButton text=h.data_dir.clone() label="Copy data directory" />{h.data_dir}</dd></div>
             <div class="min-w-0"><dt class="text-muted">"Data directory filesystem"</dt><dd class="break-all">{h.data_disk.map(|d| format!("{} ({}) · {} / {} used · {} available · {}", d.mount, d.filesystem, bytes(d.used), bytes(d.total), bytes(d.available), if d.total > 0 { format!("{:.1}% used", percent(d.used, d.total)) } else { "capacity unknown".into() })).unwrap_or_else(|| "unknown".into())}</dd></div>

@@ -518,6 +518,7 @@ pub async fn workers_snapshot(st: &HeadState) -> anyhow::Result<Vec<api::Worker>
                 (None, Some(_)) => api::WorkerStatus::Online,
                 (None, None) => api::WorkerStatus::Offline,
             };
+            let guardian_warning = r.revoked_at.is_none().then(|| st.machines.guardian_warning(id)).flatten();
             Some(api::Worker {
                 id: id.0,
                 name: r.name,
@@ -534,6 +535,7 @@ pub async fn workers_snapshot(st: &HeadState) -> anyhow::Result<Vec<api::Worker>
                 role: r.role,
                 realms: serde_json::from_str(&r.realms).unwrap_or_default(),
                 labels: serde_json::from_str(&r.labels).unwrap_or_default(),
+                guardian_warning,
             })
         })
         .collect())

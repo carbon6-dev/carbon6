@@ -201,6 +201,9 @@ pub struct Worker {
     /// (docs/dev-starts.md §3).
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Recent critical disk pressure reported by the worker, without path details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_warning: Option<String>,
 }
 
 /// `PUT /api/v1/workers/{id}/labels`.

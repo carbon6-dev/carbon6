@@ -17,6 +17,9 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 use sqlx::{Connection, Row, Sqlite, Transaction};
 use tokio::sync::Notify;
 
+#[path = "journal_targets.rs"]
+mod targets;
+
 /// A known live writer or missing stop/identity confirmation, not a storage
 /// or decoding failure. Callers may refuse an operation without stopping its
 /// actor only for this classified ownership barrier.

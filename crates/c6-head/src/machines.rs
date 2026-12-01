@@ -17,6 +17,12 @@ pub(crate) const MAX_SAMPLE_BYTES: usize = 128 * 1024;
 const MAX_QUERY_ROWS: usize = 16_384;
 const MAX_QUERY_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_QUERY_CHUNK: usize = 500;
+const GUARDIAN_PRESSURE_WARNING: &str = "This worker reported critical disk pressure. Session work may be affected.";
+
+struct GuardianReport {
+    message: String,
+    folders: Vec<MachineBuildFolder>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -74,6 +80,7 @@ pub struct Machines {
     tx: mpsc::Sender<(String, MachineSample)>,
     rx: Mutex<Option<mpsc::Receiver<(String, MachineSample)>>>,
     latest: Mutex<HashMap<String, Latest>>,
+    guardian: Mutex<HashMap<c6_core::WorkerId, GuardianReport>>,
     maintenance_cursor: AtomicUsize,
     pub(crate) config: MachineConfig,
     started: Instant,
@@ -129,11 +136,50 @@ impl Machines {
             tx,
             rx: Mutex::new(Some(rx)),
             latest: Mutex::new(latest),
+            guardian: Mutex::new(HashMap::new()),
             maintenance_cursor: AtomicUsize::new(0),
             config,
             started: Instant::now(),
             disk_scan: Arc::new(tokio::sync::Semaphore::new(1)),
         })
+    }
+
+    /// Returns whether this is the first report of an observed episode.
+    pub(crate) fn report_guardian_pressure(
+        &self,
+        worker: c6_core::WorkerId,
+        message: String,
+        mut folders: Vec<MachineBuildFolder>,
+    ) -> bool {
+        folders.sort_by_key(|folder| std::cmp::Reverse(folder.bytes));
+        folders.truncate(10);
+        self.guardian.lock().unwrap().insert(worker, GuardianReport { message, folders }).is_none()
+    }
+
+    pub(crate) fn clear_guardian_pressure(&self, worker: c6_core::WorkerId) -> bool {
+        self.guardian.lock().unwrap().remove(&worker).is_some()
+    }
+
+    pub(crate) fn guardian_warning(&self, worker: c6_core::WorkerId) -> Option<String> {
+        self.guardian.lock().unwrap().contains_key(&worker).then(|| GUARDIAN_PRESSURE_WARNING.to_owned())
+    }
+
+    fn guardian_machine_warnings(&self, worker: c6_core::WorkerId, console: bool) -> Vec<String> {
+        let reports = self.guardian.lock().unwrap();
+        let Some(report) = reports.get(&worker) else { return Vec::new() };
+        let mut warnings = vec![GUARDIAN_PRESSURE_WARNING.to_owned()];
+        if console {
+            warnings.push(report.message.clone());
+            warnings.extend(report.folders.iter().map(|folder| {
+                format!(
+                    "Top disk consumer: {} ({} bytes{})",
+                    folder.path,
+                    folder.bytes,
+                    if folder.partial { ", partial or unidentified" } else { "" }
+                )
+            }));
+        }
+        warnings
     }
 
     /// Never await telemetry on the worker-link ingest/acknowledgement path.
@@ -569,15 +615,18 @@ pub async fn inventory(st: &HeadState, caller: &crate::realms::Caller) -> anyhow
     let observation = |id: &str| observations.get(id).cloned().unwrap_or_default();
     let (last_sample, warnings) = observation("head");
     let disks = last_sample.as_ref().map(|sample| sample.disks.clone()).unwrap_or_default();
-    let (databases, data_disk, update) = if caller.realm.is_none() {
+    let (databases, data_disk, updates) = if caller.realm.is_none() {
         let data = st.data_dir.clone();
         let knowledge = crate::knowledge::dir(st);
         let (databases, data_disk) =
             tokio::task::spawn_blocking(move || (database_sizes(&data, &knowledge), disk_for_path(&data, &disks))).await?;
-        (databases, data_disk, serde_json::to_value(crate::updates::status(st).await?)?)
+        (databases, data_disk, Some(crate::updates::status(st).await?))
     } else {
-        (Vec::new(), None, serde_json::Value::Null)
+        (Vec::new(), None, None)
     };
+    let update = updates.as_ref().map(serde_json::to_value).transpose()?.unwrap_or_default();
+    let mut by_machine: std::collections::HashMap<_, _> =
+        updates.into_iter().flat_map(|u| u.machines).filter(|u| !u.state.is_empty()).map(|u| (u.machine.clone(), u)).collect();
     let mut result = vec![Machine {
         id: "head".into(),
         name: "Head".into(),
@@ -589,6 +638,7 @@ pub async fn inventory(st: &HeadState, caller: &crate::realms::Caller) -> anyhow
         last_sample,
         warnings,
         worker: None,
+        update: by_machine.remove("head"),
         head: caller.realm.is_none().then(|| HeadMachineInfo {
             uptime_secs: st.machines.started.elapsed().as_secs(),
             data_dir: st.data_dir.display().to_string(),
@@ -600,8 +650,12 @@ pub async fn inventory(st: &HeadState, caller: &crate::realms::Caller) -> anyhow
     }];
     for worker in visible {
         let id = worker.id.to_string();
-        let (last_sample, warnings) = observation(&id);
+        let (last_sample, mut warnings) = observation(&id);
+        if worker.status != c6_api::WorkerStatus::Revoked {
+            warnings.extend(st.machines.guardian_machine_warnings(c6_core::WorkerId(worker.id), caller.realm.is_none()));
+        }
         result.push(Machine {
+            update: by_machine.remove(&id),
             id,
             name: worker.name.clone(),
             hostname: worker.hostname.clone(),

@@ -115,6 +115,9 @@ pub struct Machine {
     pub warnings: Vec<String>,
     pub worker: Option<crate::Worker>,
     pub head: Option<HeadMachineInfo>,
+    /// Latest self-update activity, console-only (detail can contain local paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<crate::MachineUpdate>,
 }
 
 fn default_sample_secs() -> u64 {

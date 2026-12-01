@@ -1,6 +1,8 @@
 //! Best-effort machine observations, independent of durable event delivery.
 #[path = "build_folders.rs"]
 pub(crate) mod build_folders;
+#[path = "resource_usage.rs"]
+mod resource_usage;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +45,9 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
     let mut tick = tokio::time::interval(interval(&worker));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_cleanup = None;
+    let usage = Arc::new(std::sync::Mutex::new(resource_usage::Inventory::default()));
+    // Clear a previous connection's report on the first healthy observation.
+    let mut critical_reported = true;
     loop {
         tokio::select! {
             biased;
@@ -82,22 +87,192 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
         if let Ok(sample) = sample {
             let mut paths = worker.sessions.launch_pressure.disk_paths();
             paths.push(worker.state_dir.clone());
+            if let Some(home) = dirs::home_dir() {
+                paths.push(home);
+            }
+            paths.push(std::env::temp_dir());
             let scoped = crate::resource_guardian::scoped_sample(&sample, &paths);
             let forecast = worker.resource_guardian.lock().unwrap().sample(&scoped);
             send_sample(&tx, &sample);
+            if !forecast.disk_critical && critical_reported {
+                if worker.link.call("resource_guardian.pressure", serde_json::json!({"critical": false})).await.is_ok() {
+                    critical_reported = false;
+                }
+            }
+            if forecast.warning || forecast.critical {
+                let available = scoped.disks.iter().map(|d| d.available).min().unwrap_or(0);
+                if let Err(error) = pressure_inventory(&worker, usage.clone(), sample.at_ms, available, forecast.disk_critical).await {
+                    tracing::warn!(%error, "resource pressure inventory deferred");
+                    if forecast.disk_critical {
+                        let notify = worker.resource_guardian.lock().unwrap().needs_critical_notice();
+                        if worker.link.call("resource_guardian.pressure", serde_json::json!({"critical": true, "notify": notify,
+                            "message": format!("Critical resource pressure: {available} bytes available; consumer inventory is unavailable"), "folders": []})).await.is_ok() {
+                            worker.resource_guardian.lock().unwrap().critical_notified();
+                        }
+                    }
+                }
+                critical_reported |= forecast.disk_critical;
+            }
             if last_cleanup.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(300)) {
                 last_cleanup = Some(tokio::time::Instant::now());
                 let available = crate::resource_guardian::disk_for(&scoped, &worker.state_dir).map(|disk| disk.available);
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return,
-                    result = maintain_build_folders(&worker, available, forecast.warning || forecast.critical) => {
+                    result = maintain_build_folders(&worker, usage.clone(), available, forecast.warning || forecast.critical) => {
                         if let Err(error) = result { tracing::debug!(%error, "build folder maintenance skipped"); }
                     }
                 }
             }
         }
     }
+}
+
+/// Advising an idle owner must not depend on cleanup's writer exclusion or
+/// on a complete archive backfill. This read-only pass runs even during work.
+async fn pressure_inventory(
+    worker: &Worker,
+    usage: Arc<std::sync::Mutex<resource_usage::Inventory>>,
+    now_ms: i64,
+    available: u64,
+    critical: bool,
+) -> anyhow::Result<()> {
+    let worker_id = worker.identity.meta.worker_id.to_string();
+    // A full filesystem may reject archive projection writes or backfill.
+    // Continue discovery without attribution instead of hiding its consumers.
+    let (mut places, _) = worker.journal.build_folder_places(&worker_id).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "pressure inventory cannot refresh placement; continuing unowned");
+        (Vec::new(), true)
+    });
+    let mut ids: std::collections::BTreeSet<_> = worker.journal.resource_session_ids().await.unwrap_or_default().into_iter().collect();
+    ids.extend(places.iter().map(|r| r.session_id.clone()).filter(|id| !id.is_empty()));
+    let mut archives = std::collections::BTreeMap::new();
+    for ids in ids.into_iter().collect::<Vec<_>>().chunks(256) {
+        // Unknown/missing context is unavailable, never permission to wake.
+        archives.extend(ids.iter().cloned().map(|id| (id, Some(i64::MAX))));
+        let context = tokio::time::timeout(
+            Duration::from_secs(3),
+            worker.link.call("build_folders.context", serde_json::json!({"session_ids": ids})),
+        )
+        .await;
+        if let Ok(Ok(context)) = context {
+            if let Some(states) = context["sessions"].as_array() {
+                for state in states {
+                    if let Some(id) = state["session_id"].as_str().filter(|id| archives.contains_key(*id)) {
+                        let archived = if state["archived_at_ms"].is_null() {
+                            None
+                        } else {
+                            Some(state["archived_at_ms"].as_i64().unwrap_or(i64::MAX))
+                        };
+                        archives.insert(id.to_owned(), archived);
+                    }
+                }
+            }
+            // Unlike maintenance, advice needs no lifecycle lock or durable
+            // archive write. At zero free bytes that write may be impossible.
+        }
+    }
+    // Archive state is authoritative on the head. Re-resolve ownership after
+    // refreshing it, before waking anyone, including an otherwise idle actor.
+    for place in &mut places {
+        place.archived_at_ms = archives.get(&place.session_id).copied().unwrap_or(Some(i64::MAX));
+    }
+    let mut targets = worker.journal.resource_target_references_with_archives(&worker_id, &archives).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "pressure inventory cannot read target attribution; continuing unowned");
+        Vec::new()
+    });
+    if archives.is_empty() {
+        for target in &mut targets {
+            target.session_id.clear();
+        }
+    }
+    let owners = worker.journal.resource_scope_owners(&archives).await.unwrap_or_default();
+    let (home, temp) = {
+        let overrides = worker.overrides.lock().unwrap();
+        (overrides.guardian_home.clone().or_else(dirs::home_dir), overrides.guardian_temp.clone().unwrap_or_else(std::env::temp_dir))
+    };
+    let state = worker.state_dir.clone();
+    let mut folders = tokio::task::spawn_blocking(move || {
+        let (mut references, _) = build_folders::prepare_references(&state, places);
+        // Workspace-discovered output follows a child's lead too. Resolve the
+        // original managed scope before replacing the attribution session id.
+        for reference in &mut references {
+            reference.session_id = owners.get(&reference.session_id).cloned().unwrap_or_default();
+            reference.archived_at_ms = archives.get(&reference.session_id).copied().unwrap_or(Some(i64::MAX));
+        }
+        // Exact command references are not workspace scopes: do not broaden
+        // them to the repository containing their build output.
+        references.extend(targets.into_iter().filter_map(|mut r| {
+            r.path = r.path.canonicalize().ok()?;
+            r.carbon6_owned = false;
+            Some(r)
+        }));
+        usage.lock().unwrap().advance(home.as_deref(), &temp, &references, now_ms)
+    })
+    .await?;
+    // Generic small directories do not warrant a cleanup card. Marker-proven
+    // output is retained even when small; incomplete sizes remain lower bounds.
+    folders.retain(|folder| !folder.partial || folder.bytes >= 64 * 1024 * 1024);
+    while serde_json::to_vec(&folders)?.len() > 60 * 1024 {
+        folders.pop();
+    }
+    let plan = crate::resource_guardian::plan(&folders);
+    if critical {
+        let notify = worker.resource_guardian.lock().unwrap().needs_critical_notice();
+        let message = format!(
+            "Critical disk/resource pressure: {available} bytes available. Top consumers (incomplete sizes are lower bounds):\n{}",
+            crate::resource_guardian::listing(&folders)
+        );
+        let message: String = message.chars().take(1024).collect();
+        if worker
+            .link
+            .call(
+                "resource_guardian.pressure",
+                serde_json::json!({"critical": true, "notify": notify, "message": message, "folders": folders}),
+            )
+            .await
+            .is_ok()
+        {
+            worker.resource_guardian.lock().unwrap().critical_notified();
+        }
+    }
+    let mut review = plan.foreign;
+    for (session, owned) in &plan.sessions {
+        if worker.resource_guardian.lock().unwrap().needs_notice(session) {
+            match worker.sessions.machine_reclaim_notice(session, &crate::resource_guardian::listing(owned)).await {
+                Ok(()) => worker.resource_guardian.lock().unwrap().begin_followup(session, now_ms, available),
+                Err(error) => {
+                    tracing::debug!(%session, %error, "owner unavailable for reclamation");
+                    // A stopped actor must not silently strand its storage.
+                    review.extend(owned.iter().cloned());
+                }
+            }
+        }
+        let followup_due = worker.resource_guardian.lock().unwrap().followup_due(session, now_ms, available);
+        if followup_due {
+            review.extend(owned.iter().cloned());
+        }
+    }
+    // One worker card includes all unowned and escalated owned consumers;
+    // independent owners must not overwrite one another's review inventory.
+    review.sort_by(|a, b| a.path.cmp(&b.path));
+    review.dedup_by(|a, b| a.path == b.path);
+    review.sort_by_key(|f| std::cmp::Reverse(f.bytes));
+    let inventory_key = reclaim_card_key("review", &review)?;
+    let needs_unowned_card = worker.resource_guardian.lock().unwrap().needs_card(&inventory_key);
+    if !review.is_empty()
+        && needs_unowned_card
+        && worker.link.call("build_folders.cleanup_card", serde_json::json!({"folders": review})).await.is_ok()
+    {
+        worker.resource_guardian.lock().unwrap().card_sent(&inventory_key);
+    }
+    Ok(())
+}
+
+fn reclaim_card_key(owner: &str, folders: &[c6_api::machines::MachineBuildFolder]) -> anyhow::Result<String> {
+    let mut selection: Vec<_> = folders.iter().map(|f| (&f.path, !f.partial)).collect();
+    selection.sort();
+    Ok(format!("{owner}:{}", serde_json::to_string(&selection)?))
 }
 
 fn send_sample(tx: &crate::link::WorkerTx, sample: &MachineSample) {
@@ -231,6 +406,14 @@ pub(crate) async fn remove_build_folders(worker: &Worker, params: serde_json::Va
             !references.iter().any(|r| r.scope && r.path == request.path),
             "a session workspace is not a removable build folder"
         );
+        // A complete byte inventory is not needed to identify an explicitly
+        // selected Cargo root. Large targets routinely exceed the scan budget.
+        // Keep the existing worker-wide writer exclusion and fd-relative,
+        // no-follow bounded removal; never widen this to a containing folder.
+        if !request.incremental_only && request.confirmed && resource_usage::cargo_target(&request.path) {
+            let folder = c6_api::machines::MachineBuildFolder { path: request.path.to_string_lossy().into_owned(), ..Default::default() };
+            return Ok::<_, anyhow::Error>(build_folders::cleanup_with(&[folder], false, |_| false, build_folders::remove_local));
+        }
         let scan_root = if request.incremental_only {
             build_folders::incremental_scan_root(&build_folders::LocalFs, &request.path)
         } else {
@@ -260,7 +443,12 @@ pub(crate) async fn remove_build_folders(worker: &Worker, params: serde_json::Va
     Ok(serde_json::to_value(result)?)
 }
 
-async fn maintain_build_folders(worker: &Worker, available: Option<u64>, pressure_warning: bool) -> anyhow::Result<()> {
+async fn maintain_build_folders(
+    worker: &Worker,
+    usage: Arc<std::sync::Mutex<resource_usage::Inventory>>,
+    available: Option<u64>,
+    pressure_warning: bool,
+) -> anyhow::Result<()> {
     // Archive state belongs to the head, not the worker event stream. Refresh
     // before lifecycle exclusion so a slow head cannot block session starts.
     // A disconnected worker must not trust an old archive after an unarchive.
@@ -300,26 +488,15 @@ async fn maintain_build_folders(worker: &Worker, available: Option<u64>, pressur
                 folder.archived_at_ms = folder.modified_ms;
             }
         }
-        let reclaim = crate::resource_guardian::plan(&scan.folders);
         let (planned, pressure) = maintenance_plan(scan.folders.clone(), warning_percent, c6_core::now_ms(), grace, crate::disk::sample);
         let notice_sessions: Vec<_> = planned.iter().flat_map(|f| f.session_ids.clone()).collect();
         let result = build_folders::cleanup_with(&planned, pressure, |_| false, build_folders::remove_local);
-        Ok::<_, anyhow::Error>((result, notice_sessions, reclaim, scan.folders))
+        Ok::<_, anyhow::Error>((result, notice_sessions, scan.folders))
     })
     .await??;
-    let growth_warning = worker.resource_guardian.lock().unwrap().folders(c6_core::now_ms(), &result.3, available);
-    if pressure_warning || growth_warning {
-        for (session, folders) in &result.2.sessions {
-            if worker.resource_guardian.lock().unwrap().needs_notice(session) {
-                match worker.sessions.machine_reclaim_notice(session, &crate::resource_guardian::listing(folders)).await {
-                    Ok(()) => worker.resource_guardian.lock().unwrap().noticed(session),
-                    Err(error) => tracing::debug!(%error, %session, "reclaim notice deferred"),
-                }
-            }
-        }
-        if !result.2.foreign.is_empty() {
-            let _ = worker.link.call("build_folders.cleanup_card", serde_json::json!({"folders": result.2.foreign})).await;
-        }
+    let growth_warning = worker.resource_guardian.lock().unwrap().folders(c6_core::now_ms(), &result.2, available);
+    if growth_warning && !pressure_warning {
+        pressure_inventory(worker, usage, c6_core::now_ms(), available.unwrap_or(0), false).await?;
     }
     if let Some(notice) = result.0.notice {
         tracing::warn!(%notice, "automatic build folder cleanup");

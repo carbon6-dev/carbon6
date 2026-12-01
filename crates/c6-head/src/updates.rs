@@ -3,11 +3,13 @@
 //! setting), updates itself, and once it runs the new version tells each
 //! worker to update.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
+use anyhow::Context;
 use c6_api as api;
 use c6_core::update::{self as up, Manifest, Method, OnStart, Pending, Restart};
 use c6_core::{WorkerId, now_ms};
@@ -41,6 +43,8 @@ pub struct Updater {
     pub check_error: Mutex<String>,
     pub wake: tokio::sync::Notify,
     on_start: Mutex<Option<OnStart>>,
+    /// Last terminal report per machine when the database cannot write it.
+    unwritten_failures: Mutex<HashMap<String, api::MachineUpdate>>,
 }
 
 impl Updater {
@@ -56,6 +60,7 @@ impl Updater {
             check_error: Mutex::default(),
             wake: tokio::sync::Notify::new(),
             on_start: Mutex::default(),
+            unwritten_failures: Mutex::default(),
         }
     }
 
@@ -68,11 +73,16 @@ impl Updater {
     }
 
     fn exe_method(&self) -> (PathBuf, Method) {
+        let (exe, method) = self.probe_method();
+        (exe, method.unwrap_or(Method::Tarball))
+    }
+
+    fn probe_method(&self) -> (PathBuf, std::io::Result<Method>) {
         match &self.exe {
-            Some(exe) => (exe.clone(), up::method(exe, false)),
+            Some(exe) => (exe.clone(), up::method_for_update(exe, false)),
             None => {
                 let exe = std::env::current_exe().and_then(|e| e.canonicalize()).unwrap_or_default();
-                let m = up::method(&exe, cfg!(debug_assertions));
+                let m = up::method_for_update(&exe, cfg!(debug_assertions));
                 (exe, m)
             }
         }
@@ -370,6 +380,47 @@ async fn set_state(st: &HeadState, version: &str, state: &str, detail: &str) -> 
 
 async fn machine(st: &HeadState, machine: &str, version: &str, state: &str, method: &str, detail: &str) -> anyhow::Result<()> {
     let now = now_ms();
+    let result = write_machine(st, machine, version, state, method, detail, now).await;
+    let mut failures = st.updates.unwritten_failures.lock().unwrap();
+    match result {
+        Err(e) if matches!(state, "failed" | "rolled_back") => {
+            warn!(machine, version, "keeping the update failure in memory: {e:#}; {detail}");
+            if failures.get(machine).is_none_or(|f| f.updated_at <= now) {
+                failures.insert(
+                    machine.into(),
+                    api::MachineUpdate {
+                        machine: machine.into(),
+                        version: version.into(),
+                        state: state.into(),
+                        method: method.into(),
+                        detail: detail.into(),
+                        updated_at: now,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        Err(e) => return Err(e),
+        Ok(()) => {
+            if failures.get(machine).is_some_and(|f| f.updated_at <= now) {
+                failures.remove(machine);
+            }
+        }
+    }
+    drop(failures);
+    st.registry.bump();
+    Ok(())
+}
+
+async fn write_machine(
+    st: &HeadState,
+    machine: &str,
+    version: &str,
+    state: &str,
+    method: &str,
+    detail: &str,
+    now: i64,
+) -> anyhow::Result<()> {
     // Carry the start of a pending drain across superseding edge builds.
     // A successful update is the newest row in state done, so the next
     // wait starts afresh; historical waiting rows do not revive its clock.
@@ -404,7 +455,6 @@ async fn machine(st: &HeadState, machine: &str, version: &str, state: &str, meth
     .bind(deadline)
     .execute(&st.store.pool)
     .await?;
-    st.registry.bump();
     Ok(())
 }
 
@@ -488,7 +538,7 @@ pub async fn answer(st: &HeadState, version: &str, option: Option<&str>) -> anyh
 /// Updates to `version` now (whatever the setting says).
 pub async fn apply(st: &HeadState, version: &str) -> anyhow::Result<()> {
     let rel = release(st, version).await?.ok_or_else(|| not_found(format!("no release {version} found")))?;
-    if rel.state == "applying" {
+    if rel.state == "applying" && !head_failed(st, version).await? {
         return Ok(());
     }
     // Trying again: what failed before is tried again.
@@ -497,6 +547,7 @@ pub async fn apply(st: &HeadState, version: &str) -> anyhow::Result<()> {
         .execute(&st.store.pool)
         .await?;
     set_state(st, version, "approved", "").await?;
+    st.updates.unwritten_failures.lock().unwrap().retain(|_, f| f.version != version);
     crate::decisions::settle_ref(st, &reference(version), "answered", json!({"option": "Update now"}), "updates").await;
     st.updates.wake.notify_one();
     Ok(())
@@ -548,18 +599,41 @@ async fn drive(st: &HeadState) -> anyhow::Result<()> {
 }
 
 async fn update_head(st: &HeadState, rel: &Rel) -> anyhow::Result<()> {
-    if matches!(rel.state.as_str(), "failed") {
+    if rel.state == "failed" || head_failed(st, &rel.version).await? {
         return Ok(());
     }
-    let (exe, method) = st.updates.exe_method();
+    let (exe, method) = st.updates.probe_method();
     let v = &rel.version;
-    set_state(st, v, "applying", "").await?;
-    let fail = async |detail: String| -> anyhow::Result<()> {
-        machine(st, "head", v, "failed", method.name(), &detail).await?;
-        set_state(st, v, "failed", &format!("the head: {detail}")).await
+    let label = method.as_ref().map_or("tarball", Method::name);
+    let result = match method.context("checking the install filesystem") {
+        Ok(method) => install_head(st, rel, &exe, &method).await,
+        Err(e) => Err(e),
     };
-    if method == Method::Source {
-        return fail("built from source: update it yourself, and the workers follow".into()).await;
+    if let Err(e) = result {
+        let detail = format!("{e:#}");
+        warn!(version = v, "updating the head: {detail}");
+        machine(st, "head", v, "failed", label, &detail).await?;
+        set_state(st, v, "failed", &format!("the head: {detail}")).await?;
+    }
+    Ok(())
+}
+
+async fn head_failed(st: &HeadState, version: &str) -> anyhow::Result<bool> {
+    if st.updates.unwritten_failures.lock().unwrap().get("head").is_some_and(|f| f.version == version) {
+        return Ok(true);
+    }
+    Ok(sqlx::query_scalar::<_, String>("SELECT state FROM update_machines WHERE machine = 'head' AND version = ?")
+        .bind(version)
+        .fetch_optional(&st.store.pool)
+        .await?
+        .is_some_and(|s| matches!(s.as_str(), "failed" | "rolled_back")))
+}
+
+async fn install_head(st: &HeadState, rel: &Rel, exe: &std::path::Path, method: &Method) -> anyhow::Result<()> {
+    let v = &rel.version;
+    set_state(st, v, "applying", "").await.context("recording the update attempt")?;
+    if *method == Method::Source {
+        anyhow::bail!("built from source: update it yourself, and the workers follow");
     }
     // It restarted for this version, and runs the old one still: not again.
     let before: Option<String> = sqlx::query_scalar("SELECT state FROM update_machines WHERE machine = 'head' AND version = ?")
@@ -567,23 +641,15 @@ async fn update_head(st: &HeadState, rel: &Rel) -> anyhow::Result<()> {
         .fetch_optional(&st.store.pool)
         .await?;
     if matches!(before.as_deref(), Some("restarting" | "installing")) {
-        return fail(format!("it restarted, and still runs {}", ver(st))).await;
+        anyhow::bail!("it restarted, and still runs {}", ver(st));
     }
-    machine(st, "head", v, "downloading", method.name(), "").await?;
-    let asset = match &method {
+    machine(st, "head", v, "downloading", method.name(), "").await.context("recording the download stage")?;
+    let asset = match method {
         // Homebrew installs a release itself; an edge build is put in place.
-        Method::Brew { .. } if !up::in_place(&method, &rel.manifest) => None,
-        _ => match download(st, rel, "c6h", &method).await {
-            Ok(a) => Some(a),
-            Err(e) => return fail(format!("{e:#}")).await,
-        },
+        Method::Brew { .. } if !up::in_place(method, &rel.manifest) => None,
+        _ => Some(download(st, rel, "c6h", method).await.context("downloading the head update")?),
     };
-    machine(st, "head", v, "installing", method.name(), "").await?;
-    // Persist before an installer can restart this process. The replacement
-    // head and parents must not mistake the attachment gap for dead work.
-    let until = now_ms() + crate::liveness::PLANNED_RESTART_MS;
-    st.store.set_setting(crate::liveness::HEAD_RESTART_UNTIL, &until.to_string()).await?;
-    st.registry.expect_restart(until);
+    machine(st, "head", v, "installing", method.name(), "").await.context("recording the install stage")?;
     // Before installing: a .deb's postinst restarts the head mid-install.
     let pending = dir(&st.data_dir);
     Pending {
@@ -591,24 +657,37 @@ async fn update_head(st: &HeadState, rel: &Rel) -> anyhow::Result<()> {
         to: v.clone(),
         state: "installed".into(),
         started_at: now_ms(),
-        in_place: up::in_place(&method, &rel.manifest),
+        in_place: up::in_place(method, &rel.manifest),
         ..Default::default()
     }
-    .save(&pending)?;
+    .save(&pending)
+    .context("saving pending update state")?;
+    // Persist before an installer can restart this process. The replacement
+    // head and parents must not mistake the attachment gap for dead work.
+    let until = now_ms() + crate::liveness::PLANNED_RESTART_MS;
+    if let Err(e) = st.store.set_setting(crate::liveness::HEAD_RESTART_UNTIL, &until.to_string()).await {
+        Pending::clear(&pending);
+        return Err(e).context("recording the planned restart");
+    }
+    st.registry.expect_restart(until);
     let (m, raw, sig) = (rel.manifest.clone(), rel.raw.clone(), rel.sig.clone());
-    let (exe2, method2) = (exe.clone(), method.clone());
+    let (exe2, method2) = (exe.to_owned(), method.clone());
     let done = tokio::task::spawn_blocking(move || {
         up::install(&method2, "c6h", &exe2, &m, (raw.as_bytes(), &sig), asset.as_ref().map(|(n, b)| (n.as_str(), b.as_slice())))
     })
-    .await?;
+    .await
+    .context("joining the update installer")
+    .and_then(|result| result.map_err(anyhow::Error::msg));
     let restart = match done {
         Ok(r) => r,
         Err(e) => {
             Pending::clear(&pending);
-            return fail(e).await;
+            return Err(e);
         }
     };
-    machine(st, "head", v, "restarting", method.name(), "").await?;
+    if let Err(e) = machine(st, "head", v, "restarting", method.name(), "").await {
+        warn!(version = v, "recording the head restart after installing: {e:#}");
+    }
     info!(to = %v, "updated the head; restarting");
     if restart == Restart::Exit {
         st.updates.restart.store(true, Ordering::SeqCst);
@@ -637,8 +716,14 @@ async fn workers(st: &HeadState, rel: &Rel) -> anyhow::Result<()> {
         .bind(v)
         .fetch_all(&st.store.pool)
         .await?;
-    let mut states: std::collections::HashMap<String, (String, i64)> =
+    let mut states: HashMap<String, (String, i64)> =
         rows.iter().map(|r| (r.get("machine"), (r.get("state"), r.get("updated_at")))).collect();
+    let failures = st.updates.unwritten_failures.lock().unwrap().clone();
+    for (id, f) in &failures {
+        if f.version == *v && states.get(id).is_none_or(|(_, at)| *at <= f.updated_at) {
+            states.insert(id.clone(), (f.state.clone(), f.updated_at));
+        }
+    }
     let now = now_ms();
     let mut in_flight = 0;
     let mut left = 0;
@@ -679,7 +764,7 @@ async fn workers(st: &HeadState, rel: &Rel) -> anyhow::Result<()> {
             .fetch_optional(&st.store.pool)
             .await?
             .is_some();
-        if started {
+        if started || failures.get(&w.id).is_some_and(|f| f.version == *v) {
             continue;
         }
         machine(st, &w.id, v, "waiting", "", "").await?;
@@ -798,6 +883,21 @@ pub async fn status(st: &HeadState) -> anyhow::Result<api::Updates> {
         let r = latest(w.id.clone()).await?;
         machines.push(as_api(w.id, w.name, w.version.unwrap_or_default(), r));
     }
+    let failures = st.updates.unwritten_failures.lock().unwrap();
+    for machine in &mut machines {
+        if let Some(failed) = failures.get(&machine.machine).filter(|f| f.updated_at >= machine.updated_at) {
+            machine.version.clone_from(&failed.version);
+            machine.state.clone_from(&failed.state);
+            if !failed.method.is_empty() {
+                machine.method.clone_from(&failed.method);
+            }
+            machine.detail.clone_from(&failed.detail);
+            machine.updated_at = failed.updated_at;
+            machine.waiting_since = None;
+            machine.deadline_ms = None;
+        }
+    }
+    drop(failures);
     let checked = st.updates.checked_at.load(Ordering::SeqCst);
     Ok(api::Updates {
         version: ver(st).to_owned(),
@@ -812,6 +912,46 @@ pub async fn status(st: &HeadState) -> anyhow::Result<api::Updates> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn machine_inventory_keeps_the_failure_reason_when_the_status_write_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: temp.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        let target = "999.1.0";
+        let detail = "unpacking the archive: No space left on device";
+        machine(st, "head", target, "installing", "tarball", "").await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TRIGGER reject_update_failure BEFORE UPDATE ON update_machines
+             WHEN new.machine = 'head' AND new.state = 'failed'
+             BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;",
+        )
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+        machine(st, "head", target, "failed", "tarball", detail).await.unwrap();
+        assert!(head_failed(st, target).await.unwrap());
+        let console = crate::machines::inventory(st, &crate::realms::Caller::root()).await.unwrap();
+        let update = console[0].update.as_ref().unwrap();
+        assert_eq!((update.state.as_str(), update.version.as_str(), update.detail.as_str()), ("failed", target, detail));
+        let realm = crate::machines::inventory(st, &crate::realms::Caller::in_realm(crate::realms::ROOT)).await.unwrap();
+        assert!(realm[0].update.is_none());
+
+        machine(st, "head", target, "done", "tarball", "").await.unwrap();
+        assert!(!head_failed(st, target).await.unwrap());
+        let status = status(st).await.unwrap();
+        assert_eq!(status.machines[0].state, "done");
+        assert!(status.machines[0].detail.is_empty());
+    }
 
     #[tokio::test]
     async fn drain_migration_recovers_superseded_waits_but_not_successful_ones() {

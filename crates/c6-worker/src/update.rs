@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use c6_core::now_ms;
 use c6_core::update::{self as up, Method, OnStart, Pending, Restart};
 use serde_json::{Value, json};
@@ -65,14 +66,19 @@ fn dir(worker: &Worker) -> PathBuf {
 /// The binary to replace and how it was installed. Debug builds (tests)
 /// may name another binary on the worker.
 fn exe_method(w: &Worker) -> (PathBuf, Method) {
+    let (exe, method) = probe_method(w);
+    (exe, method.unwrap_or(Method::Tarball))
+}
+
+fn probe_method(w: &Worker) -> (PathBuf, std::io::Result<Method>) {
     if cfg!(debug_assertions)
         && let Some(exe) = w.overrides.lock().unwrap().update_exe.clone()
     {
-        let m = up::method(&exe, false);
+        let m = up::method_for_update(&exe, false);
         return (exe, m);
     }
     let exe = std::env::current_exe().and_then(|e| e.canonicalize()).unwrap_or_default();
-    let m = up::method(&exe, cfg!(debug_assertions));
+    let m = up::method_for_update(&exe, cfg!(debug_assertions));
     (exe, m)
 }
 
@@ -161,10 +167,16 @@ pub async fn apply(worker: &Arc<Worker>, p: &Value) -> anyhow::Result<Value> {
     let w = worker.clone();
     tokio::spawn(async move {
         loop {
-            let Some(t) = current(&w) else { return };
-            let Err(e) = run(&w).await else { return };
+            let Some(t) = wait_target(&w).await else { return };
+            let (exe, method) = probe_method(&w);
+            let label = method.as_ref().map_or("tarball", Method::name);
+            let result = match method.context("checking the install filesystem") {
+                Ok(method) => run(&w, &t, &exe, &method).await,
+                Err(e) => Err(e),
+            };
+            let Err(e) = result else { return };
             warn!(to = %t.m.version, "updating: {e:#}");
-            say(&w, &t.m.version, "failed", &format!("{e:#}")).await;
+            say(&w, &t.m.version, "failed", label, &format!("{e:#}")).await;
             // A newer one came while this failed: try that.
             let mut slot = w.update.target.lock().unwrap();
             if slot.as_ref().is_none_or(|n| n.m.version == t.m.version) {
@@ -190,8 +202,8 @@ fn drain_now(w: &Worker) -> i64 {
 }
 
 /// Tells the head how the update goes (`update.status`).
-async fn say(w: &Worker, version: &str, state: &str, detail: &str) {
-    let r = json!({"version": version, "state": state, "method": exe_method(w).1.name(), "detail": detail});
+async fn say(w: &Worker, version: &str, state: &str, method: &str, detail: &str) {
+    let r = json!({"version": version, "state": state, "method": method, "detail": detail});
     if let Err(e) = w.link.call("update.status", r).await {
         warn!("telling the head how the update goes: {e:#}");
     }
@@ -214,35 +226,38 @@ pub fn now(worker: &Worker) -> anyhow::Result<Value> {
     Ok(json!({"version": t.m.version}))
 }
 
-/// Updates to the newest target, once idle.
-async fn run(w: &Arc<Worker>) -> anyhow::Result<()> {
-    let (exe, method) = exe_method(w);
-    if method == Method::Source {
-        anyhow::bail!("built from source: update it yourself");
-    }
+/// Select the actual attempt after waiting, so failures are reported against
+/// that release even if a newer target supersedes one that was draining.
+async fn wait_target(w: &Worker) -> Option<Target> {
     // Idle first: no session in the middle of a turn (or the deadline).
     // The head may name a newer release meanwhile.
     // Waits for all work a restart would cut short, background work
     // included (docs/restarts.md §2), and says what it waits on.
     let mut said = (String::new(), Vec::new());
-    let t = loop {
-        let t = current(w).ok_or_else(|| anyhow::anyhow!("no release to update to"))?;
+    loop {
+        let t = current(w)?;
         let holding = w.sessions.holding();
         if holding.is_empty() || drain_now(w) >= t.deadline {
-            break t;
+            return Some(t);
         }
         if (t.m.version.as_str(), &holding) != (said.0.as_str(), &said.1) {
             say_holding(w, &t.m.version, &holding).await;
             said = (t.m.version.clone(), holding);
         }
         tokio::time::sleep(Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 15 })).await;
-    };
+    }
+}
+
+async fn run(w: &Arc<Worker>, t: &Target, exe: &std::path::Path, method: &Method) -> anyhow::Result<()> {
+    if *method == Method::Source {
+        anyhow::bail!("built from source: update it yourself");
+    }
     let (m, signed, base) = (&t.m, (t.raw.as_str(), t.sig.as_slice()), t.base.as_str());
     let v = m.version.as_str();
-    say(w, v, "downloading", "").await;
-    let asset = match &method {
+    say(w, v, "downloading", method.name(), "").await;
+    let asset = match method {
         // Homebrew installs a release itself; an edge build is put in place.
-        Method::Brew { .. } if !up::in_place(&method, m) => None,
+        Method::Brew { .. } if !up::in_place(method, m) => None,
         _ => {
             let (name, sum) = up::asset(m, "c6w", method.name(), std::env::consts::OS, std::env::consts::ARCH)
                 .ok_or_else(|| anyhow::anyhow!("the release has no c6w for {} {}", std::env::consts::OS, std::env::consts::ARCH))?;
@@ -260,31 +275,29 @@ async fn run(w: &Arc<Worker>) -> anyhow::Result<()> {
             Some((name, bytes))
         }
     };
-    // Await the head's durable installing acknowledgement before the
-    // installer can disconnect us. Liveness treats this as a planned,
-    // bounded restart, not an unexplained disappearance. Older heads still
-    // understand the ordinary update status.
-    say(w, v, "installing", "planned restart; waiting for worker reattachment").await;
     // Before installing: a .deb's postinst restarts the worker mid-install.
     Pending {
         from: version(w),
         to: m.version.clone(),
         state: "installed".into(),
         started_at: now_ms(),
-        in_place: up::in_place(&method, m),
+        in_place: up::in_place(method, m),
         ..Default::default()
     }
-    .save(&dir(w))?;
-    let (m2, raw, sig, exe2, method2) = (m.clone(), signed.0.to_owned(), signed.1.to_vec(), exe.clone(), method.clone());
+    .save(&dir(w))
+    .context("saving pending update state")?;
+    // Await the head's installing acknowledgement before the installer can
+    // disconnect us. Liveness treats this as a planned, bounded restart.
+    say(w, v, "installing", method.name(), "planned restart; waiting for worker reattachment").await;
+    let (m2, raw, sig, exe2, method2) = (m.clone(), signed.0.to_owned(), signed.1.to_vec(), exe.to_owned(), method.clone());
     let restart = tokio::task::spawn_blocking(move || {
         up::install(&method2, "c6w", &exe2, &m2, (raw.as_bytes(), &sig), asset.as_ref().map(|(n, b)| (n.as_str(), b.as_slice())))
     })
-    .await?
-    .map_err(|e| {
-        Pending::clear(&dir(w));
-        anyhow::anyhow!(e)
-    })?;
-    say(w, v, "restarting", "").await;
+    .await
+    .context("joining the update installer")
+    .and_then(|result| result.map_err(anyhow::Error::msg))
+    .inspect_err(|_| Pending::clear(&dir(w)))?;
+    say(w, v, "restarting", method.name(), "").await;
     info!(to = %m.version, "updated; restarting");
     if restart == Restart::Exit {
         w.update.restart.store(true, Ordering::SeqCst);

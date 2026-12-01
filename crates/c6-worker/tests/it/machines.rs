@@ -48,6 +48,15 @@ async fn worker_samples_reach_machine_inventory_and_history() {
     let enrollment = c6_head::api::new_enrollment(&head.state, Some("telemetry-worker")).await.unwrap();
     enroll::enroll(&enrollment.token).await.unwrap().save(worker_dir.path()).unwrap();
     let worker = crate::open_worker(worker_dir.path()).await;
+    let synthetic_home = worker_dir.path().join("synthetic-home");
+    let synthetic_temp = worker_dir.path().join("synthetic-temp");
+    std::fs::create_dir_all(&synthetic_home).unwrap();
+    std::fs::create_dir_all(&synthetic_temp).unwrap();
+    {
+        let mut overrides = worker.overrides.lock().unwrap();
+        overrides.guardian_home = Some(synthetic_home);
+        overrides.guardian_temp = Some(synthetic_temp);
+    }
     let worker_id = worker.identity.meta.worker_id.to_string();
     let sample = MachineSample {
         at_ms: c6_core::now_ms(),
