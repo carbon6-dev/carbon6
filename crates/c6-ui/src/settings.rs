@@ -1585,7 +1585,7 @@ fn DecisionBackfillSettings() -> impl IntoView {
                         <form on:submit=save on:input=move |_| { saved.set(false); error.set(None); }>
                             <fieldset class="space-y-2" disabled=move || pending.get()>
                                 <label class="flex items-center gap-2 text-sm">
-                                    <input type="checkbox" node_ref=enabled prop:checked=settings.enabled />
+                                    <input type="checkbox" class=crate::components::CHECKBOX node_ref=enabled prop:checked=settings.enabled />
                                     "Allow upgrade backfill and on-demand retries"
                                 </label>
                                 <div class="grid gap-2 @lg/settings:grid-cols-3">

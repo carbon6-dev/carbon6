@@ -10963,8 +10963,9 @@ mod route_tool_tests {
         let dir = tempfile::tempdir().unwrap();
         let spec = spec();
         let system = build_system_prompt(&spec.base_prompt, dir.path(), "2026-10-30");
+        let guidance = format!("{DECISION_GUIDANCE_HEADING}{}{DECISION_GUIDANCE_END}", c6_api::prompts::DECISION_GUIDANCE.trim());
         let expected = format!(
-            "{system}\n\n# Memory\n\nNotes kept across sessions. They may be out of date: trust what you observe, and keep them current. When you learn \
+            "{system}{guidance}\n\n# Memory\n\nNotes kept across sessions. They may be out of date: trust what you observe, and keep them current. When you learn \
              something durable (how a machine or project is set up, where things are, the user's preferences), save it with the remember \
              tool, scoped to one of this session's labels () or to every session; correct a note by passing its id as replaces, and \
              remove wrong ones with forget.\n- [n1] (all) A useful note\n\n\n# Memex\n\nKnown facts.\n\n# Secrets\n\n\
@@ -10983,7 +10984,16 @@ mod route_tool_tests {
 
         let limited = CreateSession { tools: vec!["read".into()], ..spec };
         let built = own_runtime(&link, "s", &limited, dir.path(), &[], system, "startup").await;
-        for absent in ["You have tools to", "- Use the dedicated tools", "remember", "forget", "# Secrets", "# Skills", "# Task cards"] {
+        for absent in [
+            "You have tools to",
+            "- Use the dedicated tools",
+            "remember",
+            "forget",
+            "# Secrets",
+            "# Skills",
+            "# Task cards",
+            "# Asking for decisions",
+        ] {
             assert!(!built.prompt.contains(absent), "{absent}: {}", built.prompt);
         }
         assert!(built.prompt.contains("[n1] (all) A useful note") && built.prompt.contains("Known facts."));
