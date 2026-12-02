@@ -848,6 +848,8 @@ mod tests {
         };
         let worker = Worker::open_with_resource_sampler(&state, identity, crate::ResourceMeasurement::default).await.unwrap();
         let home = root.join("synthetic-home");
+        let telemetry = (worker.machine_sampler.lock().unwrap())(&[]);
+        assert!(telemetry.disks.is_empty() && telemetry.memory_total == 0, "deterministic workers must not sample host pressure");
         let temp = root.join("synthetic-temp");
         std::fs::create_dir(&home).unwrap();
         std::fs::create_dir(&temp).unwrap();

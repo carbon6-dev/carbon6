@@ -7,7 +7,7 @@ use c6_api::{Connection, Session};
 use c6_head::HeadConfig;
 use c6_head::catalog::{NOT_OPERATIONS, Scope, Via, ops, scope};
 use c6_testkit::{MockLlm, Reply, eventually};
-use c6_worker::{ConnState, Identity, Worker, conn, enroll};
+use c6_worker::{ConnState, conn, enroll};
 use reqwest::{Method as M, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -63,7 +63,7 @@ async fn realm_pages_stay_in_their_realm() {
     // Home has one of everything, marked; lab is empty.
     let e = c6_head::api::new_enrollment(&head.state, None).await.unwrap();
     enroll::enroll(&e.token).await.unwrap().save(state.path()).unwrap();
-    let worker = Worker::open(state.path(), Identity::load(state.path()).unwrap()).await.unwrap();
+    let worker = crate::open_worker(state.path()).await;
     let (tx, mut rx) = watch::channel(ConnState::Connecting);
     let stop = CancellationToken::new();
     tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));

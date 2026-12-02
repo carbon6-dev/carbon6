@@ -11,7 +11,7 @@ use c6_api::{Connection, Decision, Event, EventKind, Session};
 use c6_head::HeadConfig;
 use c6_testkit::eventually;
 use c6_testkit::{MockLlm, Reply};
-use c6_worker::{ConnState, Identity, Worker, conn, enroll};
+use c6_worker::{ConnState, conn, enroll};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -56,7 +56,7 @@ async fn decisions_answer_what_waits() {
     let http = reqwest::Client::new();
     let e = c6_head::api::new_enrollment(&head.state, None).await.unwrap();
     enroll::enroll(&e.token).await.unwrap().save(state.path()).unwrap();
-    let worker = Worker::open(state.path(), Identity::load(state.path()).unwrap()).await.unwrap();
+    let worker = crate::open_worker(state.path()).await;
     let (tx, mut rx) = watch::channel(ConnState::Connecting);
     let stop = CancellationToken::new();
     tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));

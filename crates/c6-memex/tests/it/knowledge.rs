@@ -18,7 +18,9 @@ async fn node(head: &c6_head::Head, _memex: bool, stop: &CancellationToken) -> (
     let dir = tempfile::tempdir().unwrap();
     let e = c6_head::api::new_enrollment(&head.state, Some("build-1")).await.unwrap();
     enroll::enroll(&e.token).await.unwrap().save(dir.path()).unwrap();
-    let w = Worker::open(dir.path(), Identity::load(dir.path()).unwrap()).await.unwrap();
+    let w = Worker::open_with_resource_sampler(dir.path(), Identity::load(dir.path()).unwrap(), c6_worker::ResourceMeasurement::default)
+        .await
+        .unwrap();
     let (tx, mut rx) = watch::channel(ConnState::Connecting);
     tokio::spawn(conn::run(w.clone(), tx, stop.clone()));
     c6_testkit::within("the worker to attach", rx.wait_for(|s| matches!(s, ConnState::Attached { .. }))).await.unwrap();

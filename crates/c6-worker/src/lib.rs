@@ -132,14 +132,17 @@ impl Worker {
         Self::open_with_gate(state_dir, identity, resource_pressure::Gate::for_state(state_dir)).await
     }
 
-    /// Constructor for in-process tests that require deterministic measurements.
+    /// Constructor for in-process tests that require deterministic measurements
+    /// and telemetry. Pressure tests can inject telemetry with `set_machine_sampler`.
     #[doc(hidden)]
     pub async fn open_with_resource_sampler(
         state_dir: &Path,
         identity: Identity,
         sample: impl Fn() -> ResourceMeasurement + Send + Sync + 'static,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::open_with_gate(state_dir, identity, resource_pressure::Gate::new(sample)).await
+        let worker = Self::open_with_gate(state_dir, identity, resource_pressure::Gate::new(sample)).await?;
+        worker.set_machine_sampler(c6_api::machines::MachineSample::default);
+        Ok(worker)
     }
 
     async fn open_with_gate(state_dir: &Path, identity: Identity, gate: resource_pressure::Gate) -> anyhow::Result<Arc<Self>> {

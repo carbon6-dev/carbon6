@@ -356,6 +356,10 @@ fn script_paths(script: &str, cwd: Option<&Path>, home: Option<&Path>) -> (Vec<P
             }
         }
     }
+    // An absolute exported hint and Cargo's use of it refer to one output,
+    // not two consumers. Keep the bounded parser result deterministic.
+    paths.sort();
+    paths.dedup();
     (paths, preserves_cwd)
 }
 
