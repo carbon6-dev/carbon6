@@ -108,6 +108,25 @@ You often ask for a quality in one implementation: "make sure memory is accounte
 
 So directives don't each become a watcher (which would multiply watchers and cost). They become memory notes that one review watcher enforces. A standard that never finds anything, or that a mechanical check now covers, is proposed for retirement in the weekly roll-up.
 
+### Reviewing suggestions without blocking work
+
+Memory, scope, policy and routing suggestions are **housekeeping**, not agent
+blockers. They belong in Decisions → Review with a deterministic recommendation,
+per-item overrides and a batch recommended-action control. They must not notify
+or increase the waiting-on-you badge. A recommendation is advice, never consent.
+
+Every option names its actual effect. Accepting a memory or standing standard
+uses the existing human-accepted memory path. A policy or routing proposal that
+cannot apply its edit automatically must say **Agree (I'll change it in
+Settings)**, explicitly describe agreement-only behavior and link to Settings;
+it must not call that action “Allow” or imply the setting changed.
+
+Old suggestions can be closed as stale and replacements can supersede earlier
+cards. Those closures never become rulings delivered to an agent. See
+[Decision cards](decisions.md) for structured explanations, lifecycle semantics
+and measurements. Prompt or routing improvements remain human-accepted settings
+proposals, not automatic changes inferred from Review answers.
+
 ## 8. What makes it work rather than nag
 
 - **Cheap by design.** It wakes only on moments that matter, reads only what changed, uses a small model and stays within a budget. When nothing changed, it skips without calling a model.

@@ -166,7 +166,8 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             "decision" if !params["push_approval"].is_null() => {
                 crate::decisions::push_approval(st, &session, &params["push_approval"]).await
             }
-            "todo" | "todo_resolve" | "decision" => crate::decisions::from_session(st, &target, what, &params).await,
+            "decision" | "decision_withdraw" => crate::decisions::from_session(st, &session.id, what, &params).await,
+            "todo" | "todo_resolve" => crate::decisions::from_session(st, &target, what, &params).await,
             // Task cards (docs/task-cards.md).
             "task_propose" | "task_withdraw" => crate::decisions::task_card(st, &target, what, &params).await,
             // The API reference, for agents writing integrations.

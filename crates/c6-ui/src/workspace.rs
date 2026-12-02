@@ -111,6 +111,9 @@ pub enum View {
     Contacts,
     Photos,
     Decisions,
+    Decision {
+        id: i64,
+    },
     /// Work you mean to finish (docs/work.md); with an id, that piece.
     Work {
         #[serde(default)]
@@ -201,7 +204,7 @@ impl View {
             Self::Calendar => "calendar",
             Self::Contacts => "contacts",
             Self::Photos => "photos",
-            Self::Decisions => "decisions",
+            Self::Decisions | Self::Decision { .. } => "decisions",
             Self::Work { .. } => "work",
             Self::Projects { .. } => "projects",
             Self::Docs { .. } => "docs",
@@ -279,6 +282,7 @@ impl View {
             View::Contacts => "/contacts".into(),
             View::Photos => "/photos".into(),
             View::Decisions => "/decisions".into(),
+            View::Decision { id } => format!("/decisions/{id}"),
             View::Work { id } if id.is_empty() => "/work".into(),
             View::Work { id } => format!("/work/{id}"),
             View::Projects { id } if id.is_empty() => "/projects".into(),
@@ -390,6 +394,7 @@ impl View {
             ["contacts"] => View::Contacts,
             ["photos"] => View::Photos,
             ["decisions"] | ["todos"] => View::Decisions,
+            ["decisions", id] => id.parse::<i64>().ok().filter(|id| *id > 0).map_or(View::Decisions, |id| View::Decision { id }),
             ["work"] => View::Work { id: String::new() },
             ["work", id] => View::Work { id: (*id).to_owned() },
             ["projects"] => View::Projects { id: String::new() },
@@ -458,6 +463,7 @@ impl View {
             View::Contacts => "Contacts".into(),
             View::Photos => "Photos".into(),
             View::Decisions => "Decisions".into(),
+            View::Decision { id } => format!("Decision #{id}"),
             View::Work { id } if id.is_empty() => "Work".into(),
             View::Work { .. } => "Work item".into(),
             View::Projects { id } if id.is_empty() => "Projects".into(),
@@ -4964,6 +4970,7 @@ fn render_view(view: View) -> AnyView {
                     View::Contacts => (move || { crate::api::realm().track(); view! { <crate::contacts::ContactsPage /> } }).into_any(),
                     View::Photos => view! { <crate::photos::PhotosPage /> }.into_any(),
                     View::Decisions => view! { <crate::decisions::DecisionsPage /> }.into_any(),
+                    View::Decision { id } => view! { <crate::decisions::DecisionPage id /> }.into_any(),
                     View::Work { id } if id.is_empty() => view! { <crate::work::WorkPage /> }.into_any(),
                     View::Work { id } => view! { <crate::work::WorkItemPage id=id.clone() /> }.into_any(),
                     View::Projects { id } if id.is_empty() => view! { <crate::projects::ProjectsPage /> }.into_any(),

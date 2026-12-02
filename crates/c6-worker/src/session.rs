@@ -9188,6 +9188,7 @@ fn builtin_tools(
     tools.push(Arc::new(c6_tools::knowledge::TodoAdd::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::TodoResolve::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::DecisionRequest::new(profile == ToolProfile::Claude)));
+    tools.push(Arc::new(c6_tools::knowledge::DecisionWithdraw::new(profile == ToolProfile::Claude)));
     // Work for another session, proposed as a card (docs/task-cards.md).
     tools.push(Arc::new(c6_tools::knowledge::TaskPropose::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::TaskWithdraw::new(profile == ToolProfile::Claude)));
@@ -9543,7 +9544,7 @@ fn claude_code_system_prompt(spec: &CreateSession, labels: &[String], tools: &[A
 
 /// carbon6's guidance for the tools a Claude Code session gets, which its
 /// own system prompt carries in carbon6's loop: memory (with the notes),
-/// task cards, the memex brief.
+/// task cards, decisions, and the memex brief.
 fn claude_code_guidance(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>]) -> String {
     let mut out = CLAUDE_CODE_INTRO.to_owned();
     if has_tool(tools, "remember") || has_tool(tools, "forget") {
@@ -9557,6 +9558,7 @@ fn claude_code_guidance(spec: &CreateSession, labels: &[String], tools: &[Arc<dy
         }
     }
     out.push_str(&carbon6_guidance(spec, tools));
+    out.push_str(&decision_guidance(spec, tools));
     if (has_tool(tools, "memex_search") || has_tool(tools, "memex_get")) && !spec.memex_brief.trim().is_empty() {
         out.push_str("\n\n# Memex\n\n");
         out.push_str(spec.memex_brief.trim());
@@ -10006,9 +10008,7 @@ impl c6_tools::HeadCaller for SessionHead {
     async fn call(&self, method: &str, mut params: serde_json::Value) -> Result<serde_json::Value, String> {
         // Permission-sensitive calls use the actual subagent, not the lead
         // on whose behalf realm-wide helpers normally act.
-        let caller = if matches!(method, "session.batches" | "session.template_start")
-            || method == "session.decision" && !params["push_approval"].is_null()
-        {
+        let caller = if matches!(method, "session.batches" | "session.template_start" | "session.decision" | "session.decision_withdraw") {
             &self.session_id
         } else {
             if let Some(parent) = &self.inherited {
@@ -10047,6 +10047,25 @@ const CARBON6_HEADING: &str = "\n\n# Doing things in carbon6\n\n";
 fn carbon6_guidance(spec: &CreateSession, tools: &[Arc<dyn Tool>]) -> String {
     let guidance = spec_prompt(spec, "session.carbon6", "");
     if has_tool(tools, "carbon6") && !guidance.trim().is_empty() { format!("{CARBON6_HEADING}{}", guidance.trim()) } else { String::new() }
+}
+
+const DECISION_GUIDANCE_HEADING: &str = "\n\n# Asking for decisions\n\n";
+// A child may inherit its parent's system prompt but have a narrower tool
+// set. Mark the end so an edited prompt can safely contain its own headings.
+const DECISION_GUIDANCE_END: &str = "\n\n<!-- end decision guidance -->";
+
+fn decision_guidance(spec: &CreateSession, tools: &[Arc<dyn Tool>]) -> String {
+    if !has_tool(tools, "decision_request") {
+        return String::new();
+    }
+    let guidance = spec_prompt(spec, "decision.guidance", c6_api::prompts::DECISION_GUIDANCE);
+    format!("{DECISION_GUIDANCE_HEADING}{}{DECISION_GUIDANCE_END}", guidance.trim())
+}
+
+fn without_decision_guidance(prompt: &str) -> String {
+    let Some((before, section)) = prompt.split_once(DECISION_GUIDANCE_HEADING) else { return prompt.to_owned() };
+    let Some((_, after)) = section.split_once(DECISION_GUIDANCE_END) else { return prompt.to_owned() };
+    format!("{before}{after}")
 }
 
 /// The system prompt's sections from the head's context: your notes, the
@@ -10107,13 +10126,15 @@ fn hosted_web_search(provider: Provider, started: &SessionStarted) -> bool {
     provider != Provider::OpenAiChat && !started.hosted_search_off
 }
 
-/// Keep unrestricted sessions' prompt bytes, including older profile
-/// wording. A tool list only removes the stock tool-dependent sentences.
+/// Filter stock tool-dependent sentences for restricted sessions, then add
+/// decision guidance for the actual tools, not the tools a parent had.
 pub(crate) fn prompt_for_tools(spec: &CreateSession, prompt: &str, tools: &[Arc<dyn Tool>], profile: ToolProfile) -> String {
-    if spec.tools.is_empty() {
-        return prompt.to_owned();
+    let mut prompt = without_decision_guidance(prompt);
+    if !spec.tools.is_empty() {
+        prompt = c6_agent::base_prompt_for_tools(&prompt, &tools.iter().map(|t| t.spec().name).collect::<Vec<_>>(), profile);
     }
-    c6_agent::base_prompt_for_tools(prompt, &tools.iter().map(|t| t.spec().name).collect::<Vec<_>>(), profile)
+    prompt.push_str(&decision_guidance(spec, tools));
+    prompt
 }
 
 /// The batch tool's provenance comes from the applied spec, never tool input.
@@ -11150,6 +11171,23 @@ mod label_tests {
     }
 
     #[test]
+    fn native_decision_guidance_follows_the_actual_tools() {
+        let spec = CreateSession {
+            prompts_json: serde_json::json!({"decision.guidance": "Ask plainly.\n\n# Example\n\nWould Friday work?"}).to_string(),
+            ..Default::default()
+        };
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(c6_tools::knowledge::DecisionRequest::new(false))];
+        let profile = ToolProfile::Generic;
+        let parent = prompt_for_tools(&spec, "Base.", &tools, profile);
+        assert!(parent.contains("Ask plainly.\n\n# Example\n\nWould Friday work?"));
+        let inherited = format!("{parent}\n\n# Notes\n\nUseful note.");
+        assert_eq!(prompt_for_tools(&spec, &inherited, &[], profile), "Base.\n\n# Notes\n\nUseful note.");
+        let child = prompt_for_tools(&spec, &inherited, &tools, profile);
+        assert_eq!(child.matches(DECISION_GUIDANCE_HEADING).count(), 1);
+        assert!(prompt_for_tools(&CreateSession::default(), "Base.", &tools, profile).contains(c6_api::prompts::DECISION_GUIDANCE));
+    }
+
+    #[test]
     fn normalizes_remotes() {
         for url in [
             "git@github.com:acme/app.git",
@@ -11476,6 +11514,17 @@ mod claude_code_tools_tests {
         assert!(p.contains("Propose useful work."), "{p}");
         let default = claude_code_system_prompt(&CreateSession::default(), &[], &[]);
         assert!(default.starts_with(c6_agent::CLAUDE_CODE_NOTE));
+    }
+
+    #[test]
+    fn claude_code_decision_guidance_requires_the_bridge_tool() {
+        let spec = CreateSession { prompts_json: r#"{"decision.guidance":"Explain the impact plainly."}"#.into(), ..Default::default() };
+        let bridge_tools: Vec<Arc<dyn Tool>> = vec![Arc::new(c6_tools::knowledge::DecisionRequest::new(true))];
+        let with_tool = claude_code_system_prompt(&spec, &[], &bridge_tools);
+        assert!(with_tool.contains("Explain the impact plainly."));
+        let without_tool = claude_code_system_prompt(&spec, &[], &[]);
+        assert!(!without_tool.contains(DECISION_GUIDANCE_HEADING));
+        assert!(!without_tool.contains("Explain the impact plainly."));
     }
 
     /// Claude Code is offered carbon6's own tools, not copies of those it

@@ -466,6 +466,7 @@ fn FeedView(view: ViewDef) -> impl IntoView {
                 }
                 ds.into_iter().map(|d| {
                     let id = d.id;
+                    let version = d.updated_at;
                     view! {
                         <div class="space-y-1 border-b border-zinc-100 py-2 text-sm dark:border-zinc-800">
                             <div class="flex items-center gap-2">
@@ -478,7 +479,7 @@ fn FeedView(view: ViewDef) -> impl IntoView {
                                     let label = o.label.clone();
                                     let shown = o.label.clone();
                                     view! { <button class=format!("{BUTTON_QUIET} text-xs") title=o.does.clone() on:click=move |_| {
-                                        let a = c6_api::DecisionAnswer { option: Some(label.clone()), values: Map::new(), note: String::new() };
+                                        let a = c6_api::DecisionAnswer { option: Some(label.clone()), values: Map::new(), note: String::new(), expected_updated_at: Some(version), ..Default::default() };
                                         spawn_local(async move {
                                             match api::answer_decision(id, a).await {
                                                 Ok(_) => { error.set(None); tick.update(|t| *t += 1); }

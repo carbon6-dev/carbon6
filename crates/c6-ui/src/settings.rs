@@ -44,6 +44,7 @@ const GROUPS: &[(&str, &[Page])] = &[
             ("hooks", "Hooks", "Commands run around the agent's actions"),
             ("web-search", "Web search", "How agents search the web"),
             ("suggestions", "Suggestions", "Suggested next messages"),
+            ("decision-clarity", "Decision clarity", "Optional model rewrite for dense questions"),
             ("secrets", "Secrets", "Tokens and passwords, used by name"),
             ("prompts", "Prompts", "What carbon6 tells models: sessions, the assistant, the memex"),
             ("topologies", "Topologies", "Lead playbooks and roles for sessions"),
@@ -316,6 +317,10 @@ pub fn SettingsPage(note: Option<String>, section: String) -> impl IntoView {
                     "suggestions" => view! {
                         <OwnOrRoot name="suggestions" />
                         <SuggestionsSetting />
+                    }.into_any(),
+                    "decision-clarity" => view! {
+                        <OwnOrRoot name="decision-clarity" />
+                        <DecisionClaritySetting />
                     }.into_any(),
                     "secrets" => view! {
                         <SecretsSetting />
@@ -1471,6 +1476,53 @@ fn SessionImportsSetting() -> impl IntoView {
                     r["sessions"], if r["source"] == "codex" { "Codex" } else { "Claude Code" },
                     if r["sessions"] == 1 { "" } else { "s" }, r["realm"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ")}</p>
             })}
+        </section>
+    }
+}
+
+#[component]
+fn DecisionClaritySetting() -> impl IntoView {
+    let shown = RwSignal::new(None::<bool>);
+    let pending = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let loaded = LocalResource::new(move || {
+        api::realm().track();
+        api::decision_clarity()
+    });
+    Effect::new(move || match loaded.get() {
+        Some(Ok(enabled)) => {
+            shown.set(Some(enabled));
+            error.set(None);
+        }
+        Some(Err(err)) => {
+            shown.set(None);
+            error.set(Some(err));
+        }
+        None => shown.set(None),
+    });
+    let change = move |enabled| {
+        pending.set(true);
+        spawn_local(async move {
+            match api::set_decision_clarity(enabled).await {
+                Ok(()) => {
+                    shown.set(Some(enabled));
+                    error.set(None);
+                }
+                Err(err) => error.set(Some(err)),
+            }
+            pending.set(false);
+        });
+    };
+    view! {
+        <section class="space-y-2 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+            <h2 class="font-medium">"Decision clarity"</h2>
+            <p class="text-sm text-muted">"Allow one clarity pass on dense agent questions. This requires a "
+                <a class="underline" href="/settings/routing">"task:decision routing rule"</a>
+                ". Edit decision.rewrite in "<a class="underline" href="/settings/prompts">"Prompts"</a>
+                ". The original wording stays in Details; options and actions do not change."</p>
+            <crate::components::Switch on=move || shown.get().unwrap_or(false) on_change=change
+                disabled=move || shown.get().is_none() || pending.get() label="Allow clarity rewrites" />
+            {move || error.get().map(|err| view! { <p class="text-sm text-red-600">{err}</p> })}
         </section>
     }
 }

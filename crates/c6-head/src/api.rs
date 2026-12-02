@@ -203,6 +203,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/prompts", get(session_prompts))
         .route("/api/v1/sessions/{id}/view", get(get_session_view).put(put_session_view))
         .route("/api/v1/settings/suggestions", get(get_suggestion_settings).put(put_suggestion_settings))
+        .route("/api/v1/settings/decision-clarity", get(get_decision_clarity).put(put_decision_clarity))
         .route("/api/v1/settings/task-shift/status", get(task_shift_status))
         .route("/api/v1/settings/session_grouping", get(get_session_grouping).put(put_session_grouping))
         .route("/api/v1/settings/session_facets", get(get_session_facets).put(put_session_facets))
@@ -229,6 +230,9 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/settings/work", get(get_work_settings).put(put_work_settings))
         .route("/api/v1/decisions", get(list_decisions).post(add_decision))
         .route("/api/v1/decisions/count", get(count_decisions))
+        .route("/api/v1/decisions/stats", get(decision_stats))
+        .route("/api/v1/decisions/review-recommended", post(review_decisions))
+        .route("/api/v1/decisions/close-stale", post(close_stale_decisions))
         .route("/api/v1/decisions/task-batch", post(task_batch))
         .route("/api/v1/decisions/{id}", get(get_decision).patch(edit_decision))
         .route("/api/v1/decisions/{id}/answer", post(answer_decision))
@@ -1571,10 +1575,32 @@ async fn put_suggestion_settings(State(st): State<Arc<HeadState>>, Json(s): Json
 
 const SESSION_GROUPING: &str = "session_grouping";
 
+async fn get_decision_clarity(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<bool>> {
+    let raw = match caller.realm {
+        Some(realm) => st.store.setting_for(crate::decision_clarity::SETTING, &realm).await?,
+        None => st.store.setting(crate::decision_clarity::SETTING).await?,
+    };
+    Ok(Json(crate::decision_clarity::enabled(raw.as_deref())))
+}
+
+async fn put_decision_clarity(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Json(enabled): Json<bool>,
+) -> ApiResult<StatusCode> {
+    let write = st.store.set_setting(crate::decision_clarity::SETTING, if enabled { "true" } else { "false" });
+    match caller.realm {
+        Some(realm) => crate::store::SETTINGS_REALM.scope(realm, write).await?,
+        None => write.await?,
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// The per-realm setting behind a Settings page's name.
 fn per_realm_key(name: &str) -> ApiResult<&'static str> {
     match name {
         "suggestions" => Ok(crate::suggestions::KEY),
+        "decision-clarity" => Ok(crate::decision_clarity::SETTING),
         "web-search" => Ok(crate::sessions::WEB_SEARCH),
         "assistant" => Ok(crate::assistant::SETTING),
         "subagent-limits" => Ok(crate::sessions::SUBAGENT_LIMITS),
@@ -5584,7 +5610,7 @@ async fn put_work_settings(State(st): State<Arc<HeadState>>, Json(s): Json<api::
 
 #[derive(schemars::JsonSchema, serde::Deserialize)]
 pub(crate) struct DecisionQuery {
-    /// open (default; includes snoozed ones now due), snoozed, answered, dismissed, expired or withdrawn.
+    /// open (default; includes due snoozes), snoozed, answered, dismissed, expired, closed, superseded or withdrawn.
     #[serde(default)]
     state: String,
 }
@@ -5608,7 +5634,30 @@ async fn add_decision(
 }
 
 async fn count_decisions(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
-    Ok(Json(serde_json::json!({"open": crate::decisions::open_count(&st, &caller).await?})))
+    Ok(Json(serde_json::json!({
+        "open": crate::decisions::open_count(&st, &caller).await?,
+        "review": crate::decisions::review_count(&st, &caller).await?,
+    })))
+}
+
+async fn decision_stats(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(crate::decisions::stats(&st, &caller).await?))
+}
+
+async fn review_decisions(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<crate::decisions::ReviewBatch>,
+) -> ApiResult<Json<Vec<api::Decision>>> {
+    Ok(Json(crate::decisions::review_recommended(&st, &req, &caller).await?))
+}
+
+async fn close_stale_decisions(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<crate::decisions::DecisionBatch>,
+) -> ApiResult<Json<Vec<api::Decision>>> {
+    Ok(Json(crate::decisions::close_stale(&st, &req.ids, &caller).await?))
 }
 
 async fn get_decision(State(st): State<Arc<HeadState>>, Path(id): Path<i64>) -> ApiResult<Json<api::Decision>> {

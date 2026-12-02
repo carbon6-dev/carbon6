@@ -4,7 +4,7 @@
 //! (an option, a form, a note), snooze or dismiss it, or start a session
 //! that helps you settle it.
 
-use c6_api::Decision;
+use c6_api::{Decision, DecisionConfidence, DecisionPresentation};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::json;
@@ -13,7 +13,7 @@ use crate::api;
 use crate::icons::{Icon, Size, icon};
 use crate::util::{BUTTON, BUTTON_QUIET, ErrorBox, INPUT, ago, now_ms};
 use crate::word_diff::{WordChange, word_diff};
-use crate::workspace::{Go, How, View, use_column, use_workspace};
+use crate::workspace::{Go, How, Target, View, use_column, use_workspace};
 
 /// The header link, with how many are open.
 #[component]
@@ -28,8 +28,11 @@ pub fn DecisionLink(class: &'static str) -> impl IntoView {
     view! {
         <Go to=View::Decisions class=class>
             "Decisions"
-            {move || count.get().and_then(Result::ok).filter(|n| *n > 0).map(|n| view! {
+            {move || count.get().and_then(Result::ok).map(|(n, _)| n).filter(|n| *n > 0).map(|n| view! {
                 <span data-header-count class="ml-1 rounded-full bg-sky-600 px-1.5 text-[10px] font-semibold text-white">{n}</span>
+            })}
+            {move || count.get().and_then(Result::ok).map(|(_, n)| n).filter(|n| *n > 0).map(|n| view! {
+                <span data-review-count title="Housekeeping in Review; not blocking" class="ml-1 text-[10px] text-muted">{format!("Review {n}")}</span>
             })}
         </Go>
     }
@@ -117,6 +120,8 @@ fn Cards(list: LocalResource<Result<Vec<Decision>, String>>, refresh: Callback<(
     // A failed turn can still revise the card. Its error must survive the
     // version-keyed remount when we fetch that latest proposal.
     let discussion_errors = RwSignal::new(std::collections::BTreeMap::<i64, String>::new());
+    let overrides = RwSignal::new(ReviewOverrides::new());
+    let review_busy = RwSignal::new(false);
     Effect::new(move || {
         if let Some(r) = list.get() {
             shown.set(Some(r));
@@ -124,14 +129,10 @@ fn Cards(list: LocalResource<Result<Vec<Decision>, String>>, refresh: Callback<(
     });
     // In order, each group's decisions together under its name.
     let groups = Memo::new(move |_| {
-        let mut groups: Vec<(String, Vec<Decision>)> = Vec::new();
-        for d in shown.get().and_then(Result::ok).unwrap_or_default() {
-            match groups.iter_mut().find(|(g, _)| *g == d.group) {
-                Some((_, ds)) => ds.push(d),
-                None => groups.push((d.group.clone(), vec![d])),
-            }
-        }
-        groups
+        card_groups(shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| in_session || !housekeeping(d)))
+    });
+    let review = Memo::new(move |_| {
+        shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| !in_session && housekeeping(d)).collect::<Vec<_>>()
     });
     // Which of loading, an error, none, or some: what changes the frame.
     let state = Memo::new(move |_| match shown.get() {
@@ -147,7 +148,72 @@ fn Cards(list: LocalResource<Result<Vec<Decision>, String>>, refresh: Callback<(
             2 if !in_session => view! { <p class="text-sm text-muted">"Nothing here."</p> }.into_any(),
             3 => view! {
                 <div class=if in_session { "space-y-2" } else { "space-y-4" } data-decisions="">
-                {waiting_heading(in_session, groups)}
+                    {waiting_heading(in_session, groups)}
+                    <Show when=move || !in_session && !groups.with(Vec::is_empty) && !review.with(Vec::is_empty)>
+                        <h2 class="text-base font-semibold">"Decisions and requests"</h2>
+                    </Show>
+                    <CardGroups groups refresh in_session discussions discussion_errors />
+                    <Show when=move || !in_session && shown.with(|r| r.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|ds|
+                        ds.iter().any(|d| housekeeping(d) || d.context["stale_reason"].is_string())))>
+                        <section aria-label="Review" class="space-y-3 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+                            <h2 class="text-base font-semibold">"Review"</h2>
+                            <p class="text-sm text-muted">"Housekeeping does not keep agents waiting. Changed selections are skipped by Apply all recommended; apply them on their own rows."</p>
+                            <ReviewActions shown refresh overrides busy=review_busy />
+                            <ul class="space-y-2">
+                                <For each=move || review.get() key=review_key let:d>
+                                    <ReviewRow d refresh overrides busy=review_busy discussions discussion_errors />
+                                </For>
+                            </ul>
+                        </section>
+                    </Show>
+                </div>
+            }.into_any(),
+            _ => ().into_any(),
+        }
+    }
+}
+
+type Groups = Vec<(String, Vec<Decision>)>;
+
+fn housekeeping(d: &Decision) -> bool {
+    // Task offers have their own grouping and Start together workflow.
+    d.kind != "task"
+        && match d.context["decision_class"].as_str() {
+            Some("housekeeping") => true,
+            Some("blocking") => false,
+            _ => {
+                !d.waiting
+                    && (d.context["watcher_session"].is_string()
+                        || d.group == "Watchers"
+                        || d.kind == "housekeeping"
+                        || d.source.starts_with("watch:")
+                        || d.source.starts_with("watcher:"))
+            }
+        }
+}
+
+fn card_groups(decisions: impl Iterator<Item = Decision>) -> Groups {
+    let mut groups: Groups = Vec::new();
+    let mut decisions: Vec<_> = decisions.collect();
+    decisions.sort_by_key(|d| !d.waiting);
+    for d in decisions {
+        match groups.iter_mut().find(|(g, _)| *g == d.group) {
+            Some((_, ds)) => ds.push(d),
+            None => groups.push((d.group.clone(), vec![d])),
+        }
+    }
+    groups
+}
+
+#[component]
+fn CardGroups(
+    groups: Memo<Groups>,
+    refresh: Callback<()>,
+    in_session: bool,
+    discussions: RwSignal<std::collections::BTreeSet<i64>>,
+    discussion_errors: RwSignal<std::collections::BTreeMap<i64, String>>,
+) -> impl IntoView {
+    view! {
                 <For each=move || groups.get() key=|(g, _)| g.clone() let:group>
                     <div class="space-y-2">
                         {(!group.0.is_empty()).then(|| {
@@ -170,18 +236,208 @@ fn Cards(list: LocalResource<Result<Vec<Decision>, String>>, refresh: Callback<(
                             let g = group.0.clone();
                             view! {
                                 <For each=move || groups.with(|gs| gs.iter().find(|(x, _)| *x == g).map(|(_, ds)| ds.clone()).unwrap_or_default())
-                                    key=|d| (d.id, d.updated_at) let:d>
+                                    key=|d| (d.id, d.updated_at, d.context["source_session_status"].as_str().map(str::to_owned),
+                                        d.context["stale_reason"].as_str().map(str::to_owned)) let:d>
                                     <DecisionCard d refresh in_session discussions discussion_errors />
                                 </For>
                             }
                         }
                     </div>
                 </For>
-                </div>
-            }
-            .into_any(),
-            _ => ().into_any(),
+    }
+}
+
+fn recommended_option(d: &Decision) -> Option<&str> {
+    d.presentation.as_ref()?.recommendation.as_ref()?.option.as_deref().filter(|label| d.options.iter().any(|o| o.label == *label))
+}
+
+fn card_question(d: &Decision) -> &str {
+    d.presentation.as_ref().map(|p| p.question.as_str()).filter(|q| !q.trim().is_empty()).unwrap_or(&d.title)
+}
+
+type ReviewOverrides = std::collections::BTreeMap<i64, (i64, String)>;
+
+fn review_key(d: &Decision) -> (i64, i64, Option<String>, Option<String>, Option<String>) {
+    let text = |key: &str| d.context[key].as_str().map(str::to_owned);
+    (d.id, d.updated_at, text("source_session_status"), text("source_session_title"), text("stale_reason"))
+}
+
+fn can_apply_on_review_row(d: &Decision) -> bool {
+    d.state == "open" && d.form.is_empty() && d.deadline.is_none() && d.context["stale_reason"].is_null() && !d.options.is_empty()
+}
+
+#[component]
+fn ReviewRow(
+    d: Decision,
+    refresh: Callback<()>,
+    overrides: RwSignal<ReviewOverrides>,
+    busy: RwSignal<bool>,
+    discussions: RwSignal<std::collections::BTreeSet<i64>>,
+    discussion_errors: RwSignal<std::collections::BTreeMap<i64, String>>,
+) -> impl IntoView {
+    let (id, version) = (d.id, d.updated_at);
+    let question = card_question(&d).to_owned();
+    let recommendation = recommended_option(&d).unwrap_or_default().to_owned();
+    let default = StoredValue::new(recommendation.clone());
+    let selected = Signal::derive(move || {
+        overrides
+            .with(|xs| xs.get(&id).filter(|(at, _)| *at == version).map(|(_, label)| label.clone()).unwrap_or_else(|| default.get_value()))
+    });
+    let expanded = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let labels: Vec<_> = d.options.iter().map(|o| o.label.clone()).collect();
+    let compact_action = can_apply_on_review_row(&d);
+    let details_id = format!("review-details-{id}");
+    let d = StoredValue::new(d);
+    let apply = move |_| {
+        let label = selected.get_untracked();
+        if label.is_empty() || busy.get_untracked() {
+            return;
         }
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            // Individual answers still use the answer endpoint. Recheck the
+            // displayed revision before sending a potentially stale override.
+            let result = async {
+                let latest = api::decision(id).await?;
+                if latest.updated_at != version || !can_apply_on_review_row(&latest) || !latest.options.iter().any(|o| o.label == label) {
+                    return Err("This card changed. Review the refreshed options before applying.".to_owned());
+                }
+                api::answer_decision(
+                    id,
+                    c6_api::DecisionAnswer {
+                        option: Some(label),
+                        expected_updated_at: Some(version),
+                        from_review: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+            .await;
+            if let Err(message) = result {
+                error.try_set(Some(message));
+            } else {
+                overrides.try_update(|xs| {
+                    xs.remove(&id);
+                });
+            }
+            refresh.try_run(());
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <li data-review-row=id class="min-w-0 rounded-lg border border-zinc-200 p-2 dark:border-zinc-800">
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+                <button class="min-w-0 flex-1 truncate text-left text-sm font-medium hover:underline pointer-coarse:min-h-11"
+                    title=question.clone() aria-controls=details_id.clone() aria-expanded=move || expanded.get().to_string()
+                    on:click=move |_| expanded.update(|open| *open = !*open)>{question.clone()}</button>
+                {compact_action.then(|| view! {
+                    <div class="flex min-w-0 max-w-full flex-1 basis-full items-center gap-2 @sm/view:basis-auto">
+                        <select class=format!("{INPUT} min-w-0 flex-1 truncate py-1 text-sm pointer-coarse:min-h-11")
+                            aria-label=format!("Answer: {question}") prop:value=move || selected.get() disabled=move || busy.get()
+                            on:change=move |ev| {
+                                let label = event_target_value(&ev);
+                                overrides.update(|xs| if label == default.get_value() { xs.remove(&id); } else { xs.insert(id, (version, label)); });
+                            }>
+                            {recommendation.is_empty().then(|| view! { <option value="" disabled=true selected=true>"Choose an option"</option> })}
+                            {labels.into_iter().map(|label| {
+                                let recommended = label == recommendation;
+                                let text = if recommended { format!("{label} (recommended)") } else { label.clone() };
+                                view! { <option value=label selected=recommended>{text}</option> }
+                            }).collect_view()}
+                        </select>
+                        <button class=format!("{BUTTON_QUIET} shrink-0 pointer-coarse:min-h-11")
+                            disabled=move || busy.get() || selected.with(String::is_empty) on:click=apply>"Apply"</button>
+                    </div>
+                })}
+            </div>
+            {move || error.get().map(|message| view! { <ErrorBox message /> })}
+            <div id=details_id hidden=move || !expanded.get()>
+                <Show when=move || expanded.get()>
+                    <div class="mt-2"><DecisionCard d=d.get_value() refresh discussions discussion_errors from_review=true /></div>
+                </Show>
+            </div>
+        </li>
+    }
+}
+
+#[component]
+fn ReviewActions(
+    shown: RwSignal<Option<Result<Vec<Decision>, String>>>,
+    refresh: Callback<()>,
+    overrides: RwSignal<ReviewOverrides>,
+    busy: RwSignal<bool>,
+) -> impl IntoView {
+    let error = RwSignal::new(None::<String>);
+    let recommended = Memo::new(move |_| {
+        shown
+            .get()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| {
+                housekeeping(d)
+                    && can_apply_on_review_row(d)
+                    && !overrides.with(|xs| xs.get(&d.id).is_some_and(|(at, _)| *at == d.updated_at))
+            })
+            .filter_map(|d| Some((d.id, d.updated_at, card_question(&d).to_owned(), recommended_option(&d)?.to_owned())))
+            .collect::<Vec<_>>()
+    });
+    let stale = Memo::new(move |_| {
+        shown
+            .get()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| matches!(d.state.as_str(), "open" | "snoozed"))
+            .filter_map(|d| Some((d.id, d.updated_at, card_question(&d).to_owned(), d.context["stale_reason"].as_str()?.to_owned())))
+            .collect::<Vec<_>>()
+    });
+    let run = move |close: bool| {
+        if busy.get_untracked() {
+            return;
+        }
+        let ids: Vec<_> =
+            (if close { stale } else { recommended }).get_untracked().into_iter().map(|(id, updated_at, _, _)| (id, updated_at)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            for chunk in ids.chunks(50) {
+                if let Err(e) = api::decision_batch(close, chunk).await {
+                    error.try_set(Some(format!("Batch stopped; some cards may already have changed. {e}")));
+                    break;
+                }
+            }
+            refresh.try_run(());
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <Show when=move || !recommended.get().is_empty()>
+            <details class="space-y-2 rounded border border-zinc-200 p-3 text-sm dark:border-zinc-800">
+                <summary class="cursor-pointer font-medium">{move || format!("Recommended actions ({})", recommended.with(Vec::len))}</summary>
+                <ul class="list-disc space-y-1 pl-5">{move || recommended.get().into_iter().map(|(id, _, title, label)| view! {
+                    <li class="[overflow-wrap:anywhere]"><Go to={View::Decision { id }} class="underline">{title}</Go>": "<strong>{label}</strong></li>
+                }).collect_view()}</ul>
+                <button class=format!("{BUTTON} pointer-coarse:min-h-11") disabled=move || busy.get() on:click=move |_| run(false)>"Apply all recommended"</button>
+            </details>
+        </Show>
+        <Show when=move || !stale.get().is_empty()>
+            <details class="space-y-2 rounded border border-zinc-200 p-3 text-sm dark:border-zinc-800">
+                <summary class="cursor-pointer font-medium">{move || format!("Stale requests ({})", stale.with(Vec::len))}</summary>
+                <p class="text-muted">"Closing removes these requests without answering or approving them."</p>
+                <ul class="list-disc space-y-1 pl-5">{move || stale.get().into_iter().map(|(id, _, title, reason)| view! {
+                    <li class="[overflow-wrap:anywhere]"><Go to={View::Decision { id }} class="underline">{title}</Go>": "{reason}</li>
+                }).collect_view()}</ul>
+                <button class=format!("{BUTTON} pointer-coarse:min-h-11") disabled=move || busy.get() on:click=move |_| run(true)>"Close stale without answering"</button>
+            </details>
+        </Show>
+        {move || error.get().map(|message| view! { <ErrorBox message /> })}
     }
 }
 
@@ -204,23 +460,86 @@ pub fn DecisionsPage() -> impl IntoView {
         let realm = api::realm().get();
         async move { api::decisions(s).await.map(|ds| ds.into_iter().filter(|d| realm.is_empty() || d.realm == realm).collect::<Vec<_>>()) }
     });
+    let stats = LocalResource::new(move || {
+        tick.track();
+        api::realm().track();
+        api::decision_stats()
+    });
     reload_quietly(tick);
     let refresh = Callback::new(move |()| tick.update(|t| *t += 1));
     view! {
         <main class="mx-auto max-w-3xl space-y-4 px-4 py-6">
             <div class="flex flex-wrap items-center gap-2">
                 <h1 class="text-lg font-semibold">"Decisions"</h1>
-                <span class="flex-1 text-sm text-muted">"Everything that needs you. What something waits on comes first; agents that asked without stopping carry on, and get your answer as a message."</span>
-                <select class=format!("{INPUT} w-auto py-1 text-sm") prop:value=move || state.get() on:change=move |ev| state.set(event_target_value(&ev))>
+                <span class="basis-full text-sm text-muted">"Decisions that need your input come first. Agents can keep working while a question is open; your answer is delivered to the agent."</span>
+                <select aria-label="Decision status" class=format!("{INPUT} w-auto py-1 text-sm") prop:value=move || state.get() on:change=move |ev| state.set(event_target_value(&ev))>
                     <option value="open">"Open"</option>
                     <option value="snoozed">"Snoozed"</option>
                     <option value="answered">"Answered"</option>
                     <option value="expired">"Expired"</option>
                     <option value="dismissed">"Dismissed"</option>
                     <option value="withdrawn">"Withdrawn"</option>
+                    <option value="closed">"Closed as stale"</option>
+                    <option value="superseded">"Superseded"</option>
                 </select>
             </div>
+            <details class="text-sm text-muted">
+                <summary class="cursor-pointer font-medium">"Decision statistics"</summary>
+                <p class="mt-2">"For the current realm."</p>
+                {move || stats.get().map(|result| match result {
+                    Ok(stats) => decision_stats_view(stats).into_any(),
+                    Err(message) => view! { <ErrorBox message /> }.into_any(),
+                })}
+            </details>
             <Cards list refresh />
+        </main>
+    }
+}
+
+fn decision_stats_view(stats: serde_json::Value) -> impl IntoView {
+    let count = |key: &str| stats[key].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "—".into());
+    let median = stats["median_resolution_ms"].as_i64().map(|ms| ago(ms).trim_end_matches(" ago").to_owned()).unwrap_or_else(|| "—".into());
+    let rows = [
+        ("Open decisions", count("blocking")),
+        ("Open Review items and task offers", count("housekeeping")),
+        ("Answered individually", count("answered_individually")),
+        ("Answered from Review", count("answered_in_review")),
+        ("Closed as stale", count("closed_stale")),
+        ("Superseded", count("superseded")),
+        ("Withdrawn", count("withdrawn")),
+        ("Rewritten for clarity", count("rewritten")),
+        ("Later reversed", count("reversed")),
+        ("Median time to answer", median),
+    ];
+    view! { <dl class="mt-2 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1">
+        {rows.into_iter().map(|(label, value)| view! { <dt>{label}</dt><dd>{value}</dd> }).collect_view()}
+    </dl> }
+}
+
+#[component]
+pub fn DecisionPage(id: i64) -> impl IntoView {
+    let tick = RwSignal::new(0u32);
+    let decision = LocalResource::new(move || {
+        tick.track();
+        api::decision(id)
+    });
+    let shown = RwSignal::new(None::<Result<Decision, String>>);
+    Effect::new(move || {
+        if let Some(result) = decision.get() {
+            shown.set(Some(result));
+        }
+    });
+    reload_quietly(tick);
+    let refresh = Callback::new(move |()| tick.update(|t| *t += 1));
+    let discussions = RwSignal::new(std::collections::BTreeSet::<i64>::new());
+    let discussion_errors = RwSignal::new(std::collections::BTreeMap::<i64, String>::new());
+    view! {
+        <main class="mx-auto max-w-3xl space-y-4 px-4 py-6" data-decisions>
+            <Go to=View::Decisions class="text-sm text-sky-700 hover:underline dark:text-sky-400">"All decisions"</Go>
+            <For each=move || shown.get().and_then(Result::ok) key=review_key let:d>
+                <DecisionCard d refresh discussions discussion_errors />
+            </For>
+            {move || shown.get().and_then(Result::err).map(|message| view! { <ErrorBox message /> })}
         </main>
     }
 }
@@ -275,11 +594,13 @@ pub(crate) fn DecisionCard(
     discussions: RwSignal<std::collections::BTreeSet<i64>>,
     discussion_errors: RwSignal<std::collections::BTreeMap<i64, String>>,
     #[prop(optional)] in_session: bool,
+    #[prop(optional)] from_review: bool,
 ) -> impl IntoView {
     let ws = use_workspace();
     let col = use_column();
     let task = d.kind == "task";
     let id = d.id;
+    let version = d.updated_at;
     let expanded = Signal::derive(move || discussions.with(|ids| ids.contains(&id)));
     let toggle = Callback::new(move |()| {
         discussions.update(|ids| {
@@ -313,7 +634,8 @@ pub(crate) fn DecisionCard(
         if let Some(title) = work_title {
             fields.insert("work_title".into(), json!(title));
         }
-        let a = c6_api::DecisionAnswer { option, values: fields, note: note.get_untracked() };
+        let a =
+            c6_api::DecisionAnswer { option, values: fields, note: note.get_untracked(), expected_updated_at: Some(version), from_review };
         busy.set(true);
         spawn_local(async move {
             match api::answer_decision(id, a).await {
@@ -352,9 +674,22 @@ pub(crate) fn DecisionCard(
         d.context["facts"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
     let things: Vec<String> =
         d.context["things"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-    let session = d.context["session"].as_str().map(str::to_owned);
+    let session = d.context["session"]
+        .as_str()
+        .or_else(|| d.context["watcher_session"].as_str())
+        .or_else(|| d.source.strip_prefix("session:"))
+        .map(str::to_owned);
     let task_session = StoredValue::new(session.clone());
+    let session_event = d.context["session_event_seq"].as_u64().filter(|seq| *seq > 0);
+    let session_status = d.context["source_session_status"].as_str().map(str::to_owned);
+    let source_title = d.context["source_session_title"].as_str().unwrap_or("raising session").to_owned();
     let open = matches!(d.state.as_str(), "open" | "snoozed");
+    let source_activity = session_status.as_deref().map(|status| match status {
+        "archived" | "failed" | "cancelled" | "stopped" | "ended" => "Ended",
+        "running" | "starting" => "Still working",
+        _ if open && d.waiting => "Waiting for this answer",
+        _ => "Not currently running",
+    });
     let tone = match (d.waiting && open, d.priority.as_str()) {
         (true, _) => "border-sky-300 dark:border-sky-900",
         (_, "high") => "border-amber-300 dark:border-amber-900",
@@ -364,7 +699,11 @@ pub(crate) fn DecisionCard(
     let deadline = d.deadline.filter(|_| open).map(|t| {
         let left = t - now_ms();
         let default = d.default_answer.clone().map(|a| format!(" (then: {a})")).unwrap_or_else(|| " (then: no)".into());
-        if left > 0 { format!("answer within {}{default}", ago(left).trim_end_matches(" ago")) } else { "due now".to_owned() }
+        if left > 0 {
+            format!("Answer by {} ({}){default}", crate::when::quote(t), ago(left).trim_end_matches(" ago"))
+        } else {
+            format!("Due now{default}")
+        }
     });
     let answered = d.answer.as_ref().map(|a| {
         let mut parts: Vec<String> = a["option"].as_str().map(str::to_owned).into_iter().collect();
@@ -377,23 +716,38 @@ pub(crate) fn DecisionCard(
         .then(|| serde_json::from_value::<Vec<c6_api::docs_archive::ArchiveDocCandidate>>(d.context["archive_docs"].clone()).ok())
         .flatten();
     let cleanup = archive_docs.is_some();
+    let presentation = d.presentation.as_ref().filter(|_| !cleanup && !task);
+    let structured = presentation.is_some();
+    let question = presentation.map(|p| p.question.as_str()).filter(|q| !q.trim().is_empty()).unwrap_or(&d.title).to_owned();
+    let recommended = recommended_option(&d).filter(|_| structured).map(str::to_owned);
+    let closure = d.context["closed_without_answer"]
+        .as_str()
+        .or_else(|| matches!(d.state.as_str(), "closed" | "withdrawn" | "superseded").then_some(d.note.as_str()))
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned);
+    let has_closure = closure.is_some();
     view! {
         <section id=card_id(id) class=format!("min-w-0 space-y-2 rounded-lg border p-3 [overflow-wrap:anywhere] {tone}")>
             <div class="flex flex-wrap items-center gap-2">
                 <span class="rounded bg-zinc-100 px-1.5 text-[11px] dark:bg-zinc-800">{d.kind.clone()}</span>
                 {(d.waiting && open).then(|| view! { <span class="rounded bg-sky-100 px-1.5 text-[11px] text-sky-800 dark:bg-sky-950 dark:text-sky-300">"waiting"</span> })}
-                <h2 class="min-w-0 flex-1 basis-full font-medium @sm/view:basis-0">{d.title.clone()}</h2>
+                <h2 class="min-w-0 flex-1 basis-full font-medium @sm/view:basis-0">{question}</h2>
+                {presentation.is_some_and(|p| p.rewritten).then(|| view! { <span class="text-xs text-muted">"Rewritten for clarity"</span> })}
                 {(d.count > 1).then(|| view! { <span class="text-xs text-muted">{format!("raised {}×", d.count)}</span> })}
                 <span class="text-xs text-muted">{ago(now_ms() - d.updated_at)}</span>
             </div>
+            {(d.waiting && open).then(|| view! { <p class="text-xs text-muted">
+                {format!("Blocking {source_title} · asked {}", ago(now_ms() - d.created_at))}
+            </p> })}
             {archive_docs.map(|docs| view! {
                 <div on:click=crate::mentions::link_clicks()>
                     {archive_cleanup_body(docs, d.context["reason"].as_str().unwrap_or("").to_owned(), d.realm.clone())}
                     {archive_cleanup_outcome(d.context.clone(), d.realm.clone())}
                 </div>
             })}
-            {(!cleanup && !d.document.is_empty()).then(|| view! { <div class="md text-sm text-zinc-700 dark:text-zinc-300" on:click=crate::mentions::link_clicks() inner_html=crate::markdown::to_html(&d.document)></div> })}
-            {(!d.document.is_empty()).then(|| view! { <crate::components::CopyButton text=d.document.clone() label="Copy decision as Markdown" /> })}
+            {presentation.map(|p| structured_case(&d, p, recommended.as_deref(), deadline.as_deref()))}
+            {(!structured && !cleanup && !d.document.is_empty()).then(|| view! { <div class="md text-sm text-zinc-700 dark:text-zinc-300" on:click=crate::mentions::link_clicks() inner_html=crate::markdown::to_html(&d.document)></div> })}
+            {(!structured && !d.document.is_empty()).then(|| view! { <crate::components::CopyButton text=d.document.clone() label="Copy decision as Markdown" /> })}
             // A task card: exactly what the new session would be told.
             {(d.kind == "task").then(|| d.context["prompt"].as_str().map(str::to_owned)).flatten().map(|p| view! {
                 <details class="text-xs">
@@ -403,15 +757,30 @@ pub(crate) fn DecisionCard(
                 </details>
             })}
             <div class="flex flex-wrap items-center gap-2 text-xs text-muted">
-                {(!in_session).then(|| view! { <span>{format!("from {}", d.source)}</span> })}
-                {session.filter(|_| !in_session).map(|s| view! { <Go to=View::session(s) class="text-sky-700 hover:underline dark:text-sky-400">"the session "{icon(Icon::ArrowUpRight, Size::S14)}</Go> })}
+                {(!in_session && session.is_none()).then(|| view! { <span>{format!("from {}", d.source)}</span> })}
+                {session.as_ref().filter(|_| !in_session).map(|s| view! { <Go to=View::session(s.clone()) class="text-sky-700 hover:underline dark:text-sky-400">"Source session "{icon(Icon::ArrowUpRight, Size::S14)}</Go> })}
+                {session.zip(session_event).map(|(id, at)| {
+                    let anchor = Some(format!("{id}-e{at}"));
+                    view! { <Go to={View::Session { id, target: Some(Target { at: Some(at), anchor, ..Default::default() }) }}
+                        class="text-sky-700 hover:underline dark:text-sky-400">"Where it was asked "{icon(Icon::ArrowUpRight, Size::S14)}</Go> }
+                })}
+                {session_status.map(|status| view! { <span>{format!("Session status: {status}")}</span> })}
+                {source_activity.map(|activity| view! { <span>{activity}</span> })}
+                {structured.then(|| view! {
+                    <Go to={View::Decision { id }} class="text-sky-700 hover:underline dark:text-sky-400">{format!("Decision #{id}")}</Go>
+                })}
                 {things.into_iter().map(|k| view! { <span class="rounded bg-violet-100 px-1 font-mono text-violet-800 dark:bg-violet-950 dark:text-violet-300">{k}</span> }).collect_view()}
                 {d.sessions.iter().map(|s| view! { <Go to=View::session(s.clone()) class="text-sky-700 hover:underline dark:text-sky-400">"working session "{icon(Icon::ArrowUpRight, Size::S14)}</Go> }).collect_view()}
-                {deadline.map(|t| view! { <span class="text-amber-700 dark:text-amber-400">{t}</span> })}
+                {deadline.filter(|_| !structured).map(|t| view! { <span class="text-amber-700 dark:text-amber-400">{t}</span> })}
             </div>
             {(!facts.is_empty()).then(|| view! { <FactList ids=facts on_change=refresh /> })}
+            {open.then(|| d.context["stale_reason"].as_str().map(|reason| view! { <p class="text-sm text-amber-800 dark:text-amber-300">{format!("May be stale: {reason}")}</p> })).flatten()}
+            {closure.map(|reason| view! { <p class="text-sm text-muted">{format!("Closed without an answer: {reason}")}</p> })}
+            {d.context["superseded_by"].as_i64().map(|replacement| view! {
+                <p class="text-xs text-muted">"Replaced by "<Go to={View::Decision { id: replacement }} class="underline">{format!("decision #{replacement}")}</Go></p>
+            })}
             {answered.map(|a| view! { <p class="text-sm text-emerald-700 dark:text-emerald-400">{format!("Answered: {a}")}</p> })}
-            {(!d.note.is_empty()).then(|| view! { <p class="text-sm text-zinc-600 dark:text-zinc-400">{format!("Note: {}", d.note)}</p> })}
+            {(!has_closure && !d.note.is_empty()).then(|| view! { <p class="text-sm text-zinc-600 dark:text-zinc-400">{format!("Note: {}", d.note)}</p> })}
             {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
             {open.then(|| if d.kind == "task" {
                 let live = api::live();
@@ -437,11 +806,18 @@ pub(crate) fn DecisionCard(
                 <input class=format!("{INPUT} py-1 text-sm") placeholder="A note with your answer (optional)"
                     prop:value=move || note.get() on:input=move |ev| note.set(event_target_value(&ev)) />
                 <div class="flex flex-wrap items-center gap-2">
+                    {recommended.clone().map(|label| view! {
+                        <button class=format!("{BUTTON} pointer-coarse:min-h-11") title=format!("Selects: {label}")
+                            disabled=move || busy.get() on:click=move |_| answer(Some(label.clone()))>"Do what you recommend"</button>
+                    })}
                     {d.options.iter().map(|o| {
                         let label = o.label.clone();
                         view! {
-                            <button class=if cleanup { format!("{BUTTON} min-h-11") } else { BUTTON.to_owned() }
-                                title=o.does.clone() disabled=move || busy.get() on:click=move |_| answer(Some(label.clone()))>{o.label.clone()}</button>
+                            <button class=if structured { format!("{BUTTON_QUIET} pointer-coarse:min-h-11 max-w-full whitespace-normal") }
+                                else if cleanup { format!("{BUTTON} min-h-11") } else { BUTTON.to_owned() }
+                                title=o.does.clone() disabled=move || busy.get() on:click=move |_| answer(Some(label.clone()))>
+                                {o.label.clone()}
+                            </button>
                         }
                     }).collect_view()}
                     {(d.options.is_empty()).then(|| view! {
@@ -452,13 +828,110 @@ pub(crate) fn DecisionCard(
                         <button class=BUTTON_QUIET on:click=move |_| set(json!({"state": "snoozed", "snooze_until": now_ms() + 86_400_000}))>"Tomorrow"</button>
                         <button class=format!("{BUTTON_QUIET} text-muted") on:click=move |_| set(json!({"state": "dismissed"}))>"Dismiss"</button>
                     })}
-                    {discussion_toggle(id, expanded, toggle)}
+                    {discussion_button(id, expanded, toggle, if structured { "Ask a question" } else { "Discuss" })}
                 </div>
             }.into_any() })}
             {(!open && d.state == "dismissed").then(|| view! { <button class=BUTTON_QUIET on:click=move |_| set(json!({"state": "open"}))>"Reopen"</button> })}
             {(!open).then(|| discussion_toggle(id, expanded, toggle))}
             <CardDiscussion id open busy refresh expanded errors=discussion_errors />
         </section>
+    }
+}
+
+fn case_markdown(text: &str) -> impl IntoView + use<> {
+    view! { <div class="md min-w-0 text-zinc-700 dark:text-zinc-300" on:click=crate::mentions::link_clicks()
+    inner_html=crate::markdown::to_html(text)></div> }
+}
+
+fn case_field(label: &'static str, text: &str) -> impl IntoView + use<> {
+    let text = (!text.trim().is_empty()).then(|| case_markdown(text));
+    text.map(|body| {
+        view! {
+            <div class="space-y-1"><h3 class="font-semibold">{label}</h3>{body}</div>
+        }
+    })
+}
+
+fn structured_case(d: &Decision, p: &DecisionPresentation, recommended: Option<&str>, deadline: Option<&str>) -> impl IntoView + use<> {
+    let options = d.options.iter().map(|action| {
+        let label = action.label.clone();
+        let option = p.options.iter().find(|o| o.label == label);
+        let does = option.map(|o| o.does.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or(&action.does);
+        let is_recommended = recommended == Some(label.as_str());
+        let metadata = option.map(|option| {
+            let reversibility = match (option.reversible, option.reversibility_note.as_deref()) {
+                (Some(c6_api::DecisionReversibility::Yes), _) => Some("Yes"),
+                (Some(c6_api::DecisionReversibility::No), _) => Some("No"),
+                (Some(c6_api::DecisionReversibility::Partly), _) => Some("Partly"),
+                (None, Some(_)) => Some("Partly"),
+                (None, None) => None,
+            };
+            let cost = option.cost.clone();
+            view! {
+                {[ ("Pros", &option.pros), ("Cons", &option.cons) ].into_iter().filter(|(_, items)| !items.is_empty()).map(|(heading, items)| view! {
+                    <div><span class="font-medium">{heading}</span>
+                        <ul class="list-disc pl-5">{items.iter().map(|item| view! { <li>{item.clone()}</li> }).collect_view()}</ul>
+                    </div>
+                }).collect_view()}
+                {reversibility.map(|r| view! { <div><span class="font-medium">"Reversible: "</span>{r}
+                    {option.reversibility_note.as_ref().map(|note| format!(" — {note}"))}</div> })}
+                {cost.map(|cost| view! { <div><span class="font-medium">"Cost: "</span>{cost}</div> })}
+            }
+        });
+        view! {
+            <li class="space-y-1 rounded border border-zinc-200 p-2 dark:border-zinc-800">
+                <div class="flex flex-wrap items-baseline gap-x-2">
+                    <span class="font-medium">{label}</span>
+                    {is_recommended.then(|| view! { <span class="rounded bg-sky-100 px-1.5 text-xs text-sky-800 dark:bg-sky-950 dark:text-sky-200">"Recommended"</span> })}
+                </div>
+                {(!does.trim().is_empty()).then(|| case_markdown(does))}
+                {metadata}
+            </li>
+        }
+    }).collect_view();
+    let recommendation = p.recommendation.as_ref().map(|r| {
+        let confidence = match r.confidence {
+            DecisionConfidence::Low => "Low confidence",
+            DecisionConfidence::Medium => "Medium confidence",
+            DecisionConfidence::High => "High confidence",
+        };
+        view! {
+            <div class="space-y-1">
+                <h3 class="font-semibold">"Recommendation"</h3>
+                {recommended.map(|label| view! { <p class="font-medium">{label.to_owned()}</p> })}
+                {(!r.why.trim().is_empty()).then(|| case_markdown(&r.why))}
+                <p class="text-xs text-muted">{confidence}</p>
+            </div>
+        }
+    });
+    let details = p.details.trim();
+    let legacy_document = d.document.trim();
+    view! {
+        <div data-decision-presentation="" class="space-y-3 text-sm">
+            {case_field("Situation", &p.situation)}
+            {case_field("Impact", &p.impact)}
+            {(!d.options.is_empty()).then(|| view! {
+                <div class="space-y-1"><h3 class="font-semibold">"Options"</h3><ul class="space-y-2">{options}</ul></div>
+            })}
+            {recommendation}
+            {(!p.default_if_unanswered.trim().is_empty() || deadline.is_some()).then(|| view! {
+                <div class="space-y-1">
+                    <h3 class="font-semibold">"Default if unanswered"</h3>
+                    {(!p.default_if_unanswered.trim().is_empty()).then(|| case_markdown(&p.default_if_unanswered))}
+                    {deadline.map(|text| view! { <p class="text-amber-700 dark:text-amber-400">{text.to_owned()}</p> })}
+                </div>
+            })}
+            {(!details.is_empty() || !legacy_document.is_empty() || !p.supersedes.is_empty()).then(|| view! {
+                <details class="space-y-2">
+                    <summary class="cursor-pointer font-medium">"Details"</summary>
+                    {(!details.is_empty()).then(|| case_markdown(details))}
+                    {(!legacy_document.is_empty() && legacy_document != details).then(|| case_markdown(legacy_document))}
+                    {(!p.supersedes.is_empty()).then(|| view! { <p class="flex flex-wrap gap-x-2 text-xs text-muted">"Replaces"
+                        {p.supersedes.iter().copied().map(|id| view! { <Go to={View::Decision { id }} class="underline">{format!("#{id}")}</Go> }).collect_view()}
+                    </p> })}
+                </details>
+            })}
+        </div>
     }
 }
 
@@ -565,9 +1038,13 @@ fn discussion_failed(
 }
 
 fn discussion_toggle(id: i64, expanded: Signal<bool>, toggle: Callback<()>) -> impl IntoView {
+    discussion_button(id, expanded, toggle, "Discuss")
+}
+
+fn discussion_button(id: i64, expanded: Signal<bool>, toggle: Callback<()>, label: &'static str) -> impl IntoView {
     view! {
         <button class=format!("{BUTTON_QUIET} text-muted pointer-coarse:min-h-11") aria-controls=format!("decision-discussion-{id}")
-            aria-expanded=move || expanded.get().to_string() on:click=move |_| toggle.run(())>"Discuss"</button>
+            aria-expanded=move || expanded.get().to_string() on:click=move |_| toggle.run(())>{label}</button>
     }
 }
 

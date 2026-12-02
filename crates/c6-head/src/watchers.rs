@@ -1113,9 +1113,14 @@ async fn act(
                 st,
                 s,
                 id,
-                format!("Remember this for {}?", if scope.is_empty() { "every session" } else { &scope }),
-                format!("{}\n\n> {note}\n\nA lesson from {}. Allow adds it as a memory note sessions with that label get.", text, d.title),
-                vec![("Allow", "Adds the memory note."), ("Not this", "Nothing changes.")],
+                ReviewCase {
+                    title: format!("Remember this for {}?", if scope.is_empty() { "every session" } else { &scope }),
+                    situation: format!("{} found a lesson worth keeping:\n\n> {note}", d.title),
+                    impact: "Future sessions in this scope will receive the note as guidance.",
+                    details: text,
+                    options: vec![("Allow", "Adds the memory note."), ("Not this", "Does not add the note.")],
+                    recommendation: ("Allow", "The watcher found a lesson that could help future sessions in this scope."),
+                },
                 json!({"what": "lesson", "scope": scope, "note": note}),
             )
             .await?;
@@ -1125,30 +1130,37 @@ async fn act(
         "directive" if may("directive") => {
             let directive = f["directive"].as_str().unwrap_or(&text).trim().to_owned();
             let scope = f["scope"].as_str().unwrap_or("").trim().to_owned();
+            let checkable = watched.is_some() && f["checkable"].as_bool() == Some(true);
+            let mut options = vec![("Here only", "Does not create a task or a standing standard.")];
+            if watched.is_some() {
+                options.push(("Audit now", "Proposes a task card to check for this in the codebase; does not start it."));
+            }
+            options.push((
+                "From now on",
+                if checkable {
+                    "Saves a standing review standard and proposes a task card to add an automatic check."
+                } else {
+                    "Saves a standing standard for the review watcher to check."
+                },
+            ));
             let id = record(st, d, s, watched, seq, f, "directive", "asked", "").await?;
             let dec = ask_you(
                 st,
                 s,
                 id,
-                format!("How far should this go: \"{}\"?", directive.chars().take(120).collect::<String>()),
-                format!(
-                    "You asked for this in one place. It may hold more widely (docs/watchers.md §7).\n\n> {directive}\n\n\
-                     - **Here only:** nothing more.\n- **Audit now:** a task card for a session that checks {} for it.\n\
-                     - **From now on:** a standard for {}: a memory note the review watcher checks every change against{}.",
-                    if scope.is_empty() { "the codebase".into() } else { scope.clone() },
-                    if scope.is_empty() { "every session".into() } else { scope.clone() },
-                    if f["checkable"].as_bool() == Some(true) {
-                        ", and a task card to add a mechanical check (a lint rule, test or CI step)"
+                ReviewCase {
+                    title: "Should this instruction apply beyond this session?".into(),
+                    situation: format!("You asked for this in one place:\n\n> {directive}"),
+                    impact: if scope.is_empty() {
+                        "A standing standard would guide review for every session."
                     } else {
-                        ""
-                    }
-                ),
-                vec![
-                    ("Here only", "Nothing more."),
-                    ("Audit now", "A task card to check for it."),
-                    ("From now on", "A standard the review watcher enforces."),
-                ],
-                json!({"what": "directive", "directive": directive, "scope": scope, "checkable": f["checkable"].as_bool().unwrap_or(false),
+                        "A standing standard would guide review for sessions in the scope below."
+                    },
+                    details: format!("Scope: {}.\n\n{text}", if scope.is_empty() { "every session" } else { &scope }),
+                    options,
+                    recommendation: ("Here only", "The instruction was given for one session; wider use needs an explicit choice."),
+                },
+                json!({"what": "directive", "directive": directive, "scope": scope, "checkable": checkable,
                        "audit": f["audit"].as_str().unwrap_or(""), "watched": watched.map(|w| w.id.clone())}),
             )
             .await?;
@@ -1186,20 +1198,18 @@ async fn act(
             let id =
                 record(st, d, s, watched, seq, &json!({"severity": severity, "text": format!("{what}: {change}")}), "change", "asked", "")
                     .await?;
-            let retire = (what == "memory").then(|| f["id"].as_str().map(str::to_owned)).flatten();
+            let retire = if let ("memory", Some(note)) = (what.as_str(), f["id"].as_str())
+                && memory_in_realm(st, &s.realm, note).await?
+            {
+                Some(note)
+            } else {
+                None
+            };
             let dec = ask_you(
                 st,
                 s,
                 id,
-                match &retire {
-                    Some(_) => "Retire this memory note?".into(),
-                    None => format!("Change a {what}?"),
-                },
-                format!("{text}\n\n> {change}\n\nProposed by {}.{}", d.title, match &retire {
-                    Some(_) => " Allow deletes the note.",
-                    None => " Allow records that you agree; make the change in Settings (watchers don't edit prompts, policies or routing rules themselves).",
-                }),
-                vec![("Allow", "Agree."), ("Not this", "Nothing changes.")],
+                change_case(&what, &change, &text, &d.title, retire.is_some()),
                 json!({"what": "change", "kind": what, "change": change, "retire": retire}),
             )
             .await?;
@@ -1255,22 +1265,90 @@ async fn card_source(st: &HeadState, realm: &str) -> Option<String> {
         .map(|r| r.id)
 }
 
-async fn ask_you(
-    st: &HeadState,
-    s: &State,
-    finding: i64,
+const AGREE_IN_SETTINGS: &str = "Agree (I'll change it in Settings)";
+const RETIRE_MEMORY: &str = "Retire memory note";
+
+struct ReviewCase {
     title: String,
-    document: String,
-    options: Vec<(&str, &str)>,
-    context: Value,
-) -> anyhow::Result<i64> {
+    situation: String,
+    impact: &'static str,
+    details: String,
+    options: Vec<(&'static str, &'static str)>,
+    recommendation: (&'static str, &'static str),
+}
+
+fn change_case(what: &str, change: &str, evidence: &str, watcher: &str, retire: bool) -> ReviewCase {
+    let (title, impact, label, does, why) = if retire {
+        (
+            "Retire this memory note?".into(),
+            "Future sessions will no longer receive this note as guidance.",
+            RETIRE_MEMORY,
+            "Deletes the named memory note.",
+            "The watcher marked the note as no longer useful.",
+        )
+    } else {
+        let does = match what {
+            "policy" => "Records agreement only. Edit the policy separately in [Settings → Policies](/settings/rules).",
+            "routing" | "routing rule" => {
+                "Records agreement only. Edit the route separately in [Settings → Model routing](/settings/routing)."
+            }
+            "prompt" => "Records agreement only. Edit the prompt separately in [Settings → Prompts](/settings/prompts).",
+            "memory" => "Records agreement only. Edit the note separately in [Settings → Memory](/settings/memory).",
+            _ => "Records agreement only. Does not change [Settings](/settings).",
+        };
+        (
+            "Agree with this proposed change?".into(),
+            "Agreement is recorded here; the change must be made separately in [Settings](/settings).",
+            AGREE_IN_SETTINGS,
+            does,
+            "Review the proposed change first; agreement records support without applying it.",
+        )
+    };
+    ReviewCase {
+        title,
+        situation: format!("{watcher} proposed a change to {what}:\n\n> {change}"),
+        impact,
+        details: evidence.to_owned(),
+        options: vec![(label, does), ("Not this", "Declines the proposal; nothing changes.")],
+        recommendation: (label, why),
+    }
+}
+
+async fn memory_in_realm(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM records WHERE collection = ? AND realm = ? AND id = ?)")
+        .bind(crate::lists::MEMORY)
+        .bind(realm)
+        .bind(id)
+        .fetch_one(&st.store.pool)
+        .await?)
+}
+
+async fn ask_you(st: &HeadState, s: &State, finding: i64, case: ReviewCase, context: Value) -> anyhow::Result<i64> {
     let mut context = context;
     context["finding"] = json!(finding);
     context["watcher_session"] = json!(s.session_id);
+    let ReviewCase { title, situation, impact, details, options, recommendation: (option, why) } = case;
     let d = api::DecisionIn {
         kind: "approve".into(),
-        title,
-        document,
+        title: title.clone(),
+        document: format!("{situation}\n\n{impact}\n\n{details}"),
+        presentation: Some(api::DecisionPresentation {
+            question: title,
+            situation,
+            impact: impact.into(),
+            options: options
+                .iter()
+                .map(|&(label, does)| api::DecisionPresentationOption { label: label.into(), does: does.into(), ..Default::default() })
+                .collect(),
+            recommendation: Some(api::DecisionRecommendation {
+                option: Some(option.into()),
+                why: why.into(),
+                confidence: api::DecisionConfidence::Medium,
+            }),
+            default_if_unanswered: "No change is made.".into(),
+            details,
+            ..Default::default()
+        }),
         context,
         source: format!("session:{}", s.session_id),
         group: "Watchers".into(),
@@ -1310,8 +1388,11 @@ pub async fn decided(st: &HeadState, d: &api::Decision, option: Option<&str>) ->
             });
             if let Some(source) = c["watched"].as_str() {
                 crate::decisions::task_card(st, source, "task_propose", &json!({"title": format!("Audit: {}", directive.chars().take(80).collect::<String>()), "why": "You asked for this in one place; it may hold more widely.", "prompt": audit})).await?;
+                done = "carded".into();
+            } else {
+                // Some older decisions offered Audit even without a source.
+                done = "no audit task: no source session".into();
             }
-            done = "carded".into();
         }
         (Some("directive"), Some("From now on")) => {
             let directive = c["directive"].as_str().unwrap_or("").to_owned();
@@ -1340,13 +1421,17 @@ pub async fn decided(st: &HeadState, d: &api::Decision, option: Option<&str>) ->
             set_done(st, finding, &done, &format!("memory:{}", m.id)).await;
             return Ok(());
         }
-        (Some("change"), Some("Allow")) => {
-            if let Some(id) = c["retire"].as_str() {
-                let _ = crate::memory::delete(st, id).await;
-                done = "retired".into();
-            } else {
-                done = "agreed".into();
+        // `Allow` remains accepted for already-open cards using the old label.
+        (Some("change"), Some(RETIRE_MEMORY | "Allow")) if c["retire"].is_string() => {
+            let id = c["retire"].as_str().unwrap_or_default();
+            if !memory_in_realm(st, &realm, id).await? {
+                anyhow::bail!("the memory note is no longer in this realm");
             }
+            crate::memory::delete(st, id).await?;
+            done = "retired".into();
+        }
+        (Some("change"), Some(AGREE_IN_SETTINGS | "Allow")) => {
+            done = "agreed".into();
         }
         _ => {}
     }
@@ -1899,6 +1984,40 @@ pub fn spawn(st: std::sync::Arc<HeadState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_manual_settings_recommendation_records_agreement_without_applying_a_change() {
+        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let realm = crate::realms::HOME;
+        let s = State {
+            key: String::new(),
+            realm: realm.into(),
+            session_id: "session".into(),
+            position: 0,
+            memory: String::new(),
+            turn: 0,
+            ended: false,
+        };
+        let case = change_case("routing", "Use a different review model", "Review tasks took longer", "Improve", false);
+        let id =
+            ask_you(st, &s, 0, case, json!({"what": "change", "kind": "routing", "change": "Use a different review model"})).await.unwrap();
+        let d = crate::decisions::get(st, id).await.unwrap().unwrap();
+        let p = d.presentation.unwrap();
+        assert_eq!(d.options[0].label, AGREE_IN_SETTINGS);
+        assert!(d.options[0].does.contains("/settings/routing"));
+        assert_eq!(p.recommendation.unwrap().option.as_deref(), Some(AGREE_IN_SETTINGS));
+        assert!(p.impact.contains("[Settings](/settings)"));
+        assert_eq!(d.context["decision_class"], "housekeeping");
+        assert!(!d.waiting);
+        let before = st.store.setting_for(crate::sessions::ROUTES, realm).await.unwrap();
+        let caller = crate::realms::Caller { browser: true, authenticated_browser: true, ..crate::realms::Caller::in_realm(realm) };
+        let batch = crate::decisions::ReviewBatch { ids: vec![id], expected_updated_at: [(id, d.updated_at)].into() };
+        let answered = crate::decisions::review_recommended(st, &batch, &caller).await.unwrap();
+        assert_eq!(answered[0].answer.as_ref().unwrap()["option"], AGREE_IN_SETTINGS);
+        assert_eq!(st.store.setting_for(crate::sessions::ROUTES, realm).await.unwrap(), before);
+        head.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn watcher_alias_usage_preserves_head_attribution_but_rejects_worker_claim() {

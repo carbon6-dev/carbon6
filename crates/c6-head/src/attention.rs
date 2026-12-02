@@ -34,9 +34,9 @@ const LIMIT: i64 = 50;
 const ANSWERS: i64 = 500;
 /// Where what you've seen of a realm's answers and Brief is kept (`Seen`).
 pub const SEEN: &str = "attention_seen";
-/// What counts as waiting: open decisions (and snoozed ones whose time has
-/// come), not task cards.
-const WAITING: &str = "(state = 'open' OR (state = 'snoozed' AND snooze_until <= ?)) AND kind != 'task'";
+/// What counts as waiting: open or due-snoozed, excluding housekeeping.
+const WAITING: &str = "(state = 'open' OR (state = 'snoozed' AND snooze_until <= ?))";
+use crate::decisions::HOUSEKEEPING;
 
 /// Pings for the live feed: say `changed` as often as you like; the feed
 /// hears at most one every `EVERY`, and always one after the last change.
@@ -135,7 +135,7 @@ async fn waiting(st: &HeadState, realm: Option<&str>) -> anyhow::Result<Vec<api:
     // questions must still be visible. Their child id addresses the exact call;
     // `of_session` also surfaces them on the parent conversation.
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT id, kind, title, ref, context, realm, updated_at FROM decisions WHERE {WAITING} AND (? IS NULL OR realm = ?) \
+        "SELECT id, kind, title, ref, context, realm, updated_at FROM decisions WHERE {WAITING} AND NOT {HOUSEKEEPING} AND (? IS NULL OR realm = ?) \
          ORDER BY updated_at DESC, id DESC LIMIT 500"
     )))
     .bind(now_ms())
@@ -203,7 +203,7 @@ pub async fn of_session(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Re
          WHERE (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?2)) AND (?3 IS NULL OR realm = ?3) \
          AND (json_extract(context, '$.session') = ?1 \
               OR EXISTS (SELECT 1 FROM json_each(decisions.sessions) WHERE value = ?1) \
-              OR ((ref LIKE 'approval:%' OR ref LIKE 'question:%') \
+              OR ((ref LIKE 'approval:%' OR ref LIKE 'question:%' OR ref LIKE 'session:%') \
                   AND json_extract(context, '$.session') IN (SELECT id FROM agents))) \
          ORDER BY updated_at, id",
     )
@@ -277,7 +277,7 @@ async fn turns(st: &HeadState, realm: Option<&str>, waiting: &[api::AttentionIte
     // Keep the candidate limit before state filtering, as in the live work
     // derivation. Read its session/seen/state and outstanding asks together,
     // rather than session_live's three database reads per candidate.
-    let rows = sqlx::query(concat!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(concat!(
         "WITH candidates AS (\
              SELECT id, realm, title, status, end_reason, awaiting, turn_ended_at, notice_waiting_at, notices_proceeding FROM sessions \
              WHERE archived = 0 AND ",
@@ -285,14 +285,14 @@ async fn turns(st: &HeadState, realm: Option<&str>, waiting: &[api::AttentionIte
         " AND (?1 IS NULL OR realm = ?1) \
              AND turn_ended_at > seen_at ORDER BY turn_ended_at DESC LIMIT ?2\
          ), asked(id) AS (\
-             SELECT json_extract(context, '$.session') FROM decisions WHERE state = 'open' AND kind != 'task' \
-             UNION SELECT j.value FROM decisions d, json_each(d.sessions) j WHERE d.state = 'open' AND d.kind != 'task'\
+             SELECT json_extract(context, '$.session') FROM decisions WHERE state = 'open' AND NOT {HOUSEKEEPING} \
+             UNION SELECT j.value FROM decisions d, json_each(d.sessions) j WHERE d.state = 'open' AND NOT {HOUSEKEEPING}\
          ) SELECT * FROM candidates s WHERE awaiting <= 0 AND status NOT IN ('running', 'starting') \
          AND notice_waiting_at IS NULL AND NOT notices_proceeding \
          AND NOT EXISTS (SELECT 1 FROM active_liveness_losses l WHERE l.session_id = s.id) \
          AND id NOT IN (SELECT id FROM asked WHERE typeof(id) = 'text') \
          ORDER BY turn_ended_at DESC",
-    ))
+    ), HOUSEKEEPING = HOUSEKEEPING)))
     .bind(realm)
     .bind(LIMIT)
     .fetch_all(&st.store.pool)
@@ -425,7 +425,7 @@ fn mark(seen: &mut Seen, answers: &[Answered], brief: Option<i64>, keys: &[Strin
 /// How many things wait on you in a realm: what `waiting` lists there.
 pub async fn waiting_count(st: &HeadState, realm: &str) -> anyhow::Result<i64> {
     let waiting: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT (SELECT COUNT(*) FROM decisions WHERE {WAITING} AND realm = ?2) + \
+        "SELECT (SELECT COUNT(*) FROM decisions WHERE {WAITING} AND NOT {HOUSEKEEPING} AND realm = ?2) + \
          (SELECT COUNT(*) FROM session_notice_attention WHERE realm = ?2)"
     )))
     .bind(now_ms())
@@ -441,7 +441,7 @@ pub async fn waiting_count(st: &HeadState, realm: &str) -> anyhow::Result<i64> {
 /// learns only about its own; the console's (root's) is your browser's.
 pub async fn places(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<api::RealmWaiting>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT realm, COUNT(*) AS n FROM (SELECT realm FROM decisions WHERE {WAITING} UNION ALL \
+        "SELECT realm, COUNT(*) AS n FROM (SELECT realm FROM decisions WHERE {WAITING} AND NOT {HOUSEKEEPING} UNION ALL \
          SELECT realm FROM session_notice_attention) GROUP BY realm"
     )))
     .bind(now_ms())

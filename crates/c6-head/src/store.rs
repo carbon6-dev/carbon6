@@ -255,8 +255,18 @@ pub async fn check_upgrade(path: &Path) -> anyhow::Result<c6_core::upgrade::Repo
 
 /// Settings each realm may set for itself; where it hasn't, root's applies
 /// (docs/realms-ux.md §9). A realm's own is kept as `<key>@<realm>`.
-pub const PER_REALM: &[&str] =
-    &["session_suggestions", "web_search", "assistant", "subagent_limits", "claude_code_tools", "brief", "work", "docs", "attention_seen"];
+pub const PER_REALM: &[&str] = &[
+    "session_suggestions",
+    "web_search",
+    "assistant",
+    "subagent_limits",
+    "claude_code_tools",
+    "brief",
+    "work",
+    "docs",
+    "attention_seen",
+    crate::decision_clarity::SETTING,
+];
 
 /// How many backups of each database upgrades keep (docs/os.md §13).
 const KEEP_BACKUPS: &str = "upgrade_backups_keep";

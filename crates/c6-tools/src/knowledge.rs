@@ -5,6 +5,7 @@
 
 use async_trait::async_trait;
 use c6_llm::ToolSpec;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Concurrency, Tool, ToolCtx, ToolOutput};
@@ -251,41 +252,460 @@ simple_tool!(
     "decision_request",
     "DecisionRequest",
     "Asks the user to decide something, without stopping: carry on with what you can meanwhile, and the answer arrives later in \
-     this conversation as a message (\"Your question was answered (decision #N …)\"). Give the case in document: what you need, \
-     why, the evidence, and what you do meanwhile. Offer options when there are a few clear answers (each with what it does), or a \
-     form for values to fill in. With a deadline (in minutes), give the default answer taken if nobody answers by then. For a push \
-     that requires user approval, use push_approval alone to read recent lead-chat context from the user, tagged branch/SHA mentions, \
-     and matching user-answered decisions in this tree. These are evidence, not an approval verdict. Use a normal decision request \
-     if there is no clear approval.",
+     this conversation as a message (\"Your question was answered (decision #N …)\"). Lead with one short, plain-language question. \
+     Give the situation, the practical impact, and what happens without an answer (even if nothing changes). Put precise identifiers, \
+     technical evidence and longer context in details. Offer at least two distinct options with concrete outcomes for a choice; \
+     otherwise invite an answer in the user's own words or add a form. Give a recommendation with why and confidence; for a choice \
+     name the exact option label, and for a freeform question omit the label. \
+     With a choice deadline, give the option taken at expiry separately as default_answer. If replacing an earlier card, give its ID \
+     in supersedes. For a push that requires user approval, use push_approval alone to read recent lead-chat context from the user, \
+     tagged branch/SHA mentions, and matching user-answered decisions in this tree. These are evidence, not an approval verdict. \
+     If there is no clear approval, ask with a normal decision and put the exact repository, branch and full SHA in details.",
     json!({"type": "object", "properties": {
-        "title": {"type": "string", "description": "The question, in a line"},
-        "document": {"type": "string", "description": "The case (Markdown)"},
+        "kind": {"type": "string", "enum": ["choose", "question"], "description": "Optional; inferred from whether options are offered"},
+        "question": {"type": "string", "description": "One short question or decision to make"},
+        "situation": {"type": "string", "description": "What is happening and why this is being asked now, in plain language"},
+        "impact": {"type": "string", "description": "Who or what is affected and what matters about the outcome"},
+        "default_if_unanswered": {"type": "string", "description": "What happens if the user does nothing, in plain language"},
+        "details": {"type": "string", "description": "Supporting evidence, technical identifiers, and longer context (Markdown)"},
         "options": {"type": "array", "items": {"type": "object", "properties": {
-            "label": {"type": "string"}, "does": {"type": "string", "description": "What happens if chosen"}
-        }, "required": ["label"]}},
+            "label": {"type": "string"}, "does": {"type": "string", "description": "What happens if chosen"},
+            "pros": {"type": "array", "items": {"type": "string"}}, "cons": {"type": "array", "items": {"type": "string"}},
+            "reversible": {"type": "string", "enum": ["yes", "no", "partly"], "description": "Whether this choice can be undone, if known; explain the limits in reversibility_note"},
+            "reversibility_note": {"type": "string", "description": "Explain partial reversibility, or any conditions on undoing it"},
+            "cost": {"type": "string", "description": "Meaningful time, money or effort this option costs, if known"}
+        }, "required": ["label", "does", "pros", "cons"], "additionalProperties": false}},
+        "recommendation": {"type": "object", "properties": {
+            "option": {"type": "string", "description": "Exact recommended option label for a choice; omit for a question"},
+            "why": {"type": "string", "description": "Why you advise this choice or what would be most useful in the answer"},
+            "confidence": {"type": "string", "enum": ["low", "medium", "high"]}
+        }, "required": ["why", "confidence"], "additionalProperties": false},
         "form": {"type": "array", "items": {"type": "object", "properties": {
             "name": {"type": "string"}, "label": {"type": "string"}, "kind": {"type": "string", "enum": ["text", "long", "choice"]},
             "choices": {"type": "array", "items": {"type": "string"}}, "required": {"type": "boolean"}
-        }, "required": ["name"]}},
+        }, "required": ["name"], "additionalProperties": false}},
         "priority": {"type": "string", "enum": ["high", "normal", "low"]},
-        "deadline_minutes": {"type": "integer", "description": "Answer needed within this many minutes"},
-        "default_answer": {"type": "string", "description": "The option taken at the deadline"},
+        "deadline_minutes": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Answer needed within this many minutes"},
+        "default_answer": {"type": "string", "description": "Exact option label taken at the deadline; requires deadline_minutes"},
         "group": {"type": "string", "description": "Shown together with others of the same group"},
         "context": {"type": "object"},
+        "supersedes": {"type": "array", "items": {"type": "integer", "minimum": 1}, "uniqueItems": true,
+            "description": "IDs of earlier decision cards this replaces"},
         "push_approval": {"type": "object", "properties": {
             "repository": {"type": "string", "description": "Exact destination repository push URL, without credentials"},
             "branch": {"type": "string", "description": "Exact destination branch name"},
             "sha": {"type": "string", "description": "Full commit SHA, not a ref or abbreviation"}
         }, "required": ["repository", "branch", "sha"], "additionalProperties": false}
-    }, "anyOf": [{"required": ["title", "document"]}, {"required": ["push_approval"]}], "additionalProperties": false}),
+    }, "oneOf": [
+        {"required": ["question", "situation", "impact", "default_if_unanswered", "recommendation"], "not": {"required": ["push_approval"]}},
+        {"required": ["push_approval"], "maxProperties": 1}
+    ], "additionalProperties": false}),
     Concurrency::Shared,
     |ctx, input| {
         let push = !input["push_approval"].is_null();
+        let input = match decision_params(input) {
+            Ok(params) => params,
+            Err(error) => return ToolOutput::err(format!("decision_request: {error}")),
+        };
         result(call(ctx, "session.decision", input).await, |v| {
             if push { v.to_string() } else { format!("decision #{} asked; carry on, and its answer will arrive as a message", v["id"]) }
         })
     }
 );
+
+// The tool's authoring input is flat; the session RPC consumes a DecisionIn
+// with the richer fields nested under presentation and legacy answer labels.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionRequestInput {
+    kind: Option<String>,
+    question: String,
+    situation: String,
+    impact: String,
+    default_if_unanswered: String,
+    details: Option<String>,
+    #[serde(default)]
+    options: Vec<DecisionRequestOption>,
+    recommendation: DecisionRequestRecommendation,
+    #[serde(default)]
+    form: Vec<DecisionRequestField>,
+    priority: Option<String>,
+    deadline_minutes: Option<i32>,
+    default_answer: Option<String>,
+    group: Option<String>,
+    context: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    supersedes: Vec<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionRequestOption {
+    label: String,
+    does: String,
+    pros: Vec<String>,
+    cons: Vec<String>,
+    reversible: Option<String>,
+    reversibility_note: Option<String>,
+    cost: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionRequestRecommendation {
+    option: Option<String>,
+    why: String,
+    confidence: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionRequestField {
+    name: String,
+    label: Option<String>,
+    kind: Option<String>,
+    #[serde(default)]
+    choices: Vec<String>,
+    #[serde(default)]
+    required: bool,
+}
+
+fn decision_params(input: Value) -> Result<Value, String> {
+    let object = input.as_object().ok_or("expected an object")?;
+    if object.contains_key("push_approval") {
+        if object.len() != 1 || !input["push_approval"].is_object() {
+            return Err("use push_approval alone, with repository, branch and full SHA".into());
+        }
+        // The head already validates the exact destination identifiers.
+        return Ok(input);
+    }
+
+    let has_text = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    let mut required = Vec::new();
+    for field in ["question", "situation", "impact", "default_if_unanswered"] {
+        if !has_text(&input[field]) {
+            required.push(field.to_owned());
+        }
+    }
+    if !input["recommendation"].is_object() {
+        required.push("recommendation (with why and confidence)".to_owned());
+    } else {
+        for field in ["why", "confidence"] {
+            if !has_text(&input["recommendation"][field]) {
+                required.push(format!("recommendation.{field}"));
+            }
+        }
+    }
+    if let Some(options) = input["options"].as_array() {
+        for (index, option) in options.iter().enumerate() {
+            for field in ["label", "does"] {
+                if !has_text(&option[field]) {
+                    required.push(format!("options[{index}].{field}"));
+                }
+            }
+            for field in ["pros", "cons"] {
+                if !option[field].is_array() {
+                    required.push(format!("options[{index}].{field} (an array; use [] if none)"));
+                }
+            }
+        }
+    }
+    if !required.is_empty() {
+        return Err(format!("missing or invalid required fields: {}", required.join(", ")));
+    }
+    let mut draft: DecisionRequestInput = serde_json::from_value(input).map_err(|e| format!("invalid decision fields: {e}"))?;
+    let kind = draft.kind.as_deref().unwrap_or(if draft.options.is_empty() { "question" } else { "choose" });
+    match kind {
+        "choose" if draft.options.len() < 2 => return Err("a choose decision needs at least two options with label and does".into()),
+        "question" if !draft.options.is_empty() => return Err("a question cannot offer options; use kind choose for a choice".into()),
+        "choose" | "question" => {}
+        _ => return Err("kind must be choose or question".into()),
+    }
+
+    let mut labels = std::collections::HashSet::new();
+    for (index, option) in draft.options.iter().enumerate() {
+        if let Some(level) = option.reversible.as_deref()
+            && !matches!(level, "yes" | "no" | "partly")
+        {
+            return Err(format!("options[{index}].reversible must be yes, no or partly"));
+        }
+        if option.reversible.as_deref() == Some("partly") && option.reversibility_note.as_deref().is_none_or(|note| note.trim().is_empty())
+        {
+            return Err(format!("options[{index}].reversibility_note must explain what can and cannot be undone"));
+        }
+        if option.label.trim() != option.label || option.label.chars().any(char::is_control) {
+            return Err(format!("options[{index}].label must be single-line text without surrounding whitespace"));
+        }
+        if !labels.insert(option.label.to_lowercase()) {
+            return Err(format!("option labels must be distinct; repeated label: {:?}", option.label));
+        }
+    }
+    let check_label = |field: &str, label: Option<&str>| -> Result<(), String> {
+        if let Some(label) = label
+            && !draft.options.iter().any(|option| option.label == label)
+        {
+            return Err(format!("{field} must exactly match an offered option label"));
+        }
+        Ok(())
+    };
+    if kind == "choose" && draft.recommendation.option.is_none() {
+        return Err("a choose decision needs recommendation.option with the exact offered label".into());
+    }
+    if kind == "question" && draft.recommendation.option.is_some() {
+        return Err("omit recommendation.option for a freeform question".into());
+    }
+    check_label("recommendation.option", draft.recommendation.option.as_deref())?;
+    if !matches!(draft.recommendation.confidence.as_str(), "low" | "medium" | "high") {
+        return Err("recommendation.confidence must be low, medium or high".into());
+    }
+    check_label("default_answer", draft.default_answer.as_deref())?;
+    match (draft.deadline_minutes, draft.default_answer.as_ref()) {
+        (Some(minutes), _) if minutes <= 0 => return Err("deadline_minutes must be positive".into()),
+        (None, Some(_)) => return Err("default_answer requires deadline_minutes".into()),
+        (Some(_), None) if kind == "choose" => return Err("a choice with a deadline needs default_answer".into()),
+        _ => {}
+    }
+    let priority = draft.priority.as_deref().unwrap_or("normal");
+    if !matches!(priority, "high" | "normal" | "low") {
+        return Err("priority must be high, normal or low".into());
+    }
+    let mut supersedes = std::collections::HashSet::new();
+    if draft.supersedes.iter().any(|&id| id < 1 || !supersedes.insert(id)) {
+        return Err("supersedes must contain distinct positive decision IDs".into());
+    }
+    let mut fields = std::collections::HashSet::new();
+    for field in &mut draft.form {
+        field.name = field.name.trim().to_owned();
+        if field.name.is_empty() || !fields.insert(field.name.clone()) {
+            return Err("form fields must have nonempty, distinct names".into());
+        }
+        match field.kind.get_or_insert_with(|| "text".into()).as_str() {
+            "text" | "long" => {}
+            "choice" if !field.choices.is_empty() && field.choices.iter().all(|s| !s.trim().is_empty()) => {}
+            "choice" => return Err(format!("form field {:?} needs nonempty choices", field.name)),
+            _ => return Err(format!("form field {:?} kind must be text, long or choice", field.name)),
+        }
+        // FormField.label is a string, not nullable on the wire.
+        field.label.get_or_insert_with(|| field.name.clone());
+    }
+
+    let mut details = draft.details.unwrap_or_default().trim().to_owned();
+    let mut rewritten = false;
+    let mut brief = |field: &str, original: &str, max: usize| {
+        let (text, changed) = decision_brief(field, original, max, &mut details);
+        rewritten |= changed;
+        text
+    };
+    let question = brief("question", &draft.question, 140);
+    let situation = brief("situation", &draft.situation, 600);
+    let impact = brief("impact", &draft.impact, 240);
+    let default_if_unanswered = brief("default if unanswered", &draft.default_if_unanswered, 240);
+    // Outcomes describe the user's authority. Never shorten or replace their
+    // identifiers: doing so could conceal the exact action being approved.
+
+    let mut document = format!("{situation}\n\n**Impact:** {impact}\n\n**If unanswered:** {default_if_unanswered}");
+    if !details.is_empty() {
+        document.push_str("\n\n**Details**\n\n");
+        document.push_str(&details);
+    }
+    let options: Vec<_> = draft.options.iter().map(|o| json!({"label": o.label, "does": o.does})).collect();
+    Ok(json!({
+        "kind": kind, "title": question, "document": document, "options": options, "form": draft.form,
+        "priority": priority, "deadline_minutes": draft.deadline_minutes, "default_answer": draft.default_answer,
+        "group": draft.group.unwrap_or_default(), "context": draft.context.unwrap_or_default(),
+        "presentation": {
+            "question": question, "situation": situation, "impact": impact, "default_if_unanswered": default_if_unanswered,
+            "options": draft.options, "recommendation": draft.recommendation, "details": details, "rewritten": rewritten,
+            "supersedes": draft.supersedes
+        }
+    }))
+}
+
+/// Soft limits for the front of the card. Preserve the entire original in
+/// details; never rewrite labels (they are used to answer the card).
+fn decision_brief(field: &str, original: &str, limit: usize, details: &mut String) -> (String, bool) {
+    let original = original.trim();
+    let words: Vec<_> = original.split_whitespace().collect();
+    let readable_words = words.iter().any(|word| !decision_identifier(word) && word.chars().any(char::is_alphanumeric));
+    let text = if readable_words {
+        words
+            .iter()
+            .map(|word| {
+                if decision_identifier(word) {
+                    // Show that technical scope has been moved out of this preview.
+                    match word.chars().next_back() {
+                        Some('?') => "…?",
+                        Some('.') => "….",
+                        Some(',') => "…,",
+                        _ => "…",
+                    }
+                } else {
+                    word
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        // Keep a readable preview even if the original is only identifiers.
+        words.join(" ")
+    };
+    // The head also caps the legacy title at 500 bytes, which can be fewer
+    // than 140 characters with four-byte Unicode text.
+    let max_bytes = if field == "question" { 500 } else { usize::MAX };
+    let shortened = if text.chars().count() > limit || text.len() > max_bytes {
+        let mut prefix: String = text
+            .char_indices()
+            .take(limit - 1)
+            .take_while(|&(idx, c)| idx + c.len_utf8() <= max_bytes - '…'.len_utf8())
+            .map(|(_, c)| c)
+            .collect();
+        if let Some((idx, _)) = prefix.rmatch_indices(' ').next() {
+            prefix.truncate(idx);
+        }
+        format!("{prefix}…")
+    } else {
+        text
+    };
+    if shortened == original {
+        return (shortened, false);
+    }
+    if !details.is_empty() {
+        details.push_str("\n\n");
+    }
+    details.push_str(&format!("**Original {field}**\n\n{original}"));
+    (shortened, true)
+}
+
+fn decision_identifier(word: &str) -> bool {
+    let token = word.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '/' | '.' | '#')).trim_end_matches('.');
+    let is_hash = (token.len() >= 16 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        || (token.len() == 36
+            && token.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+            && token.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()));
+    let numbered_reference = token.strip_prefix('#').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let ticket = token.rsplit_once('-').is_some_and(|(prefix, number)| {
+        !prefix.is_empty()
+            && prefix.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+    });
+    is_hash
+        || numbered_reference
+        || ticket
+        || token.contains("://")
+        || token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("refs/")
+}
+
+#[cfg(test)]
+mod decision_request_tests {
+    use super::*;
+
+    fn choice() -> Value {
+        json!({
+            "question": "Which room should host the workshop?",
+            "situation": "We have two rooms available.",
+            "impact": "The room determines how many guests can attend.",
+            "options": [
+                {"label": "Larger room", "does": "Seat all 20 guests.", "pros": ["More seats"], "cons": ["Longer walk"],
+                 "reversible": "yes", "cost": "No extra charge"},
+                {"label": "Smaller room", "does": "Seat 12 guests.", "pros": [], "cons": ["Eight guests cannot attend"]}
+            ],
+            "recommendation": {"option": "Larger room", "why": "Everyone can attend.", "confidence": "high"},
+            "default_if_unanswered": "Book the smaller room in one hour.",
+            "default_answer": "Smaller room", "deadline_minutes": 60, "supersedes": [3, 8]
+        })
+    }
+
+    #[test]
+    fn choice_preserves_labels_and_separates_advice_from_expiry() {
+        let params = decision_params(choice()).unwrap();
+        assert_eq!(params["kind"], "choose");
+        assert_eq!(params["title"], "Which room should host the workshop?");
+        assert_eq!(params["options"][0], json!({"label": "Larger room", "does": "Seat all 20 guests."}));
+        assert_eq!(params["presentation"]["options"][0]["pros"], json!(["More seats"]));
+        assert_eq!(params["presentation"]["recommendation"]["option"], "Larger room");
+        assert_eq!(params["presentation"]["recommendation"]["confidence"], "high");
+        assert_eq!(params["default_answer"], "Smaller room");
+        assert_eq!(params["presentation"]["supersedes"], json!([3, 8]));
+        assert_eq!(params["presentation"]["rewritten"], false);
+    }
+
+    #[test]
+    fn technical_scope_moves_to_details_but_never_changes_option_effects() {
+        let mut draft = choice();
+        draft["question"] = json!("Should we use SAMPLE-123 from PR #456?");
+        draft["situation"] = json!("The workshop in SAMPLE-123 is ready.");
+        let action =
+            format!("Use exact revision {} for SAMPLE-123, not #456. {}", "a".repeat(40), "Keep this consequence visible. ".repeat(12));
+        draft["options"][0]["does"] = json!(action);
+        let params = decision_params(draft).unwrap();
+        assert!(!params["title"].as_str().unwrap().contains("SAMPLE-123"));
+        assert!(!params["title"].as_str().unwrap().contains("#456"));
+        assert!(params["presentation"]["details"].as_str().unwrap().contains("SAMPLE-123"));
+        assert_eq!(params["options"][0]["does"], action);
+        assert_eq!(params["presentation"]["options"][0]["does"], action);
+    }
+
+    #[test]
+    fn question_preserves_original_evidence_and_form() {
+        let original = "Which name should appear on the badge for 0123456789abcdef0123456789abcdef01234567?";
+        let situation = format!("The label is blank. {}", "The print shop is waiting. ".repeat(30));
+        let params = decision_params(json!({
+            "question": original, "situation": situation, "impact": "The badge cannot be printed without it.",
+            "recommendation": {"why": "Give the name exactly as it should be printed.", "confidence": "medium"},
+            "default_if_unanswered": "Nothing prints.", "details": "One badge is already reserved.",
+            "form": [{"name": "name", "required": true}]
+        }))
+        .unwrap();
+        assert_eq!(params["kind"], "question");
+        assert_eq!(params["options"], json!([]));
+        assert_eq!(params["form"][0]["kind"], "text");
+        let presentation = &params["presentation"];
+        assert_eq!(presentation["rewritten"], true);
+        assert!(!params["title"].as_str().unwrap().contains("0123456789abcdef"));
+        let details = presentation["details"].as_str().unwrap();
+        assert!(details.contains(original) && details.contains(situation.trim()) && details.contains("One badge is already reserved."));
+        assert!(presentation["situation"].as_str().unwrap().chars().count() <= 600);
+        assert!(params["document"].as_str().unwrap().contains(original));
+    }
+
+    #[test]
+    fn shape_errors_identify_fields_and_reject_ambiguous_choices() {
+        let mut input = choice();
+        input["impact"] = json!(" ");
+        input["recommendation"]["why"] = Value::Null;
+        input["options"][1]["pros"] = Value::Null;
+        let error = decision_params(input).unwrap_err();
+        for field in ["impact", "recommendation.why", "options[1].pros"] {
+            assert!(error.contains(field), "{error}");
+        }
+
+        for (key, value, error) in [
+            ("options", json!([]), "at least two options"),
+            ("kind", json!("question"), "a question cannot offer options"),
+            ("recommendation", json!({"why": "The room is available.", "confidence": "medium"}), "recommendation.option"),
+            ("default_answer", json!("Other room"), "default_answer"),
+            ("supersedes", json!([8, 8]), "distinct positive"),
+        ] {
+            let mut input = choice();
+            // An explicit choice is needed for the no-options case.
+            input["kind"] = json!("choose");
+            input[key] = value;
+            assert!(decision_params(input).unwrap_err().contains(error), "{key}");
+        }
+    }
+
+    #[test]
+    fn push_approval_is_a_separate_passthrough() {
+        let push = json!({"push_approval": {"repository": "https://example.test/workshop", "branch": "main", "sha": "a".repeat(40)}});
+        assert_eq!(decision_params(push.clone()).unwrap(), push);
+        let mut combined = choice();
+        combined["push_approval"] = push["push_approval"].clone();
+        assert!(decision_params(combined).unwrap_err().contains("use push_approval alone"));
+    }
+}
 
 simple_tool!(
     GrantRequest,
@@ -352,5 +772,19 @@ simple_tool!(
         result(call(ctx, "session.todo_resolve", input).await, |v| {
             format!("action item #{} is {}", v["id"], v["state"].as_str().unwrap_or(""))
         })
+    }
+);
+
+simple_tool!(
+    DecisionWithdraw,
+    "decision_withdraw",
+    "DecisionWithdraw",
+    "Withdraws an unanswered request raised by this session or by its immediate child, with a reason. This closes it without a ruling; it does not answer the question or apply any option.",
+    json!({"type": "object", "properties": {"id": {"type": "integer", "minimum": 1},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}},
+        "required": ["id", "reason"], "additionalProperties": false}),
+    Concurrency::Shared,
+    |ctx, input| {
+        result(call(ctx, "session.decision_withdraw", input).await, |v| format!("decision #{} withdrawn without a ruling", v["id"]))
     }
 );

@@ -1596,6 +1596,10 @@ pub fn decisions(state: String) -> LocalBoxFuture<'static, Result<Vec<c6_api::De
     get_json(format!("/api/v1/decisions?state={state}"))
 }
 
+pub fn decision(id: i64) -> LocalBoxFuture<'static, Result<c6_api::Decision, String>> {
+    get_json(format!("/api/v1/decisions/{id}"))
+}
+
 /// Whether the selected realm has the task-shift prerequisites configured.
 pub async fn task_shift_status() -> Result<c6_api::TaskShiftStatus, String> {
     get_json(format!("/api/v1/settings/task-shift/status{}", in_realm('?'))).await
@@ -1632,6 +1636,21 @@ pub async fn suggestion_settings() -> Result<c6_api::SuggestionSettings, String>
 
 pub async fn set_suggestion_settings(s: c6_api::SuggestionSettings) -> Result<(), String> {
     empty(Request::put(&format!("/api/v1/settings/suggestions{}", in_realm('?'))).json(&s).map_err(|e| e.to_string())?.send().await).await
+}
+
+pub async fn decision_clarity() -> Result<bool, String> {
+    get_json(format!("/api/v1/settings/decision-clarity{}", in_realm('?'))).await
+}
+
+pub async fn set_decision_clarity(enabled: bool) -> Result<(), String> {
+    empty(
+        Request::put(&format!("/api/v1/settings/decision-clarity{}", in_realm('?')))
+            .json(&enabled)
+            .map_err(|e| e.to_string())?
+            .send()
+            .await,
+    )
+    .await
 }
 
 /// Whether a session shows a catch-up card, and folds its finished turns.
@@ -1717,9 +1736,26 @@ pub fn session_waiting(id: String) -> LocalBoxFuture<'static, Result<Vec<c6_api:
     get_json(format!("/api/v1/sessions/{id}/waiting"))
 }
 
-pub async fn decision_count() -> Result<i64, String> {
+pub async fn decision_count() -> Result<(i64, i64), String> {
     let v: serde_json::Value = get_json("/api/v1/decisions/count").await?;
-    Ok(v["open"].as_i64().unwrap_or(0))
+    Ok((v["open"].as_i64().unwrap_or(0), v["review"].as_i64().unwrap_or(0)))
+}
+
+pub fn decision_stats() -> LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+    get_json("/api/v1/decisions/stats")
+}
+
+pub async fn decision_batch(stale: bool, cards: &[(i64, i64)]) -> Result<Vec<c6_api::Decision>, String> {
+    let action = if stale { "close-stale" } else { "review-recommended" };
+    let mut body = serde_json::json!({ "ids": cards.iter().map(|(id, _)| *id).collect::<Vec<_>>() });
+    if !stale {
+        body["expected_updated_at"] = serde_json::json!(cards.iter().copied().collect::<std::collections::BTreeMap<_, _>>());
+    }
+    let result = send_json(Request::post(&format!("/api/v1/decisions/{action}")), &body).await;
+    if !stale {
+        bump_realms();
+    }
+    result
 }
 
 pub async fn edit_decision(id: i64, body: serde_json::Value) -> Result<c6_api::Decision, String> {

@@ -276,6 +276,11 @@ record_history(record_id, version, fields JSON, changed_by, changed_at)
 
 A **decision** is any time carbon6 needs you.
 
+See [Decision cards](decisions.md) for the structured question contract, clarity
+rewriting, blocking-first and Review presentation, lifecycle and measurements.
+In particular, closing a stale or superseded card is **not** an answer and must
+not be interpreted by an agent as a new user ruling.
+
 ```
 decision(id, realm, kind /* approve | choose | provide | confirm | question */,
          title, document /* Markdown: the case, the evidence, the consequences */,

@@ -118,6 +118,8 @@ const NEVER: &[&str] = &[
     "sessions.approvals.decide",
     "workflows.steps.decide",
     "decisions.answer",
+    "decisions.review_recommended",
+    "decisions.close_stale",
     "decisions.session",
     // Card discussions are the user's conversation: they may revise a
     // proposal or ask its source session, not an arbitrary agent write tool.

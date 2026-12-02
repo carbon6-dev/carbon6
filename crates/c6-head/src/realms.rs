@@ -181,7 +181,8 @@ pub async fn admit(st: &HeadState, caller: &Caller, method: &Method, path: &str)
         // Not a session: the catalog for a new session, checked against the caller's realm by its handler.
         ["sessions", "subagent-connections"] => Ok(()),
         ["sessions", id, ..] => owned("sessions", "session", (*id).to_owned()).await,
-        ["decisions", id, ..] if *id != "count" => owned("decisions", "decision", (*id).to_owned()).await,
+        ["decisions", "count" | "stats" | "review-recommended" | "close-stale"] => Ok(()),
+        ["decisions", id, ..] => owned("decisions", "decision", (*id).to_owned()).await,
         ["memories", id, ..] => owned("memories", "note", (*id).to_owned()).await,
         ["automations" | "triggers", id, ..] => owned("triggers", "trigger", (*id).to_owned()).await,
         ["workflows", "runs", id, ..] => owned("workflow_runs", "workflow run", (*id).to_owned()).await,

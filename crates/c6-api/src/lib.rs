@@ -3406,6 +3406,9 @@ pub struct Decision {
     /// (Markdown).
     #[serde(default)]
     pub document: String,
+    /// Structured, reader-facing case. Older and system cards can omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<DecisionPresentation>,
     /// What it is about: facts, things, sessions, links (JSON).
     #[serde(default)]
     pub context: serde_json::Value,
@@ -3497,6 +3500,76 @@ pub struct DecisionOption {
     pub does: String,
 }
 
+/// The reader-facing case for a structured decision. This explains the
+/// decision; the outer options, form and deadline still govern answering.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct DecisionPresentation {
+    pub question: String,
+    pub situation: String,
+    pub impact: String,
+    pub options: Vec<DecisionPresentationOption>,
+    /// Advice for the user, never an authorization or an expiry action.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<DecisionRecommendation>,
+    /// In plain language, what happens without an answer. Not a deadline action.
+    pub default_if_unanswered: String,
+    /// Supporting evidence and technical specifics (Markdown).
+    pub details: String,
+    /// The tool moved some original front-of-card wording to details.
+    pub rewritten: bool,
+    /// Earlier decision IDs that this card replaces.
+    pub supersedes: Vec<i64>,
+}
+
+/// Explanatory information for an option, keyed by its exact answer label.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct DecisionPresentationOption {
+    pub label: String,
+    pub does: String,
+    pub pros: Vec<String>,
+    pub cons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reversible: Option<DecisionReversibility>,
+    /// Explain what can and cannot be undone when reversal is partial.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reversibility_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
+}
+
+/// The author's advice and its basis. A freeform question has no option label.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DecisionRecommendation {
+    /// Exact label of the recommended option, if options are offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    pub why: String,
+    pub confidence: DecisionConfidence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionReversibility {
+    Yes,
+    No,
+    Partly,
+}
+
 /// A field a decision asks you to fill in.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -3522,6 +3595,8 @@ pub struct DecisionIn {
     pub title: String,
     #[serde(default, alias = "detail")]
     pub document: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<DecisionPresentation>,
     #[serde(default)]
     pub context: serde_json::Value,
     #[serde(default)]
@@ -3546,6 +3621,36 @@ fn decision_kind() -> String {
     "question".into()
 }
 
+#[cfg(test)]
+mod decision_presentation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_input_omits_presentation_and_keeps_the_answer_label() {
+        let input: DecisionIn = serde_json::from_value(json!({"title": "Pick a room", "options": [{"label": "East"}]})).unwrap();
+        assert!(input.presentation.is_none());
+        let encoded = serde_json::to_value(input).unwrap();
+        assert!(encoded.get("presentation").is_none());
+        assert_eq!(encoded["options"], json!([{"label": "East", "does": ""}]));
+    }
+
+    #[test]
+    fn recommendation_is_advice_not_the_deadline_action() {
+        let input: DecisionIn = serde_json::from_value(json!({
+            "title": "Pick a room", "default_answer": "West", "options": [{"label": "East"}, {"label": "West"}],
+            "presentation": {"recommendation": {"option": "East", "why": "More seats", "confidence": "medium"}, "supersedes": [42]}
+        }))
+        .unwrap();
+        let presentation = input.presentation.as_ref().unwrap();
+        assert_eq!(presentation.recommendation.as_ref().unwrap().confidence, DecisionConfidence::Medium);
+        let encoded = serde_json::to_value(input).unwrap();
+        assert_eq!(encoded["presentation"]["recommendation"], json!({"option": "East", "why": "More seats", "confidence": "medium"}));
+        assert_eq!(encoded["presentation"]["supersedes"], json!([42]));
+        assert_eq!(encoded["default_answer"], "West");
+    }
+}
+
 /// `PATCH /api/v1/decisions/{id}`: snooze, dismiss, or reopen.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -3563,6 +3668,12 @@ pub struct DecisionEdit {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DecisionAnswer {
+    /// Optional displayed revision: reject a changed card before applying it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_updated_at: Option<UnixMs>,
+    /// Measurement only, honored for browser-user answers from the Review list.
+    #[serde(default)]
+    pub from_review: bool,
     /// One of its options (when it has options). Task cards also accept
     /// `Add to work:<id>` for an open work item in the card's realm.
     #[serde(default)]

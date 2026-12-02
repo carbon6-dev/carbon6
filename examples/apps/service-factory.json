@@ -88,7 +88,7 @@
       {
         "name": "gate-documents",
         "description": "How to write a gate's decision.",
-        "body": "A gate is a decision_request. Title: the question in a line. Document: the case in five parts (what, evidence with links, cost so far and to come, risks, your recommendation). Options with what each does. Put the record's collection and id in context ({\"collection\": \"candidates\", \"id\": \"...\"}), and the gate in group (gate-1 … gate-5), so triggers can act on the answer."
+        "body": "A gate is a structured decision_request. Give the question in one line, state the situation and impact, and say what will happen without an answer. Put supporting evidence and links in details. Give each option's outcome, pros, cons, and known costs. Recommend one exact option with your reason and confidence. Put the record's collection and id in context ({\"collection\": \"candidates\", \"id\": \"...\"}), and the gate in group (gate-1 … gate-5), so triggers can act on the answer."
       },
       {
         "name": "shared-base",

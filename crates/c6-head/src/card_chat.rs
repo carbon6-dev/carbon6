@@ -223,6 +223,14 @@ pub async fn discuss(st: &HeadState, id: i64, req: &api::DecisionDiscuss) -> any
         .execute(&st.store.pool)
         .await?;
     result.map_err(|_| anyhow::anyhow!("the card discussion timed out"))??;
+    // A discussion is activity even when it only explains the existing case.
+    // Keep the inactivity-based stale suggestion from closing an active thread.
+    sqlx::query("UPDATE decisions SET updated_at = MAX(?, updated_at + 1) WHERE id = ? AND state IN ('open', 'snoozed')")
+        .bind(now_ms())
+        .bind(id)
+        .execute(&st.store.pool)
+        .await?;
+    st.registry.bump();
     get(st, id).await
 }
 
@@ -647,7 +655,7 @@ fn revised(d: &api::Decision, input: &Value) -> anyhow::Result<api::Decision> {
 async fn revise(st: &HeadState, d: &api::Decision, input: &Value) -> anyhow::Result<Value> {
     let _guard = lock(st, d.id).await;
     let current = card(st, d.id).await?;
-    if closed(&current) || snapshot(&current) != snapshot(d) {
+    if closed(&current) || current.updated_at != d.updated_at || snapshot(&current) != snapshot(d) {
         return Err(bad_request("the card closed or changed while revising; read it again"));
     }
     let d = &current;
@@ -657,20 +665,33 @@ async fn revise(st: &HeadState, d: &api::Decision, input: &Value) -> anyhow::Res
     if before == after {
         return Ok(model_snapshot(&next));
     }
-    let now = now_ms();
+    let now = now_ms().max(d.updated_at.saturating_add(1));
     let mut tx = st.store.pool.begin().await?;
+    // API reads hydrate presentation and add current session metadata; only
+    // merge the editable fields back into the original stored context.
+    let raw: String = sqlx::query_scalar("SELECT context FROM decisions WHERE id = ?").bind(d.id).fetch_one(&mut *tx).await?;
+    let mut context: Value = serde_json::from_str(&raw)?;
+    for field in ["prompt", "worktree", "labels", "discussion"] {
+        if next.context[field] != d.context[field] {
+            context
+                .as_object_mut()
+                .ok_or_else(|| bad_request("this card's stored context is not an editable object"))?
+                .insert(field.to_owned(), next.context[field].clone());
+        }
+    }
     let n = sqlx::query(
         "UPDATE decisions SET title = ?, document = ?, context = ?, updated_at = ? WHERE id = ? \
-         AND state IN ('open', 'snoozed') AND title = ? AND document = ? AND context = ?",
+         AND state IN ('open', 'snoozed') AND updated_at = ? AND title = ? AND document = ? AND context = ?",
     )
     .bind(&next.title)
     .bind(&next.document)
-    .bind(next.context.to_string())
+    .bind(context.to_string())
     .bind(now)
     .bind(d.id)
+    .bind(d.updated_at)
     .bind(&d.title)
     .bind(&d.document)
-    .bind(d.context.to_string())
+    .bind(raw)
     .execute(&mut *tx)
     .await?
     .rows_affected();

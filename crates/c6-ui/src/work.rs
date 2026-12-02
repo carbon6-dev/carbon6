@@ -533,8 +533,8 @@ fn attached_view(reference: &str) -> Option<View> {
         || reference.starts_with("chat:")
     {
         Some(View::Conversation { target: reference.to_owned() })
-    } else if reference.starts_with("decision:") {
-        Some(View::Decisions)
+    } else if let Some(id) = reference.strip_prefix("decision:") {
+        id.parse::<i64>().ok().filter(|id| *id > 0).map(|id| View::Decision { id })
     } else {
         reference.strip_prefix("doc:").map(|id| View::Docs { id: id.to_owned(), target: None })
     }
@@ -1238,7 +1238,7 @@ mod tests {
             assert_eq!(attached_view(reference), Some(View::Conversation { target: reference.to_owned() }));
         }
         assert_eq!(attached_view("session:abc"), Some(View::session("abc")));
-        assert_eq!(attached_view("decision:7"), Some(View::Decisions));
+        assert_eq!(attached_view("decision:7"), Some(View::Decision { id: 7 }));
         assert_eq!(attached_view("https://example.com/issue/1"), None);
     }
 

@@ -23,6 +23,7 @@ pub mod commons;
 pub mod config;
 mod convert;
 mod cron;
+mod decision_clarity;
 pub mod decisions;
 pub mod decks;
 pub mod docs;

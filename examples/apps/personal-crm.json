@@ -144,7 +144,7 @@
       {
         "name": "weekly-check-ins",
         "description": "Draft check-ins for everyone overdue, as one decision.",
-        "prompt": "Find relationships whose next_due is today or past. For each, draft a check-in (check-in-voice skill) with memex.mail.draft through the call grant. Then ask one decision with decision_request: 'Send these N check-ins?', listing each person and a line of their draft in the document, options 'Send all' and 'Let me review', group check-ins. The drafts wait in the user's mail either way.\n\n{{input}}"
+        "prompt": "Find relationships whose next_due is today or past. For each, draft a check-in (check-in-voice skill) with memex.mail.draft through the call grant. Then ask one structured decision with decision_request: 'Send these N check-ins?', listing each person and a line of their draft in details, options 'Send all' and 'Let me review', group check-ins. Nothing is sent without an answer; the drafts wait in the user's mail.\n\n{{input}}"
       },
       {
         "name": "follow-ups",

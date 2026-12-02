@@ -369,6 +369,16 @@ pub const DEFAULTS: &[Prompt] = &[
         default: text::GOAL_START,
     },
     Prompt {
+        name: "decision.guidance",
+        description: "How agents ask for decisions. Added to the system prompt only when the decision_request tool is available.",
+        default: text::DECISION_GUIDANCE,
+    },
+    Prompt {
+        name: "decision.rewrite",
+        description: "One clarity pass on a dense decision, using task:decision model routing. The server supplies decision data as JSON. Disable in Settings → Decision clarity.",
+        default: text::DECISION_REWRITE,
+    },
+    Prompt {
         name: "decision.discuss",
         description: "The head-run discussion inside a decision card: explanations and revisions, never settlement (docs/card-chat.md).",
         default: text::DECISION_DISCUSS,
@@ -612,6 +622,7 @@ pub async fn for_worker(st: &HeadState, realm: &str) -> String {
                 || k == "session.idle_compact"
                 || k == "session.carbon6"
                 || k == "topology.role"
+                || k == "decision.guidance"
         })
         .collect();
     Value::Object(picked).to_string()

@@ -153,8 +153,18 @@ async fn decisions_answer_what_waits() {
     // 3. An agent asks without stopping; the answer comes back as a message.
     mock.push(Reply::ToolCalls(vec![(
         "decision_request".into(),
-        json!({"title": "Which region for staging?", "document": "I need a region; using **us-east** meanwhile.",
-               "options": [{"label": "us-east", "does": "keep it"}, {"label": "eu-west", "does": "move it"}], "priority": "high"})
+        json!({
+            "question": "Which region for staging?",
+            "situation": "The staging environment is currently in us-east.",
+            "impact": "Moving it would interrupt staging while the move is in progress.",
+            "default_if_unanswered": "Keep using us-east.",
+            "options": [
+                {"label": "us-east", "does": "Keep staging where it is.", "pros": ["No interruption"], "cons": []},
+                {"label": "eu-west", "does": "Move staging to Europe.", "pros": [], "cons": ["Brief interruption"]}
+            ],
+            "recommendation": {"option": "us-east", "why": "No move is needed.", "confidence": "medium"},
+            "priority": "high"
+        })
         .to_string(),
     )]));
     mock.push(Reply::Text("Asked; carrying on with us-east.".into()));
@@ -162,6 +172,9 @@ async fn decisions_answer_what_waits() {
     let s3 = start("set up staging").await;
     let d3 = eventually("the agent's question", async || open().await.into_iter().find(|d| d.title == "Which region for staging?")).await;
     assert!(d3.waiting && d3.kind == "choose" && d3.source == format!("session:{}", s3.id), "{d3:?}");
+    let presentation = d3.presentation.as_ref().expect("agent decision presentation persisted");
+    assert_eq!(presentation.recommendation.as_ref().unwrap().option.as_deref(), Some("us-east"));
+    assert_eq!(presentation.default_if_unanswered, "Keep using us-east.");
     // The session shows it, to answer there.
     let of_s3: Vec<Decision> = http.get(format!("{api}/sessions/{}/decisions", s3.id)).send().await.unwrap().json().await.unwrap();
     assert_eq!(of_s3.iter().map(|d| d.id).collect::<Vec<_>>(), vec![d3.id]);

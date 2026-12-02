@@ -18,9 +18,11 @@ pub(super) const SOURCE: &str = "topology-throughput-setting";
 pub(super) const REF_PREFIX: &str = "settings-proposal:";
 const MAX_SETTING: usize = 32_000;
 const MAX_CONTEXT: usize = 12_000;
-// Throughput cannot propose edits to its own prompt, decision handling, or
-// other unrelated machinery. These keys are existing session guidance.
-const GUIDANCE_KEYS: &[&str] = &["session.carbon6", "session.task_batch", "topology.lead", "topology.role"];
+// Only these generic prompts may be proposed, never throughput's own prompt
+// or executable decision handling. Decision wording remains human-reviewed
+// through the same snapshot/CAS and accepted-writer paths as session guidance.
+const GUIDANCE_KEYS: &[&str] =
+    &["session.carbon6", "session.task_batch", "topology.lead", "topology.role", "decision.rewrite", "decision.guidance"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -749,6 +751,11 @@ mod tests {
             proposal(json!({"kind":"hook"}), json!([{"name":"trial","event":"SessionStart","command":"true","applies_to":[required]}])),
             proposal(json!({"kind":"skill"}), json!([{"name":"trial","body":"Review the oldest batch first.","applies_to":[required]}])),
             proposal(json!({"kind":"tool_guidance","key":"session.carbon6"}), json!("Review the oldest batch first.")),
+            proposal(json!({"kind":"tool_guidance","key":"decision.rewrite"}), json!("Explain consequences without changing actions.")),
+            proposal(
+                json!({"kind":"tool_guidance","key":"decision.guidance"}),
+                json!("Ask one plain-language question and recommend an option."),
+            ),
         ] {
             assert!(propose(st, &lead, &e, &input, 100).await.unwrap());
             assert!(propose(st, &lead, &e, &input, 100).await.unwrap());
