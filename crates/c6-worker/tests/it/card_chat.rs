@@ -185,7 +185,9 @@ async fn non_task_discussion_merges_context_but_cannot_change_task_fields_or_opt
     let revised = env.decision(card.id).await;
     assert_eq!(revised.title, "How many client retries?");
     assert_eq!(revised.document, "Only the client retries, not the adapter.");
-    assert_eq!(revised.context, json!({"session": source.id, "facts": [17], "existing": "retain this", "discussion": "client only"}));
+    let mut expected_context = card.context.clone();
+    expected_context["discussion"] = json!("client only");
+    assert_eq!(revised.context, expected_context, "discussion preserves bound context and read-side decision metadata");
     assert_eq!(revised.options, card.options);
     assert_eq!(revised.source, card.source);
     assert_eq!(revised.state, "open");

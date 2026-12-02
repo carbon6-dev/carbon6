@@ -277,12 +277,13 @@ async fn turns(st: &HeadState, realm: Option<&str>, waiting: &[api::AttentionIte
     // Keep the candidate limit before state filtering, as in the live work
     // derivation. Read its session/seen/state and outstanding asks together,
     // rather than session_live's three database reads per candidate.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(concat!(
-        "WITH candidates AS (\
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        concat!(
+            "WITH candidates AS (\
              SELECT id, realm, title, status, end_reason, awaiting, turn_ended_at, notice_waiting_at, notices_proceeding FROM sessions \
              WHERE archived = 0 AND ",
-        crate::store::user_session_sql!(),
-        " AND (?1 IS NULL OR realm = ?1) \
+            crate::store::user_session_sql!(),
+            " AND (?1 IS NULL OR realm = ?1) \
              AND turn_ended_at > seen_at ORDER BY turn_ended_at DESC LIMIT ?2\
          ), asked(id) AS (\
              SELECT json_extract(context, '$.session') FROM decisions WHERE state = 'open' AND NOT {HOUSEKEEPING} \
@@ -292,7 +293,9 @@ async fn turns(st: &HeadState, realm: Option<&str>, waiting: &[api::AttentionIte
          AND NOT EXISTS (SELECT 1 FROM active_liveness_losses l WHERE l.session_id = s.id) \
          AND id NOT IN (SELECT id FROM asked WHERE typeof(id) = 'text') \
          ORDER BY turn_ended_at DESC",
-    ), HOUSEKEEPING = HOUSEKEEPING)))
+        ),
+        HOUSEKEEPING = HOUSEKEEPING
+    )))
     .bind(realm)
     .bind(LIMIT)
     .fetch_all(&st.store.pool)

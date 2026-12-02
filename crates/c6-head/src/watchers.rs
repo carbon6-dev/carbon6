@@ -1342,7 +1342,7 @@ impl ReviewCase {
 
 /// Propose a revision of an open legacy `watch:` card. No answers, writes or
 /// watcher actions occur here. Keep the source, context and original document;
-/// the backfill caller records the prior options in revision history.
+/// every bound option stays byte-for-byte intact; only its presentation is revised.
 pub(crate) fn backfill_card(d: &api::Decision) -> Option<api::DecisionIn> {
     if d.kind != "approve" || d.state != "open" || d.answer.is_some() || d.answered_at.is_some() || d.presentation.is_some() {
         return None;
@@ -1363,7 +1363,7 @@ pub(crate) fn backfill_card(d: &api::Decision) -> Option<api::DecisionIn> {
         "change" => change_case(c["kind"].as_str().unwrap_or("setting"), c["change"].as_str()?, &old, "A watcher", c["retire"].is_string()),
         _ => return None,
     };
-    let options = d
+    let display_options = d
         .options
         .iter()
         .map(|o| {
@@ -1375,19 +1375,18 @@ pub(crate) fn backfill_card(d: &api::Decision) -> Option<api::DecisionIn> {
             } else {
                 case.options.iter().find_map(|&(offered, does)| (offered == label).then_some(does))?
             };
-            Some(api::DecisionOption { label: label.into(), does: does.into() })
+            Some(api::DecisionOption { label: o.label.clone(), does: does.into() })
         })
         .collect::<Option<Vec<_>>>()?;
-    if !options.iter().any(|o| o.label == case.recommendation.0)
-        || options.iter().map(|o| &o.label).collect::<std::collections::HashSet<_>>().len() != options.len()
-    {
+    let recommended = if what == "change" { "Allow" } else { case.recommendation.0 };
+    if !d.options.iter().any(|o| o.label == recommended) {
         return None;
     }
-    let mut presentation = case.presentation(&options);
+    let mut presentation = case.presentation(&display_options);
+    presentation.recommendation.as_mut()?.option = Some(recommended.into());
     presentation.rewritten = true;
     let mut revised = crate::decision_clarity::legacy_input(d);
     revised.title = case.title;
-    revised.options = options;
     revised.presentation = Some(presentation);
     Some(revised)
 }
@@ -2071,16 +2070,17 @@ mod tests {
         assert_eq!(migrated.context, old.context);
         assert_eq!(migrated.source, old.source);
         assert!(p.rewritten && p.details.ends_with(&old.document));
-        assert_eq!(migrated.options[0].label, "Not this");
-        assert_eq!(migrated.options[1].label, AGREE_IN_SETTINGS);
-        assert!(migrated.options[1].does.contains("agreement only"));
-        assert_eq!(p.recommendation.as_ref().unwrap().option.as_deref(), Some(AGREE_IN_SETTINGS));
+        assert_eq!(migrated.options, old.options);
+        assert_eq!(p.options[1].label, "Allow");
+        assert!(p.options[1].does.contains("agreement only"));
+        assert_eq!(p.recommendation.as_ref().unwrap().option.as_deref(), Some("Allow"));
         assert_eq!(old.options[1].label, "Allow");
 
         old.context = json!({"what": "change", "kind": "memory", "change": "Retire sample note", "retire": "example-note"});
         let migrated = backfill_card(&old).unwrap();
-        assert_eq!(migrated.options[1].label, RETIRE_MEMORY);
-        assert!(migrated.options[1].does.contains("Deletes"));
+        assert_eq!(migrated.options, old.options);
+        assert_eq!(migrated.presentation.as_ref().unwrap().options[1].label, "Allow");
+        assert!(migrated.presentation.as_ref().unwrap().options[1].does.contains("Deletes"));
 
         old.state = "answered".into();
         assert!(backfill_card(&old).is_none());

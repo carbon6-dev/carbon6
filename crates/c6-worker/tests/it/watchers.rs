@@ -326,7 +326,7 @@ async fn a_correction_becomes_lessons_and_a_standard_that_review_checks() {
         decisions.iter().find(|d| d["title"].as_str().unwrap_or("").contains(t)).cloned().unwrap_or_else(|| panic!("{t}: {decisions:?}"))
     };
     let lesson = ask("Remember this for every session");
-    let directive = ask("How far should this go");
+    let directive = ask("Should this instruction apply beyond this session?");
     assert_eq!(directive["options"].as_array().unwrap().len(), 3);
     env.send(M::POST, &format!("decisions/{}/answer", lesson["id"]), json!({"option": "Allow"})).await;
     env.send(M::POST, &format!("decisions/{}/answer", directive["id"]), json!({"option": "From now on"})).await;

@@ -554,6 +554,7 @@ async fn persist(
     marker: Value,
     candidates: Vec<Value>,
 ) -> anyhow::Result<bool> {
+    anyhow::ensure!(before.options == next.options, "decision backfill cannot change bound option labels or actions");
     let _guard = crate::card_chat::lock(st, before.id).await;
     let mut tx = st.store.pool.begin().await?;
     let raw: Option<String> = sqlx::query_scalar(
@@ -572,7 +573,6 @@ async fn persist(
     }
     let changed = before.title != next.title
         || before.document != next.document
-        || before.options != next.options
         || before.presentation != next.presentation
         || (!candidates.is_empty() && before.context["supersede_candidates"] != json!(candidates));
     let now = if changed { now_ms().max(before.updated_at.saturating_add(1)) } else { before.updated_at };
@@ -586,12 +586,11 @@ async fn persist(
         context[MARKER]["revised_at"] = json!(now);
     }
     let n = sqlx::query(
-        "UPDATE decisions SET title = ?, document = ?, options = ?, context = ?, updated_at = ? \
+        "UPDATE decisions SET title = ?, document = ?, context = ?, updated_at = ? \
          WHERE id = ? AND realm = ? AND state = 'open' AND answer IS NULL AND updated_at = ?",
     )
     .bind(&next.title)
     .bind(&next.document)
-    .bind(serde_json::to_string(&next.options)?)
     .bind(context.to_string())
     .bind(now)
     .bind(before.id)
@@ -682,7 +681,7 @@ mod tests {
         assert_eq!(skipped.context[MARKER]["rewrite"], "no_route");
         assert_eq!(skipped.options, legacy.options);
         let migrated = crate::decisions::get(st, old.id).await.unwrap().unwrap();
-        assert_eq!(migrated.options[0].label, "Agree (I'll change it in Settings)");
+        assert_eq!(migrated.options, old.options, "backfill never relabels or rebinds historical options");
         assert!(migrated.presentation.as_ref().unwrap().recommendation.is_some());
         assert_eq!(migrated.state, "open");
         assert!(migrated.answer.is_none() && migrated.answered_at.is_none());
@@ -836,6 +835,25 @@ mod tests {
 
         assert_eq!(json!(get_config(st, &admin).await.unwrap()), root_expected);
         assert_eq!(json!(get_config(st, &Caller::in_realm(realm)).await.unwrap()), scoped_expected);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_rejects_relabeling_and_rebinding_without_mutating_the_card() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let original = crate::decisions::open(st, &agent_card("Original sample."), crate::realms::HOME, "").await.unwrap();
+        for label in [true, false] {
+            let mut proposed = as_input(&original);
+            if label {
+                proposed.options[0].label = "Different answer".into();
+            } else {
+                proposed.options[0].does = "Perform a different action".into();
+            }
+            assert!(persist(st, &original, &proposed, json!({"version":1}), vec![]).await.is_err());
+            assert_eq!(crate::decisions::get(st, original.id).await.unwrap().unwrap(), original);
+        }
+        assert!(mock.requests().is_empty());
         head.shutdown().await.unwrap();
     }
 

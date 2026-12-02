@@ -50,9 +50,10 @@ while its rewrite is in flight, the newer revision wins and the migration is
 deferred to a later retry; any dispatched call still counts toward the cap.
 
 Open watcher memory, scope and policy suggestions get deterministic
-recommendations without a model call. Agreement-only Allow choices get honest
-labels, or the existing acting option where applicable. Every visible edit is a
-card revision whose history retains the old options. Already-answered or closed
+recommendations without a model call. Historical option labels and bound actions
+stay byte-for-byte intact; presentation descriptions clarify what each choice
+actually does. Every visible edit is a card revision whose history retains the
+original presentation and options. Already-answered or closed
 cards are never changed. Explicit references to an older question from the same
 session are proposed as replacement pairs in Review; no card is closed.
 
@@ -66,8 +67,8 @@ browser user must start each retry batch, and the realm's batch size and
 model-call limit bound the retry. These limits are separate from the optional
 clarity pass when a new card is raised. A clarity retry rewrites wording only:
 it does not answer, approve, or close a card, or change its answer options and
-bound actions. Open **Card revisions** on a card to compare changed option
-labels, effects, and structured presentation.
+bound actions. Open **Card revisions** on a card to compare wording and structured
+presentation alongside the unchanged answer contract.
 
 In Settings → Decision clarity, each realm can allow or disable upgrade backfill
 and on-demand retries (allowed by default), set the batch size (default 10 cards), and set
@@ -135,13 +136,14 @@ requesting stale closure.
 
 ## Honest actions
 
-An option must say what selecting it actually does. Memory and standards use
+New options must say what selecting them actually does. Memory and standards use
 their existing human-accepted write paths. If policy or routing changes cannot
 be applied from the card, the label must say **Agree (I'll change it in
 Settings)** and the description must link to Settings. Recording agreement is
 not the same as changing a policy. The same rule applies to deterministic
 watcher recommendations: do not preselect an action that pretends to apply an
-unimplemented edit.
+unimplemented edit. Existing cards keep their original action-bearing labels;
+backfill clarifies the effect in their presentation rather than relabeling them.
 
 ## Measurement and improvements
 
