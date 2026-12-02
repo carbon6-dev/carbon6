@@ -203,7 +203,13 @@ async fn side_chats_branch_continue_nest_and_restore() {
     assert_eq!(active.display_status(), SessionStatus::Running);
     assert_eq!(active.subagents_running, 0);
     let top: Vec<Session> = env.get("/sessions").await;
-    assert_eq!(top.iter().find(|s| s.id == main.id).unwrap(), &active);
+    let listed = top.iter().find(|s| s.id == main.id).unwrap();
+    // These are separate reads while liveness is running: waiting_on may
+    // change between them. Compare the activity projection, not that snapshot.
+    assert_eq!(
+        (listed.status, listed.display_status(), listed.side_chats_running, listed.subagents_running),
+        (active.status, active.display_status(), active.side_chats_running, active.subagents_running)
+    );
     side_gate.notify_one();
     let side_evs = env.idle(&side.id, 1).await;
     let d: SessionDetail = env.get(&format!("/sessions/{}", main.id)).await;
