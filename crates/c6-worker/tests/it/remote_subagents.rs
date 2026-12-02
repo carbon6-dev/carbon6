@@ -767,11 +767,18 @@ async fn stopping_and_messaging_remote(via_api: bool) {
         "task".into(),
         json!({"description": "slow", "prompt": "Take your time.", "template": "far"}).to_string(),
     )]));
-    let _gate = env.mock.push_gated(Reply::Text("never finishes".into()));
+    let child_prompt = user_prompt_scope("Take your time.");
+    let _gate = env.mock.push_gated_about(&child_prompt, Reply::Text("never finishes".into()));
     let id = env.create(&alpha, here.path(), "go").await;
     let child_id = eventually("the subagent working", async || {
         let c = env.children(&id).await.into_iter().next()?;
         (c.status == c6_api::SessionStatus::Running).then_some(c.id)
+    })
+    .await;
+    // Running is published before the child necessarily reaches the provider.
+    // Interrupt only once this turn has taken its gated response.
+    eventually("the child to reach the gated model response", async || {
+        env.mock.requests().iter().any(|r| r["messages"].to_string().contains(&child_prompt)).then_some(())
     })
     .await;
 

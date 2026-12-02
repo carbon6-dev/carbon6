@@ -2,7 +2,6 @@
 //! budget, once used up, tells you and refuses new work with its labels.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use c6_api::{Connection, Session};
 use c6_head::HeadConfig;
@@ -64,7 +63,10 @@ async fn usage_and_budgets() {
     let http = reqwest::Client::new();
     let e = c6_head::api::new_enrollment(&head.state, None).await.unwrap();
     enroll::enroll(&e.token).await.unwrap().save(state.path()).unwrap();
-    let worker = Worker::open(state.path(), Identity::load(state.path()).unwrap()).await.unwrap();
+    let worker =
+        Worker::open_with_resource_sampler(state.path(), Identity::load(state.path()).unwrap(), c6_worker::ResourceMeasurement::default)
+            .await
+            .unwrap();
     let (tx, mut rx) = watch::channel(ConnState::Connecting);
     let stop = CancellationToken::new();
     tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));
@@ -146,14 +148,11 @@ async fn usage_and_budgets() {
     calls(1).await;
     idle(s.id.clone()).await;
     // The call is recorded with the turn's events (it may trail the idle state).
-    let deadline = tokio::time::Instant::now() + c6_testkit::wait::deadline();
-    let r = loop {
+    let r = eventually("the first call's durable usage", async || {
         let r = report("days=1").await;
-        if r.total.calls == 1 || tokio::time::Instant::now() > deadline {
-            break r;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    };
+        (r.total.calls == 1).then_some(r)
+    })
+    .await;
     assert_eq!(r.total.calls, 1);
     assert!((r.total.cost - 0.048).abs() < 1e-9, "{}", r.total.cost);
     assert_eq!((r.total.input, r.total.cache_read, r.total.output), (20, 80, 10));
@@ -186,11 +185,20 @@ async fn usage_and_budgets() {
     let other = create(json!(["dev"])).await;
     assert!(other.status().is_success());
     calls(4).await;
+    eventually("all four calls' durable usage", async || (report("days=1").await.total.calls == 4).then_some(())).await;
     let r = report("days=1&labels=ops").await;
     assert_eq!(r.total.calls, 3, "the filter");
     assert!(r.budgets.iter().any(|b| b.name == "Ops per day" && b.blocking));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(got.lock().unwrap().len(), 1, "once per period");
+    // A second completed enforcement must not enqueue another warning. A
+    // marker on the notifier's own FIFO proves delivery of everything before
+    // it; a delay or the model-call count cannot acknowledge that queue.
+    c6_head::usage::after_calls(&head.state, &s.id).await;
+    head.state.notifier.send(c6_head::notify::Note { event: "budget", title: "Notification barrier".into(), ..Default::default() });
+    eventually("the notification delivery barrier", async || {
+        got.lock().unwrap().iter().any(|(_, note)| note["title"] == "Notification barrier").then_some(())
+    })
+    .await;
+    assert_eq!(got.lock().unwrap().iter().filter(|(_, note)| note["title"] != "Notification barrier").count(), 1, "once per period");
 
     stop.cancel();
     head.shutdown().await.unwrap();

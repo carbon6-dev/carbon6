@@ -65,13 +65,15 @@ async fn background_tasks_notify_the_agent() {
         })
         .await
     };
+    let events =
+        async |id: &str| -> Option<Vec<Event>> { http.get(format!("{api}/sessions/{id}/events")).send().await.ok()?.json().await.ok() };
 
     // Turn 1 starts a background build and ends; the build finishing starts
     // turn 2 by itself.
-    mock.push(Reply::ToolCalls(vec![(
-        "bash".into(),
-        r#"{"command":"sleep 1; echo compiled; echo built ok; echo build warning >&2","run_in_background":true}"#.into(),
-    )]));
+    let build_gate = p.join(".build-gate");
+    std::fs::create_dir(&build_gate).unwrap();
+    let build = "while [ -d .build-gate ]; do sleep 0.05; done; echo compiled; echo built ok; echo build warning >&2";
+    mock.push(Reply::ToolCalls(vec![("bash".into(), json!({"command": build, "run_in_background": true}).to_string())]));
     mock.push(Reply::Text("Started the build.".into()));
     mock.push(Reply::Text("The build passed.".into()));
     let s: Session = http
@@ -83,18 +85,26 @@ async fn background_tasks_notify_the_agent() {
         .json()
         .await
         .unwrap();
+    eventually("the first turn to end while the build is held", async || {
+        events(&s.id).await?.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { .. })).then_some(())
+    })
+    .await;
+    idle(&s.id).await;
+    assert_eq!(mock.requests().len(), 2);
+    std::fs::remove_dir(build_gate).unwrap();
     requests_with(3).await;
     let third = mock.requests()[2]["messages"].to_string();
     assert!(third.contains(r#"<background-task id=\"bg1\" kind=\"command\" status=\"exited with code 0\""#), "{third}");
     assert!(third.contains("compiled") && third.contains("built ok") && third.contains("build warning"), "the end of its output: {third}");
-    idle(&s.id).await;
     // The worker's events reach the head on their own path from its status:
-    // wait for the notice itself.
-    let evs = eventually("the notice in the session's events", async || {
-        let evs: Vec<Event> = http.get(format!("{api}/sessions/{}/events", s.id)).send().await.ok()?.json().await.ok()?;
-        evs.iter().any(|e| matches!(&e.kind, EventKind::User { command, .. } if command == "task-notification")).then_some(evs)
+    // wait for both the notice and the end of the turn it started.
+    let evs = eventually("the build notice turn to finish", async || {
+        let evs = events(&s.id).await?;
+        let notice = evs.iter().find(|e| matches!(&e.kind, EventKind::User { command, .. } if command == "task-notification"))?;
+        evs.iter().any(|e| e.seq > notice.seq && matches!(e.kind, EventKind::TurnEnded { .. })).then_some(evs)
     })
     .await;
+    idle(&s.id).await;
     let states: Vec<&str> = evs
         .iter()
         .filter_map(|e| match &e.kind {
@@ -104,8 +114,8 @@ async fn background_tasks_notify_the_agent() {
         .collect();
     assert_eq!(states, ["started", "finished"]);
 
-    // Completion above required no polling. Inspect only after the notice has
-    // already woken the model, and retain stdout and stderr independently.
+    // No task inspection was needed to wake the model. Inspect now that the
+    // notice turn is complete, and retain stdout and stderr independently.
     let snapshot = async |session: &str, task: &str| {
         http.get(format!("{api}/sessions/{session}/tasks/{task}"))
             .send()
@@ -120,7 +130,7 @@ async fn background_tasks_notify_the_agent() {
     let completed = snapshot(&s.id, "bg1").await;
     assert_eq!(completed.task_id, "bg1");
     assert_eq!(completed.kind, "shell");
-    assert_eq!(completed.command, "sleep 1; echo compiled; echo built ok; echo build warning >&2");
+    assert_eq!(completed.command, build);
     assert!(!completed.running);
     assert_eq!(completed.exit_code, Some(0));
     assert!(completed.elapsed_ms > 0);
@@ -155,11 +165,27 @@ async fn background_tasks_notify_the_agent() {
     http.post(format!("{api}/sessions/{}/messages", s.id)).json(&json!({"text": "start a server"})).send().await.unwrap();
     requests_with(5).await;
     idle(&s.id).await;
+    eventually("the quiet task to finish", async || {
+        events(&s.id)
+            .await?
+            .iter()
+            .any(|e| {
+                matches!(&e.kind,
+                    EventKind::BackgroundTask { task_id, state, notify: false, .. } if task_id == "bg2" && state == "finished"
+                )
+            })
+            .then_some(())
+    })
+    .await;
+    // The terminal event proves the command ran; keep the no-wake observation
+    // window after that event, not while the command might still be running.
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(mock.requests().len(), 5, "no turn for a quiet task");
 
     // Stopped from the UI: the agent is told.
-    mock.push(Reply::ToolCalls(vec![("bash".into(), r#"{"command":"sleep 30","run_in_background":true}"#.into())]));
+    std::fs::create_dir(p.join(".stop-gate")).unwrap();
+    let held = "while [ -d .stop-gate ]; do sleep 0.05; done";
+    mock.push(Reply::ToolCalls(vec![("bash".into(), json!({"command": held, "run_in_background": true}).to_string())]));
     mock.push(Reply::Text("Waiting.".into()));
     mock.push(Reply::Text("Noted, it was stopped.".into()));
     http.post(format!("{api}/sessions/{}/messages", s.id)).json(&json!({"text": "wait for it"})).send().await.unwrap();
@@ -168,7 +194,7 @@ async fn background_tasks_notify_the_agent() {
     let running = snapshot(&s.id, "bg3").await;
     assert_eq!(running.task_id, "bg3");
     assert_eq!(running.kind, "shell");
-    assert_eq!(running.command, "sleep 30");
+    assert_eq!(running.command, held);
     assert!(running.running);
     assert_eq!(running.exit_code, None);
     assert!(running.stdout.text.is_empty() && running.stderr.text.is_empty());

@@ -1,12 +1,9 @@
 //! M4: subagents, MCP, skills and OTLP export through a real head and worker.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
 use axum::body::Bytes;
 use c6_api::{Event, EventKind, Session, SessionDetail, SessionStatus};
 use c6_head::HeadConfig;
-use c6_testkit::{MockLlm, Reply};
+use c6_testkit::{MockLlm, Reply, eventually};
 use c6_worker::{ConnState, Identity, Worker, conn, enroll};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use prost::Message;
@@ -37,14 +34,13 @@ for line in sys.stdin:
 async fn subagents_mcp_skills_and_otlp() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     // A collector that records OTLP trace exports.
-    let exports: Arc<Mutex<Vec<ExportTraceServiceRequest>>> = Arc::default();
-    let rec = exports.clone();
+    let (export_tx, mut export_rx) = tokio::sync::mpsc::unbounded_channel();
     let app = axum::Router::new().route(
         "/v1/traces",
         axum::routing::post(move |body: Bytes| {
-            let rec = rec.clone();
+            let export_tx = export_tx.clone();
             async move {
-                rec.lock().unwrap().push(ExportTraceServiceRequest::decode(body).unwrap());
+                export_tx.send(ExportTraceServiceRequest::decode(body).unwrap()).unwrap();
                 "ok"
             }
         }),
@@ -127,16 +123,17 @@ async fn subagents_mcp_skills_and_otlp() {
         .await
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + c6_testkit::wait::deadline();
-    loop {
+    let events = eventually("the finished parent turn's durable events", async || {
         let d: SessionDetail = http.get(format!("{api}/sessions/{}", sess.id)).send().await.unwrap().json().await.unwrap();
-        if d.session.status == SessionStatus::Idle && d.queued.is_empty() && d.session.last_seq > 5 {
-            break;
+        if d.session.status != SessionStatus::Idle || !d.queued.is_empty() {
+            return None;
         }
-        assert!(tokio::time::Instant::now() < deadline, "session did not finish: {:?}", d.session);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let events: Vec<Event> = http.get(format!("{api}/sessions/{}/events", sess.id)).send().await.unwrap().json().await.unwrap();
+        let events: Vec<Event> = http.get(format!("{api}/sessions/{}/events", sess.id)).send().await.unwrap().json().await.unwrap();
+        // Idle heartbeats can overtake event ingestion. Require the terminal
+        // event, not an arbitrary sequence count, before inspecting results.
+        events.last().is_some_and(|e| matches!(e.kind, EventKind::TurnEnded { .. })).then_some(events)
+    })
+    .await;
 
     // Skills and MCP tools are part of the session.
     let EventKind::Started { system_prompt, tools, .. } = &events[0].kind else { panic!() };
@@ -163,12 +160,14 @@ async fn subagents_mcp_skills_and_otlp() {
     assert_eq!(listed.len(), 1);
 
     // OTLP: one export per finished turn (parent + child), with GenAI spans.
-    let deadline = tokio::time::Instant::now() + c6_testkit::wait::deadline();
-    while exports.lock().unwrap().len() < 2 {
-        assert!(tokio::time::Instant::now() < deadline, "no OTLP exports");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let all = exports.lock().unwrap().clone();
+    let all = c6_testkit::within("the parent and child OTLP exports", async {
+        let mut all = Vec::new();
+        for _ in 0..2 {
+            all.push(export_rx.recv().await.expect("OTLP collector closed"));
+        }
+        all
+    })
+    .await;
     let parent = all
         .iter()
         .flat_map(|r| &r.resource_spans[0].scope_spans[0].spans)

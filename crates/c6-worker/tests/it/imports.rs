@@ -9,7 +9,7 @@ use c6_api::Connection;
 use c6_head::HeadConfig;
 use c6_testkit::eventually;
 use c6_testkit::{MockLlm, Reply};
-use c6_worker::{ConnState, Identity, Worker, conn, enroll};
+use c6_worker::{ConnState, conn, enroll};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -82,7 +82,7 @@ async fn sessions_come_in_from_claude_code_and_codex() {
     assert_eq!(send(M::PUT, "settings/session_imports", json!({"rules": [{"folder": "/w", "realm": "nope"}]})).await.status(), 400);
     let e = c6_head::api::new_enrollment(&head.state, Some("laptop")).await.unwrap();
     enroll::enroll(&e.token).await.unwrap().save(state.path()).unwrap();
-    let worker = Worker::open(state.path(), Identity::load(state.path()).unwrap()).await.unwrap();
+    let worker = crate::open_worker(state.path()).await;
     // It reads the fake home, every 300 ms, and files as soon as they're there.
     *worker.overrides.lock().unwrap() = c6_worker::Overrides {
         import_home: Some(home.path().to_owned()),
@@ -123,9 +123,14 @@ async fn sessions_come_in_from_claude_code_and_codex() {
         let (http, url) = (http.clone(), format!("{api}/sessions/{id}/events"));
         async move { http.get(url).send().await.unwrap().json::<Vec<Value>>().await.unwrap() }
     };
-    let first = events(cc_id).await;
-    assert!(serde_json::to_string(&first).unwrap().contains("A race in the cache."));
-    assert!(first.iter().any(|e| e["type"] == "tool_result" && e["tool"] == "Bash"), "{first:?}");
+    // The session row is visible before imports.append ingests its events.
+    eventually("the imported Claude Code transcript", async || {
+        let ev = events(cc_id).await;
+        let assistant = ev.iter().any(|e| e["type"] == "assistant" && e.to_string().contains("A race in the cache."));
+        let tool_result = ev.iter().any(|e| e["type"] == "tool_result" && e["tool"] == "Bash");
+        (assistant && tool_result).then_some(())
+    })
+    .await;
     // The import's row is written just after its session: wait for both.
     eventually("both in the summary", async || {
         let summary = ok(send(M::GET, "imports", json!({})).await).await;

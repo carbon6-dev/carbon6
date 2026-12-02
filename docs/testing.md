@@ -1,5 +1,32 @@
 # Tests that fail only when something is wrong
 
+## Common readiness mistakes
+
+- An HTTP action, model request or idle heartbeat is not an acknowledgement of
+  durable event ingestion. Before checking usage, counts, liveness or sampler
+  data, await the relevant journal/upload acknowledgement or observe the exact
+  stored event or state. Contract changes need the worker's applied spec, not
+  just the head's saved setting.
+- Whole session/response equality accidentally tests background fields such as
+  `waiting_on` and `last_seen`. Compare the projection the test promises; if a
+  background field is the subject, wait for its own update and assert it.
+- Independent channels are not one FIFO. Control RPC delivery cannot acknowledge
+  bulk telemetry or event upload. Await each lane's evidence separately; use a
+  barrier only on the queue whose ordering it actually proves.
+- A fixed sleep, hand-rolled deadline or network-idle wait cannot prove readiness.
+  Prefer a receipt, `Notify`, channel message or journal acknowledgement. Where
+  only state is observable, use `c6_testkit::eventually` for that exact condition;
+  its deadline detects a hang, not successful synchronization. Test actual timer
+  behavior with a paused/injected clock rather than waiting for wall time.
+- Real CPU, memory, disk, load, time zone or descriptor limits make unrelated
+  fixtures depend on the runner. Use deterministic resource constructors,
+  injected samples and explicit timestamps/limits whenever the code reacts to
+  them; reserve host probes for tests specifically about those probes.
+- Browser visibility is a snapshot, not a reservation against hover dismissal
+  or animation. Keep the pointer on hover-owned UI, use locator actionability,
+  and await the specific rendered state (or controlled animation clock), not
+  `isVisible()` followed later by a click or a generic network-idle signal.
+
 ## Push-oriented workflows
 
 Subagent completion regressions in worker `session`/`journal` tests and

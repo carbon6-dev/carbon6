@@ -1652,17 +1652,17 @@ mod tests {
             })
             .await
             .unwrap();
-        let events = tokio::time::timeout(Duration::from_secs(30), async {
+        // This test owns the journal's append notification; no uploader is running.
+        let events = c6_testkit::within("the disabled keep-warm foreground turn to end", async {
             loop {
                 let events = journal.events_after("s", 0, 100).await.unwrap();
                 if events.iter().any(|e| matches!(e.kind, Some(c6_proto::session_event::Kind::TurnEnded(_)))) {
                     break events;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                journal.appended.notified().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(events.iter().any(|e| matches!(&e.kind, Some(c6_proto::session_event::Kind::Usage(u)) if u.input_tokens == 100_000)));
         assert!(journal.load_keep_warm_snapshot("s").await.unwrap().is_none());
         assert!(journal.keep_warm_call_ms("s").await.unwrap().is_none());

@@ -572,19 +572,33 @@ mod tests {
 
     #[tokio::test]
     async fn run_in_background_then_read_and_kill() {
-        use crate::{BashOutput, KillShell};
+        use crate::{BashOutput, KillShell, TaskState};
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path(), Default::default());
-        let r = Bash.call(&ctx, json!({"command": "echo first; sleep 30", "run_in_background": true})).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.session.background.set_sink(Some(tx));
+        // Keep the shell alive until killed, without a deadline that can beat
+        // the test. Tempdir cleanup also releases the gate if an assertion fails.
+        std::fs::write(dir.path().join("keep-running"), "").unwrap();
+        let command = "echo first; while [ -f keep-running ]; do sleep 1; done";
+        let r = Bash.call(&ctx, json!({"command": command, "run_in_background": true})).await;
         assert!(r.content.contains("bg1"), "{r:?}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = c6_testkit::within("the background shell to start", rx.recv()).await.unwrap();
+        assert_eq!((started.id.as_str(), started.state), ("bg1", TaskState::Started));
+        // Started is independent of the stdout reader. Inspect the snapshot
+        // without consuming the cursor that BashOutput is about to test.
+        c6_testkit::eventually("the first line in the background shell snapshot", async || {
+            ctx.session.background.snapshot("bg1").filter(|task| task.stdout.text.starts_with("first\n"))
+        })
+        .await;
         let r = BashOutput::generic().call(&ctx, json!({"id": "bg1"})).await;
         assert!(r.content.starts_with("first\n") && r.content.contains("still running"), "{r:?}");
         let r = BashOutput::generic().call(&ctx, json!({"id": "bg1"})).await;
         assert!(r.content.starts_with("(no new output)"), "{r:?}");
         let r = KillShell::generic().call(&ctx, json!({"id": "bg1"})).await;
         assert_eq!(r.content, "Stopped bg1");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stopped = c6_testkit::within("the background shell to stop", rx.recv()).await.unwrap();
+        assert_eq!((stopped.id.as_str(), stopped.state), ("bg1", TaskState::Stopped));
         let r = BashOutput::generic().call(&ctx, json!({"id": "bg1"})).await;
         assert!(r.content.contains("exited"), "{r:?}");
     }
@@ -691,14 +705,26 @@ mod tests {
 
     #[tokio::test]
     async fn secrets_are_usable_but_never_shown() {
-        use crate::BashOutput;
+        use crate::{BashOutput, TaskState};
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path(), Default::default());
         ctx.session.set_secrets(vec![("API_TOKEN".into(), "s3cr3t-value-123".into())]);
         let r = Bash.call(&ctx, json!({"command": "test \"$API_TOKEN\" = s3cr3t-value-123 && echo ok; echo token=$API_TOKEN"})).await;
         assert_eq!(r.content, "ok\ntoken=[secret:API_TOKEN]\n", "{r:?}");
-        Bash.call(&ctx, json!({"command": "echo bg=$API_TOKEN", "run_in_background": true})).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.session.background.set_sink(Some(tx));
+        let r = Bash.call(&ctx, json!({"command": "echo bg=$API_TOKEN", "run_in_background": true})).await;
+        assert!(!r.is_error && r.content.contains("bg1"), "{r:?}");
+        let started = c6_testkit::within("the background secret fixture to start", rx.recv()).await.unwrap();
+        assert_eq!((started.id.as_str(), started.state), ("bg1", TaskState::Started));
+        let done = c6_testkit::within("the background secret fixture to finish", rx.recv()).await.unwrap();
+        assert_eq!((done.id.as_str(), done.state, done.exit_code), ("bg1", TaskState::Finished, Some(0)));
+        // Reaping the shell can publish completion before the pipe reader
+        // catches up. Wait for the line, regardless of how it was redacted.
+        c6_testkit::eventually("the secret fixture's stdout line to be captured", async || {
+            ctx.session.background.snapshot("bg1").filter(|task| task.stdout.text.ends_with('\n'))
+        })
+        .await;
         let r = BashOutput::generic().call(&ctx, json!({"id": "bg1"})).await;
         assert!(r.content.starts_with("bg=[secret:API_TOKEN]") && !r.content.contains("s3cr3t"), "{r:?}");
     }
