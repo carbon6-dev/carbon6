@@ -58,6 +58,11 @@ async fn worker_samples_reach_machine_inventory_and_history() {
         overrides.guardian_temp = Some(synthetic_temp);
     }
     let worker_id = worker.identity.meta.worker_id.to_string();
+    // Machine attribution now resolves real session ancestry before exposing
+    // usage. Keep this synthetic owner outside the later home-scoped token.
+    let owner = uuid::Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm) VALUES (?, ?, 'Synthetic owner', '/fixture', 'fixture', 'fixture', 'idle', 1, 1, 'root')")
+        .bind(&owner).bind(&worker_id).execute(head.state.store.pool()).await.unwrap();
     let sample = MachineSample {
         at_ms: c6_core::now_ms(),
         cpu_percent: 73.5,
@@ -66,7 +71,7 @@ async fn worker_samples_reach_machine_inventory_and_history() {
         memory_total: 16000,
         memory_used: 12000,
         memory_available: 4000,
-        sessions: vec![MachineSessionUsage { session_id: uuid::Uuid::now_v7().to_string(), cpu_percent: 42.0, rss: 1234 }],
+        sessions: vec![MachineSessionUsage { session_id: owner, cpu_percent: 42.0, rss: 1234 }],
         disks: vec![MachineDisk {
             mount: "/test-state".into(),
             filesystem: "ext4".into(),

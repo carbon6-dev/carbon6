@@ -1252,7 +1252,11 @@ async fn subagents_nest() {
     // in the top session reaches it, after the call that started it.
     let found: c6_api::SearchResponse =
         env.http.get(format!("{}/search?q=leaf%3A%20dug", env.api)).send().await.unwrap().json().await.unwrap();
-    let hit = found.results.iter().find(|r| r.session.id == leaf[0].id).expect("the leaf's match");
+    let hit = found
+        .results
+        .iter()
+        .find(|r| r.session.id == id && r.open_in.as_ref().is_some_and(|open| open.side_chats.last() == Some(&leaf[0].id)))
+        .expect("the leaf's match under its root");
     let open_in = hit.open_in.as_ref().expect("opened in the top session");
     assert_eq!(open_in.session_id, id);
     assert_eq!(open_in.side_chats, vec![middle[0].id.clone(), leaf[0].id.clone()]);
