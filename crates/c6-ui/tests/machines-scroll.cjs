@@ -147,7 +147,7 @@ async function check(browser, origin, engine, viewport) {
       const paths = [...document.querySelectorAll('[data-machine-card] svg path, [data-machine-panel] figure path')];
       const svgs = [...document.querySelectorAll('[data-machine-card] svg, [data-machine-panel] figure svg')];
       window.__machineSnapshot = { scroller, panel, card, paths, svgs,
-        cardPath: card.querySelector('path').getAttribute('d'),
+        cardPath: card.querySelector('[aria-label="CPU over the last hour"] path').getAttribute('d'),
         detailPath: panel.querySelector('figure path').getAttribute('d'),
         top: scroller.scrollTop, height: scroller.scrollHeight, observations: [], watching: true };
       const record = () => {
@@ -213,7 +213,7 @@ async function check(browser, origin, engine, viewport) {
     });
     await page.locator('[data-machine-panel] figure').first().getByText('72.0', { exact: true }).waitFor();
     await assertStable('history response applied');
-    assert(await page.evaluate(() => __machineSnapshot.card.querySelector('path').getAttribute('d') !== __machineSnapshot.cardPath),
+    assert(await page.evaluate(() => __machineSnapshot.card.querySelector('[aria-label="CPU over the last hour"] path').getAttribute('d') !== __machineSnapshot.cardPath),
       'retained card sparkline genuinely updates');
     const final = await snapshot();
     logGeometry('PASS', final);
