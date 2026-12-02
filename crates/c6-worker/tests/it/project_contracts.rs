@@ -183,6 +183,26 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     let edit = write(&browser, &api, Method::PUT, &contract_path, contract_edit(0, POLICY_V1)).await;
     assert_eq!(edit["version"], 1);
 
+    // The durable edit and the worker's lazy configuration pull are separate
+    // acknowledgments. Do not ask for a new tool before its spec is applied.
+    eventually_or(
+        "initial contract refresh",
+        async || {
+            let (_, events) = worker.journal.load_session(&session.id).await.ok()??;
+            events
+                .iter()
+                .any(|e| match &e.kind {
+                    Some(c6_proto::session_event::Kind::SpecRefreshed(refresh)) => {
+                        refresh.system_prompt.contains(POLICY_V1) && refresh.tools.iter().any(|name| name == "capability")
+                    }
+                    _ => false,
+                })
+                .then_some(())
+        },
+        || mock.log(),
+    )
+    .await;
+
     mock.push_about(LIST, tool_reply(json!({"action": "list"})));
     mock.push_about(LIST, Reply::Text("Listed the widget capability.".into()));
     write(&http, &api, Method::POST, &messages_path, json!({"text": LIST})).await;

@@ -687,7 +687,7 @@ async fn waiting_on_live_background_work_is_not_tree_silence_or_loss() {
     }
     let env = Env::new().await;
     let parent_worker = Node::start(&env, "parent-liveness").await;
-    let _child_worker = Node::start(&env, "child-liveness").await;
+    let child_worker = Node::start(&env, "child-liveness").await;
     let parent_dir = tempfile::tempdir().unwrap();
     let child_dir = tempfile::tempdir().unwrap();
     let gate = ShellGate::new(child_dir.path());
@@ -723,10 +723,24 @@ async fn waiting_on_live_background_work_is_not_tree_silence_or_loss() {
     .await;
     gate.started(&env, child_dir.path()).await;
     assert_eq!(end_after(&env, &child, 0).await, TurnEndReason::Completed);
+    // The control heartbeat can overtake durable event ingestion. Seeing an
+    // idle actor is not enough: cross the upload acknowledgment, then require
+    // a later heartbeat before jumping the sweep clock into the future.
+    eventually("the background child's events to be acknowledged", async || {
+        child_worker.worker.journal.unacked().await.unwrap().iter().all(|cursor| cursor.session_id != child).then_some(())
+    })
+    .await;
+    let previous = evidence(&env, &child, |e| {
+        e["actor_state"] == SessionActorState::Idle.as_str_name()
+            && e["running_background_tasks"] == 1
+            && e["running_background_processes"] == 1
+    })
+    .await;
     evidence(&env, &child, |e| {
         e["actor_state"] == SessionActorState::Idle.as_str_name()
             && e["running_background_tasks"] == 1
             && e["running_background_processes"] == 1
+            && e["received_at"] != previous["received_at"]
     })
     .await;
     let now = c6_core::now_ms();
