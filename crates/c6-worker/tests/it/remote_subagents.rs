@@ -712,8 +712,7 @@ async fn a_template_runs_a_subagent_on_another_worker() {
         env.mock.requests()[before..].iter().any(|r| r["messages"].to_string().contains(&scope)).then_some(())
     })
     .await;
-    env.http.patch(format!("{}/sessions/{id}", env.api)).json(&json!({"archived": true}))
-        .send().await.unwrap().error_for_status().unwrap();
+    env.http.patch(format!("{}/sessions/{id}", env.api)).json(&json!({"archived": true})).send().await.unwrap().error_for_status().unwrap();
     for sid in [&id, &child_id] {
         assert_ne!(env.head.state.store.session(sid).await.unwrap().unwrap().archived, 0);
     }

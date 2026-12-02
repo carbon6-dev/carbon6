@@ -2386,6 +2386,69 @@ mod ownership_tests {
     }
 
     #[tokio::test]
+    async fn dormant_migration_preserves_existing_journal_bytes_and_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
+            .await
+            .unwrap();
+        let mut older = sqlx::migrate!("./migrations");
+        older.migrations = std::borrow::Cow::Owned(older.iter().filter(|m| m.version < 12).cloned().collect());
+        older.run(&pool).await.unwrap();
+        let spec = CreateSession { depth: 1, cwd: "/synthetic/work".into(), ..Default::default() }.encode_to_vec();
+        let data = event(1).encode_to_vec();
+        let mut tx = pool.begin().await.unwrap();
+        for n in 0..260 {
+            let id = format!("child-{n:03}");
+            sqlx::query("INSERT INTO sessions (id, spec, created_at, last_seq, acked_seq) VALUES (?, ?, 1, 1, ?)")
+                .bind(&id)
+                .bind(&spec)
+                .bind(n % 2)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO events (session_id, seq, data) VALUES (?, 1, ?)")
+                .bind(&id)
+                .bind(&data)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO session_ownership (session_id, epoch) VALUES (?, 7)").bind(&id).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        pool.close().await;
+
+        let journal = Journal::open(&path).await.unwrap();
+        let rows = sqlx::query("SELECT spec, data, acked_seq, dormant FROM sessions JOIN events ON session_id = id")
+            .fetch_all(&journal.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 260);
+        for row in rows {
+            assert_eq!(row.get::<Vec<u8>, _>("spec"), spec);
+            assert_eq!(row.get::<Vec<u8>, _>("data"), data);
+            assert_eq!(row.get::<i64, _>("dormant"), 0);
+        }
+        assert_eq!(journal.unacked().await.unwrap().len(), 130);
+        let cursors = journal.session_cursors().await.unwrap();
+        assert_eq!(cursors.len(), 260);
+        assert!(cursors.iter().all(|c| c.seq == 1 && c.ownership_epoch == 7));
+        let mut after = String::new();
+        let mut children = Vec::new();
+        while let (Some(next), page) = journal.dormant_backfill_page(&after).await.unwrap() {
+            children.extend(page);
+            after = next;
+        }
+        assert_eq!(children.len(), 260, "backfill pages cross the 128-row boundary without losing children");
+        assert!(!journal.dormant_backfill_done().await.unwrap());
+        journal.pool.close().await;
+        let reopened = Journal::open(&path).await.unwrap();
+        assert_eq!(reopened.session_cursors().await.unwrap().len(), 260);
+    }
+
+    #[tokio::test]
     async fn attach_omits_only_clean_unfenced_dormant_caches() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();

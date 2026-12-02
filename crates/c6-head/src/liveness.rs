@@ -241,7 +241,8 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
         if let std::collections::hash_map::Entry::Vacant(entry) = limits.entry(s.realm.clone()) {
             entry.insert(crate::sessions::subagent_limits(st, Some(&s.realm)).await?);
         }
-        let waiting = matches!(s.status.as_str(), "running" | "waiting") || s.notices_proceeding || pending.contains(&s.id) || tasks.contains(&s.id);
+        let waiting =
+            matches!(s.status.as_str(), "running" | "waiting") || s.notices_proceeding || pending.contains(&s.id) || tasks.contains(&s.id);
         if !waiting {
             continue;
         }
@@ -343,8 +344,10 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
                 s.id != parent.id
                     && tree.contains(s.id.as_str())
                     && s.parent_call_id.is_some()
-                    && (pending.contains(&s.id) || matches!(s.status.as_str(), "running" | "waiting")
-                        || s.notices_proceeding || tasks.contains(&s.id))
+                    && (pending.contains(&s.id)
+                        || matches!(s.status.as_str(), "running" | "waiting")
+                        || s.notices_proceeding
+                        || tasks.contains(&s.id))
             })
             .collect();
         if descendants.is_empty() {
@@ -652,7 +655,10 @@ mod tests {
         let current = st.registry.attach(worker, 2, tx, vec![], "worker").await;
         report(st, worker, current.conn_id, full(&[("current-connection", 0)])).await;
         report(st, worker, old.conn_id, full(&[])).await;
-        assert!(st.liveness.evidence.lock().unwrap().contains_key("old-connection"), "a replacement report cannot prune another connection");
+        assert!(
+            st.liveness.evidence.lock().unwrap().contains_key("old-connection"),
+            "a replacement report cannot prune another connection"
+        );
         forget_connection(st, worker, old.conn_id).await;
         let evidence = st.liveness.evidence.lock().unwrap();
         assert!(!evidence.contains_key("old-connection"));
@@ -681,7 +687,12 @@ mod tests {
         }
         for (ancestors, expected) in [(false, vec!["running"]), (true, vec!["link", "running"])] {
             let mut children: Vec<_> = background_sessions(st, ancestors)
-                .await.unwrap().into_iter().filter(|s| s.parent_call_id.is_some()).map(|s| s.id).collect();
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.parent_call_id.is_some())
+                .map(|s| s.id)
+                .collect();
             children.sort();
             assert_eq!(children, expected);
         }

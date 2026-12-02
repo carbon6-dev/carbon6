@@ -528,7 +528,11 @@ async fn continues_stopped_subagent(archive: bool) {
     env.http
         .post(format!("{}/sessions/{id}/messages", env.api))
         .json(&json!({"text": "continue it"}))
-        .send().await.unwrap().error_for_status().unwrap();
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     if let Some(gate) = gate {
         // Let the parent begin its turn before archiving; ordinary new user
         // input into the archived root itself must still be refused.
@@ -536,8 +540,14 @@ async fn continues_stopped_subagent(archive: bool) {
             env.mock.requests()[before..].iter().any(|r| request_text(r).contains(scope)).then_some(())
         })
         .await;
-        env.http.patch(format!("{}/sessions/{id}", env.api)).json(&json!({"archived": true}))
-            .send().await.unwrap().error_for_status().unwrap();
+        env.http
+            .patch(format!("{}/sessions/{id}", env.api))
+            .json(&json!({"archived": true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
         for sid in [&id, &child_id] {
             assert!(env.detail(sid).await.unwrap().session.archived);
         }

@@ -889,13 +889,7 @@ mod tests {
         let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
         let st = &head.state;
         let worker = WorkerId::new();
-        let cases = [
-            ("dormant", "idle"),
-            ("running", "running"),
-            ("waiting", "idle"),
-            ("waiting-status", "waiting"),
-            ("service", "idle"),
-        ];
+        let cases = [("dormant", "idle"), ("running", "running"), ("waiting", "idle"), ("waiting-status", "waiting"), ("service", "idle")];
         for (id, status) in cases {
             sqlx::query(
                 "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, last_seq, \
@@ -913,8 +907,11 @@ mod tests {
         sqlx::query("INSERT INTO remote_delegations (command_id, child_id, parent_id, call_id, created_at) VALUES ('wait', 'waiting', 'session', 'call', 0)")
             .execute(&st.store.pool).await.unwrap();
         sqlx::query("INSERT INTO running_tasks (session_id, task_id, counted) VALUES ('service', 'server', 0)")
-            .execute(&st.store.pool).await.unwrap();
-        let cursors: Vec<_> = cases.iter().map(|(id, _)| c6_proto::SessionCursor { session_id: (*id).into(), seq: 2, ..Default::default() }).collect();
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let cursors: Vec<_> =
+            cases.iter().map(|(id, _)| c6_proto::SessionCursor { session_id: (*id).into(), seq: 2, ..Default::default() }).collect();
         let capabilities = vec![c6_proto::SESSION_SPEC_REFRESH_CAPABILITY.into()];
         let (tx, mut rx) = HeadTx::new();
         refresh_attached_specs(st, worker, &tx, &capabilities, &cursors).await.unwrap();

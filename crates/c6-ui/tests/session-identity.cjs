@@ -71,6 +71,12 @@ async function check(browser, origin, theme, width, phone, subagent = false, arc
       assert.equal(await page.getByRole('button', { name: 'Unarchive', exact: true }).count(), 0,
         'an archived child directs the user to the root instead of unarchiving itself');
     }
+    if (subagent) {
+      const parent = page.getByRole('link', { name: 'Motion fixture parent', exact: true });
+      await parent.waitFor();
+      assert.match(await parent.getAttribute('href'), /\/sessions\/parent.*call-fixture-delegation/,
+        'the parent strip links back to the exact delegation in the root');
+    }
     // Glance is beside a wide transcript, otherwise opened from its ring.
     if (!await page.getByRole('button', { name: 'Copy session ID', exact: true }).first().isVisible()) {
       await page.getByRole('button', { name: /Open session sheet|Open session glance/ }).first().click();

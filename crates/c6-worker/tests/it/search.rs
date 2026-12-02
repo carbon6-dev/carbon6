@@ -115,7 +115,7 @@ async fn search_finds_events_and_survives_reindex() {
     .await;
     let r = search(&http, &api, &[("q", "capybaras"), ("kind", "assistant")]).await;
     let res = &r["results"][0];
-    assert_eq!(res["session"]["id"], side.id.as_str());
+    assert_eq!(res["session"]["id"], s.id.as_str(), "child-only matches are listed under their root conversation");
     assert_eq!(res["open_in"]["session_id"], s.id.as_str());
     assert_eq!(res["open_in"]["side_chats"], json!([side.id]));
     assert_eq!(res["hits"][0]["anchor"], format!("{}-e{}", side.id, res["hits"][0]["seq"]));

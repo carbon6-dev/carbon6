@@ -5702,8 +5702,9 @@ mod tests {
         let worker_views: Vec<_> = views.iter().filter(|s| s.worker_id == worker.0).collect();
         assert_eq!(worker_views.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["session"]);
         assert_eq!(crate::activity::counts(st).await.unwrap()["sessions"], 1);
-        let Json(children) =
-            session_children(State(st.clone()), Path("session".into()), Query(ChildrenQuery { tree: "1".into() })).await.unwrap();
+        let Json(children) = session_children(State(st.clone()), Path("session".into()), Query(ChildrenQuery { tree: "1".into() }))
+            .await
+            .unwrap_or_else(|e| panic!("children response {}: {}", e.0, e.1));
         let ids: std::collections::BTreeSet<_> = children.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, std::collections::BTreeSet::from(["side-child", "task-child"]));
         let mut from = st.store.session("session").await.unwrap().unwrap();

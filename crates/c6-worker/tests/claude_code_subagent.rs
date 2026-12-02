@@ -22,6 +22,7 @@ fn fake_claude(dir: &Path) -> std::path::PathBuf {
         r#"#!/bin/sh
 [ "$1" = --version ] && exit 0
 echo "$@" >> {spawns}
+echo "$$" >> {pids}
 uuid_of() {{ printf '%s' "$1" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'; }}
 while read -r line; do
   case "$line" in *'"control_request"'*) continue;; esac
@@ -31,7 +32,8 @@ while read -r line; do
   printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_tokens":1,"output_tokens":1}}}}'
 done
 "#,
-        spawns = dir.join("spawns.txt").display()
+        spawns = dir.join("spawns.txt").display(),
+        pids = dir.join("pids.txt").display()
     );
     let path = dir.join("claude");
     std::fs::write(&path, script).unwrap();
@@ -122,6 +124,47 @@ async fn a_subagent_on_claude_code_runs_as_a_claude_code_session() {
     let args = spawns.lines().next().expect("run by claude");
     assert!(args.contains("--tools Read,ToolSearch "), "{args}");
     assert!(!args.contains("--mcp-config"), "none of carbon6's tools, so no bridge: {args}");
+
+    // A completed native child must stop its held process before becoming
+    // dormant, then lazily resume the same conversation for SendMessage.
+    let journal = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(state.path().join("journal.db")).read_only(true))
+        .await
+        .unwrap();
+    eventually("the native child's confirmed runtime retirement", async || {
+        let dormant: i64 = sqlx::query_scalar("SELECT dormant FROM sessions WHERE id = ?").bind(&child).fetch_one(&journal).await.unwrap();
+        (dormant == 1).then_some(())
+    })
+    .await;
+    let first_pid = std::fs::read_to_string(bins.path().join("pids.txt")).unwrap().lines().next().unwrap().parse().unwrap();
+    assert_eq!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(first_pid), None), Err(nix::errno::Errno::ESRCH));
+    eventually("the parent's initial turn to finish", async || {
+        events(&id).await.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { .. })).then_some(())
+    })
+    .await;
+    mock.push_about(
+        "Continue the native child.\",\"role\":\"user\"",
+        Reply::ToolCalls(vec![("send_message".into(), json!({"to":child,"message":"Continue the synthetic inspection."}).to_string())]),
+    );
+    mock.push_about(r#""tool_call_id":"call_0_send_message""#, Reply::Text("The resumed native child reported.".into()));
+    post(&format!("/sessions/{id}/messages"), json!({"text":"Continue the native child."})).await;
+    eventually("the dormant native child's resumed report", async || {
+        events(&id)
+            .await
+            .iter()
+            .any(|e| {
+                matches!(&e.kind,
+            EventKind::ToolResult { tool, output, is_error, .. }
+                if tool == "send_message" && !is_error && output.contains("Found it on Claude Code."))
+            })
+            .then_some(())
+    })
+    .await;
+    let spawns = std::fs::read_to_string(bins.path().join("spawns.txt")).unwrap();
+    assert_eq!(spawns.lines().count(), 2, "one lazy wake starts exactly one replacement runtime");
+    assert!(spawns.lines().nth(1).unwrap().contains("--resume"), "wake resumes the prior native conversation");
+    journal.close().await;
     worker.stop();
     head.shutdown().await.unwrap();
 }

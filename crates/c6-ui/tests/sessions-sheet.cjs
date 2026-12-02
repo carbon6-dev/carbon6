@@ -20,11 +20,25 @@ async function main() {
         const phone = view === 'phone';
         const f = await fixture(browser, origin, phone ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, theme,
           { choice: 'off', effective: 'off', os: 'no-preference' }, () => {}, {}, {
+            sessions: [
+              { id: 'visible-root', realm: 'home', worker_id: '00000000-0000-0000-0000-000000000000', title: 'Visible synthetic root',
+                cwd: '/tmp', connection_id: 'test', model: 'test', status: 'idle', archived: false, created_at: 1, updated_at: 1, last_seq: 0 },
+              ...['internal', 'side-chat'].map(kind => ({
+                id: `hidden-${kind}`, realm: 'home', worker_id: '00000000-0000-0000-0000-000000000000', title: `Hidden synthetic ${kind}`,
+                cwd: '/tmp', connection_id: 'test', model: 'test', status: 'idle', archived: false, created_at: 1, updated_at: 1, last_seq: 0,
+                parent_id: 'parent', root_id: 'parent', ...(kind === 'internal' ? { parent_call_id: 'delegation' } : {}),
+              })),
+            ],
             path: '/sessions', ready: 'input[aria-label="Search sessions"]:visible, input[placeholder="Search titles, labels, workers, folders"]:visible',
             layout: { tiles: [{ key: 2, columns: [{ key: 3, view: { view: 'sessions' } }],
               cursor: 0, active: 3, used: 3, back: [], forward: [], stack: 0, minimized: false }], focus: 0, next: 4, full: false },
           });
         const { page } = f, tile = page.locator('[data-tile-surface]').first();
+        if (!before) {
+          await page.getByText('Visible synthetic root', { exact: true }).first().waitFor();
+          assert.equal(await page.getByText(/^Hidden synthetic /).count(), 0,
+            'session lists hide both internal subagents and side chats, including older-head inventories');
+        }
         if (view === 'desktop') {
           await page.getByRole('button', { name: /^Sort:/ }).click();
           await page.locator('.c6-pop:visible').last().waitFor();
