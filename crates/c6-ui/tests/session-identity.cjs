@@ -10,8 +10,8 @@ const before = process.env.BEFORE === '1';
 const id = '01a1b4ba-e2bb-7444-8962-fb70504fcd1d';
 const motion = { choice: 'off', effective: 'off', os: 'no-preference' };
 
-async function check(browser, origin, theme, width, phone) {
-  const label = `${before ? 'before-' : ''}${theme}-${phone ? 'phone' : 'tile'}-${width}`;
+async function check(browser, origin, theme, width, phone, subagent = false, archived = false) {
+  const label = `${before ? 'before-' : ''}${theme}-${phone ? 'phone' : 'tile'}-${width}${subagent ? '-subagent' : ''}${archived ? '-archived' : ''}`;
   console.log(label);
   const f = await fixture(browser, origin, phone ? { width, height: 844 } : { width: 1600, height: 1000 }, theme, motion, () => {}, {}, {
     path: `/sessions/${id}`,
@@ -25,7 +25,8 @@ async function check(browser, origin, theme, width, phone) {
         } } });
       });
       await context.route(`**/api/v1/sessions/${id}`, route => route.fulfill({ json: {
-        session: { id, realm: 'home', worker_id: '00000000-0000-0000-0000-000000000000', title: 'Session identity browser verification', cwd: '/tmp', connection_id: 'test', model: 'test', status: 'idle', created_at: 1, updated_at: 1, last_seq: 70 },
+        session: { id, realm: 'home', worker_id: '00000000-0000-0000-0000-000000000000', title: 'Session identity browser verification', cwd: '/tmp', connection_id: 'test', model: 'test', status: 'idle', archived, created_at: 1, updated_at: 1, last_seq: 70,
+          ...(subagent ? { parent_id: 'parent', parent_call_id: 'fixture-delegation', root_id: 'parent' } : {}) },
         worker_name: 'Motion fixture', worker_online: true, queued: [],
       } }));
       await context.route(`**/api/v1/sessions/${id}/view`, route => route.fulfill({ json: { catchup: false, fold: false } }));
@@ -65,6 +66,11 @@ async function check(browser, origin, theme, width, phone) {
       assert.deepEqual(f.errors, []);
       return;
     }
+    if (subagent && archived) {
+      await page.getByRole('link', { name: 'Open root to unarchive', exact: true }).waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Unarchive', exact: true }).count(), 0,
+        'an archived child directs the user to the root instead of unarchiving itself');
+    }
     // Glance is beside a wide transcript, otherwise opened from its ring.
     if (!await page.getByRole('button', { name: 'Copy session ID', exact: true }).first().isVisible()) {
       await page.getByRole('button', { name: /Open session sheet|Open session glance/ }).first().click();
@@ -80,6 +86,9 @@ async function check(browser, origin, theme, width, phone) {
     await page.keyboard.press('Escape');
     await page.getByRole('button', { name: 'Actions', exact: true }).first().click();
     const menu = page.locator('.c6-pop:visible').last();
+    await menu.getByRole('button', { name: 'Session details…', exact: false }).waitFor();
+    assert.equal(await menu.getByRole('button', { name: /^(Archive|Unarchive)$/ }).count(), subagent ? 0 : 1,
+      'archive belongs to root sessions, never to an internal subagent');
     await menu.getByRole('button', { name: 'Copy session ID', exact: true }).click();
     await menu.getByRole('button', { name: 'Copy session ID', exact: true }).getByRole('status').filter({ hasText: 'Copied' }).waitFor();
     assert.equal(await page.evaluate(() => window.__copies.at(-1)), id);
@@ -116,6 +125,11 @@ async function main() {
     for (const theme of ['light', 'dark']) {
       for (const width of [1200, 320]) await check(browser, origin, theme, width, false);
       for (const width of [320, 390]) await check(browser, origin, theme, width, true);
+      if (!before) {
+        await check(browser, origin, theme, 1200, false, true);
+        await check(browser, origin, theme, 390, true, true);
+        await check(browser, origin, theme, 1200, false, true, true);
+      }
     }
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 }

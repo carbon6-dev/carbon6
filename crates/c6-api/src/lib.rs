@@ -661,6 +661,13 @@ pub struct GoalPatch {
 }
 
 impl Session {
+    /// Only roots appear in user-facing session lists and counts. Children
+    /// (subagents and side chats) remain reachable through their parent.
+    /// Archive is also a root action, applied to its entire tree.
+    pub fn is_user_session(&self) -> bool {
+        self.parent_id.is_none()
+    }
+
     /// The session has an approval, held notice, stuck recovery, or unresolved loss that needs you.
     pub fn needs_you(&self) -> bool {
         self.awaiting_approval || self.notices_need_you || self.recovery_stuck || self.liveness_loss.is_some()
@@ -739,6 +746,16 @@ mod session_tests {
         let wire = serde_json::to_value(&s).unwrap();
         assert_eq!(wire["side_chats_running"], 3);
         assert_eq!(serde_json::from_value::<Session>(wire).unwrap(), s);
+    }
+
+    #[test]
+    fn only_roots_are_user_sessions() {
+        let mut s = session();
+        assert!(s.is_user_session());
+        s.parent_id = Some("root".into());
+        assert!(!s.is_user_session(), "side chats belong under their parent too");
+        s.parent_call_id = Some("delegation".into());
+        assert!(!s.is_user_session(), "internal subagents never count as sessions");
     }
 
     #[test]

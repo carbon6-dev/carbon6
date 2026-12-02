@@ -256,7 +256,18 @@ impl Machines {
         newly_active
     }
 
-    pub async fn samples(&self, machine: &str, q: MachineSamplesQuery, now: i64) -> anyhow::Result<Vec<MachineSample>> {
+    #[cfg(test)]
+    async fn samples(&self, machine: &str, q: MachineSamplesQuery, now: i64) -> anyhow::Result<Vec<MachineSample>> {
+        self.sample_history(machine, q, now, None).await
+    }
+
+    pub(crate) async fn sample_history(
+        &self,
+        machine: &str,
+        q: MachineSamplesQuery,
+        now: i64,
+        projection: Option<(&SqlitePool, Option<&str>)>,
+    ) -> anyhow::Result<Vec<MachineSample>> {
         let to = q.to_ms.unwrap_or(now);
         let default_range = self.config.hourly_retention_secs.min(24 * 3600) as i64 * 1000;
         let from = q.from_ms.unwrap_or(to.saturating_sub(default_range));
@@ -287,6 +298,12 @@ impl Machines {
             }
         }
         drop(rows);
+        if let Some((pool, realm)) = projection {
+            // Combine per-point usage before the response takes peaks.
+            // Stored retention buckets already carry per-actor peaks and
+            // cannot recover whether those actors peaked simultaneously.
+            project_session_usage(pool, realm, points.iter_mut()).await?;
+        }
         points.sort_by_key(|p| p.at_ms);
         // Bound the response without silently discarding the newest history.
         if points.len() <= limit {
@@ -669,16 +686,7 @@ pub async fn inventory(st: &HeadState, caller: &crate::realms::Caller) -> anyhow
             head: None,
         });
     }
-    if let Some(realm) = caller.realm.as_deref() {
-        let ids =
-            result.iter().filter_map(|m| m.last_sample.as_ref()).flat_map(|s| s.sessions.iter().map(|s| s.session_id.clone())).collect();
-        let allowed = visible_sessions(st.store.pool(), realm, ids).await?;
-        for machine in &mut result {
-            if let Some(sample) = &mut machine.last_sample {
-                sample.sessions.retain(|s| allowed.contains(&s.session_id));
-            }
-        }
-    }
+    project_session_usage(st.store.pool(), caller.realm.as_deref(), result.iter_mut().filter_map(|m| m.last_sample.as_mut())).await?;
     Ok(result)
 }
 
@@ -839,32 +847,49 @@ fn scan_each(
     result
 }
 
-async fn visible_sessions(pool: &SqlitePool, realm: &str, ids: HashSet<String>) -> anyhow::Result<HashSet<String>> {
-    // Work is proportional to this payload, not to the realm's session history.
-    // Keep each statement below SQLite's conservative parameter limit.
+/// Map the payload's attributed process trees to their user conversations.
+/// Follow actual ancestry, but never carry usage across realm boundaries.
+async fn visible_session_roots(pool: &SqlitePool, realm: Option<&str>, ids: HashSet<String>) -> anyhow::Result<HashMap<String, String>> {
     let ids: Vec<String> = ids.into_iter().collect();
-    let mut allowed = HashSet::new();
+    let mut roots = HashMap::new();
     for chunk in ids.chunks(SESSION_QUERY_CHUNK) {
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id FROM sessions WHERE realm = ");
-        query.push_bind(realm).push(" AND id IN (");
-        let mut values = query.separated(",");
-        for id in chunk {
-            values.push_bind(id);
-        }
-        query.push(")");
-        allowed.extend(query.build_query_scalar::<String>().fetch_all(pool).await?);
+        roots.extend(
+            sqlx::query_as::<_, (String, String)>(concat!(
+                "WITH RECURSIVE owners(origin, id, parent_id, realm) AS (\
+                 SELECT id, id, parent_id, realm FROM sessions \
+                 WHERE id IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR realm = ?2) \
+                 UNION SELECT o.origin, s.id, s.parent_id, s.realm FROM owners o \
+                 JOIN sessions s ON s.id = o.parent_id AND s.realm = o.realm\
+             ) SELECT origin, id FROM owners WHERE ",
+                crate::store::user_session_sql!(),
+            ))
+            .bind(serde_json::to_string(chunk)?)
+            .bind(realm)
+            .fetch_all(pool)
+            .await?,
+        );
     }
-    Ok(allowed)
+    Ok(roots)
 }
 
-pub async fn filter_samples(st: &HeadState, caller: &crate::realms::Caller, samples: &mut [MachineSample]) -> anyhow::Result<()> {
-    let Some(realm) = caller.realm.as_deref() else {
-        return Ok(());
-    };
+async fn project_session_usage<'a>(
+    pool: &SqlitePool,
+    realm: Option<&str>,
+    samples: impl Iterator<Item = &'a mut MachineSample>,
+) -> anyhow::Result<()> {
+    let samples = samples.collect::<Vec<_>>();
     let ids = samples.iter().flat_map(|s| s.sessions.iter().map(|s| s.session_id.clone())).collect();
-    let allowed = visible_sessions(st.store.pool(), realm, ids).await?;
+    let roots = visible_session_roots(pool, realm, ids).await?;
     for sample in samples {
-        sample.sessions.retain(|s| allowed.contains(&s.session_id));
+        let mut grouped = BTreeMap::<&str, (f64, u64)>::new();
+        for usage in &sample.sessions {
+            let Some(root) = roots.get(&usage.session_id) else { continue };
+            let (cpu, rss) = grouped.entry(root).or_default();
+            *cpu = (*cpu + usage.cpu_percent).clamp(-f64::MAX, f64::MAX);
+            *rss = rss.saturating_add(usage.rss);
+        }
+        sample.sessions =
+            grouped.into_iter().map(|(id, (cpu_percent, rss))| MachineSessionUsage { session_id: id.into(), cpu_percent, rss }).collect();
     }
     Ok(())
 }
@@ -1228,20 +1253,48 @@ mod tests {
     async fn realm_attribution_queries_only_payload_ids_in_bounded_chunks() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         // Empty payloads do not even query the sessions table.
-        assert!(visible_sessions(&pool, "own", HashSet::new()).await.unwrap().is_empty());
-        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, realm TEXT NOT NULL)").execute(&pool).await.unwrap();
+        assert!(visible_session_roots(&pool, Some("own"), HashSet::new()).await.unwrap().is_empty());
+        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, realm TEXT NOT NULL, parent_id TEXT)").execute(&pool).await.unwrap();
         sqlx::query(
             "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<3199)
-             INSERT INTO sessions SELECT 'id-' || x, CASE WHEN x%2=0 THEN 'own' ELSE 'foreign' END FROM n",
+             INSERT INTO sessions SELECT 'id-' || x, CASE WHEN x%2=0 THEN 'own' ELSE 'foreign' END, NULL FROM n",
         )
         .execute(&pool)
         .await
         .unwrap();
         let mut ids = (0..(SESSION_QUERY_CHUNK * 2 + 100)).map(|n| format!("id-{n}")).collect::<Vec<_>>();
         ids.extend(["id-0".into(), "missing".into(), "id-' OR 1=1 --".into()]);
-        let allowed = visible_sessions(&pool, "own", ids.into_iter().collect()).await.unwrap();
+        let allowed = visible_session_roots(&pool, Some("own"), ids.into_iter().collect()).await.unwrap();
         let expected = (0..(SESSION_QUERY_CHUNK * 2 + 100)).step_by(2).map(|n| format!("id-{n}")).collect::<HashSet<_>>();
-        assert_eq!(allowed, expected, "exclude foreign, missing and unrelated realm sessions");
+        assert_eq!(allowed.into_keys().collect::<HashSet<_>>(), expected, "exclude foreign, missing and unrelated realm sessions");
+    }
+
+    #[tokio::test]
+    async fn machine_session_usage_groups_children_for_root_and_realm_callers() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, realm TEXT NOT NULL, parent_id TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions VALUES ('root', 'own', NULL), ('side', 'own', 'root'), ('task', 'own', 'side'), \
+            ('remote-root', 'own', NULL), ('remote-task', 'own', 'remote-root'), ('foreign', 'foreign', NULL), ('broken', 'foreign', 'root')")
+            .execute(&pool).await.unwrap();
+        let raw = MachineSample {
+            cpu_percent: 37.0,
+            memory_used: 1000,
+            sessions: [("root", 1), ("side", 2), ("task", 3), ("remote-task", 4), ("foreign", 5), ("broken", 6)]
+                .into_iter()
+                .map(|(id, n)| MachineSessionUsage { session_id: id.into(), cpu_percent: n as f64, rss: n * 100 })
+                .collect(),
+            ..Default::default()
+        };
+        for (realm, expected) in [
+            (None, vec![("foreign", 5.0, 500), ("remote-root", 4.0, 400), ("root", 6.0, 600)]),
+            (Some("own"), vec![("remote-root", 4.0, 400), ("root", 6.0, 600)]),
+        ] {
+            let mut sample = raw.clone();
+            project_session_usage(&pool, realm, std::iter::once(&mut sample)).await.unwrap();
+            let got: Vec<_> = sample.sessions.iter().map(|s| (s.session_id.as_str(), s.cpu_percent, s.rss)).collect();
+            assert_eq!(got, expected);
+            assert_eq!((sample.cpu_percent, sample.memory_used), (raw.cpu_percent, raw.memory_used));
+        }
     }
 
     #[tokio::test]

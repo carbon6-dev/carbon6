@@ -827,6 +827,7 @@ pub fn GroupBar(grouping: Grouping) -> impl IntoView {
 /// and what the list adds (`dismiss`).
 #[component]
 pub(crate) fn SessionMenu(id: String, #[prop(optional)] dismiss: Option<Callback<()>>) -> impl IntoView {
+    let live = api::live();
     let archiver = crate::session_archive::SessionArchive::get();
     let id = StoredValue::new(id);
     let archive = Callback::new(move |()| {
@@ -836,7 +837,9 @@ pub(crate) fn SessionMenu(id: String, #[prop(optional)] dismiss: Option<Callback
     if let Some(d) = dismiss {
         items.push(("Dismiss", d));
     }
-    items.push(("Archive", archive));
+    if live.session(&id.get_value()).is_some_and(|s| s.is_user_session()) {
+        items.push(("Archive", archive));
+    }
     view! { <crate::util::Menu items row=true label="Session actions" /> }
 }
 

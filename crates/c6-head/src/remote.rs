@@ -38,11 +38,32 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
             Ok(json!({"child_session_id": session.id, "remote": remote, "connection_id": session.connection_id, "model": session.model,
                       "effort": session.effort.unwrap_or_default()}))
         }
+        "continue" => {
+            let to = s("to");
+            let child = st.store.session(&to).await?.filter(|child| {
+                child.parent_id.as_deref() == Some(parent.id.as_str())
+                    && child.parent_call_id.is_some()
+                    && child.worker_id == parent.worker_id
+                    && child.remote_template.is_empty()
+                    && child.status != "failed"
+            });
+            let child = child.ok_or_else(|| bad_request(format!("no local subagent {to:?} was started by this session")))?;
+            let unarchived = crate::sessions::unarchive_to_continue(st, parent, &child).await?;
+            Ok(json!({"unarchived": unarchived, "note": unarchived.then_some(crate::sessions::UNARCHIVED_CONTINUE_NOTE)}))
+        }
         "message" => {
             let child = own_child(st, parent, &s("to")).await?;
+            if child.observed || child.status == "failed" {
+                return Err(bad_request("that subagent cannot accept messages"));
+            }
             let (call_id, text) = (s("call_id"), s("message"));
             if text.is_empty() {
                 return Err(bad_request("message is required"));
+            }
+            if child.archived != 0
+                && let Some(why) = crate::usage::blocked(st, &child.all_labels(), &child.realm).await?
+            {
+                return Err(bad_request(format!("not sent: {why}")));
             }
             let req = api::SendMessage { text, ..Default::default() };
             let id = Uuid::now_v7().to_string();
@@ -54,12 +75,14 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
             let running = child.status == "running";
             let background = params["background"].as_str().is_some_and(|task| !task.trim().is_empty());
             let report_call = message_report_call(running, background, &call_id);
+            let unarchived = crate::sessions::unarchive_to_continue(st, parent, &child).await?;
             st.store.add_remote_delegation(&id, &child.id, &parent.id, report_call).await?;
             if let Err(e) = crate::sessions::send_input_as(st, &child.id, &req, id.clone(), &call_id, None, false).await {
                 st.store.delegation_reported(&id).await?;
                 return Err(e);
             }
-            Ok(json!({"running": running, "report_waiter": !report_call.is_empty()}))
+            Ok(json!({"running": running, "report_waiter": !report_call.is_empty(), "unarchived": unarchived,
+                "note": unarchived.then_some(crate::sessions::UNARCHIVED_CONTINUE_NOTE)}))
         }
         "interrupt" => {
             let child = own_child(st, parent, &s("to")).await?;

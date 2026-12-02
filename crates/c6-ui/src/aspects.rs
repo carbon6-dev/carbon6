@@ -263,7 +263,7 @@ fn AspectCard(a: Aspect, session: Session, #[prop(into)] on_done: Callback<()>) 
     let others = Memo::new(move |_| {
         live.sessions.with(|ss| {
             ss.iter()
-                .filter(|s| s.id != me && s.parent_id.is_none() && of(s).iter().any(|x| x.key == key.get_value()))
+                .filter(|s| s.id != me && s.is_user_session() && of(s).iter().any(|x| x.key == key.get_value()))
                 .map(|s| (s.id.clone(), s.title.clone(), crate::marks::of(s)))
                 .collect::<Vec<_>>()
         })

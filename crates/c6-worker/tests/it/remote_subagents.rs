@@ -433,36 +433,6 @@ async fn background_continuation_identity(remote: bool) {
     assert!(error && out.contains("no subagent"), "{out}");
     assert!(!events.iter().any(|e| e.seq > seq && matches!(e.kind, EventKind::SubagentSpawned { .. })));
 
-    if remote {
-        // The state check still succeeds for an archived child, but sending
-        // fails. Its failed background task must not fabricate a run link.
-        let child_events = env.events(&child_id).await;
-        let r = env.http.patch(format!("{}/sessions/{child_id}", env.api)).json(&json!({"archived": true})).send().await.unwrap();
-        assert!(r.status().is_success());
-        let seq = last_seq(&events);
-        env.mock.push_about(
-            "identity-parent",
-            Reply::ToolCalls(vec![(
-                "send_message".into(),
-                json!({"to": to, "message": "Do not enqueue this.", "run_in_background": true}).to_string(),
-            )]),
-        );
-        env.mock.push_about("identity-parent", Reply::Text("Waiting for the refused continuation.".into()));
-        env.mock.push_about("identity-parent", Reply::Text("The child must be unarchived first.".into()));
-        env.message(&id, "try the archived child", false).await;
-        let refused = eventually("the refused continuation task finished", async || {
-            let events = env.events(&id).await;
-            let failed = events.iter().any(|e| {
-                e.seq > seq
-                    && matches!(&e.kind,
-                EventKind::BackgroundTask { state, exit_code, .. } if state == "finished" && *exit_code != 0)
-            });
-            (failed && turn_finished(&events)).then_some(events)
-        })
-        .await;
-        assert!(!refused.iter().any(|e| e.seq > seq && matches!(e.kind, EventKind::SubagentSpawned { .. })));
-        assert_eq!(env.events(&child_id).await, child_events, "the refused send never resumes the child");
-    }
     stop_a.cancel();
     stop_b.cancel();
 }
@@ -725,22 +695,39 @@ async fn a_template_runs_a_subagent_on_another_worker() {
     });
     assert!(delegated.is_some_and(|d| !d.is_empty()), "the head says which call sent it");
 
-    // An archived remote child refuses the message immediately. The
-    // parent hears a tool error, rather than waiting for a report from a
-    // child that never received input, and the head retires its delegation.
-    let child_events = env.events(&child_id).await;
+    // Archive is a root action, including for remote children.
     let r = env.http.patch(format!("{}/sessions/{child_id}", env.api)).json(&json!({"archived": true})).send().await.unwrap();
-    assert!(r.status().is_success());
+    assert!(!r.status().is_success());
+    let before = env.mock.requests().len();
     let seq = last_seq(&env.events(&id).await);
-    env.mock.push(Reply::ToolCalls(vec![("send_message".into(), json!({"to": child_id, "message": "Do not enqueue this."}).to_string())]));
-    env.mock.push(Reply::Text("That child is archived; I cannot message it.".into()));
-    env.message(&id, "try the archived child", false).await;
+    let scope = user_prompt_scope("resume our work");
+    let gate = env.mock.push_gated_about(
+        &scope,
+        Reply::ToolCalls(vec![("send_message".into(), json!({"to": child_id, "message": "Continue the archived work."}).to_string())]),
+    );
+    env.mock.push(Reply::Text("The remote work was resumed.".into()));
+    env.mock.push(Reply::Text("Ok again.".into()));
+    env.message(&id, "resume our work", false).await;
+    eventually("the gated parent request", || async {
+        env.mock.requests()[before..].iter().any(|r| r["messages"].to_string().contains(&scope)).then_some(())
+    })
+    .await;
+    env.http.patch(format!("{}/sessions/{id}", env.api)).json(&json!({"archived": true}))
+        .send().await.unwrap().error_for_status().unwrap();
+    for sid in [&id, &child_id] {
+        assert_ne!(env.head.state.store.session(sid).await.unwrap().unwrap().archived, 0);
+    }
+    gate.notify_one();
     assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
-    let (out, is_error) = result_of(&env.events(&id).await, "send_message").unwrap();
-    assert!(is_error && out.contains("archived") && out.contains("unarchive"), "{out}");
-    assert!(env.head.state.store.waiting_delegations(&child_id).await.unwrap().is_empty());
-    assert!(env.head.state.store.queued_inputs(&child_id).await.unwrap().is_empty());
-    assert_eq!(env.events(&child_id).await, child_events, "the refused input never reaches the child");
+    let parent_events = env.events(&id).await;
+    let child_events = env.events(&child_id).await;
+    let (out, is_error) = result_of(&parent_events, "send_message").unwrap();
+    assert!(!is_error && out.contains("The remote work was resumed."), "{out}");
+    for sid in [&id, &child_id] {
+        assert_eq!(env.head.state.store.session(sid).await.unwrap().unwrap().archived, 0);
+    }
+    assert!(parent_events.iter().chain(&child_events).any(|event| matches!(&event.kind,
+        EventKind::Notice { title, message, .. } if title == "unarchived to continue" || message == "unarchived to continue")));
 
     // A template agents may not start is refused.
     let seq = last_seq(&env.events(&id).await);

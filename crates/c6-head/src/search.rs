@@ -461,14 +461,14 @@ fn anchor(session_id: &str, seq: u64, data: &[u8]) -> String {
 /// Where a side chat or subagent is shown: the top-level session it is in,
 /// with the side chats and subagent threads to expand on the way down
 /// (outermost first).
-async fn open_in(store: &Store, row: &crate::store::SessionRow) -> anyhow::Result<Option<api::OpenIn>> {
+async fn open_in(store: &Store, row: &crate::store::SessionRow) -> anyhow::Result<Option<(crate::store::SessionRow, api::OpenIn)>> {
     let mut chain = Vec::new();
     let mut cur = row.clone();
     while let Some(parent) = cur.parent_id.clone() {
         chain.push(cur.id.clone());
         match store.session(&parent).await? {
-            Some(p) => cur = p,
-            None => return Ok(None),
+            Some(p) if p.realm == row.realm => cur = p,
+            _ => return Ok(None),
         }
         if chain.len() > 64 {
             return Ok(None); // a cycle would be a bug; show the side chat alone
@@ -478,7 +478,8 @@ async fn open_in(store: &Store, row: &crate::store::SessionRow) -> anyhow::Resul
         return Ok(None);
     }
     chain.reverse();
-    Ok(Some(api::OpenIn { session_id: cur.id, title: cur.title, side_chats: chain }))
+    let target = api::OpenIn { session_id: cur.id.clone(), title: cur.title.clone(), side_chats: chain };
+    Ok(Some((cur, target)))
 }
 
 /// Matches read for one session (find in session).
@@ -649,16 +650,24 @@ pub async fn search(store: &Store, req: &api::SearchQuery, head: Option<c6_core:
             break;
         }
         let Some(row) = store.session(&sid).await? else { continue };
-        if !c6_api::labels::applies(&wanted, &row.all_labels()) {
+        // Child hits are still discoverable, but their result is headed by
+        // the top-level conversation. Each matching transcript keeps its
+        // own path because the API intentionally has one path per result.
+        let (conversation, open_in) = if row.parent_id.is_some() {
+            let Some((root, path)) = open_in(store, &row).await? else { continue };
+            (root, Some(path))
+        } else {
+            (row.clone(), None)
+        };
+        if !c6_api::labels::applies(&wanted, &conversation.all_labels()) {
             continue;
         }
-        let worker_name = match store.worker(row.worker_id.parse()?).await? {
+        let worker_name = match store.worker(conversation.worker_id.parse()?).await? {
             Some(w) => w.name,
             None => String::new(),
         };
         let (hits, total_hits) = groups.remove(&sid).unwrap_or_default();
-        let open_in = open_in(store, &row).await?;
-        results.push(api::SearchResult { session: crate::convert::session(&row, head), worker_name, hits, total_hits, open_in });
+        results.push(api::SearchResult { session: crate::convert::session(&conversation, head), worker_name, hits, total_hits, open_in });
     }
     Ok(api::SearchResponse { results, terms, ignored, truncated })
 }
@@ -666,6 +675,31 @@ pub async fn search(store: &Store, req: &api::SearchQuery, head: Option<c6_core:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn global_search_links_child_only_matches_under_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        let worker = c6_core::WorkerId::new();
+        sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, parent_id, parent_call_id) \
+            VALUES ('parent', ?1, 'Parent', '', 'c', 'm', 'idle', 0, 0, NULL, NULL), \
+                   ('child', ?1, 'Child', '', 'c', 'm', 'idle', 0, 0, 'parent', 'call'), \
+                   ('side', ?1, 'Side', '', 'c', 'm', 'idle', 0, 0, 'parent', NULL)")
+            .bind(worker.to_string()).execute(&store.pool).await.unwrap();
+        for (id, text) in [("parent", "leader"), ("child", "childonlyneedle"), ("side", "sidenotes")] {
+            let event = SessionEvent {
+                seq: 1,
+                kind: Some(session_event::Kind::User(c6_proto::UserMessage { text: text.into(), ..Default::default() })),
+                ..Default::default()
+            };
+            store.ingest(worker, id, &[event]).await.unwrap().unwrap();
+        }
+        let results = search(&store, &api::SearchQuery { q: "childonlyneedle".into(), ..Default::default() }, None).await.unwrap().results;
+        assert_eq!(results.iter().map(|r| r.session.id.as_str()).collect::<Vec<_>>(), ["parent"]);
+        assert_eq!(results[0].open_in.as_ref().unwrap().side_chats, ["child"]);
+        let matches = session_matches(&store, "parent", "childonlyneedle").await.unwrap();
+        assert!(matches.matches.iter().any(|m| m.open.last().is_some_and(|id| id == "child")));
+    }
 
     #[tokio::test]
     async fn backfill_chunks_resume_and_replace_live_events_exactly_once() {

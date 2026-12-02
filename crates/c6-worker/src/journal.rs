@@ -49,6 +49,7 @@ pub struct Journal {
     /// Signalled after every append. Single consumer (the uploader), so
     /// `notify_one` keeps a permit when it is busy and nothing is missed.
     pub appended: Notify,
+    acknowledged: Notify,
 }
 
 /// The last request after account-specific replay preparation. Contains no
@@ -586,6 +587,9 @@ impl Journal {
         Ok((places, partial))
     }
 
+    /// The head resolves each placement owner to its root before supplying
+    /// the timestamp. Key the projection by placement owner, not root: a
+    /// child can have a separate worktree, be remote, or outlive journal trim.
     pub(crate) async fn set_build_folder_archives(&self, worker: &str, states: &[(String, Option<i64>)]) -> anyhow::Result<()> {
         let (places, _) = self.build_folder_places(worker).await?;
         let mut tx = self.begin_write().await?;
@@ -593,9 +597,12 @@ impl Journal {
             sqlx::query("INSERT INTO build_folder_archives (session_id, archived_at_ms) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET archived_at_ms = excluded.archived_at_ms")
                 .bind(session).bind(archived).execute(&mut *tx).await?;
             if let Some(place) = places.iter().find(|place| &place.session_id == session) {
-                sqlx::query("UPDATE build_folder_archives SET cwd = ?, repository = ?, last_used_ms = ? WHERE session_id = ?")
+                // The placement snapshot was read before taking the write
+                // transaction; don't roll back a concurrent event's last use.
+                sqlx::query("UPDATE build_folder_archives SET cwd = ?, repository = ?, last_used_ms = COALESCE(MAX(last_used_ms, ?), last_used_ms, ?) WHERE session_id = ?")
                     .bind(place.path.to_string_lossy().as_ref())
                     .bind(&place.repository)
+                    .bind(place.last_used_ms)
                     .bind(place.last_used_ms)
                     .bind(session)
                     .execute(&mut *tx)
@@ -942,6 +949,7 @@ impl Journal {
             recovery_error: std::sync::Mutex::new(None),
             claude_rewind_ownership: tokio::sync::Mutex::new(()),
             appended: Notify::new(),
+            acknowledged: Notify::new(),
         })
     }
 
@@ -1087,7 +1095,12 @@ impl Journal {
     /// Local children own receipts here; template children's obligations
     /// belong to the head instead (they have no local Delegation).
     pub async fn local_subagent_ids(&self) -> anyhow::Result<Vec<String>> {
-        let rows = sqlx::query("SELECT id, spec FROM sessions").fetch_all(&self.pool).await?;
+        let rows = sqlx::query(
+            "SELECT id, spec FROM sessions WHERE dormant = 0
+             AND NOT EXISTS (SELECT 1 FROM session_ownership WHERE session_id = id AND blocked != 0)",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut ids = Vec::new();
         for row in rows {
             let spec = CreateSession::decode(row.get::<Vec<u8>, _>("spec").as_slice())?;
@@ -1284,12 +1297,18 @@ impl Journal {
         Ok(events)
     }
 
-    /// Attach inventories every local journal, including fully acknowledged
-    /// idle sessions whose derived configuration still needs refreshing.
+    /// Attach inventories awake caches for spec refresh, dirty dormant caches
+    /// for upload, and move-fenced caches for epoch reconciliation.
     pub(crate) async fn session_cursors(&self) -> anyhow::Result<Vec<c6_proto::SessionCursor>> {
         let rows = sqlx::query(
             "SELECT id, last_seq, COALESCE(epoch, 0) AS epoch
-             FROM sessions LEFT JOIN session_ownership ON session_id = id",
+             FROM sessions LEFT JOIN session_ownership ON session_id = id WHERE dormant = 0
+             UNION ALL
+             SELECT id, last_seq, COALESCE(epoch, 0) AS epoch
+             FROM sessions LEFT JOIN session_ownership ON session_id = id WHERE last_seq > acked_seq AND dormant = 1
+             UNION ALL
+             SELECT id, last_seq, epoch FROM session_ownership CROSS JOIN sessions ON session_id = id
+             WHERE blocked != 0 AND dormant = 1 AND last_seq <= acked_seq",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1301,6 +1320,63 @@ impl Journal {
                 ownership_epoch: r.get::<i64, _>("epoch") as u64,
             })
             .collect())
+    }
+
+    /// Called only after the mailbox is fenced and removed. The cursor stops
+    /// a concurrently appended event from being hidden by an old snapshot.
+    pub(crate) async fn mark_dormant(&self, session_id: &str, epoch: u64, last_seq: u64) -> anyhow::Result<()> {
+        let mut tx = self.begin_write().await?;
+        check_ownership_in(&mut tx, session_id, epoch).await?;
+        sqlx::query("UPDATE sessions SET dormant = 1 WHERE id = ? AND last_seq = ? AND open_turn IS NULL AND open_tasks = 0")
+            .bind(session_id)
+            .bind(last_seq as i64)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_dormant(&self, session_id: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE sessions SET dormant = 0 WHERE id = ? AND dormant = 1").bind(session_id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn dormant_backfill_done(&self) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar::<_, i64>("SELECT 1 FROM journal_backfills WHERE name = 'dormant-subagents'")
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
+    /// Page all candidate specs, but read full histories only for children.
+    /// The page cursor must advance even through pages consisting of roots.
+    pub(crate) async fn dormant_backfill_page(&self, after: &str) -> anyhow::Result<(Option<String>, Vec<(String, u64, u64)>)> {
+        let rows = sqlx::query(
+            "SELECT s.id, s.spec, s.last_seq, COALESCE(o.epoch, 0) AS epoch
+             FROM sessions s LEFT JOIN session_ownership o ON o.session_id = s.id
+             WHERE s.id > ? AND s.dormant = 0 AND s.open_turn IS NULL AND s.open_tasks = 0 AND COALESCE(o.blocked, 0) = 0
+               AND NOT EXISTS (SELECT 1 FROM claude_processes p WHERE p.session_id = s.id)
+               AND NOT EXISTS (SELECT 1 FROM claude_rewinds r WHERE r.session_id = s.id AND r.applied_seq = 0)
+               AND NOT EXISTS (SELECT 1 FROM shell_writers w WHERE w.session_id = s.id AND w.absent = 0)
+             ORDER BY s.id LIMIT 128",
+        )
+        .bind(after)
+        .fetch_all(&self.pool)
+        .await?;
+        let next = rows.last().map(|row| row.get::<String, _>("id"));
+        let mut children = Vec::new();
+        for row in rows {
+            let spec = CreateSession::decode(row.get::<Vec<u8>, _>("spec").as_slice())?;
+            if spec.delegation.is_some() || spec.depth > 0 {
+                children.push((row.get("id"), row.get::<i64, _>("epoch") as u64, row.get::<i64, _>("last_seq") as u64));
+            }
+        }
+        Ok((next, children))
+    }
+
+    pub(crate) async fn finish_dormant_backfill(&self) -> anyhow::Result<()> {
+        sqlx::query("INSERT OR IGNORE INTO journal_backfills (name) VALUES ('dormant-subagents')").execute(&self.pool).await?;
+        Ok(())
     }
 
     /// Sessions with events the head has not acknowledged.
@@ -1322,6 +1398,24 @@ impl Journal {
             .collect())
     }
 
+    /// A locally spawned child is registered on the head by its first event.
+    /// A head call can otherwise overtake upload of that event.
+    pub(crate) async fn wait_for_first_ack(&self, session_id: &str) -> anyhow::Result<()> {
+        loop {
+            let changed = self.acknowledged.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let seq: Option<i64> =
+                sqlx::query_scalar("SELECT acked_seq FROM sessions WHERE id = ?").bind(session_id).fetch_optional(&self.pool).await?;
+            if seq != Some(0) {
+                // A missing local row is not proof of ownership; the caller
+                // still asks the head to authorize the continuation.
+                return Ok(());
+            }
+            changed.await;
+        }
+    }
+
     pub async fn set_acked(&self, session_id: &str, seq: u64) -> anyhow::Result<()> {
         self.set_acked_owned(session_id, seq, 0).await
     }
@@ -1335,6 +1429,7 @@ impl Journal {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.acknowledged.notify_waiters();
         Ok(())
     }
 
@@ -1359,6 +1454,7 @@ impl Journal {
                 .await?;
         }
         tx.commit().await?;
+        self.acknowledged.notify_waiters();
         Ok(skipped)
     }
 
@@ -1479,7 +1575,7 @@ impl Journal {
     /// retention, recovery must not attempt to write to blocked history.
     pub async fn recent_unblocked_session_ids(&self, since_ms: i64) -> anyhow::Result<Vec<String>> {
         let rows = sqlx::query(
-            "SELECT id FROM sessions WHERE last_activity >= ?
+            "SELECT id FROM sessions WHERE dormant = 0 AND last_activity >= ?
              AND NOT EXISTS (SELECT 1 FROM session_ownership WHERE session_id = id AND blocked != 0)",
         )
         .bind(since_ms)
@@ -1755,7 +1851,7 @@ async fn write_event_in(tx: &mut sqlx::SqliteConnection, session_id: &str, event
         .await?;
     let updated = match open_turn {
         Some(turn) => {
-            sqlx::query("UPDATE sessions SET last_seq = ?, open_turn = ?, last_activity = ? WHERE id = ?")
+            sqlx::query("UPDATE sessions SET dormant = 0, last_seq = ?, open_turn = ?, last_activity = ? WHERE id = ?")
                 .bind(event.seq as i64)
                 .bind(turn)
                 .bind(now)
@@ -1764,7 +1860,7 @@ async fn write_event_in(tx: &mut sqlx::SqliteConnection, session_id: &str, event
                 .await?
         }
         None => {
-            sqlx::query("UPDATE sessions SET last_seq = ?, last_activity = ? WHERE id = ?")
+            sqlx::query("UPDATE sessions SET dormant = 0, last_seq = ?, last_activity = ? WHERE id = ?")
                 .bind(event.seq as i64)
                 .bind(now)
                 .bind(session_id)
@@ -2287,6 +2383,27 @@ mod ownership_tests {
         assert_eq!(unacked[0].last_seq, 2);
         assert_eq!(journal.session_cursors().await.unwrap().len(), 2);
         journal.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn attach_omits_only_clean_unfenced_dormant_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();
+        let spec = CreateSession::default();
+        journal.import("child", &spec, &[event(1)]).await.unwrap();
+        journal.append("child", &event(2)).await.unwrap();
+        journal.mark_dormant("child", 0, 1).await.unwrap();
+        assert_eq!(journal.recent_unblocked_session_ids(i64::MIN).await.unwrap(), ["child"], "stale cursor cannot hide new work");
+        journal.mark_dormant("child", 0, 2).await.unwrap();
+        assert!(journal.recent_unblocked_session_ids(i64::MIN).await.unwrap().is_empty());
+        assert_eq!(journal.session_cursors().await.unwrap()[0].seq, 2, "dirty dormant rows still reconcile");
+        journal.set_acked("child", 2).await.unwrap();
+        assert!(journal.session_cursors().await.unwrap().is_empty());
+        journal.block_ownership("child", 0, "move").await.unwrap();
+        assert_eq!(journal.session_cursors().await.unwrap()[0].seq, 2, "move fence still reconciles");
+        journal.unblock_ownership("child", 0, "move").await.unwrap();
+        journal.append("child", &event(3)).await.unwrap();
+        assert_eq!(journal.recent_unblocked_session_ids(i64::MIN).await.unwrap(), ["child"], "an append clears the marker");
     }
 
     #[tokio::test]

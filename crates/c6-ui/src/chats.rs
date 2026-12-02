@@ -15,7 +15,7 @@ use crate::workspace::{Go, How, View, use_column, use_workspace};
 fn conversations(all: &[Session], realm: &str) -> Vec<Session> {
     let mut list: Vec<Session> = all
         .iter()
-        .filter(|s| s.on_head && s.parent_id.is_none() && s.labels.iter().any(|l| l == "assistant"))
+        .filter(|s| s.on_head && s.is_user_session() && s.labels.iter().any(|l| l == "assistant"))
         .filter(|s| realm.is_empty() || s.realm == realm)
         .cloned()
         .collect();

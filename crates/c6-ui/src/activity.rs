@@ -773,8 +773,16 @@ fn SessionsSheet(close: Callback<()>, open: RwSignal<bool>) -> impl IntoView {
                     let mut seen = std::collections::HashSet::new();
                     let mut groups: Vec<(&str, Vec<PickerSession>)> = vec![("Open sessions", Vec::new()), ("Recently viewed", Vec::new()), ("Other session matches", Vec::new())];
                     let mut add = |s: Session, group: usize, tile: Option<SheetTile>| {
+                        // Directly opened children and saved-message matches
+                        // belong to their root, not another session row.
+                        let s = if s.is_user_session() {
+                            s
+                        } else {
+                            let Some(root) = s.root_id.as_deref().and_then(|id| live.session(id)).filter(Session::is_user_session) else { return };
+                            root
+                        };
                         if !seen.insert(s.id.clone()) { return; }
-                        let hit = found.iter().find(|r| r.session.id == s.id).cloned();
+                        let hit = found.iter().find(|r| r.session.id == s.id || r.open_in.as_ref().is_some_and(|o| o.session_id == s.id)).cloned();
                         if q.is_empty() || title_matches(&s.title, &q) || hit.is_some() {
                             groups[group].1.push(PickerSession { s, hit, tile });
                         }

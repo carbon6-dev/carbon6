@@ -41,6 +41,10 @@ impl SessionArchive {
     }
 
     pub fn start(self, id: String) {
+        if self.live.session(&id).is_some_and(|s| !s.is_user_session()) {
+            self.notice.show("Archive the root session to archive its tree", None);
+            return;
+        }
         if self.checking.get_untracked() || self.request.with_untracked(Option::is_some) {
             return;
         }

@@ -861,6 +861,26 @@ impl Subagents for Runner {
             }
             return self.wait_remote(child_id, call_id, rx, cancel).await.map(Some);
         }
+        // The local Delegate path bypasses the head's input queue. Check the
+        // authoritative archive state before loading a dormant actor or
+        // steering a live one. The head validates the parent/child link and
+        // records any unarchive in the transcript.
+        let authorize = async {
+            if p.manager.link.is_connected() {
+                // Very recent children (including a Task immediately
+                // followed by SendMessage) might not have uploaded Started.
+                tokio::time::timeout(std::time::Duration::from_secs(5), p.manager.journal().wait_for_first_ack(child_id))
+                    .await
+                    .map_err(|_| format!("subagent {to} was not registered on the head yet; try again"))?
+                    .map_err(|e| format!("checking subagent registration: {e:#}"))?;
+            }
+            self.head("session.subagent_continue", serde_json::json!({"to": child_id})).await
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("subagent continuation cancelled".into()),
+            result = authorize => { result?; }
+        }
         let child = match p.manager.actor_for(child_id).await {
             Ok(Some(c)) => c,
             Ok(None) => return Err(format!("subagent {to} is no longer on this worker")),
@@ -982,7 +1002,22 @@ impl Runner {
     /// Asks the head about this session's remote subagents.
     async fn head(&self, method: &str, mut params: serde_json::Value) -> Result<serde_json::Value, String> {
         params["session_id"] = serde_json::json!(self.parent.session_id);
-        self.parent.manager.link.call(method, params).await.map_err(|e| format!("{e:#}"))
+        let reply = self.parent.manager.link.call(method, params).await.map_err(|e| format!("{e:#}"))?;
+        if reply["unarchived"].as_bool() == Some(true) {
+            // Persist before the continuation is handed to the child. This
+            // is a transcript annotation, not a phone/email notification.
+            self.parent
+                .log
+                .append(session_event::Kind::Notice(c6_proto::Notice {
+                    title: "unarchived to continue".into(),
+                    message: "unarchived to continue".into(),
+                    priority: "low".into(),
+                    quiet: true,
+                }))
+                .await
+                .map_err(|e| format!("recording subagent continuation: {e:#}"))?;
+        }
+        Ok(reply)
     }
 
     /// Waits for the remote subagent turn a call waits on (`rx`): its

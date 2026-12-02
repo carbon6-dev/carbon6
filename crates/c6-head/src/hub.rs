@@ -321,14 +321,15 @@ async fn serve_worker(
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = stop.cancelled() => return,
-                    changed = reports.changed() => if changed.is_err() { return },
+                    _ = stop.cancelled() => break,
+                    changed = reports.changed() => if changed.is_err() { break },
                 }
                 let report = reports.borrow_and_update().clone();
                 if let Some(report) = report {
                     crate::liveness::report(&st, worker_id, conn_id, report).await;
                 }
             }
+            crate::liveness::forget_connection(&st, worker_id, conn_id).await;
         });
     }
     let stop = guard.cancel.child_token();
@@ -654,14 +655,18 @@ async fn refresh_attached_specs(
     if !capabilities.iter().any(|c| c == c6_proto::SESSION_SPEC_REFRESH_CAPABILITY) || has(capabilities, c6_proto::LAZY_SPECS_CAPABILITY) {
         return Ok(());
     }
-    let rows: Vec<crate::store::SessionRow> = sqlx::query_as("SELECT * FROM sessions WHERE worker_id = ? AND archived = 0")
-        .bind(worker_id.to_string())
-        .fetch_all(&st.store.pool)
-        .await?;
+    let rows: Vec<crate::store::SessionRow> = sqlx::query_as(concat!(
+        "SELECT s.* FROM sessions s WHERE s.worker_id = ? AND s.archived = 0 AND s.observed = 0 AND ",
+        sessions::background_session_sql!(),
+    ))
+    .bind(worker_id.to_string())
+    .fetch_all(&st.store.pool)
+    .await?;
+    let installed: std::collections::HashSet<_> = cursors.iter().map(|c| (c.session_id.as_str(), c.ownership_epoch)).collect();
     for row in rows {
         // A pending Create or a lost cache is not installed on the worker yet.
         // Its Create/Restore receives current settings in deliver_pending.
-        if cursors.iter().any(|c| c.session_id == row.id && c.ownership_epoch == row.ownership_epoch as u64)
+        if installed.contains(&(row.id.as_str(), row.ownership_epoch as u64))
             && st.store.session_routable(&row.id, worker_id, row.ownership_epoch).await?
             && let Some(mut refresh) = sessions::refresh_spec(st, &row).await?
         {
@@ -877,6 +882,61 @@ mod tests {
     struct ForkInput {
         #[prost(bool, tag = "16")]
         human_origin: bool,
+    }
+
+    #[tokio::test]
+    async fn legacy_attach_refreshes_active_children_but_not_dormant_ones() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        let cases = [
+            ("dormant", "idle"),
+            ("running", "running"),
+            ("waiting", "idle"),
+            ("waiting-status", "waiting"),
+            ("service", "idle"),
+        ];
+        for (id, status) in cases {
+            sqlx::query(
+                "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, last_seq, \
+                 realm, parent_id, parent_call_id, root_id, end_reason) \
+                 SELECT ?, ?, ?, cwd, 'api', model, ?, 1, 1, 2, realm, id, 'call', id, 'completed' FROM sessions WHERE id = 'session'",
+            )
+            .bind(id)
+            .bind(worker.to_string())
+            .bind(id)
+            .bind(status)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO remote_delegations (command_id, child_id, parent_id, call_id, created_at) VALUES ('wait', 'waiting', 'session', 'call', 0)")
+            .execute(&st.store.pool).await.unwrap();
+        sqlx::query("INSERT INTO running_tasks (session_id, task_id, counted) VALUES ('service', 'server', 0)")
+            .execute(&st.store.pool).await.unwrap();
+        let cursors: Vec<_> = cases.iter().map(|(id, _)| c6_proto::SessionCursor { session_id: (*id).into(), seq: 2, ..Default::default() }).collect();
+        let capabilities = vec![c6_proto::SESSION_SPEC_REFRESH_CAPABILITY.into()];
+        let (tx, mut rx) = HeadTx::new();
+        refresh_attached_specs(st, worker, &tx, &capabilities, &cursors).await.unwrap();
+        let mut pushed = std::collections::BTreeSet::new();
+        loop {
+            let Some(head_msg::Msg::Command(cmd)) = rx.try_recv().unwrap().unwrap().msg else { panic!("expected command") };
+            match cmd.kind {
+                Some(session_command::Kind::RefreshSpec(_)) => assert!(pushed.insert(cmd.session_id)),
+                Some(session_command::Kind::SpecsReady(_)) => break,
+                _ => panic!("unexpected attach command"),
+            }
+        }
+        assert_eq!(pushed, std::collections::BTreeSet::from(["running", "service", "waiting", "waiting-status"].map(String::from)));
+        assert!(rx.try_recv().is_err());
+
+        // Ack exchange and a targeted pull are different from unsolicited
+        // settings fanout. Both continue to work for a dormant journal.
+        assert_eq!(st.store.session_positions_for_epochs(worker, &cursors).await.unwrap().len(), cases.len());
+        let pull = c6_proto::SpecPull { session_id: "dormant".into(), ..Default::default() };
+        let reply = sessions::spec_reply(st, worker, &capabilities, pull).await;
+        assert!(reply.error.is_empty(), "{}", reply.error);
+        assert!(reply.refresh.is_some());
     }
 
     #[tokio::test]

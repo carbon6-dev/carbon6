@@ -126,8 +126,12 @@ pub async fn summary(st: &HeadState, realm: &str) -> anyhow::Result<api::RealmSu
     }
     if holds {
         // Work.
-        let (n, last) =
-            scalar(st, "SELECT count(*), max(updated_at) FROM sessions WHERE realm = ? AND parent_call_id IS NULL", realm).await;
+        let (n, last) = scalar(
+            st,
+            concat!("SELECT count(*), max(updated_at) FROM sessions WHERE realm = ? AND ", crate::store::user_session_sql!()),
+            realm,
+        )
+        .await;
         entries.push(entry("work", "sessions", "Sessions", n, last));
         let (n, last) =
             scalar(st, "SELECT count(*), max(updated_at) FROM decisions WHERE realm = ? AND state IN ('open', 'snoozed')", realm).await;
@@ -194,11 +198,14 @@ pub async fn summary(st: &HeadState, realm: &str) -> anyhow::Result<api::RealmSu
                 Some(c.get("at")),
             ));
         }
-        let waiting =
-            sqlx::query("SELECT id, title, updated_at FROM sessions WHERE realm = ? AND awaiting > 0 ORDER BY updated_at DESC LIMIT 10")
-                .bind(realm)
-                .fetch_all(&st.store.pool)
-                .await?;
+        let waiting = sqlx::query(concat!(
+            "SELECT id, title, updated_at FROM sessions WHERE realm = ? AND awaiting > 0 AND ",
+            crate::store::user_session_sql!(),
+            " ORDER BY updated_at DESC LIMIT 10"
+        ))
+        .bind(realm)
+        .fetch_all(&st.store.pool)
+        .await?;
         for s in waiting {
             health.push(r(
                 "session",
@@ -277,12 +284,16 @@ pub async fn activity(st: &HeadState, realm: &str, since: i64, limit: usize) -> 
             None => out.push(r("decision", &id, d.get::<String, _>("title"), "opened", Some(d.get("created_at")))),
         }
     }
-    let rows = sqlx::query("SELECT id, title, status, updated_at FROM sessions WHERE realm = ? AND updated_at >= ? AND parent_call_id IS NULL ORDER BY updated_at DESC LIMIT ?")
-        .bind(realm)
-        .bind(since)
-        .bind(limit as i64)
-        .fetch_all(pool)
-        .await?;
+    let rows = sqlx::query(concat!(
+        "SELECT id, title, status, updated_at FROM sessions WHERE realm = ? AND updated_at >= ? AND ",
+        crate::store::user_session_sql!(),
+        " ORDER BY updated_at DESC LIMIT ?"
+    ))
+    .bind(realm)
+    .bind(since)
+    .bind(limit as i64)
+    .fetch_all(pool)
+    .await?;
     for s in rows {
         out.push(r(
             "session",
@@ -351,7 +362,15 @@ pub async fn list(st: &HeadState, realm: &str, section: &str, q: &str) -> anyhow
             .await?;
             page.records
                 .iter()
-                .map(|x| r("record", format!("{arg}/{}", x.id), record_title(&x.fields, &x.id), format!("v{} · {}", x.version, x.updated_by), Some(x.updated_at)))
+                .map(|x| {
+                    r(
+                        "record",
+                        format!("{arg}/{}", x.id),
+                        record_title(&x.fields, &x.id),
+                        format!("v{} · {}", x.version, x.updated_by),
+                        Some(x.updated_at),
+                    )
+                })
                 .collect()
         }
         "series" => crate::series::list(st, realm)
@@ -378,12 +397,22 @@ pub async fn list(st: &HeadState, realm: &str, section: &str, q: &str) -> anyhow
             v.as_array()
                 .into_iter()
                 .flatten()
-                .map(|x| r(kind, x["id"].as_str().unwrap_or(""), x["title"].as_str().unwrap_or(""), x["sub"].as_str().unwrap_or(""), x["at"].as_i64()))
+                .map(|x| {
+                    r(
+                        kind,
+                        x["id"].as_str().unwrap_or(""),
+                        x["title"].as_str().unwrap_or(""),
+                        x["sub"].as_str().unwrap_or(""),
+                        x["at"].as_i64(),
+                    )
+                })
                 .collect()
         }
-        "sessions" => sqlx::query(
-            "SELECT id, title, status, updated_at, labels FROM sessions WHERE realm = ? AND parent_call_id IS NULL AND title LIKE ? ORDER BY updated_at DESC LIMIT 300",
-        )
+        "sessions" => sqlx::query(concat!(
+            "SELECT id, title, status, updated_at, labels FROM sessions WHERE realm = ? AND ",
+            crate::store::user_session_sql!(),
+            " AND title LIKE ? ORDER BY updated_at DESC LIMIT 300",
+        ))
         .bind(realm)
         .bind(&like)
         .fetch_all(pool)
@@ -391,7 +420,13 @@ pub async fn list(st: &HeadState, realm: &str, section: &str, q: &str) -> anyhow
         .iter()
         .map(|s| {
             let labels: Vec<String> = serde_json::from_str(&s.get::<String, _>("labels")).unwrap_or_default();
-            r("session", s.get::<String, _>("id"), s.get::<String, _>("title"), format!("{} · {}", s.get::<String, _>("status"), labels.join(", ")), Some(s.get("updated_at")))
+            r(
+                "session",
+                s.get::<String, _>("id"),
+                s.get::<String, _>("title"),
+                format!("{} · {}", s.get::<String, _>("status"), labels.join(", ")),
+                Some(s.get("updated_at")),
+            )
         })
         .collect(),
         "decisions" => {
@@ -442,16 +477,24 @@ pub async fn list(st: &HeadState, realm: &str, section: &str, q: &str) -> anyhow
             }
             out.into_iter().filter(|x| x.title.contains(q)).collect()
         }
-        "memory" => sqlx::query("SELECT id, fields, updated_at FROM records WHERE realm = ? AND collection = 'memory' ORDER BY updated_at DESC")
-            .bind(realm)
-            .fetch_all(pool)
-            .await?
-            .iter()
-            .map(|m| {
-                let f: Value = serde_json::from_str(&m.get::<String, _>("fields")).unwrap_or(Value::Null);
-                r("record", format!("memory/{}", m.get::<String, _>("id")), clip(f["text"].as_str().unwrap_or(""), 120), f["scope"].as_str().unwrap_or("every session"), Some(m.get("updated_at")))
-            })
-            .collect(),
+        "memory" => {
+            sqlx::query("SELECT id, fields, updated_at FROM records WHERE realm = ? AND collection = 'memory' ORDER BY updated_at DESC")
+                .bind(realm)
+                .fetch_all(pool)
+                .await?
+                .iter()
+                .map(|m| {
+                    let f: Value = serde_json::from_str(&m.get::<String, _>("fields")).unwrap_or(Value::Null);
+                    r(
+                        "record",
+                        format!("memory/{}", m.get::<String, _>("id")),
+                        clip(f["text"].as_str().unwrap_or(""), 120),
+                        f["scope"].as_str().unwrap_or("every session"),
+                        Some(m.get("updated_at")),
+                    )
+                })
+                .collect()
+        }
         "secrets" => sqlx::query("SELECT name, description FROM secrets WHERE realm = ? ORDER BY name")
             .bind(realm)
             .fetch_all(pool)
@@ -464,13 +507,35 @@ pub async fn list(st: &HeadState, realm: &str, section: &str, q: &str) -> anyhow
             .into_iter()
             .filter(|g| if arg == "out" { g.from_realm == realm } else { g.to_realm == realm })
             .filter(|g| matches!(g.state.as_str(), "active" | "requested"))
-            .map(|g| r("grant", &g.id, format!("{} → {}: {} {}", g.from_realm, g.to_realm, g.mode, crate::grants::describe(&g)), format!("{} · {} uses", g.state, g.uses), Some(g.created_at)))
+            .map(|g| {
+                r(
+                    "grant",
+                    &g.id,
+                    format!("{} → {}: {} {}", g.from_realm, g.to_realm, g.mode, crate::grants::describe(&g)),
+                    format!("{} · {} uses", g.state, g.uses),
+                    Some(g.created_at),
+                )
+            })
             .collect(),
         "workers" => crate::api::workers_snapshot(st)
             .await?
             .into_iter()
-            .filter(|w| w.role != "memex" && w.role != "head" && (realm == ROOT || w.realms.is_empty() || w.realms.iter().any(|x| x == realm)))
-            .map(|w| r("worker", w.id.to_string(), &w.name, format!("{:?}{}", w.status, if w.realms.is_empty() { String::new() } else { format!(" · only {}", w.realms.join(", ")) }), None))
+            .filter(|w| {
+                w.role != "memex" && w.role != "head" && (realm == ROOT || w.realms.is_empty() || w.realms.iter().any(|x| x == realm))
+            })
+            .map(|w| {
+                r(
+                    "worker",
+                    w.id.to_string(),
+                    &w.name,
+                    format!(
+                        "{:?}{}",
+                        w.status,
+                        if w.realms.is_empty() { String::new() } else { format!(" · only {}", w.realms.join(", ")) }
+                    ),
+                    None,
+                )
+            })
             .collect(),
         "connections" => st
             .store
@@ -512,9 +577,11 @@ fn link_refs(links: &[String], realm: &str) -> (Vec<api::ExRef>, Vec<api::ExRef>
 /// Sessions labelled with a label.
 async fn sessions_labelled(st: &HeadState, realm: &str, label: &str) -> anyhow::Result<Vec<api::ExRef>> {
     let like = format!("%\"{}\"%", label.replace('"', ""));
-    Ok(sqlx::query(
-        "SELECT id, title, status, updated_at FROM sessions WHERE realm = ? AND labels LIKE ? ORDER BY updated_at DESC LIMIT 50",
-    )
+    Ok(sqlx::query(concat!(
+        "SELECT id, title, status, updated_at FROM sessions WHERE realm = ? AND labels LIKE ? AND ",
+        crate::store::user_session_sql!(),
+        " ORDER BY updated_at DESC LIMIT 50",
+    ))
     .bind(realm)
     .bind(like)
     .fetch_all(&st.store.pool)
@@ -1354,9 +1421,11 @@ pub async fn search(st: &HeadState, realm: &str, q: &str) -> anyhow::Result<Vec<
             ));
         }
         // Sessions: by title, or by what was said in them (the search index).
-        let mut sessions: Vec<api::ExRef> = sqlx::query(
-            "SELECT id, title, status, updated_at FROM sessions WHERE realm = ? AND title LIKE ? ORDER BY updated_at DESC LIMIT 20",
-        )
+        let mut sessions: Vec<api::ExRef> = sqlx::query(concat!(
+            "SELECT id, title, status, updated_at FROM sessions WHERE realm = ? AND ",
+            crate::store::user_session_sql!(),
+            " AND title LIKE ? ORDER BY updated_at DESC LIMIT 20",
+        ))
         .bind(realm)
         .bind(&like)
         .fetch_all(pool)

@@ -85,8 +85,12 @@ pub async fn call(st: &HeadState, id: u64) -> anyhow::Result<Option<Value>> {
 pub async fn counts(st: &HeadState) -> anyhow::Result<Value> {
     let calls = c6_llm::activity::calls().iter().filter(|c| c.ended_at.is_none()).count();
     let syncing = ROUNDS.lock().unwrap().values().filter(|r| r.ended_at.is_none()).count();
-    let sessions: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE status = 'running' AND archived = 0").fetch_one(&st.store.pool).await?;
+    let sessions: i64 = sqlx::query_scalar(concat!(
+        "SELECT COUNT(*) FROM sessions WHERE status = 'running' AND archived = 0 AND ",
+        crate::store::user_session_sql!(),
+    ))
+    .fetch_one(&st.store.pool)
+    .await?;
     Ok(json!({"calls": calls, "syncing": syncing, "sessions": sessions}))
 }
 
@@ -94,10 +98,11 @@ pub async fn counts(st: &HeadState) -> anyhow::Result<Value> {
 pub async fn get(st: &HeadState) -> anyhow::Result<Value> {
     let names: HashMap<String, String> = st.store.connections().await?.into_iter().map(|c| (c.id, c.name)).collect();
     let calls: Vec<Value> = c6_llm::activity::calls().into_iter().map(|c| listed(c, &names)).collect();
-    let sessions: Vec<Value> = sqlx::query(
-        "SELECT id, title, realm, model, connection_id, worker_name, updated_at FROM sessions WHERE status = 'running' AND archived = 0 \
-         ORDER BY updated_at DESC LIMIT 50",
-    )
+    let sessions: Vec<Value> = sqlx::query(concat!(
+        "SELECT id, title, realm, model, connection_id, worker_name, updated_at FROM sessions WHERE status = 'running' AND archived = 0 AND ",
+        crate::store::user_session_sql!(),
+        " ORDER BY updated_at DESC LIMIT 50",
+    ))
     .fetch_all(&st.store.pool)
     .await?
     .iter()

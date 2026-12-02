@@ -325,12 +325,21 @@ async fn build_folder_context(st: &HeadState, from: WorkerId, params: &Value) ->
     if ids.len() > 512 || ids.iter().any(|id| id.is_empty() || id.len() > 128) {
         return Err(bad_request("invalid build folder session ids"));
     }
-    let rows =
-        sqlx::query("SELECT id, archived, archived_at_ms FROM sessions WHERE worker_id = ? AND id IN (SELECT value FROM json_each(?))")
-            .bind(from.to_string())
-            .bind(serde_json::to_string(&ids)?)
-            .fetch_all(&st.store.pool)
-            .await?;
+    // A build-folder reference belongs to the conversation, even when its
+    // child was placed on a different worker or has a legacy archive flag.
+    let rows = sqlx::query(concat!(
+        "WITH RECURSIVE owners(requested, id, parent_id, realm, archived, archived_at_ms) AS (\
+             SELECT id, id, parent_id, realm, archived, archived_at_ms FROM sessions \
+             WHERE worker_id = ? AND id IN (SELECT value FROM json_each(?)) \
+             UNION SELECT o.requested, s.id, s.parent_id, s.realm, s.archived, s.archived_at_ms \
+             FROM owners o JOIN sessions s ON s.id = o.parent_id AND s.realm = o.realm\
+         ) SELECT requested AS id, archived, archived_at_ms FROM owners WHERE ",
+        crate::store::user_session_sql!(),
+    ))
+    .bind(from.to_string())
+    .bind(serde_json::to_string(&ids)?)
+    .fetch_all(&st.store.pool)
+    .await?;
     let sessions: Vec<_> = ids
         .into_iter()
         .map(|id| {
@@ -889,6 +898,17 @@ mod tests {
         assert_eq!(context["sessions"][2]["archived_at_ms"], json!(i64::MAX), "missing is indistinguishable from foreign");
         assert!(context["sessions"][3]["archived_at_ms"].is_null(), "a verified local unarchived owner is available");
         assert_eq!(context["sessions"][4]["archived_at_ms"], json!(i64::MAX), "unknown archive age is protected");
+        sqlx::query("UPDATE sessions SET parent_id = 'session', realm = (SELECT realm FROM sessions WHERE id = 'session') WHERE id = 'synthetic-active'")
+            .execute(&st.store.pool).await.unwrap();
+        let context = handle(st, worker, "build_folders.context", params.clone()).await.unwrap();
+        assert_eq!(context["sessions"][3]["archived_at_ms"], 123, "the child inherits the root clock, not its own flag");
+        sqlx::query("UPDATE sessions SET archived = 0, archived_at_ms = NULL WHERE id = 'session'").execute(&st.store.pool).await.unwrap();
+        sqlx::query("UPDATE sessions SET archived = 1, archived_at_ms = 456 WHERE id = 'synthetic-active'")
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let context = handle(st, worker, "build_folders.context", params.clone()).await.unwrap();
+        assert!(context["sessions"][3]["archived_at_ms"].is_null(), "the legacy child flag does not make an open tree cleanable");
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let hook = axum::Router::new().route(
             "/",

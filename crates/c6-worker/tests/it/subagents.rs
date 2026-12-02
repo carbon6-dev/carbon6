@@ -498,6 +498,15 @@ async fn interrupted_subagent(env: &Env, worker: &Worker, project: &Path) -> (St
 /// its earlier work in the conversation, the report back as the result.
 #[tokio::test]
 async fn the_parent_continues_a_stopped_subagent() {
+    continues_stopped_subagent(false).await;
+}
+
+#[tokio::test]
+async fn local_send_message_restores_an_archived_tree() {
+    continues_stopped_subagent(true).await;
+}
+
+async fn continues_stopped_subagent(archive: bool) {
     let env = Env::new().await;
     let state = tempfile::tempdir().unwrap();
     env.enroll(state.path()).await;
@@ -505,11 +514,35 @@ async fn the_parent_continues_a_stopped_subagent() {
     let project = tempfile::tempdir().unwrap();
     let (id, child_id) = interrupted_subagent(&env, &worker, project.path()).await;
 
-    env.mock.push(Reply::ToolCalls(vec![("send_message".into(), json!({"to": child_id, "message": "Carry on."}).to_string())]));
+    let scope = r#"continue it","role":"user"}"#;
+    let continuation = Reply::ToolCalls(vec![("send_message".into(), json!({"to": child_id, "message": "Carry on."}).to_string())]);
+    let gate = if archive {
+        Some(env.mock.push_gated_about(scope, continuation))
+    } else {
+        env.mock.push(continuation);
+        None
+    };
     env.mock.push(Reply::Text("The needle is in the haystack.".into())); // the subagent
     env.mock.push(Reply::Text("Found it.".into())); // the parent
     let before = env.mock.requests().len();
-    env.http.post(format!("{}/sessions/{id}/messages", env.api)).json(&json!({"text": "continue it"})).send().await.unwrap();
+    env.http
+        .post(format!("{}/sessions/{id}/messages", env.api))
+        .json(&json!({"text": "continue it"}))
+        .send().await.unwrap().error_for_status().unwrap();
+    if let Some(gate) = gate {
+        // Let the parent begin its turn before archiving; ordinary new user
+        // input into the archived root itself must still be refused.
+        eventually("the gated parent request", || async {
+            env.mock.requests()[before..].iter().any(|r| request_text(r).contains(scope)).then_some(())
+        })
+        .await;
+        env.http.patch(format!("{}/sessions/{id}", env.api)).json(&json!({"archived": true}))
+            .send().await.unwrap().error_for_status().unwrap();
+        for sid in [&id, &child_id] {
+            assert!(env.detail(sid).await.unwrap().session.archived);
+        }
+        gate.notify_one();
+    }
     let parent = eventually("parent done", async || {
         let ev = env.events(&id).await;
         (turn_end(&ev) == Some(TurnEndReason::Completed)).then_some(ev)
@@ -524,8 +557,17 @@ async fn the_parent_continues_a_stopped_subagent() {
         .unwrap();
     assert!(out.starts_with("The needle is in the haystack."), "{out}");
     assert_eq!(env.children(&id).await.len(), 1, "the same subagent");
-    let msgs = user_messages(&env.events(&child_id).await);
+    let child = env.events(&child_id).await;
+    let msgs = user_messages(&child);
     assert_eq!(msgs.last().unwrap(), &("Carry on.".to_owned(), String::new(), call_id));
+    for sid in [&id, &child_id] {
+        assert!(!env.detail(sid).await.unwrap().session.archived);
+    }
+    assert_eq!(
+        parent.iter().chain(&child).any(|event| matches!(&event.kind,
+            EventKind::Notice { title, message, .. } if title == "unarchived to continue" || message == "unarchived to continue")),
+        archive,
+    );
     // The subagent saw what it had done before.
     let reqs = env.mock.requests();
     let child_req = reqs[before..].iter().find(|r| request_text(r).contains("Carry on.")).unwrap();

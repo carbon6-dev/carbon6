@@ -548,7 +548,7 @@ pub(crate) fn digest(events: &[SessionEvent]) -> String {
 
 /// After new events in a session: wake the watchers that follow it, when
 /// something they wake on may have happened.
-pub async fn on_events(st: &HeadState, session_id: &str, events: &[SessionEvent]) {
+pub async fn on_events(st: &HeadState, session_id: &str, subagent: bool, events: &[SessionEvent]) {
     // carbon6's own tools failing, for the improvement watcher.
     for e in events {
         if let Some(Kind::ToolResult(r)) = &e.kind
@@ -561,7 +561,7 @@ pub async fn on_events(st: &HeadState, session_id: &str, events: &[SessionEvent]
     let boundary = events
         .iter()
         .any(|e| matches!(e.kind, Some(Kind::TurnEnded(_) | Kind::User(_) | Kind::ToolResult(_) | Kind::Rewound(_) | Kind::Approval(_))));
-    if !boundary || owns(st, session_id) {
+    if subagent || !boundary || owns(st, session_id) {
         return;
     }
     let Ok(Some(row)) = st.store.session(session_id).await else { return };
@@ -1817,21 +1817,21 @@ pub async fn of_session(st: &HeadState, session_id: &str) -> anyhow::Result<Sess
 /// ones when due.
 pub fn spawn(st: std::sync::Arc<HeadState>) {
     tokio::spawn(async move {
-        let rows: Vec<(String, String, String, i64)> =
-            sqlx::query_as("SELECT watcher, key, session_id, position FROM watcher_state WHERE ended_at IS NULL AND session_id != ''")
-                .fetch_all(&st.store.pool)
-                .await
-                .unwrap_or_default();
+        let rows: Vec<(String, String, String, bool)> = sqlx::query_as(concat!(
+            "SELECT w.watcher, w.key, w.session_id, COALESCE(s.last_seq > w.position, 0) \
+             FROM watcher_state w LEFT JOIN sessions s ON s.id = w.key \
+             WHERE w.ended_at IS NULL AND w.session_id != '' AND (w.key = '*' OR (s.id IS NOT NULL AND ",
+            crate::sessions::background_session_sql!(),
+            "))",
+        ))
+        .fetch_all(&st.store.pool)
+        .await
+        .unwrap_or_default();
         for (_, _, sid, _) in &rows {
             st.watchers.sessions.lock().unwrap().insert(sid.clone());
         }
-        for (watcher, key, _, position) in rows {
-            if key == "*" {
-                continue;
-            }
-            if let Ok(Some(w)) = st.store.session(&key).await
-                && w.last_seq > position
-            {
+        for (watcher, key, _, moved) in rows {
+            if key != "*" && moved {
                 poke(&st, &watcher, &key, Vec::new(), None);
             }
         }

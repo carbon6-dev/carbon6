@@ -1924,26 +1924,28 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
                         on_change=move |on| set_view(|v, on| v.fold = on, on) />
                 })}
             </Show>
-            <div class=MENU_RULE></div>
-            {move || archive_error.get().map(|message| view! { <ErrorBox message /> })}
-            <button class=format!("{MENU_ITEM} text-red-600 dark:text-red-400") title="Archive or unarchive the session without closing this tile" on:click=move |_| {
-                let archived = session().is_some_and(|s| s.archived);
-                let sid = id.get_value();
-                if !archived {
-                    archiver.start(sid);
-                    on_done.run(());
-                    return;
-                }
-                spawn_local(async move {
-                    match api::set_archived(sid.clone(), false).await {
-                        Ok(()) => {
-                            if let Ok(d) = api::session(sid).await { live.remember_session(d.session); }
-                            on_done.try_run(());
-                        }
-                        Err(e) => archive_error.set(Some(e)),
+            <Show when=move || session().is_some_and(|s| s.is_user_session())>
+                <div class=MENU_RULE></div>
+                {move || archive_error.get().map(|message| view! { <ErrorBox message /> })}
+                <button class=format!("{MENU_ITEM} text-red-600 dark:text-red-400") title="Archive or unarchive the session without closing this tile" on:click=move |_| {
+                    let archived = session().is_some_and(|s| s.archived);
+                    let sid = id.get_value();
+                    if !archived {
+                        archiver.start(sid);
+                        on_done.run(());
+                        return;
                     }
-                });
-            }>{move || if session().is_some_and(|s| s.archived) { "Unarchive" } else { "Archive" }}</button>
+                    spawn_local(async move {
+                        match api::set_archived(sid.clone(), false).await {
+                            Ok(()) => {
+                                if let Ok(d) = api::session(sid).await { live.remember_session(d.session); }
+                                on_done.try_run(());
+                            }
+                            Err(e) => archive_error.set(Some(e)),
+                        }
+                    });
+                }>{move || if session().is_some_and(|s| s.archived) { "Unarchive" } else { "Archive" }}</button>
+            </Show>
         </div>
     }
 }
@@ -2794,6 +2796,7 @@ pub(crate) fn ArchivedSession(id: String, #[prop(optional)] show_title: bool) ->
                 {move || show_title.then(|| live.session(&id.get_value()).map(|s| s.title)).flatten()}
             </span>
             <span class="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] text-amber-800 dark:bg-amber-950 dark:text-amber-300">"Archived"</span>
+            <Show when=move || live.session(&id.get_value()).is_some_and(|s| s.is_user_session())>
             <button class=crate::icons::BAR_BUTTON aria-label="Unarchive" title="Unarchive this session to send messages again"
                 prop:disabled=move || saving.get() on:click=move |_| {
                     saving.set(true);
@@ -2809,6 +2812,10 @@ pub(crate) fn ArchivedSession(id: String, #[prop(optional)] show_title: bool) ->
                         saving.set(false);
                     });
                 }>{icon(Icon::ArchiveRestore, Size::S16)}</button>
+            </Show>
+            {move || live.session(&id.get_value()).filter(|s| !s.is_user_session()).and_then(|s| s.root_id.or(s.parent_id)).map(|root| view! {
+                <Go to=View::Session { id: root, target: None } class="hover:underline">"Open root to unarchive"</Go>
+            })}
             </div>
             {move || error.get().map(|e| view! { <p role="alert" class="px-3 py-1 text-xs text-red-600">{e}</p> })}
         </Show>

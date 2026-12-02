@@ -4,6 +4,13 @@ Status: phone revision and first desktop combined ring implemented (2026-11-06);
 
 ## 1. The tile bar
 
+**Archive applies to top-level sessions only.** Archiving or unarchiving a
+session affects its entire tree. Subagent views have no Archive action; finished
+subagents become dormant while their history remains available from the parent.
+They do not need individual archival to keep session lists or worker counts
+manageable. Continuing an archived subagent from its parent tree visibly
+unarchives it to continue (see [subagents.md](subagents.md)).
+
 The new-session form also has a **Subagents** row for connection, model and
 effort, independent of the lead session's model. Empty means **Default**.
 Choosing a topology adds a row per subagent role, initially **Same as

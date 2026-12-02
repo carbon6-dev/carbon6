@@ -1,6 +1,27 @@
 # Subagents — Design
 
-A subagent becomes a session like any other: it has an actor, a log, a place in its parent's transcript you can watch live, and a reply box. Stopping one, or losing it to a worker restart, leaves its work in place. The agent that started it, or you, can read that work and continue the same subagent with its history instead of starting over. Subagents can start subagents of their own.
+A subagent has a durable log, a place in its parent's transcript you can watch live, and a reply box. It is internal to its parent, not another entry in your session lists or counts. Stopping one, or losing it to a worker restart, leaves its work in place. The agent that started it, or you, can read that work and continue the same subagent with its history instead of starting over. Subagents can start subagents of their own.
+
+## Dormancy and archive
+
+A finished subagent with no running turn, wait or background work is **dormant**.
+Its rows and journal stay; its worker actor is unloaded. Dormant subagents do
+not need keep-warm calls, liveness probes, spec refresh pushes or restart
+reattachment. A subsequent message loads the same journal lazily and continues
+the conversation, rather than starting another subagent. Running or waiting
+subagents retain the machinery needed to complete their work and report back.
+
+Subagents are never archived on their own. Archive is an action on a top-level
+session and applies to its whole tree; unarchiving restores that tree. There is
+no Archive action in a subagent's view. Continuing an archived member from its
+own parent tree unarchives it and its root visibly, with an
+“unarchived to continue” transcript note. This does not grant unrelated sessions
+permission to continue an archived session.
+
+Find subagents in their parent's subagent strip and thread, or by a direct
+link. Search matches open under the parent. Dormancy is not archival: an active
+root's build folders keep the existing recently-used protection and last-used
+cleanup rules, without keeping a finished subagent resident.
 
 Native sessions on every tool profile can use subagents, including GPT models on a ChatGPT connection (the Codex profile). Generic and Codex expose `task` and `send_message`; Claude exposes `Task` and `SendMessage`. Start or continue in the foreground, or set `run_in_background: true` for a pushed report. `bash_output` / `BashOutput` reads output or status, and `kill_shell` / `KillShell` stops a background subagent. These are the same implementations across profiles: named agents, allowed connections and templates, tool policies, depth, hop, concurrency and rate limits all apply unchanged. At the depth limit both start and message tools are removed, while output and stop remain available if the tool policy allows them.
 

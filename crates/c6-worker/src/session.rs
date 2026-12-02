@@ -146,6 +146,25 @@ struct Handle {
     inbox: Arc<Mutex<Inbox>>,
 }
 
+/// Internal callbacks are tied to one actor generation without keeping it
+/// resident. This gate makes a weak upgrade/send atomic with retirement.
+#[derive(Clone)]
+struct ActorRelay {
+    tx: mpsc::WeakUnboundedSender<ActorMsg>,
+    gate: Arc<Mutex<()>>,
+}
+
+impl ActorRelay {
+    fn new(tx: &mpsc::UnboundedSender<ActorMsg>) -> Self {
+        Self { tx: tx.downgrade(), gate: Arc::default() }
+    }
+
+    fn send(&self, msg: ActorMsg) -> bool {
+        let _gate = self.gate.lock().unwrap();
+        self.tx.upgrade().is_some_and(|tx| tx.send(msg).is_ok())
+    }
+}
+
 /// How a delegation's turn ended.
 pub(crate) struct Outcome {
     pub reason: TurnEndReason,
@@ -1245,6 +1264,22 @@ impl SessionManager {
         self.actors.lock().unwrap().get(session_id).map(|a| a.tx.clone())
     }
 
+    /// A checkout holds a strong sender until it enqueues work or abandons
+    /// it. Internal callbacks use the relay gate instead. With both fenced,
+    /// no accepted work can be stranded in the retired mailbox.
+    fn try_dormant(&self, sid: &str, relay: &ActorRelay, rx: &mut mpsc::UnboundedReceiver<ActorMsg>) -> bool {
+        let mut actors = self.actors.lock().unwrap();
+        let _relays = relay.gate.lock().unwrap();
+        let Some(handle) = actors.get(sid) else { return false };
+        let same_actor = relay.tx.upgrade().is_some_and(|tx| tx.same_channel(&handle.tx));
+        if !same_actor || handle.tx.strong_count() != 1 || !rx.is_empty() || !handle.inbox.lock().unwrap().queue.is_empty() {
+            return false;
+        }
+        rx.close();
+        actors.remove(sid);
+        true
+    }
+
     /// Edit or cancel one of a session's queued inputs, if its actor is
     /// live and the input is still waiting in its inbox. `input` is the
     /// edited payload (for an edit; `None` cancels).
@@ -1318,6 +1353,15 @@ impl SessionManager {
 
     fn load_gate(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.loads.lock().unwrap().entry(session.to_owned()).or_default().clone()
+    }
+
+    /// The caller still owns the gate. Forget it only if nobody has obtained
+    /// it to start another load; all dormancy writes must already be done.
+    fn forget_dormant_load_gate(&self, session: &str) {
+        let mut loads = self.loads.lock().unwrap();
+        if loads.get(session).is_some_and(|gate| Arc::strong_count(gate) == 2) {
+            loads.remove(session);
+        }
     }
 
     pub(crate) async fn import_move(
@@ -1441,11 +1485,47 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Audit pre-marker children once, before recovery changes the evidence
+    /// of work interrupted by the previous worker. Never recreate an actor.
+    async fn backfill_dormant(&self, held: &[String]) -> anyhow::Result<()> {
+        if self.journal.dormant_backfill_done().await? {
+            return Ok(());
+        }
+        let held: HashSet<_> = held.iter().map(String::as_str).collect();
+        let mut after = String::new();
+        loop {
+            let (next, children) = self.journal.dormant_backfill_page(&after).await?;
+            let Some(next) = next else { break };
+            for (sid, epoch, last_seq) in children {
+                if held.contains(sid.as_str()) || self.actors.lock().unwrap().contains_key(&sid) {
+                    continue;
+                }
+                let Some((spec, events)) = self.journal.load_session(&sid).await? else { continue };
+                if !dormant_work_log(&events) || !backfill_finished(&events) {
+                    continue;
+                }
+                let pending = pending_local_reports(&sid, &events);
+                if !pending.is_empty() {
+                    let Some(delegation) = spec.delegation else { continue };
+                    let parent = self.journal.events_after(&delegation.parent_session_id, 0, u32::MAX).await?;
+                    if has_undelivered_local_report(&sid, &events, pending, &parent) {
+                        continue;
+                    }
+                }
+                self.journal.mark_dormant(&sid, epoch, last_seq).await?;
+            }
+            after = next;
+        }
+        self.journal.finish_dormant_backfill().await
+    }
+
     /// Closes turns left open by a crash or kill.
     pub async fn recover(&self) -> anyhow::Result<()> {
         // Claude Code processes the previous worker left go first: their
         // sessions resume their conversations in processes of their own.
         crate::claude_code::sweep_orphans(&self.claude_dir()).await;
+        let held = crate::claude_code::Process::held_sessions(&self.claude_dir().join("held"));
+        self.backfill_dormant(&held).await?;
         let mut cut_short = Vec::new();
         for (session_id, last_seq, turn) in self.journal.open_turns().await? {
             let epoch = self.journal.ownership(&session_id).await?.0;
@@ -1489,7 +1569,7 @@ impl SessionManager {
         }
         // Claude Code processes the previous worker held went on: their
         // sessions take them up (docs/restarts.md §3).
-        for session_id in crate::claude_code::Process::held_sessions(&self.claude_dir().join("held")) {
+        for session_id in held {
             if let Err(e) = self.load_with_task_loss(&session_id, TaskLossCause::WorkerRestart).await {
                 warn!(session = %session_id, "taking up its Claude Code process: {e:#}");
             }
@@ -1526,16 +1606,9 @@ impl SessionManager {
             // Do not recreate tools/MCP processes for completed children
             // whose parents already durably recorded the report. An actor
             // is needed only for an actual undelivered obligation.
-            let undelivered = pending.iter().any(|(id, end, inputs)| {
-                let outcome = local_report_outcome(&events[..=*end]);
-                let status = crate::subagent::status_of(outcome.reason, &outcome.report);
-                !inputs.iter().any(|u| LocalReportCall::of(u).is_some_and(|call| call.recorded(&parent, &session_id, status)))
-                    && !parent.iter().any(|e| {
-                        matches!(&e.kind,
-                        Some(session_event::Kind::NoticeQueued(n)) if &n.command_id == id)
-                    })
-            });
-            if undelivered && let Err(e) = self.actor(&session_id).await {
+            if has_undelivered_local_report(&session_id, &events, pending, &parent)
+                && let Err(e) = self.actor(&session_id).await
+            {
                 warn!(session = %session_id, "resuming for a pending subagent report: {e:#}");
             }
         }
@@ -2198,6 +2271,7 @@ impl SessionManager {
             return Ok(Some(a.clone()));
         }
         let Some((spec, mut events, epoch)) = self.journal.load_session_owned(session_id).await? else { return Ok(None) };
+        self.journal.clear_dormant(session_id).await?;
         let started = events.iter().find_map(|e| match &e.kind {
             Some(session_event::Kind::Started(s)) => Some(s.clone()),
             _ => None,
@@ -2325,7 +2399,7 @@ impl SessionManager {
         Box::pin(async move {
             Ok(self.load(parent_id).await?.map(|h| {
                 let claude_code = h.claude_code.load(std::sync::atomic::Ordering::SeqCst);
-                (h.tools, claude_code)
+                (h.tools, claude_code, h.tx)
             }))
         })
     }
@@ -2368,6 +2442,7 @@ impl SessionManager {
         epoch: u64,
     ) -> anyhow::Result<Handle> {
         let (tx, rx) = mpsc::unbounded_channel();
+        let relay = ActorRelay::new(&tx);
         let delegation = spec.delegation.clone();
         // A subagent's secrets and head calls go by its tree's top-level
         // session (its row always exists on the head).
@@ -2460,16 +2535,16 @@ impl SessionManager {
         // Claude Code child also needs its own CLI hooks and MCP policies,
         // even when its parent runs carbon6's loop. What it publishes,
         // remembers and notifies is still its parent's.
-        let (parent, parent_claude_code) = match &delegation {
+        let (parent, parent_claude_code, parent_mailbox) = match &delegation {
             Some(d) => match self.parent_tools(&d.parent_session_id).await {
-                Ok(Some((tools, claude_code))) => (Some(tools), claude_code),
-                Ok(None) => (None, false),
+                Ok(Some((tools, claude_code, mailbox))) => (Some(tools), claude_code, Some(mailbox)),
+                Ok(None) => (None, false, None),
                 Err(e) => {
                     warn!(session = %session_id, parent = %d.parent_session_id, "a subagent without its parent: {e:#}");
-                    (None, false)
+                    (None, false, None)
                 }
             },
-            None => (None, false),
+            None => (None, false, None),
         };
         if let Some(parent) = &parent {
             if !parent_claude_code {
@@ -2503,10 +2578,10 @@ impl SessionManager {
             if let Some(p) = &policies {
                 p.set_judge(session_tools.head());
             }
-            let actor_tx = tx.clone();
+            let actor_tx = relay.clone();
             tokio::spawn(async move {
                 while let Some(e) = ap_rx.recv().await {
-                    if actor_tx.send(ActorMsg::Approval(e)).is_err() {
+                    if !actor_tx.send(ActorMsg::Approval(e)) {
                         break;
                     }
                 }
@@ -2523,10 +2598,10 @@ impl SessionManager {
             // applies them).
             let (mem_tx, mut mem_rx) = mpsc::unbounded_channel();
             session_tools.set_memory(Some(mem_tx));
-            let actor_tx = tx.clone();
+            let actor_tx = relay.clone();
             tokio::spawn(async move {
                 while let Some(m) = mem_rx.recv().await {
-                    if actor_tx.send(ActorMsg::Memory(m)).is_err() {
+                    if !actor_tx.send(ActorMsg::Memory(m)) {
                         break;
                     }
                 }
@@ -2534,10 +2609,10 @@ impl SessionManager {
             // Notices too (the head sends them to your channels).
             let (note_tx, mut note_rx) = mpsc::unbounded_channel();
             session_tools.set_notices(Some(note_tx));
-            let actor_tx = tx.clone();
+            let actor_tx = relay.clone();
             tokio::spawn(async move {
                 while let Some(n) = note_rx.recv().await {
-                    if actor_tx.send(ActorMsg::Notice(n)).is_err() {
+                    if !actor_tx.send(ActorMsg::Notice(n)) {
                         break;
                     }
                 }
@@ -2545,10 +2620,10 @@ impl SessionManager {
             // Published files go to the actor, which logs them.
             let (pub_tx, mut pub_rx) = mpsc::unbounded_channel();
             session_tools.set_publisher(Some(pub_tx));
-            let actor_tx = tx.clone();
+            let actor_tx = relay.clone();
             tokio::spawn(async move {
                 while let Some(p) = pub_rx.recv().await {
-                    if actor_tx.send(ActorMsg::Published(p)).is_err() {
+                    if !actor_tx.send(ActorMsg::Published(p)) {
                         break;
                     }
                 }
@@ -2557,7 +2632,7 @@ impl SessionManager {
         let (task_tx, task_rx) = mpsc::unbounded_channel();
         let (task_fence, fence_rx) = mpsc::unbounded_channel();
         session_tools.background.set_sink(Some(task_tx));
-        tokio::spawn(forward_tasks(task_rx, fence_rx, tx.clone()));
+        tokio::spawn(forward_tasks(task_rx, fence_rx, relay.clone()));
         let spec_default = spec.clone();
         let claude_code = Arc::new(std::sync::atomic::AtomicBool::new(started.tool_profile == crate::claude_code::PROFILE));
         self.disk.configure(&spec);
@@ -2581,6 +2656,8 @@ impl SessionManager {
             turns,
             writer,
             task_fence,
+            relay,
+            _parent_mailbox: parent_mailbox,
             link: self.link.clone(),
             inbox: Arc::new(Mutex::new(Inbox::default())),
             // Files on an SSH target are not checkpointed.
@@ -3025,7 +3102,10 @@ fn rewind_child_history_stopped(id: &str, events: &[SessionEvent], registry: &[c
 /// Publication uses the original call identity, also used by live completion,
 /// so a queued or consumed result is never replaced by a recovery report.
 fn unavailable_subscriptions(events: &[SessionEvent]) -> Vec<(PendingInput, bool)> {
-    let events = c6_agent::effective_events(events);
+    unavailable_subscriptions_in(&c6_agent::effective_events(events))
+}
+
+fn unavailable_subscriptions_in(events: &[SessionEvent]) -> Vec<(PendingInput, bool)> {
     let known: HashSet<_> = events
         .iter()
         .filter_map(|event| match &event.kind {
@@ -3165,6 +3245,122 @@ fn pending_local_reports<'a>(sid: &str, events: &'a [SessionEvent]) -> Vec<(Stri
         .into_iter()
         .map(|(seq, finish, inputs)| (id(seq), finish, inputs))
         .collect()
+}
+
+fn has_undelivered_local_report(
+    sid: &str,
+    events: &[SessionEvent],
+    pending: Vec<(String, usize, Vec<&c6_proto::UserMessage>)>,
+    parent: &[SessionEvent],
+) -> bool {
+    pending.iter().any(|(id, end, inputs)| {
+        let outcome = local_report_outcome(&events[..=*end]);
+        let status = crate::subagent::status_of(outcome.reason, &outcome.report);
+        !inputs.iter().any(|u| LocalReportCall::of(u).is_some_and(|call| call.recorded(parent, sid, status)))
+            && !parent.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::NoticeQueued(n)) if &n.command_id == id))
+    })
+}
+
+fn dormant_log(sid: &str, events: &[SessionEvent]) -> bool {
+    // Report obligations and their receipts are durable across rewinds.
+    dormant_work_log(events) && pending_local_reports(sid, events).is_empty()
+}
+
+/// Terminal callbacks can still be in transit even when the live task table
+/// says nothing is running. Honor every open task, including silent servers.
+fn dormant_work_log(events: &[SessionEvent]) -> bool {
+    use session_event::Kind;
+    let events = c6_agent::effective_events(events);
+    let mut tasks = HashSet::new();
+    let mut open_turn = false;
+    let mut ended = false;
+    for e in &events {
+        match &e.kind {
+            Some(Kind::TurnStarted(_)) => open_turn = true,
+            Some(Kind::TurnEnded(_)) => {
+                open_turn = false;
+                ended = true;
+            }
+            Some(Kind::BackgroundTask(task)) if task.state == "started" => {
+                tasks.insert(&task.task_id);
+            }
+            Some(Kind::BackgroundTask(task)) => {
+                tasks.remove(&task.task_id);
+            }
+            _ => {}
+        }
+    }
+    ended
+        && !open_turn
+        && tasks.is_empty()
+        // A wait timeout can publish a result just before `waiting()` returns
+        // false. Do not drop the asynchronous relay before that result lands.
+        && unavailable_subscriptions_in(&events).is_empty()
+}
+
+/// Without a live actor's inbox and wait state, require positive evidence
+/// that the effective turn finished, and no surviving unconsumed input.
+fn backfill_finished(events: &[SessionEvent]) -> bool {
+    use session_event::Kind;
+    if notices_of(events).2.iter().any(|(_, wake)| *wake) {
+        return false;
+    }
+    let events = c6_agent::effective_events(events);
+    let mut open = None;
+    let mut terminal = false;
+    let mut delivered = HashSet::new();
+    let mut consumed = HashSet::new();
+    let mut collecting = HashMap::new();
+    let mut results = HashMap::new();
+    let mut foreground = Vec::new();
+    let mut reported = HashMap::new();
+    for event in &events {
+        match &event.kind {
+            Some(Kind::TurnStarted(start)) => {
+                open = Some(start.turn);
+                terminal = false;
+            }
+            Some(Kind::TurnEnded(end)) => {
+                terminal = open.take() == Some(end.turn)
+                    && matches!(
+                        TurnEndReason::try_from(end.reason),
+                        Ok(TurnEndReason::Completed | TurnEndReason::Interrupted | TurnEndReason::Error)
+                    );
+            }
+            Some(Kind::InputDelivered(input)) => {
+                delivered.insert(input.command_id.as_str());
+            }
+            Some(Kind::User(input)) => {
+                consumed.insert(input.command_id.as_str());
+                if input.blocked.is_empty() {
+                    terminal = false;
+                }
+            }
+            Some(Kind::SubagentSpawned(spawn)) if spawn.background_task_id.is_empty() => foreground.push((event.seq, spawn)),
+            Some(Kind::ToolResult(result)) => {
+                results.insert(result.call_id.as_str(), (event.seq, &result.output));
+            }
+            Some(Kind::NoticeQueued(notice)) => {
+                collecting.insert(notice.command_id.as_str(), notice.reason.starts_with("collecting reports"));
+                if let Some(task) = &notice.task_notice
+                    && task.kind == "subagent"
+                {
+                    reported.insert(task.session_id.as_str(), event.seq);
+                }
+            }
+            _ => {}
+        }
+    }
+    terminal
+        && delivered.is_subset(&consumed)
+        && collecting.iter().all(|(id, collecting)| !collecting || consumed.contains(id))
+        && foreground.iter().all(|(seq, spawn)| {
+            results.get(spawn.call_id.as_str()).is_some_and(|(result_seq, output)| {
+                result_seq > seq
+                    && (!output.contains("status=\"running\" on=")
+                        || reported.get(spawn.child_session_id.as_str()).is_some_and(|report_seq| report_seq > seq))
+            })
+        })
 }
 
 /// The exact delegated inputs acknowledged by durable local report receipts.
@@ -3764,7 +3960,7 @@ struct TurnSink {
 async fn forward_tasks(
     mut tasks: mpsc::UnboundedReceiver<c6_tools::TaskEvent>,
     mut fences: mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
-    actor: mpsc::UnboundedSender<ActorMsg>,
+    actor: ActorRelay,
 ) {
     loop {
         let msg = tokio::select! {
@@ -3775,14 +3971,14 @@ async fn forward_tasks(
             fence = fences.recv() => {
                 let Some(fence) = fence else { return };
                 while let Ok(event) = tasks.try_recv() {
-                    if actor.send(ActorMsg::Task(event)).is_err() {
+                    if !actor.send(ActorMsg::Task(event)) {
                         return;
                     }
                 }
                 ActorMsg::TaskFence(fence)
             }
         };
-        if actor.send(msg).is_err() {
+        if !actor.send(msg) {
             return;
         }
     }
@@ -3866,6 +4062,9 @@ struct Actor {
     turns: u64,
     writer: Arc<Writer>,
     task_fence: TaskFenceSender,
+    relay: ActorRelay,
+    /// Inherited callback sinks belong to the parent's current actor.
+    _parent_mailbox: Option<mpsc::UnboundedSender<ActorMsg>>,
     link: Arc<HeadLink>,
     journal: Arc<Journal>,
     tools: Vec<Arc<dyn Tool>>,
@@ -3929,7 +4128,7 @@ struct Actor {
 }
 
 /// A subagent's parent's tools, and whether the parent runs Claude Code.
-type ParentTools = (Arc<SessionTools>, bool);
+type ParentTools = (Arc<SessionTools>, bool, mpsc::UnboundedSender<ActorMsg>);
 
 /// What a turn task gives back: the conversation, and the Claude Code
 /// process if it is still up. `None`: the turn failed to record itself.
@@ -4153,18 +4352,18 @@ impl Actor {
         if !self.manager.lazy.load(std::sync::atomic::Ordering::SeqCst) || self.validating || self.spec_ready() {
             return;
         }
-        let Some(me) = self.manager.live(&self.writer.session_id) else { return };
         if !self.manager.link.is_connected() {
             return; // the next attach sends Revalidate
         }
         self.validating = true;
         let generation = self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst);
         let (link, pulls) = (self.manager.link.clone(), self.manager.pulls.clone());
+        let me = self.relay.clone();
         let (session, epoch, digest) = (self.writer.session_id.clone(), self.writer.ownership_epoch, self.snapshot_digest.clone());
         tokio::spawn(async move {
             let _permit = pulls.acquire_owned().await;
             let reply = link.pull_spec(&session, epoch, &digest).await.map_err(|e| format!("{e:#}"));
-            let _ = me.send(ActorMsg::SpecPulled(generation, Box::new(reply)));
+            me.send(ActorMsg::SpecPulled(generation, Box::new(reply)));
         });
     }
 
@@ -4560,7 +4759,6 @@ impl Actor {
         let mut pending_resumes = VecDeque::new();
         self.rewinds = recover_rewind_queue(self.runs_claude_code(), std::mem::take(&mut self.rewinds), reset);
         loop {
-            self.pull_spec_if_stale();
             // Do not replace tools/hooks under an active loop, maintenance
             // slot or Claude's native background work. Reading the final
             // native-task notification will bring us back to this boundary.
@@ -4735,6 +4933,71 @@ impl Actor {
             // start a turn for them by itself.
             let wake_at =
                 self.claude.as_ref().filter(|_| !rewind_blocked && !adoption_blocked && running.is_none()).and_then(|p| p.wake_due());
+            let mut dormant_retry = None;
+            if (self.spec.delegation.is_some() || self.spec.depth > 0)
+                && self.turns > 0
+                && running.is_none()
+                && !rewind_blocked
+                && !adoption_blocked
+                && pending_spec.is_none()
+                && pending_resumes.is_empty()
+                && self.rewinds.is_empty()
+                && self.waiting.is_empty()
+                && self.local_report_retry_at.is_none()
+                && self.local_report_acks.is_empty()
+                && self.remote_receipts.is_empty()
+                && self.pending_task_event.is_none()
+                && self.unrecorded_notices.is_empty()
+                && !self.deferred.iter().any(|(_, wake)| *wake)
+                && self.claude.as_ref().is_none_or(|p| p.trim_quiet())
+                && !self.session_tools.background.subscriptions().waiting()
+                && !self.session_tools.background.list().iter().any(|t| t.running)
+                && self.inbox.lock().unwrap().queue.is_empty()
+                && rx.is_empty()
+            {
+                let sid = &self.writer.session_id;
+                match self.journal.events_after(sid, 0, u32::MAX).await {
+                    Ok(events) if dormant_log(sid, &events) => {
+                        // While this waits, commands can still enqueue in the
+                        // old mailbox. Retire only after processing them, and
+                        // never consider a held CLI dormant before stop proof.
+                        if let Some(claude) = self.claude.take() {
+                            cache_warm_job = None;
+                            cache_warm_key = None;
+                            if let Err(e) = claude.close_for_replacement().await {
+                                warn!(session = %sid, "could not confirm the dormant subagent's Claude Code runtime stopped: {e:#}");
+                                // The supervised recovery owns runtime retirement
+                                // and refuses to reopen work without stop proof.
+                                return;
+                            }
+                            continue;
+                        }
+                        let loading = self.manager.load_gate(sid).try_lock_owned();
+                        if let Ok(_loading) = loading
+                            && self.manager.try_dormant(sid, &self.relay, rx)
+                        {
+                            drop(cache_warm_job);
+                            let last_seq = events.last().map_or(0, |e| e.seq);
+                            if let Err(e) = self.journal.mark_dormant(sid, self.writer.ownership_epoch, last_seq).await {
+                                warn!(session = %sid, "recording an idle subagent's dormancy: {e:#}");
+                            }
+                            self.manager.forget_dormant_load_gate(sid);
+                            return;
+                        }
+                        // A checkout may release its sender without writing (e.g.
+                        // cancelled SendMessage admission or a liveness read).
+                        dormant_retry = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(session = %sid, "checking whether a subagent can go dormant: {e:#}");
+                        dormant_retry = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                    }
+                }
+            }
+            if dormant_retry.is_none() {
+                self.pull_spec_if_stale();
+            }
             // A merge window or a ready fan-in group, never an hourly wake count.
             let waiting_to_wake = !rewind_blocked && !adoption_blocked && running.is_none() && self.deferred.iter().any(|(_, wake)| *wake);
             let retry_at = (waiting_to_wake && self.link.is_connected()).then_some(self.notice_deadline).flatten();
@@ -4746,6 +5009,7 @@ impl Actor {
                 || running.is_some()
                 || retry_at.is_some()
                 || wake_at.is_some()
+                || dormant_retry.is_some()
                 || !self.inbox.lock().unwrap().queue.is_empty()
                 || !self.link.is_connected()
             {
@@ -5059,12 +5323,11 @@ impl Actor {
                                 };
                                 warn!(session = %self.writer.session_id, "checking session configuration: {why}");
                                 // Ask again shortly; turns wait meanwhile.
-                                if let Some(me) = self.manager.live(&self.writer.session_id) {
-                                    tokio::spawn(async move {
-                                        tokio::time::sleep(SPEC_PULL_RETRY).await;
-                                        let _ = me.send(ActorMsg::Revalidate);
-                                    });
-                                }
+                                let me = self.relay.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(SPEC_PULL_RETRY).await;
+                                    me.send(ActorMsg::Revalidate);
+                                });
                             }
                         }
                     }
@@ -5466,6 +5729,7 @@ impl Actor {
                     }
                 },
                 _ = tokio::time::sleep_until(launch_retry.unwrap_or_else(tokio::time::Instant::now)), if launch_retry.is_some() => {}
+                _ = tokio::time::sleep_until(dormant_retry.unwrap_or_else(tokio::time::Instant::now)), if dormant_retry.is_some() => {}
                 result = async { (&mut cache_warm_job.as_mut().expect("checked").0).await }, if cache_warm_job.is_some() => {
                     cache_warm_job = None;
                     gate.keep_warm_next_ms.store(0, Ordering::Relaxed);
@@ -5706,7 +5970,9 @@ impl Actor {
         self.local_report_retry_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
         let pending = pending_local_reports(&sid, &events);
         if pending.is_empty() {
-            self.local_report_retry_at = None;
+            if self.local_report_acks.is_empty() {
+                self.local_report_retry_at = None;
+            }
             return Ok(());
         }
         let mut added = false;
@@ -5811,7 +6077,7 @@ impl Actor {
             self.local_report_acks.remove(&command_id);
             remaining -= 1;
         }
-        if remaining == 0 {
+        if remaining == 0 && self.local_report_acks.is_empty() {
             self.local_report_retry_at = None;
         }
         Ok(())
@@ -12160,6 +12426,22 @@ mod notice_tests {
         SessionEvent { seq, ts_ms, kind: Some(kind) }
     }
 
+    #[test]
+    fn dormant_work_ignores_rewound_turns_and_tasks() {
+        use session_event::Kind;
+        let mut events = vec![
+            ev(1, 1, turn()),
+            ev(2, 2, Kind::TurnEnded(TurnEnded::default())),
+            ev(3, 3, Kind::BackgroundTask(BackgroundTask { task_id: "silent".into(), state: "started".into(), ..Default::default() })),
+        ];
+        assert!(!dormant_work_log(&events));
+        events.push(ev(4, 4, turn()));
+        events.push(ev(5, 5, Kind::Rewound(Rewound { to_seq: 4, ..Default::default() })));
+        assert!(!dormant_work_log(&events), "the retained task still blocks dormancy");
+        events.push(ev(6, 6, Kind::Rewound(Rewound { to_seq: 3, ..Default::default() })));
+        assert!(dormant_work_log(&events));
+    }
+
     fn queued(id: &str, wake: bool) -> session_event::Kind {
         session_event::Kind::NoticeQueued(c6_proto::NoticeQueued {
             command_id: id.into(),
@@ -12308,6 +12590,173 @@ mod notice_tests {
         let manager =
             SessionManager::new(journal, Arc::new(HeadLink::local(Arc::new(Head(mock.base_url())))), dir.path().join("worktrees"));
         (dir, manager, mock)
+    }
+
+    #[tokio::test]
+    async fn upgrade_backfills_only_proven_finished_children_once_without_actors() {
+        use session_event::Kind;
+        let (dir, manager, _mock) = idle_session().await;
+        let journal = &manager.journal;
+        let (root, started) = journal.load_session("held").await.unwrap().unwrap();
+        let child = CreateSession {
+            delegation: Some(c6_proto::Delegation { parent_session_id: "held".into(), depth: 1, ..Default::default() }),
+            ..root.clone()
+        };
+        let template = CreateSession { depth: 1, ..root.clone() };
+        let now = c6_core::now_ms();
+        let began = || Kind::TurnStarted(TurnStarted { turn: 1, ..Default::default() });
+        let done = Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 });
+        let mut finished = started.clone();
+        finished.extend([ev(2, now, began()), ev(3, now, done.clone())]);
+        // Import old-format histories: the new column starts at its migration
+        // default of zero; no classification receipt has been written yet.
+        for (id, spec) in [("legacy-local", &child), ("legacy-template", &template), ("root", &root), ("cli", &child), ("held-cli", &child)]
+        {
+            journal.import(id, spec, &finished).await.unwrap();
+        }
+        journal.track_claude_process("cli", 12345).await.unwrap();
+        for (id, kind) in [
+            ("waking-notice", queued("message", true)),
+            ("unstarted-user", user("next")),
+            ("input-in-flight", Kind::InputDelivered(c6_proto::InputDelivered { command_id: "next".into() })),
+            ("open-turn", turn()),
+            ("open-task", Kind::BackgroundTask(BackgroundTask { task_id: "task".into(), state: "started".into(), ..Default::default() })),
+            (
+                "waiting",
+                Kind::ToolResult(c6_proto::ToolResult {
+                    call_id: "wait".into(),
+                    tool: "wait_for".into(),
+                    output: c6_tools::subscriptions::WAIT_ACCEPTED.into(),
+                    ..Default::default()
+                }),
+            ),
+            ("restart-resume", Kind::TurnEnded(TurnEnded { turn: 2, reason: TurnEndReason::WorkerRestarted as i32 })),
+        ] {
+            let mut events = finished.clone();
+            events.push(ev(4, now, kind));
+            journal.import(id, &child, &events).await.unwrap();
+        }
+        for id in ["parent-has-report", "parent-needs-report"] {
+            let mut events = started.clone();
+            events.extend([
+                ev(2, now, Kind::SubagentReported(local_report_boundary(id))),
+                ev(3, now, user("delegated")),
+                ev(4, now, began()),
+                ev(5, now, done.clone()),
+            ]);
+            journal.import(id, &child, &events).await.unwrap();
+        }
+        journal.append("held", &ev(2, now, queued("subagent:local:parent-has-report:5", false))).await.unwrap();
+
+        assert!(!journal.dormant_backfill_done().await.unwrap());
+        manager.backfill_dormant(&["held-cli".into()]).await.unwrap();
+        assert!(manager.actors.lock().unwrap().is_empty());
+        let reopened = Journal::open(&dir.path().join("journal.db")).await.unwrap();
+        assert!(reopened.dormant_backfill_done().await.unwrap());
+        let cursors: HashSet<_> = journal.session_cursors().await.unwrap().into_iter().map(|cursor| cursor.session_id).collect();
+        for id in ["legacy-local", "legacy-template", "parent-has-report"] {
+            assert!(!cursors.contains(id), "finished child {id} survived backfill");
+        }
+        for id in [
+            "root",
+            "cli",
+            "held-cli",
+            "waking-notice",
+            "unstarted-user",
+            "input-in-flight",
+            "open-turn",
+            "open-task",
+            "waiting",
+            "restart-resume",
+            "parent-needs-report",
+        ] {
+            assert!(cursors.contains(id), "unproven session {id} was hidden");
+        }
+        journal.import("after-backfill", &child, &finished).await.unwrap();
+        manager.backfill_dormant(&[]).await.unwrap();
+        assert!(journal.session_cursors().await.unwrap().iter().any(|c| c.session_id == "after-backfill"));
+    }
+
+    #[tokio::test]
+    async fn completed_child_reports_then_evicts_and_reloads_its_conversation() {
+        use session_event::Kind;
+        let (_dir, mut manager, mock) = idle_session().await;
+        manager.launch_pressure = Arc::new(crate::resource_pressure::Gate::immediate(Default::default));
+        let (mut spec, mut events) = manager.journal.load_session("held").await.unwrap().unwrap();
+        spec.delegation =
+            Some(c6_proto::Delegation { parent_session_id: "held".into(), root_session_id: "held".into(), depth: 1, ..Default::default() });
+        let now = c6_core::now_ms();
+        events.extend([
+            ev(2, now, Kind::SubagentReported(local_report_boundary("child"))),
+            ev(
+                3,
+                now,
+                Kind::User(c6_proto::UserMessage {
+                    command_id: "first".into(),
+                    text: "Original synthetic task".into(),
+                    ..Default::default()
+                }),
+            ),
+            ev(4, now, Kind::TurnStarted(TurnStarted { turn: 1, context_window: 0 })),
+            ev(
+                5,
+                now,
+                Kind::Assistant(c6_proto::AssistantMessage {
+                    blocks: vec![c6_proto::ContentBlock {
+                        block: Some(c6_proto::content_block::Block::Text("Prior synthetic report".into())),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            ),
+            ev(6, now, Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 })),
+        ]);
+        manager.journal.import("child", &spec, &events).await.unwrap();
+        let child = manager.actor_for("child").await.unwrap().unwrap();
+        c6_testkit::eventually("the parent to durably receive the final report", async || {
+            let parent = manager.journal.events_after("held", 0, u32::MAX).await.unwrap();
+            parent.iter().any(|e| matches!(&e.kind, Some(Kind::NoticeQueued(n)) if n.command_id == "subagent:local:child:6")).then_some(())
+        })
+        .await;
+        // Holding this checkout models SendMessage's gap between resolving the
+        // actor and enqueueing, including headroom/permit and report setup.
+        assert!(manager.active().contains(&"child".into()));
+        let (checked, ack) = tokio::sync::oneshot::channel();
+        child.send(ActorMsg::TaskFence(checked)).unwrap();
+        c6_testkit::within("the checked-out mailbox to accept work", ack).await.unwrap();
+        drop(child);
+        c6_testkit::eventually("the completed child's dormant projection", async || {
+            let recent = manager.journal.recent_unblocked_session_ids(i64::MIN).await.unwrap();
+            (!recent.iter().any(|id| id == "child")).then_some(())
+        })
+        .await;
+        assert!(!manager.liveness_report().sessions.iter().any(|s| s.session_id == "child"));
+        let child_log = manager.journal.events_after("child", 0, u32::MAX).await.unwrap();
+        assert!(child_log.iter().any(|e| matches!(&e.kind, Some(Kind::SubagentReported(r)) if r.command_id == "subagent:local:child:6")));
+        assert!(
+            manager.journal.session_cursors().await.unwrap().iter().any(|s| s.session_id == "child"),
+            "an unacked report stays in Hello"
+        );
+        manager.journal.set_acked("child", child_log.last().unwrap().seq).await.unwrap();
+        assert!(!manager.journal.session_cursors().await.unwrap().iter().any(|s| s.session_id == "child"));
+        manager.recover().await.unwrap();
+        assert!(!manager.active().iter().any(|id| id == "child"));
+
+        mock.push_about("Continue the synthetic task.\",\"role\":\"user\"", c6_testkit::Reply::Text("New synthetic report".into()));
+        let child = manager.actor_for("child").await.unwrap().unwrap();
+        let (report, done) = tokio::sync::oneshot::channel();
+        child
+            .send(ActorMsg::Delegate(
+                Box::new(PendingInput { command_id: "second".into(), text: "Continue the synthetic task.".into(), ..Default::default() }),
+                Some(report),
+                None,
+            ))
+            .unwrap();
+        let outcome = c6_testkit::within("the resumed delegation's oneshot report", done).await.unwrap();
+        assert_eq!(outcome.report, "New synthetic report");
+        let request = mock.requests().into_iter().find(|r| r.to_string().contains("Continue the synthetic task.")).unwrap();
+        assert!(request.to_string().contains("Original synthetic task"));
+        assert!(request.to_string().contains("Prior synthetic report"));
     }
 
     #[tokio::test]
@@ -16259,7 +16708,7 @@ mod writer_tests {
         let end = tokio::spawn(async move {
             sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 })).await
         });
-        let forwarder = tokio::spawn(forward_tasks(task_rx, fence_rx, actor_tx));
+        let forwarder = tokio::spawn(forward_tasks(task_rx, fence_rx, ActorRelay::new(&actor_tx)));
         let Some(ActorMsg::Task(task)) = actor_rx.recv().await else { panic!("start must precede the fence") };
         assert_eq!(task.id, task_id);
         let Some(ActorMsg::TaskFence(ack)) = actor_rx.recv().await else { panic!("expected the turn's fence") };
@@ -16543,11 +16992,27 @@ mod rewind_queue_tests {
 mod steering_wait_tests {
     use super::*;
 
+    struct ContinueHead;
+
+    #[async_trait]
+    impl crate::link::LocalHead for ContinueHead {
+        async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+            assert_eq!(method, "session.subagent_continue");
+            assert_eq!(params["to"], "child");
+            assert_eq!(params["session_id"], "parent");
+            Ok(serde_json::json!({}))
+        }
+
+        async fn credential(&self, _connection_id: &str) -> c6_proto::CredentialGrant {
+            panic!("steering the fake actor does not start a model request")
+        }
+    }
+
     #[tokio::test]
     async fn running_steer_owns_a_late_notice_without_acquiring_another_tree_permit() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
-        let link = Arc::new(HeadLink::default());
+        let link = Arc::new(HeadLink::local(Arc::new(ContinueHead)));
         let manager = SessionManager::new(journal.clone(), link.clone(), dir.path().join("worktrees"));
         let spec = CreateSession { max_subagent_depth: 5, max_running_subagents: 1, ..Default::default() };
         let spawn = c6_proto::SubagentSpawned { child_session_id: "child".into(), call_id: "original".into(), ..Default::default() };

@@ -7,6 +7,22 @@ use c6_core::WorkerId;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use sqlx::{FromRow, Row};
 
+/// Default session lists show conversations, not their side chats or Task agents.
+macro_rules! user_session_sql {
+    () => {
+        "parent_id IS NULL"
+    };
+}
+pub(crate) use user_session_sql;
+
+/// Walk a conversation tree without crossing a corrupt legacy realm link.
+macro_rules! same_realm_tree_sql {
+    () => {
+        "WITH RECURSIVE tree(id, realm) AS (SELECT id, realm FROM sessions WHERE id = ? \
+             UNION SELECT s.id, s.realm FROM sessions s JOIN tree ON s.parent_id = tree.id AND s.realm = tree.realm) "
+    };
+}
+
 /// Both single-session routing and batched recovery use the same move gate.
 macro_rules! without_active_session_move {
     () => {
@@ -537,10 +553,11 @@ impl Store {
     /// The connection and model of your latest session (on a connection, or
     /// on any).
     pub async fn latest_model(&self, connection_id: &str) -> anyhow::Result<Option<(String, String)>> {
-        Ok(sqlx::query_as(
-            "SELECT connection_id, model FROM sessions WHERE (? = '' OR connection_id = ?) AND parent_id IS NULL AND model != '' \
-             AND connection_id IN (SELECT id FROM connections) ORDER BY created_at DESC LIMIT 1",
-        )
+        Ok(sqlx::query_as(concat!(
+            "SELECT connection_id, model FROM sessions WHERE (? = '' OR connection_id = ?) AND ",
+            user_session_sql!(),
+            " AND model != '' AND connection_id IN (SELECT id FROM connections) ORDER BY created_at DESC LIMIT 1",
+        ))
         .bind(connection_id)
         .bind(connection_id)
         .fetch_optional(&self.pool)
@@ -901,9 +918,11 @@ impl Store {
     /// every realm's): a realm's own, so a busy realm can't crowd another
     /// out of its list.
     pub async fn sessions(&self, realm: Option<&str>, limit: i64) -> anyhow::Result<Vec<SessionRow>> {
-        Ok(sqlx::query_as(
-            "SELECT * FROM sessions WHERE archived = 0 AND parent_id IS NULL AND (? IS NULL OR realm = ?) ORDER BY updated_at DESC LIMIT ?",
-        )
+        Ok(sqlx::query_as(concat!(
+            "SELECT * FROM sessions WHERE archived = 0 AND ",
+            user_session_sql!(),
+            " AND (? IS NULL OR realm = ?) ORDER BY updated_at DESC LIMIT ?"
+        ))
         .bind(realm)
         .bind(realm)
         .bind(limit)
@@ -1215,10 +1234,10 @@ impl Store {
 
     async fn set_archived_at(&self, id: &str, archived: bool, now_ms: i64) -> anyhow::Result<bool> {
         // With its side chats and subagents, all the way down.
-        let r = sqlx::query(
-            "WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT s.id FROM sessions s JOIN tree ON s.parent_id = tree.id) \
-             UPDATE sessions SET archived = ?, archived_at_ms = CASE WHEN ? = 0 THEN NULL WHEN archived = 0 THEN ? ELSE COALESCE(archived_at_ms, ?) END WHERE id IN (SELECT id FROM tree)",
-        )
+        let r = sqlx::query(concat!(same_realm_tree_sql!(),
+            "UPDATE sessions SET archived = ?, archived_at_ms = CASE WHEN ? = 0 THEN NULL WHEN archived = 0 THEN ? ELSE COALESCE(archived_at_ms, ?) END \
+             WHERE id IN (SELECT id FROM tree)",
+        ))
         .bind(id)
         .bind(archived as i64)
         .bind(archived as i64)
@@ -1227,6 +1246,39 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(r.rows_affected() > 0)
+    }
+
+    /// Reopen the whole shared conversation tree. Use
+    /// actual ancestry and realm boundaries rather than trusting a cached root id.
+    /// None means the caller and target did not share a valid conversation tree.
+    pub(crate) async fn unarchive_to_continue(&self, from: &str, to: &str) -> anyhow::Result<Option<bool>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let root: Option<String> = sqlx::query_scalar(
+            "WITH RECURSIVE ancestry(start, id, parent_id, realm) AS (\
+                 SELECT id, id, parent_id, realm FROM sessions WHERE id IN (?1, ?2) \
+                 UNION SELECT a.start, s.id, s.parent_id, s.realm FROM ancestry a \
+                 JOIN sessions s ON s.id = a.parent_id AND s.realm = a.realm\
+             ) SELECT f.id FROM ancestry f JOIN ancestry t ON t.id = f.id \
+                 WHERE f.start = ?1 AND t.start = ?2 AND f.parent_id IS NULL",
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let changed = sqlx::query(concat!(
+            same_realm_tree_sql!(),
+            "UPDATE sessions SET archived = 0, archived_at_ms = NULL \
+             WHERE archived != 0 AND id IN (SELECT id FROM tree)",
+        ))
+        .bind(root)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(Some(changed != 0))
     }
 
     pub async fn set_title(&self, id: &str, title: &str) -> anyhow::Result<bool> {
@@ -2013,9 +2065,11 @@ async fn create_subagent_session(
 /// among the realm's most recently active sessions (so the ones you have
 /// open tell apart), the first such in `c6_api::marks::all`'s order.
 async fn least_used_colour(tx: &mut sqlx::SqliteConnection, realm: &str) -> anyhow::Result<String> {
-    let recent: Vec<String> = sqlx::query_scalar(
-        "SELECT colour FROM sessions WHERE archived = 0 AND parent_id IS NULL AND realm = ? ORDER BY updated_at DESC LIMIT ?",
-    )
+    let recent: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT colour FROM sessions WHERE archived = 0 AND ",
+        user_session_sql!(),
+        " AND realm = ? ORDER BY updated_at DESC LIMIT ?",
+    ))
     .bind(realm)
     .bind(c6_api::marks::COLOURS.len() as i64)
     .fetch_all(&mut *tx)
@@ -2691,6 +2745,48 @@ pub(crate) mod tests {
             sqlx::query_scalar("SELECT archived_at_ms FROM sessions ORDER BY id").fetch_all(&store.pool).await.unwrap();
         assert_eq!(archived, [Some(400), Some(400)]);
         store.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn archive_and_continue_follow_real_same_realm_ancestry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        let worker = WorkerId::new();
+        for (id, parent) in [
+            ("root", None),
+            ("outsider", None),
+            ("child", Some("root")),
+            ("sibling", Some("root")),
+            ("leaf", Some("child")),
+            ("foreign", Some("root")),
+        ] {
+            let mut row = session(id, worker);
+            row.parent_id = parent.map(str::to_owned);
+            // A cached root id is not authorization to reopen another tree.
+            row.root_id = Some("root".into());
+            if id == "foreign" {
+                row.realm = "root".into();
+            }
+            store.create_session(&row, &[], false).await.unwrap();
+        }
+        let state = || sqlx::query_as::<_, (String, i64)>("SELECT id, archived FROM sessions ORDER BY id").fetch_all(&store.pool);
+        store.set_archived_at("root", true, 1).await.unwrap();
+        assert_eq!(store.unarchive_to_continue("outsider", "leaf").await.unwrap(), None);
+        assert_eq!(store.unarchive_to_continue("foreign", "root").await.unwrap(), None);
+        let before: Vec<_> = state().await.unwrap();
+        assert_eq!(
+            before.iter().filter(|(_, a)| *a != 0).map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["child", "leaf", "root", "sibling"]
+        );
+
+        assert_eq!(store.unarchive_to_continue("child", "leaf").await.unwrap(), Some(true));
+        assert_eq!(store.unarchive_to_continue("child", "leaf").await.unwrap(), Some(false));
+        let after: Vec<_> = state().await.unwrap();
+        assert!(after.iter().all(|(_, a)| *a == 0), "continuation restores siblings too");
+        store.set_archived_at("root", true, 2).await.unwrap();
+        assert_eq!(store.unarchive_to_continue("sibling", "root").await.unwrap(), Some(true));
+        assert_eq!(store.session("sibling").await.unwrap().unwrap().archived, 0);
+        assert_eq!(store.session("root").await.unwrap().unwrap().archived, 0);
     }
 
     /// Actual fork wire bytes, not a new-schema input with a renamed field.

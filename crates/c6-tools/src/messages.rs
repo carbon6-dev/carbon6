@@ -59,10 +59,11 @@ impl Tool for MessageSession {
         match call(ctx, "session.message", params).await {
             Ok(v) => {
                 let title = v["title"].as_str().unwrap_or_default();
+                let note = if v["unarchived"].as_bool() == Some(true) { "unarchived to continue. " } else { "" };
                 if v["queued"].as_bool() == Some(true) {
-                    ToolOutput::ok(format!("Queued for \"{title}\": its worker is offline; it gets the message when it is back."))
+                    ToolOutput::ok(format!("{note}Queued for \"{title}\": its worker is offline; it gets the message when it is back."))
                 } else {
-                    ToolOutput::ok(format!("Sent to \"{title}\". Carry on; a reply, if any, comes as a message."))
+                    ToolOutput::ok(format!("{note}Sent to \"{title}\". Carry on; a reply, if any, comes as a message."))
                 }
             }
             Err(e) => ToolOutput::err(e),

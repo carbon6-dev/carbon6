@@ -73,7 +73,7 @@ pub fn AdoptPick(
 /// no work). `here` leaves out the ones already where they'd go.
 pub fn sessions(live: &[c6_api::Session], realm: &str, here: impl Fn(&c6_api::Session) -> bool) -> Vec<Adoptable> {
     live.iter()
-        .filter(|s| s.parent_id.is_none() && !s.observed && !s.on_head && s.realm == realm && !here(s))
+        .filter(|s| s.is_user_session() && !s.observed && !s.on_head && s.realm == realm && !here(s))
         .map(|s| {
             let parent = match &s.work {
                 Some(w) if w.id.is_empty() => w.project_title.clone(),

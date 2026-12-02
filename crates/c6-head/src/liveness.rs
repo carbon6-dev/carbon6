@@ -103,8 +103,9 @@ pub(crate) async fn hydrate_sessions(st: &HeadState, sessions: &mut [c6_api::Ses
     Ok(())
 }
 
-/// Called on the control lane, never behind worker event persistence. The
-/// narrow loss commit fence orders a newer report against a declaration.
+/// Apply a complete connection snapshot, reconstructed from deltas by the
+/// hub. The loss commit fence orders both new and withdrawn evidence against
+/// a declaration. This path never waits for worker event persistence.
 pub(crate) async fn report(st: &HeadState, worker: WorkerId, connection: u64, report: SessionLivenessReport) {
     let _fence = st.registry.liveness_commit.lock().await;
     if st.registry.get(worker).is_none_or(|c| c.conn_id != connection) {
@@ -113,6 +114,10 @@ pub(crate) async fn report(st: &HeadState, worker: WorkerId, connection: u64, re
     let now = now_ms();
     let generation = st.liveness.generation.fetch_add(1, Ordering::Relaxed);
     let mut book = st.liveness.evidence.lock().unwrap();
+    {
+        let present: HashSet<_> = report.sessions.iter().map(|r| r.session_id.as_str()).collect();
+        book.retain(|id, e| e.worker != worker || e.connection != connection || present.contains(id.as_str()));
+    }
     for r in report.sessions {
         let changed = book
             .get(&r.session_id)
@@ -135,6 +140,13 @@ pub(crate) async fn report(st: &HeadState, worker: WorkerId, connection: u64, re
     }
     drop(book);
     st.liveness.changed.notify_one();
+}
+
+/// The report task owns this connection's evidence even after replacement.
+/// A replacement (or a move to a different worker) may already have reported.
+pub(crate) async fn forget_connection(st: &HeadState, worker: WorkerId, connection: u64) {
+    let _fence = st.registry.liveness_commit.lock().await;
+    st.liveness.evidence.lock().unwrap().retain(|_, e| e.worker != worker || e.connection != connection);
 }
 
 pub(crate) fn spawn(st: Arc<HeadState>) {
@@ -166,10 +178,25 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
     if st.shutdown.is_cancelled() {
         return Ok(());
     }
-    let sessions: Vec<SessionRow> =
-        sqlx::query_as("SELECT * FROM sessions WHERE archived = 0 AND observed = 0").fetch_all(st.store.pool()).await?;
-    let evidence = st.liveness.evidence.lock().unwrap().clone();
-    let progress = st.liveness.progress.lock().unwrap().clone();
+    let progress_before_read = {
+        let _fence = st.registry.liveness_commit.lock().await;
+        st.liveness.generation.load(Ordering::Relaxed)
+    };
+    let sessions = background_sessions(st, true).await?;
+    let evidence: HashMap<_, _> = {
+        let book = st.liveness.evidence.lock().unwrap();
+        sessions.iter().filter_map(|s| book.get(&s.id).map(|e| (s.id.clone(), e.clone()))).collect()
+    };
+    let progress: HashMap<_, _> = {
+        // A missing actor report alone doesn't prove dormancy: fresh work
+        // can reach the journal before its actor appears in a heartbeat.
+        // Use durable eligibility and keep any progress since the read began.
+        let _fence = st.registry.liveness_commit.lock().await;
+        let eligible: HashSet<_> = sessions.iter().map(|s| s.id.as_str()).collect();
+        let mut book = st.liveness.progress.lock().unwrap();
+        book.retain(|id, p| p.generation >= progress_before_read || eligible.contains(id.as_str()));
+        sessions.iter().filter_map(|s| book.get(&s.id).map(|p| (s.id.clone(), *p))).collect()
+    };
     let head_restart_until = st.store.setting(HEAD_RESTART_UNTIL).await?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
     // The update protocol already persists installing/restarting before a
     // worker's installer can stop it. Only the latest status qualifies: a
@@ -214,7 +241,7 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
         if let std::collections::hash_map::Entry::Vacant(entry) = limits.entry(s.realm.clone()) {
             entry.insert(crate::sessions::subagent_limits(st, Some(&s.realm)).await?);
         }
-        let waiting = s.status == "running" || s.notices_proceeding || pending.contains(&s.id) || tasks.contains(&s.id);
+        let waiting = matches!(s.status.as_str(), "running" | "waiting") || s.notices_proceeding || pending.contains(&s.id) || tasks.contains(&s.id);
         if !waiting {
             continue;
         }
@@ -316,7 +343,8 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
                 s.id != parent.id
                     && tree.contains(s.id.as_str())
                     && s.parent_call_id.is_some()
-                    && (pending.contains(&s.id) || s.status == "running" || s.notices_proceeding || tasks.contains(&s.id))
+                    && (pending.contains(&s.id) || matches!(s.status.as_str(), "running" | "waiting")
+                        || s.notices_proceeding || tasks.contains(&s.id))
             })
             .collect();
         if descendants.is_empty() {
@@ -526,6 +554,22 @@ pub(crate) async fn is_lost(st: &HeadState, id: &str) -> anyhow::Result<bool> {
         .await?)
 }
 
+async fn background_sessions(st: &HeadState, ancestors: bool) -> anyhow::Result<Vec<SessionRow>> {
+    // Keep an idle intermediate only while it connects a live descendant
+    // to the tree sweep. Standalone dormant children aren't materialized.
+    Ok(sqlx::query_as(concat!(
+        "WITH RECURSIVE active(id, parent_id) AS (\
+            SELECT s.id, s.parent_id FROM sessions s WHERE s.archived = 0 AND s.observed = 0 AND ",
+        crate::sessions::background_session_sql!(),
+        " UNION SELECT p.id, p.parent_id FROM active a JOIN sessions p ON p.id = a.parent_id \
+           WHERE ? AND p.archived = 0 AND p.observed = 0\
+         ) SELECT s.* FROM active a JOIN sessions s ON s.id = a.id",
+    ))
+    .bind(ancestors)
+    .fetch_all(st.store.pool())
+    .await?)
+}
+
 /// Read-only, realm-filterable evidence and retained incident history.
 pub async fn snapshot(st: &HeadState) -> anyhow::Result<Value> {
     let rows = sqlx::query(
@@ -543,8 +587,7 @@ pub async fn snapshot(st: &HeadState) -> anyhow::Result<Value> {
             })
         })
         .collect();
-    let sessions: Vec<SessionRow> =
-        sqlx::query_as("SELECT * FROM sessions WHERE archived = 0 AND observed = 0").fetch_all(st.store.pool()).await?;
+    let sessions = background_sessions(st, false).await?;
     let book = st.liveness.evidence.lock().unwrap();
     let evidence: Vec<Value> = sessions.iter().map(|s| {
         let worker = s.worker_id.parse::<WorkerId>().ok();
@@ -572,6 +615,77 @@ pub async fn snapshot(st: &HeadState) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_full_report_withdraws_only_its_own_missing_evidence() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let _sweep = st.liveness.sweep.lock().await;
+        let worker = WorkerId::new();
+        let other = WorkerId::new();
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        let old = st.registry.attach(worker, 1, tx, vec![], "worker").await;
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        let other_live = st.registry.attach(other, 1, tx, vec![], "worker").await;
+        let full = |sessions: &[(&str, u64)]| SessionLivenessReport {
+            sessions: sessions
+                .iter()
+                .map(|(id, epoch)| c6_proto::SessionLiveness { session_id: (*id).into(), ownership_epoch: *epoch, ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+        report(st, worker, old.conn_id, full(&[("retired", 0), ("moved", 0), ("old-connection", 0)])).await;
+        report(st, other, other_live.conn_id, full(&[("moved", 1)])).await;
+        // Progress can arrive before a report that includes the newly active actor.
+        progress(st, "retired").await;
+        report(st, worker, old.conn_id, full(&[("old-connection", 0)])).await;
+        {
+            let evidence = st.liveness.evidence.lock().unwrap();
+            assert!(!evidence.contains_key("retired"));
+            assert_eq!(evidence["moved"].worker, other);
+            assert_eq!(evidence["moved"].report.ownership_epoch, 1);
+            assert_eq!(evidence["old-connection"].connection, old.conn_id);
+        }
+        assert!(st.liveness.progress.lock().unwrap().contains_key("retired"));
+
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        let current = st.registry.attach(worker, 2, tx, vec![], "worker").await;
+        report(st, worker, current.conn_id, full(&[("current-connection", 0)])).await;
+        report(st, worker, old.conn_id, full(&[])).await;
+        assert!(st.liveness.evidence.lock().unwrap().contains_key("old-connection"), "a replacement report cannot prune another connection");
+        forget_connection(st, worker, old.conn_id).await;
+        let evidence = st.liveness.evidence.lock().unwrap();
+        assert!(!evidence.contains_key("old-connection"));
+        assert_eq!(evidence["current-connection"].connection, current.conn_id);
+        assert_eq!(evidence["moved"].worker, other);
+    }
+
+    #[tokio::test]
+    async fn dormant_children_are_not_evidence_rows_but_can_link_a_running_descendant() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        for (id, parent, status) in [("dormant", "session", "idle"), ("link", "session", "idle"), ("running", "link", "running")] {
+            sqlx::query(
+                "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, \
+                 realm, parent_id, parent_call_id, root_id, end_reason) \
+                 SELECT ?, worker_id, ?, cwd, connection_id, model, ?, 1, 1, realm, ?, 'call', id, 'completed' \
+                 FROM sessions WHERE id = 'session'",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(status)
+            .bind(parent)
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        }
+        for (ancestors, expected) in [(false, vec!["running"]), (true, vec!["link", "running"])] {
+            let mut children: Vec<_> = background_sessions(st, ancestors)
+                .await.unwrap().into_iter().filter(|s| s.parent_call_id.is_some()).map(|s| s.id).collect();
+            children.sort();
+            assert_eq!(children, expected);
+        }
+    }
 
     #[tokio::test]
     async fn api_waits_use_only_current_connection_owner_and_progress() {

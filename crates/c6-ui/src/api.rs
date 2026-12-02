@@ -63,7 +63,9 @@ impl LiveFeed {
                                 backoff = 500;
                                 match ev {
                                     LiveEvent::Workers { workers } => set_workers.set(workers),
-                                    LiveEvent::Sessions { sessions } => set_sessions.set(sessions),
+                                    LiveEvent::Sessions { sessions } => {
+                                        set_sessions.set(sessions.into_iter().filter(Session::is_user_session).collect());
+                                    }
                                     LiveEvent::Doc { change } => set_doc.set(Some(change)),
                                     LiveEvent::Attention => set_attention.update(|n| *n = n.wrapping_add(1)),
                                     // Sent with every snapshot: only a change wakes what wears them.

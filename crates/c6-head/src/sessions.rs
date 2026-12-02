@@ -20,6 +20,20 @@ use uuid::Uuid;
 use crate::store::{IngestSource, NewCommand, SessionRow};
 use crate::{HeadState, bad_request, conflict, convert, not_found};
 
+/// SQL selection for unsolicited work, with `sessions` aliased as `s`.
+/// An ended child can still owe a report or have live background work (even
+/// an uncounted service). Explicit input/spec pulls don't use this selection.
+macro_rules! background_session_sql {
+    () => {
+        "(s.parent_call_id IS NULL OR s.status NOT IN ('idle', 'failed') \
+         OR (s.status = 'idle' AND s.end_reason = '' AND s.observed = 0) \
+         OR s.awaiting > 0 OR s.notices_proceeding != 0 \
+         OR s.id IN (SELECT child_id FROM remote_delegations WHERE state = 'waiting') \
+         OR s.id IN (SELECT session_id FROM running_tasks))"
+    };
+}
+pub(crate) use background_session_sql;
+
 /// The worker could not confirm the request (unreachable, no answer, or
 /// unconfirmed ownership): it can be retried (the head answers 503).
 #[derive(Debug)]
@@ -1049,9 +1063,11 @@ pub async fn refresh_specs(st: &HeadState, worker: Option<WorkerId>) -> anyhow::
     // Lazy workers get one notice and pull per session; the rest below are
     // for workers that predate lazy_specs_v1.
     st.registry.config_changed();
-    let rows: Vec<SessionRow> =
-        sqlx::query_as("SELECT * FROM sessions WHERE archived = 0 AND last_seq > 0").fetch_all(&st.store.pool).await?;
+    let rows = background_settings_sessions(st, worker, c6_proto::SESSION_SPEC_REFRESH_CAPABILITY).await?;
     for row in rows {
+        if row.last_seq == 0 {
+            continue;
+        }
         let result: anyhow::Result<()> = async {
             let worker_id: WorkerId = row.worker_id.parse()?;
             if worker.is_some_and(|id| id != worker_id) {
@@ -1080,6 +1096,29 @@ pub async fn refresh_specs(st: &HeadState, worker: Option<WorkerId>) -> anyhow::
         }
     }
     Ok(())
+}
+
+/// Lazy workers get a revision notice instead of a session-by-session push.
+/// Restrict the query to connected legacy workers as well as active rows.
+async fn background_settings_sessions(st: &HeadState, worker: Option<WorkerId>, capability: &str) -> anyhow::Result<Vec<SessionRow>> {
+    let workers: Vec<String> = st
+        .registry
+        .with_capability(capability)
+        .into_iter()
+        .filter(|id| worker.is_none_or(|only| only == *id))
+        .filter(|id| st.registry.get(*id).is_some_and(|live| !live.capabilities.iter().any(|c| c == c6_proto::LAZY_SPECS_CAPABILITY)))
+        .map(|id| id.to_string())
+        .collect();
+    if workers.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(concat!(
+        "SELECT s.* FROM sessions s WHERE s.worker_id IN (SELECT value FROM json_each(?)) AND s.archived = 0 AND s.observed = 0 AND ",
+        background_session_sql!(),
+    ))
+    .bind(serde_json::to_string(&workers)?)
+    .fetch_all(&st.store.pool)
+    .await?)
 }
 
 /// The connections subagents in `realm` may run on: those the realm may use,
@@ -1873,6 +1912,7 @@ pub async fn effective_config(st: &HeadState, session_id: &str) -> anyhow::Resul
 /// Kept distinct so a non-blocking question can still be answered when
 /// only its delivery is refused because the asking session was archived.
 pub(crate) const ARCHIVED_INPUT_MESSAGE: &str = "this session is archived; unarchive it before sending a message";
+pub(crate) const UNARCHIVED_CONTINUE_NOTE: &str = "unarchived to continue";
 
 pub async fn send_input(st: &HeadState, session_id: &str, req: &api::SendMessage) -> anyhow::Result<api::QueuedInput> {
     send_input_as(st, session_id, req, Uuid::now_v7().to_string(), "", None, false).await
@@ -2338,7 +2378,9 @@ pub async fn message_from(st: &HeadState, from: &SessionRow, params: &Value) -> 
     if to.realm != from.realm {
         return Err(bad_request("that session is in another realm: messages go only to sessions in this one"));
     }
-    takes_messages(&to)?;
+    // A related agent may reopen the whole shared tree to continue the
+    // conversation. All other message restrictions still apply.
+    check_message_target(&to)?;
     let limits = subagent_limits(st, Some(&from.realm)).await?;
     if hops > limits.max_message_hops {
         return Err(bad_request(format!(
@@ -2361,7 +2403,20 @@ pub async fn message_from(st: &HeadState, from: &SessionRow, params: &Value) -> 
         }
         times.push_back(now);
     }
-    enqueue_message(st, &to, text, &from.id, &from.title, hops).await
+    let unarchived = to.archived != 0 && unarchive_to_continue(st, from, &to).await?;
+    let mut sent = enqueue_message(st, &to, text, &from.id, &from.title, hops).await?;
+    sent["unarchived"] = json!(unarchived);
+    sent["note"] = json!(unarchived.then_some(UNARCHIVED_CONTINUE_NOTE));
+    Ok(sent)
+}
+
+pub(crate) async fn unarchive_to_continue(st: &HeadState, from: &SessionRow, to: &SessionRow) -> anyhow::Result<bool> {
+    let unarchived = st.store.unarchive_to_continue(&from.id, &to.id).await?.ok_or_else(|| bad_request(ARCHIVED_INPUT_MESSAGE))?;
+    if unarchived {
+        st.registry.bump();
+        st.attention.changed();
+    }
+    Ok(unarchived)
 }
 
 /// The console's assistant messages a session in a realm, once you approve
@@ -2393,6 +2448,10 @@ pub fn takes_messages(to: &SessionRow) -> anyhow::Result<()> {
     if to.archived != 0 {
         return Err(bad_request("that session is archived"));
     }
+    check_message_target(to)
+}
+
+fn check_message_target(to: &SessionRow) -> anyhow::Result<()> {
     if to.observed || to.parent_call_id.is_some() {
         return Err(bad_request("that is a subagent: only the agent that started it talks to it"));
     }
@@ -2530,7 +2589,7 @@ pub async fn refresh_notice_limits(st: &HeadState, worker: Option<WorkerId>) -> 
     if worker.is_none() {
         st.registry.config_changed();
     }
-    let sessions: Vec<SessionRow> = sqlx::query_as("SELECT * FROM sessions WHERE archived = 0").fetch_all(&st.store.pool).await?;
+    let sessions = background_settings_sessions(st, worker, "notice_settings_v1").await?;
     for session in sessions {
         let worker_id: WorkerId = session.worker_id.parse()?;
         // Lazy workers take notice settings with each session's pulled configuration.
@@ -3589,6 +3648,14 @@ async fn ingest_batch(
     if !ing.done_commands.is_empty() || !ing.delivered_commands.is_empty() {
         publish_queue(st, &batch.session_id).await;
     }
+    let subagent = !ing.events.is_empty()
+        && sqlx::query_scalar::<_, bool>("SELECT parent_call_id IS NOT NULL FROM sessions WHERE id = ?")
+            .bind(&batch.session_id)
+            .fetch_optional(&st.store.pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
     if !ing.events.is_empty() {
         if ing.events.iter().any(|event| !c6_proto::is_keep_warm_event(event)) {
             crate::liveness::progress(st, &batch.session_id).await;
@@ -3603,7 +3670,11 @@ async fn ingest_batch(
                 crate::liveness::progress(st, &r.child_session_id).await;
             }
         }
-        st.registry.bump();
+        // The child transcript already gets its stream events. Only a
+        // change to its projected activity should invalidate the fleet list.
+        if !subagent || subagent_list_change(&ing.events) {
+            st.registry.bump();
+        }
     }
     // Turns and notice queue updates can both change what needs a look.
     use session_event::Kind;
@@ -3613,7 +3684,7 @@ async fn ingest_batch(
         st.attention.changed();
     }
     notify_events(st, &batch.session_id, &ing.events).await;
-    crate::watchers::on_events(st, &batch.session_id, &ing.events).await;
+    crate::watchers::on_events(st, &batch.session_id, subagent, &ing.events).await;
     crate::memex::on_events(st, &batch.session_id, &ing.events).await;
     crate::decisions::on_events(st, &batch.session_id, &ing.events).await;
     crate::goals::on_events(st, &batch.session_id, &ing.events).await;
@@ -3661,6 +3732,13 @@ async fn ingest_batch(
         tracing::warn!(session = %batch.session_id, %error, "line ledger reconciliation failed");
     }
     Ok(Some(ing.last_seq))
+}
+
+fn subagent_list_change(events: &[SessionEvent]) -> bool {
+    use session_event::Kind;
+    events
+        .iter()
+        .any(|event| matches!(event.kind, Some(Kind::TurnStarted(_) | Kind::TurnEnded(_) | Kind::Rewound(_) | Kind::BackgroundTask(_))))
 }
 
 /// Queues notifications for new events: approvals, notices, outputs, and

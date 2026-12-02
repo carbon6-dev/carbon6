@@ -131,6 +131,9 @@ pub async fn get(st: &HeadState, caller: &Caller) -> anyhow::Result<api::Attenti
 
 /// Open decisions and guarded notice queues, newest first.
 async fn waiting(st: &HeadState, realm: Option<&str>) -> anyhow::Result<Vec<api::AttentionItem>> {
+    // Unlike passive turn-ended attention, actionable child approvals and
+    // questions must still be visible. Their child id addresses the exact call;
+    // `of_session` also surfaces them on the parent conversation.
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id, kind, title, ref, context, realm, updated_at FROM decisions WHERE {WAITING} AND (? IS NULL OR realm = ?) \
          ORDER BY updated_at DESC, id DESC LIMIT 500"
@@ -274,10 +277,12 @@ async fn turns(st: &HeadState, realm: Option<&str>, waiting: &[api::AttentionIte
     // Keep the candidate limit before state filtering, as in the live work
     // derivation. Read its session/seen/state and outstanding asks together,
     // rather than session_live's three database reads per candidate.
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         "WITH candidates AS (\
              SELECT id, realm, title, status, end_reason, awaiting, turn_ended_at, notice_waiting_at, notices_proceeding FROM sessions \
-             WHERE archived = 0 AND parent_id IS NULL AND (?1 IS NULL OR realm = ?1) \
+             WHERE archived = 0 AND ",
+        crate::store::user_session_sql!(),
+        " AND (?1 IS NULL OR realm = ?1) \
              AND turn_ended_at > seen_at ORDER BY turn_ended_at DESC LIMIT ?2\
          ), asked(id) AS (\
              SELECT json_extract(context, '$.session') FROM decisions WHERE state = 'open' AND kind != 'task' \
@@ -287,7 +292,7 @@ async fn turns(st: &HeadState, realm: Option<&str>, waiting: &[api::AttentionIte
          AND NOT EXISTS (SELECT 1 FROM active_liveness_losses l WHERE l.session_id = s.id) \
          AND id NOT IN (SELECT id FROM asked WHERE typeof(id) = 'text') \
          ORDER BY turn_ended_at DESC",
-    )
+    ))
     .bind(realm)
     .bind(LIMIT)
     .fetch_all(&st.store.pool)

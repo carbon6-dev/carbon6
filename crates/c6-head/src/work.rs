@@ -2015,10 +2015,11 @@ async fn start_seed(st: &HeadState, w: &WorkItem, origin: &str) -> anyhow::Resul
 pub async fn propose(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<WorkProposal>> {
     let realm = caller.realm_for_new(None)?;
     let since = now_ms() - 14 * DAY;
-    let sessions = sqlx::query(
-        "SELECT id, title, connection_id, model FROM sessions WHERE realm = ? AND parent_id IS NULL AND archived = 0 AND instance = '' \
-         AND observed = 0 AND updated_at > ? ORDER BY updated_at DESC LIMIT 150",
-    )
+    let sessions = sqlx::query(concat!(
+        "SELECT id, title, connection_id, model FROM sessions WHERE realm = ? AND ",
+        crate::store::user_session_sql!(),
+        " AND archived = 0 AND instance = '' AND observed = 0 AND updated_at > ? ORDER BY updated_at DESC LIMIT 150",
+    ))
     .bind(&realm)
     .bind(since)
     .fetch_all(&st.store.pool)

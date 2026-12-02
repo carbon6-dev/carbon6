@@ -386,9 +386,7 @@ async fn machine_samples(
     Query(query): Query<api::machines::MachineSamplesQuery>,
 ) -> ApiResult<Json<Vec<api::machines::MachineSample>>> {
     crate::machines::authorize(&st, &caller, &id).await?;
-    let mut samples = st.machines.samples(&id, query, now_ms()).await?;
-    crate::machines::filter_samples(&st, &caller, &mut samples).await?;
-    Ok(Json(samples))
+    Ok(Json(st.machines.sample_history(&id, query, now_ms(), Some((st.store.pool(), caller.realm.as_deref()))).await?))
 }
 
 async fn machine_disk_scan(
@@ -1198,17 +1196,15 @@ const EVENT_PAGE: i64 = 1000;
 /// The session list a caller sees: its realm's, or (you, root) every
 /// realm's most recent.
 pub async fn sessions_snapshot(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<api::Session>> {
+    let rows = st.store.sessions(caller.realm.as_deref(), SESSION_LIST_LIMIT).await?;
+    let rows: Vec<_> = rows.iter().filter(|r| !crate::watchers::is_watcher(r)).collect();
     let working = st.store.session_activity(caller.realm.as_deref()).await?;
     let work = crate::work::session_tags(st, caller.realm.as_deref()).await?;
-    let followups = crate::followups::counts(st).await?;
+    let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+    let followups = crate::followups::counts(st, &ids).await?;
     let goals = crate::goals::all(st).await?;
-    let mut sessions: Vec<_> = st
-        .store
-        .sessions(caller.realm.as_deref(), SESSION_LIST_LIMIT)
-        .await?
-        .iter()
-        // A watcher's own session shows on the Watchers page, not here.
-        .filter(|r| !crate::watchers::is_watcher(r))
+    let mut sessions: Vec<_> = rows
+        .into_iter()
         .map(|r| {
             // Subagents and side chats serve their tree's work.
             let tag = work.get(&r.id).or_else(|| r.root_id.as_ref().and_then(|root| work.get(root)));
@@ -1778,6 +1774,15 @@ async fn update_session(
     Path(id): Path<String>,
     Json(req): Json<UpdateSession>,
 ) -> ApiResult<StatusCode> {
+    if req.archived.is_some() {
+        let session = st.store.session(&id).await?.ok_or_else(|| crate::not_found("no such session"))?;
+        if !caller.sees(&session.realm) {
+            return Err(crate::not_found("no such session").into());
+        }
+        if session.parent_id.is_some() {
+            return Err(crate::bad_request("archive or unarchive the top-level conversation instead").into());
+        }
+    }
     let selected = if req.archive_docs.is_empty() {
         Vec::new()
     } else {
@@ -5677,6 +5682,87 @@ async fn decision_discussion_session(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn conversation_list_and_running_count_exclude_children_without_hiding_the_threads() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ?, status = 'running' WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        for (id, call, fork) in [("task-child", Some("call"), None), ("side-child", None, Some(1_i64))] {
+            sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm, parent_id, parent_call_id, fork_seq, root_id) \
+                SELECT ?1, worker_id, ?1, cwd, connection_id, model, status, 1, 1, realm, id, ?2, ?3, id FROM sessions WHERE id = 'session'")
+                .bind(id).bind(call).bind(fork).execute(&st.store.pool).await.unwrap();
+        }
+        let views = sessions_snapshot(st, &Caller::in_realm("home")).await.unwrap();
+        let worker_views: Vec<_> = views.iter().filter(|s| s.worker_id == worker.0).collect();
+        assert_eq!(worker_views.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["session"]);
+        assert_eq!(crate::activity::counts(st).await.unwrap()["sessions"], 1);
+        let Json(children) =
+            session_children(State(st.clone()), Path("session".into()), Query(ChildrenQuery { tree: "1".into() })).await.unwrap();
+        let ids: std::collections::BTreeSet<_> = children.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, std::collections::BTreeSet::from(["side-child", "task-child"]));
+        let mut from = st.store.session("session").await.unwrap().unwrap();
+        from.id = "synthetic-caller".into();
+        let listed = crate::sessions::sessions_for(st, &from, &serde_json::json!({})).await.unwrap();
+        let listed = listed["sessions"].as_array().unwrap();
+        assert!(listed.iter().all(|r| r["id"] != "task-child"));
+        let side = listed.iter().find(|r| r["id"] == "side-child").unwrap();
+        assert_eq!(side["side_chat_of"]["id"], "session");
+    }
+
+    #[tokio::test]
+    async fn archived_conversation_refuses_outsiders_and_reports_same_tree_continuation() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ? WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        for (id, parent) in [("task-child", Some("session")), ("outside", None)] {
+            sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm, parent_id, parent_call_id) \
+                SELECT ?1, worker_id, ?1, cwd, connection_id, model, status, 1, 1, realm, ?2, CASE WHEN ?2 IS NULL THEN NULL ELSE 'call' END \
+                FROM sessions WHERE id = 'session'")
+                .bind(id).bind(parent).execute(&st.store.pool).await.unwrap();
+        }
+        let direct_child_archive = update_session(
+            State(st.clone()),
+            Extension(Caller::in_realm("home")),
+            Path("task-child".into()),
+            Json(UpdateSession { title: None, archived: Some(true), archive_docs: vec![] }),
+        )
+        .await;
+        assert!(direct_child_archive.is_err());
+        st.store.set_archived("session", true).await.unwrap();
+        let req = api::SendMessage { text: "continue".into(), ..Default::default() };
+        assert!(crate::sessions::send_input(st, "session", &req).await.unwrap_err().to_string().contains("archived"));
+        let denied = crate::fabric::handle(
+            st,
+            worker,
+            "session.message",
+            serde_json::json!({"session_id": "outside", "to": "session", "message": "continue"}),
+        )
+        .await;
+        assert!(denied.unwrap_err().to_string().contains("archived"));
+        assert!(st.store.session("session").await.unwrap().unwrap().archived != 0);
+        let continued = crate::fabric::handle(
+            st,
+            worker,
+            "session.subagent_continue",
+            serde_json::json!({"session_id": "session", "to": "task-child"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(continued["note"], "unarchived to continue");
+        assert_eq!(st.store.session("session").await.unwrap().unwrap().archived, 0);
+        assert_eq!(st.store.session("task-child").await.unwrap().unwrap().archived, 0);
+    }
 
     #[tokio::test]
     async fn machine_build_routes_authorize_and_forward_worker_operations() {

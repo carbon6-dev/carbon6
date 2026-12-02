@@ -40,10 +40,18 @@ pub async fn list(st: &HeadState, session: &str) -> anyhow::Result<Vec<Followup>
     Ok(rows.iter().map(row).collect())
 }
 
-/// How many each session holds, for the session list.
-pub async fn counts(st: &HeadState) -> anyhow::Result<HashMap<String, u32>> {
-    let rows: Vec<(String, i64)> =
-        sqlx::query_as("SELECT session_id, COUNT(*) FROM followups GROUP BY session_id").fetch_all(&st.store.pool).await?;
+/// How many each visible session holds. Keep internal follow-ups available
+/// by explicit session ID, without counting them on every live snapshot.
+pub async fn counts(st: &HeadState, sessions: &[&str]) -> anyhow::Result<HashMap<String, u32>> {
+    if sessions.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT session_id, COUNT(*) FROM followups WHERE session_id IN (SELECT value FROM json_each(?)) GROUP BY session_id",
+    )
+    .bind(serde_json::to_string(sessions)?)
+    .fetch_all(&st.store.pool)
+    .await?;
     Ok(rows.into_iter().map(|(s, n)| (s, n as u32)).collect())
 }
 

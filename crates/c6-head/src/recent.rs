@@ -53,9 +53,11 @@ pub async fn view(st: &HeadState, id: &str) -> anyhow::Result<()> {
 pub async fn list(st: &HeadState, realm: &str) -> anyhow::Result<Vec<RecentView>> {
     let list = read(st, realm).await?;
     let ids = serde_json::to_string(&list.iter().map(|v| &v.session_id).collect::<Vec<_>>())?;
-    let live: std::collections::HashSet<String> = sqlx::query_scalar(
-        "SELECT id FROM sessions WHERE realm = ? AND archived = 0 AND parent_id IS NULL AND id IN (SELECT value FROM json_each(?))",
-    )
+    let live: std::collections::HashSet<String> = sqlx::query_scalar(concat!(
+        "SELECT id FROM sessions WHERE realm = ? AND archived = 0 AND ",
+        crate::store::user_session_sql!(),
+        " AND id IN (SELECT value FROM json_each(?))",
+    ))
     .bind(realm)
     .bind(ids)
     .fetch_all(&st.store.pool)

@@ -43,7 +43,11 @@ pub(crate) struct Reference {
     pub repository: String,
     pub carbon6_owned: bool,
     pub active: bool,
+    /// Effective archive timestamp of the owning root, as reported by the
+    /// head. Dormancy and legacy archive flags on children do not set this.
     pub archived_at_ms: Option<i64>,
+    /// Use of this placement, including use by children, is independent of
+    /// when the root was archived.
     pub last_used_ms: Option<i64>,
 }
 
@@ -986,6 +990,27 @@ mod tests {
         assert!(plan(std::slice::from_ref(&candidate), &CleanupRequest::Archived, 20 + grace_ms - 1, DEFAULT_ARCHIVED_GRACE).is_empty());
         assert_eq!(plan(std::slice::from_ref(&candidate), &CleanupRequest::Archived, 20 + grace_ms, DEFAULT_ARCHIVED_GRACE).len(), 1);
         assert!(plan(&[candidate], &CleanupRequest::Archived, 19, Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn a_child_only_folder_uses_the_roots_archive_state_and_the_childs_last_use() {
+        let mut fs = FakeFs::default();
+        fs.add("/owned/target", true, 0, 1);
+        fs.add("/owned/target/.rustc_info.json", false, 1, 1);
+        fs.add("/owned/target/debug", true, 0, 1);
+        fs.add("/owned/target/debug/app", false, 80, 50);
+        let mut child = reference("child");
+        child.last_used_ms = Some(70);
+        child.archived_at_ms = None; // Root remains unarchived; the child is dormant.
+        let scan = discover_with(&fs, &[], std::slice::from_ref(&child), &[], Limits::default(), || Duration::ZERO);
+        assert_eq!(scan.folders[0].session_ids, ["child"]);
+        assert!(plan(&scan.folders, &CleanupRequest::Archived, i64::MAX, DEFAULT_ARCHIVED_GRACE).is_empty());
+
+        child.archived_at_ms = Some(40); // Root archive, projected onto the child placement.
+        let scan = discover_with(&fs, &[], &[child], &[], Limits::default(), || Duration::ZERO);
+        let when = 70 + DEFAULT_ARCHIVED_GRACE.as_millis() as i64;
+        assert!(plan(&scan.folders, &CleanupRequest::Archived, when - 1, DEFAULT_ARCHIVED_GRACE).is_empty());
+        assert_eq!(plan(&scan.folders, &CleanupRequest::Archived, when, DEFAULT_ARCHIVED_GRACE).len(), 1);
     }
 
     #[test]

@@ -124,7 +124,7 @@ pub async fn report(st: &HeadState, days: u32, filter: &[String], by: &str, real
         }
         let g = sessions.get(st, id).await.and_then(|s| {
             let labels = s.all_labels();
-            (api::labels::applies(filter, &labels) && realm.is_none_or(|r| r == s.realm)).then(|| {
+            (s.parent_id.is_none() && api::labels::applies(filter, &labels) && realm.is_none_or(|r| r == s.realm)).then(|| {
                 api::labels::display_labels(&labels).iter().find_map(|l| l.strip_prefix(&prefix).map(str::to_owned)).unwrap_or_default()
             })
         });
@@ -163,7 +163,15 @@ pub async fn report(st: &HeadState, days: u32, filter: &[String], by: &str, real
     }
 
     for c in crate::usage::calls_since(st, since_ms).await? {
-        let Some(group) = group_of(&mut sessions, &c.session_id).await else { continue };
+        // Child calls still cost money. Count and group them under the
+        // user conversation, while retaining the model that made each call.
+        let Some(session) = sessions.get(st, &c.session_id).await else { continue };
+        let Some(owner) = session.root_id.clone().or_else(|| session.parent_id.is_none().then(|| session.id.clone())) else { continue };
+        let child_realm = session.realm.clone();
+        if !sessions.get(st, &owner).await.is_some_and(|root| root.realm == child_realm) {
+            continue;
+        }
+        let Some(group) = group_of(&mut sessions, &owner).await else { continue };
         let cost = c.cost(&prices);
         if cost.is_none() {
             unpriced.insert(c.model.clone());
@@ -179,9 +187,9 @@ pub async fn report(st: &HeadState, days: u32, filter: &[String], by: &str, real
             r.cache_read += c.cache_read;
             r.cost += cost.unwrap_or(0.0);
         };
-        each!(day_of(c.ts), group, c.session_id, |r| add(r));
+        each!(day_of(c.ts), group, owner, |r| add(r));
         let m = by_model.entry(c.model.clone()).or_insert_with(|| Acc::new(&c.model));
-        m.sessions.insert(c.session_id.clone());
+        m.sessions.insert(owner);
         add(&mut m.row);
     }
 
@@ -351,6 +359,29 @@ pub async fn report(st: &HeadState, days: u32, filter: &[String], by: &str, real
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn child_usage_counts_toward_one_conversation() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm, parent_id, parent_call_id, root_id) \
+            SELECT 'analytics-child', worker_id, 'Child', cwd, connection_id, model, status, 0, 0, realm, id, 'call', id FROM sessions WHERE id = 'session'")
+            .execute(&st.store.pool).await.unwrap();
+        for (id, input) in [("session", 7_i64), ("analytics-child", 11)] {
+            sqlx::query(
+                "INSERT INTO usage (session_id, seq, ts, connection_id, model, input, output, cache_read, cache_write) \
+                        VALUES (?, 9001, ?, 'test', 'test', ?, 0, 0, 0)",
+            )
+            .bind(id)
+            .bind(c6_core::now_ms())
+            .bind(input)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        }
+        let total = report(st, 1, &[], "repo", None).await.unwrap().total;
+        assert_eq!((total.sessions, total.calls, total.input), (1, 2, 18));
+    }
 
     #[test]
     fn peaks_and_percentiles() {
