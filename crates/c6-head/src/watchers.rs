@@ -1109,21 +1109,9 @@ async fn act(
                 return Ok(Some(format!("Remembered for {scope}: {note}")));
             }
             let id = record(st, d, s, watched, seq, &f2, "lesson", "asked", "").await?;
-            let dec = ask_you(
-                st,
-                s,
-                id,
-                ReviewCase {
-                    title: format!("Remember this for {}?", if scope.is_empty() { "every session" } else { &scope }),
-                    situation: format!("{} found a lesson worth keeping:\n\n> {note}", d.title),
-                    impact: "Future sessions in this scope will receive the note as guidance.",
-                    details: text,
-                    options: vec![("Allow", "Adds the memory note."), ("Not this", "Does not add the note.")],
-                    recommendation: ("Allow", "The watcher found a lesson that could help future sessions in this scope."),
-                },
-                json!({"what": "lesson", "scope": scope, "note": note}),
-            )
-            .await?;
+            let dec =
+                ask_you(st, s, id, lesson_case(&scope, &note, text, &d.title), json!({"what": "lesson", "scope": scope, "note": note}))
+                    .await?;
             set_done(st, id, "asked", &format!("decision:{dec}")).await;
             Ok(Some(format!("Asked you about a memory note (decision {dec}): {note}")))
         }
@@ -1131,35 +1119,12 @@ async fn act(
             let directive = f["directive"].as_str().unwrap_or(&text).trim().to_owned();
             let scope = f["scope"].as_str().unwrap_or("").trim().to_owned();
             let checkable = watched.is_some() && f["checkable"].as_bool() == Some(true);
-            let mut options = vec![("Here only", "Does not create a task or a standing standard.")];
-            if watched.is_some() {
-                options.push(("Audit now", "Proposes a task card to check for this in the codebase; does not start it."));
-            }
-            options.push((
-                "From now on",
-                if checkable {
-                    "Saves a standing review standard and proposes a task card to add an automatic check."
-                } else {
-                    "Saves a standing standard for the review watcher to check."
-                },
-            ));
             let id = record(st, d, s, watched, seq, f, "directive", "asked", "").await?;
             let dec = ask_you(
                 st,
                 s,
                 id,
-                ReviewCase {
-                    title: "Should this instruction apply beyond this session?".into(),
-                    situation: format!("You asked for this in one place:\n\n> {directive}"),
-                    impact: if scope.is_empty() {
-                        "A standing standard would guide review for every session."
-                    } else {
-                        "A standing standard would guide review for sessions in the scope below."
-                    },
-                    details: format!("Scope: {}.\n\n{text}", if scope.is_empty() { "every session" } else { &scope }),
-                    options,
-                    recommendation: ("Here only", "The instruction was given for one session; wider use needs an explicit choice."),
-                },
+                directive_case(&scope, &directive, &text, watched.is_some(), checkable),
                 json!({"what": "directive", "directive": directive, "scope": scope, "checkable": checkable,
                        "audit": f["audit"].as_str().unwrap_or(""), "watched": watched.map(|w| w.id.clone())}),
             )
@@ -1277,6 +1242,44 @@ struct ReviewCase {
     recommendation: (&'static str, &'static str),
 }
 
+fn lesson_case(scope: &str, note: &str, details: String, watcher: &str) -> ReviewCase {
+    ReviewCase {
+        title: format!("Remember this for {}?", if scope.is_empty() { "every session" } else { scope }),
+        situation: format!("{watcher} found a lesson worth keeping:\n\n> {note}"),
+        impact: "Future sessions in this scope will receive the note as guidance.",
+        details,
+        options: vec![("Allow", "Adds the memory note."), ("Not this", "Does not add the note.")],
+        recommendation: ("Allow", "The watcher found a lesson that could help future sessions in this scope."),
+    }
+}
+
+fn directive_case(scope: &str, directive: &str, text: &str, watched: bool, checkable: bool) -> ReviewCase {
+    let mut options = vec![("Here only", "Does not create a task or a standing standard.")];
+    if watched {
+        options.push(("Audit now", "Proposes a task card to check for this in the codebase; does not start it."));
+    }
+    options.push((
+        "From now on",
+        if watched && checkable {
+            "Saves a standing review standard and proposes a task card to add an automatic check."
+        } else {
+            "Saves a standing standard for the review watcher to check."
+        },
+    ));
+    ReviewCase {
+        title: "Should this instruction apply beyond this session?".into(),
+        situation: format!("You asked for this in one place:\n\n> {directive}"),
+        impact: if scope.is_empty() {
+            "A standing standard would guide review for every session."
+        } else {
+            "A standing standard would guide review for sessions in the scope below."
+        },
+        details: format!("Scope: {}.\n\n{text}", if scope.is_empty() { "every session" } else { scope }),
+        options,
+        recommendation: ("Here only", "The instruction was given for one session; wider use needs an explicit choice."),
+    }
+}
+
 fn change_case(what: &str, change: &str, evidence: &str, watcher: &str, retire: bool) -> ReviewCase {
     let (title, impact, label, does, why) = if retire {
         (
@@ -1314,6 +1317,81 @@ fn change_case(what: &str, change: &str, evidence: &str, watcher: &str, retire: 
     }
 }
 
+impl ReviewCase {
+    fn presentation(&self, options: &[api::DecisionOption]) -> api::DecisionPresentation {
+        let (option, why) = self.recommendation;
+        api::DecisionPresentation {
+            question: self.title.clone(),
+            situation: self.situation.clone(),
+            impact: self.impact.into(),
+            options: options
+                .iter()
+                .map(|o| api::DecisionPresentationOption { label: o.label.clone(), does: o.does.clone(), ..Default::default() })
+                .collect(),
+            recommendation: Some(api::DecisionRecommendation {
+                option: Some(option.into()),
+                why: why.into(),
+                confidence: api::DecisionConfidence::Medium,
+            }),
+            default_if_unanswered: "No change is made.".into(),
+            details: self.details.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Propose a revision of an open legacy `watch:` card. No answers, writes or
+/// watcher actions occur here. Keep the source, context and original document;
+/// the backfill caller records the prior options in revision history.
+pub(crate) fn backfill_card(d: &api::Decision) -> Option<api::DecisionIn> {
+    if d.kind != "approve" || d.state != "open" || d.answer.is_some() || d.answered_at.is_some() || d.presentation.is_some() {
+        return None;
+    }
+    // Historical watcher cards have neither a deadline nor a default. Do not
+    // implicitly move a default action to a new label if an odd row does.
+    if d.deadline.is_some() || d.default_answer.is_some() {
+        return None;
+    }
+    let c = &d.context;
+    let what = c["what"].as_str()?;
+    let scope = c["scope"].as_str().unwrap_or("");
+    let old = format!("**Original card title**\n\n{}\n\n**Original card document**\n\n{}", d.title, d.document);
+    let watched = c["watched"].is_string();
+    let case = match what {
+        "lesson" => lesson_case(scope, c["note"].as_str()?, old, "A watcher"),
+        "directive" => directive_case(scope, c["directive"].as_str()?, &old, watched, c["checkable"].as_bool() == Some(true)),
+        "change" => change_case(c["kind"].as_str().unwrap_or("setting"), c["change"].as_str()?, &old, "A watcher", c["retire"].is_string()),
+        _ => return None,
+    };
+    let options = d
+        .options
+        .iter()
+        .map(|o| {
+            let label = if what == "change" && o.label == "Allow" { case.recommendation.0 } else { o.label.as_str() };
+            let does = if what == "directive" && !watched && label == "Audit now" {
+                // Older cards offered this even without the source needed to
+                // create a task. Keep the historical action (no task) honest.
+                "No audit task can be proposed because this card has no source session."
+            } else {
+                case.options.iter().find_map(|&(offered, does)| (offered == label).then_some(does))?
+            };
+            Some(api::DecisionOption { label: label.into(), does: does.into() })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if !options.iter().any(|o| o.label == case.recommendation.0)
+        || options.iter().map(|o| &o.label).collect::<std::collections::HashSet<_>>().len() != options.len()
+    {
+        return None;
+    }
+    let mut presentation = case.presentation(&options);
+    presentation.rewritten = true;
+    let mut revised = crate::decision_clarity::legacy_input(d);
+    revised.title = case.title;
+    revised.options = options;
+    revised.presentation = Some(presentation);
+    Some(revised)
+}
+
 async fn memory_in_realm(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM records WHERE collection = ? AND realm = ? AND id = ?)")
         .bind(crate::lists::MEMORY)
@@ -1327,32 +1405,17 @@ async fn ask_you(st: &HeadState, s: &State, finding: i64, case: ReviewCase, cont
     let mut context = context;
     context["finding"] = json!(finding);
     context["watcher_session"] = json!(s.session_id);
-    let ReviewCase { title, situation, impact, details, options, recommendation: (option, why) } = case;
+    let options = case.options.iter().map(|&(l, does)| api::DecisionOption { label: l.into(), does: does.into() }).collect::<Vec<_>>();
+    let presentation = case.presentation(&options);
     let d = api::DecisionIn {
         kind: "approve".into(),
-        title: title.clone(),
-        document: format!("{situation}\n\n{impact}\n\n{details}"),
-        presentation: Some(api::DecisionPresentation {
-            question: title,
-            situation,
-            impact: impact.into(),
-            options: options
-                .iter()
-                .map(|&(label, does)| api::DecisionPresentationOption { label: label.into(), does: does.into(), ..Default::default() })
-                .collect(),
-            recommendation: Some(api::DecisionRecommendation {
-                option: Some(option.into()),
-                why: why.into(),
-                confidence: api::DecisionConfidence::Medium,
-            }),
-            default_if_unanswered: "No change is made.".into(),
-            details,
-            ..Default::default()
-        }),
+        title: case.title,
+        document: format!("{}\n\n{}\n\n{}", case.situation, case.impact, case.details),
+        presentation: Some(presentation),
         context,
         source: format!("session:{}", s.session_id),
         group: "Watchers".into(),
-        options: options.into_iter().map(|(l, does)| api::DecisionOption { label: l.into(), does: does.into() }).collect(),
+        options,
         ..Default::default()
     };
     Ok(crate::decisions::open(st, &d, &s.realm, &format!("watch:{finding}:{}", uuid::Uuid::now_v7())).await?.id)
@@ -1984,6 +2047,65 @@ pub fn spawn(st: std::sync::Arc<HeadState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy_review(context: Value, labels: &[&str]) -> api::Decision {
+        api::Decision {
+            state: "open".into(),
+            kind: "approve".into(),
+            title: "Original sample title".into(),
+            document: "  Original sample context.\n\nExact evidence.  ".into(),
+            context,
+            source: "session:example-watcher".into(),
+            group: "Watchers".into(),
+            options: labels.iter().map(|&label| api::DecisionOption { label: label.into(), does: "Old wording.".into() }).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn legacy_watcher_distinguishes_agreement_from_a_real_change() {
+        let mut old = legacy_review(json!({"what": "change", "kind": "policy", "change": "Use the sample policy"}), &["Not this", "Allow"]);
+        let migrated = backfill_card(&old).unwrap();
+        let p = migrated.presentation.as_ref().unwrap();
+        assert_eq!(migrated.document, old.document);
+        assert_eq!(migrated.context, old.context);
+        assert_eq!(migrated.source, old.source);
+        assert!(p.rewritten && p.details.ends_with(&old.document));
+        assert_eq!(migrated.options[0].label, "Not this");
+        assert_eq!(migrated.options[1].label, AGREE_IN_SETTINGS);
+        assert!(migrated.options[1].does.contains("agreement only"));
+        assert_eq!(p.recommendation.as_ref().unwrap().option.as_deref(), Some(AGREE_IN_SETTINGS));
+        assert_eq!(old.options[1].label, "Allow");
+
+        old.context = json!({"what": "change", "kind": "memory", "change": "Retire sample note", "retire": "example-note"});
+        let migrated = backfill_card(&old).unwrap();
+        assert_eq!(migrated.options[1].label, RETIRE_MEMORY);
+        assert!(migrated.options[1].does.contains("Deletes"));
+
+        old.state = "answered".into();
+        assert!(backfill_card(&old).is_none());
+        old.state = "open".into();
+        old.default_answer = Some("Allow".into());
+        assert!(backfill_card(&old).is_none());
+    }
+
+    #[test]
+    fn legacy_watcher_uses_lesson_and_directive_recommendations() {
+        let lesson = legacy_review(json!({"what": "lesson", "scope": "repo:example", "note": "A sample lesson."}), &["Allow", "Not this"]);
+        let p = backfill_card(&lesson).unwrap().presentation.unwrap();
+        assert!(p.question.contains("repo:example"));
+        assert_eq!(p.recommendation.unwrap().option.as_deref(), Some("Allow"));
+
+        let directive = legacy_review(
+            json!({"what": "directive", "scope": "repo:example", "directive": "Keep sample records", "checkable": true}),
+            &["Here only", "Audit now", "From now on"],
+        );
+        let p = backfill_card(&directive).unwrap().presentation.unwrap();
+        assert_eq!(p.recommendation.unwrap().option.as_deref(), Some("Here only"));
+        assert!(p.details.contains("repo:example"));
+        assert!(p.options[1].does.contains("no source session"));
+        assert!(!p.options[2].does.contains("automatic check"));
+    }
 
     #[tokio::test]
     async fn a_manual_settings_recommendation_records_agreement_without_applying_a_change() {

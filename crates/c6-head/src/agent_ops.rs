@@ -121,6 +121,8 @@ const NEVER: &[&str] = &[
     "decisions.review_recommended",
     "decisions.close_stale",
     "decisions.session",
+    // Backfill spends model calls and is started by the user alone.
+    "decisions.backfill.start",
     // Card discussions are the user's conversation: they may revise a
     // proposal or ask its source session, not an arbitrary agent write tool.
     "decisions.discuss",
@@ -1361,6 +1363,10 @@ mod tests {
         assert_eq!(c("work.todos.remove"), Class::Delete);
         assert_eq!(c("work.list"), Class::Read);
         assert_eq!(c("decisions.answer"), Class::Never);
+        assert_eq!(c("decisions.backfill.status"), Class::Read);
+        assert_eq!(c("decisions.backfill.start"), Class::Never);
+        assert_eq!(c("settings.decision_backfill.get"), Class::Never);
+        assert_eq!(c("settings.decision_backfill.put"), Class::Never);
         assert_eq!(c("topologies.create"), Class::Never);
         assert_eq!(c("topologies.edit"), Class::Never);
         assert_eq!(c("topologies.list"), Class::Read);

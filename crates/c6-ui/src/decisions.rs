@@ -134,6 +134,12 @@ fn Cards(list: LocalResource<Result<Vec<Decision>, String>>, refresh: Callback<(
     let review = Memo::new(move |_| {
         shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| !in_session && housekeeping(d)).collect::<Vec<_>>()
     });
+    let replacements = Memo::new(move |_| {
+        shown.with(|result| match result {
+            Some(Ok(cards)) if !in_session => replacement_pairs(cards),
+            _ => Vec::new(),
+        })
+    });
     // Which of loading, an error, none, or some: what changes the frame.
     let state = Memo::new(move |_| match shown.get() {
         None => 0,
@@ -153,12 +159,12 @@ fn Cards(list: LocalResource<Result<Vec<Decision>, String>>, refresh: Callback<(
                         <h2 class="text-base font-semibold">"Decisions and requests"</h2>
                     </Show>
                     <CardGroups groups refresh in_session discussions discussion_errors />
-                    <Show when=move || !in_session && shown.with(|r| r.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|ds|
-                        ds.iter().any(|d| housekeeping(d) || d.context["stale_reason"].is_string())))>
+                    <Show when=move || !in_session && (!replacements.with(Vec::is_empty) || shown.with(|r| r.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|ds|
+                        ds.iter().any(|d| housekeeping(d) || d.context["stale_reason"].is_string()))))>
                         <section aria-label="Review" class="space-y-3 border-t border-zinc-200 pt-4 dark:border-zinc-800">
                             <h2 class="text-base font-semibold">"Review"</h2>
                             <p class="text-sm text-muted">"Housekeeping does not keep agents waiting. Changed selections are skipped by Apply all recommended; apply them on their own rows."</p>
-                            <ReviewActions shown refresh overrides busy=review_busy />
+                            <ReviewActions shown refresh overrides busy=review_busy replacements />
                             <ul class="space-y-2">
                                 <For each=move || review.get() key=review_key let:d>
                                     <ReviewRow d refresh overrides busy=review_busy discussions discussion_errors />
@@ -253,6 +259,34 @@ fn recommended_option(d: &Decision) -> Option<&str> {
 
 fn card_question(d: &Decision) -> &str {
     d.presentation.as_ref().map(|p| p.question.as_str()).filter(|q| !q.trim().is_empty()).unwrap_or(&d.title)
+}
+
+type ReplacementPairs = Vec<(i64, String, i64, String, String)>;
+
+fn replacement_pairs(cards: &[Decision]) -> ReplacementPairs {
+    let open = cards
+        .iter()
+        .filter(|d| d.state == "open" && d.source.starts_with("session:"))
+        .map(|d| (d.id, d))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    open.values()
+        .flat_map(|newer| {
+            let open = &open;
+            newer.context["supersede_candidates"].as_array().into_iter().flatten().filter_map(move |candidate| {
+                let older = open.get(&candidate["id"].as_i64()?)?;
+                if older.id >= newer.id || older.realm != newer.realm || older.source != newer.source {
+                    return None;
+                }
+                Some((
+                    newer.id,
+                    card_question(newer).to_owned(),
+                    older.id,
+                    card_question(older).to_owned(),
+                    candidate["reason"].as_str()?.to_owned(),
+                ))
+            })
+        })
+        .collect()
 }
 
 type ReviewOverrides = std::collections::BTreeMap<i64, (i64, String)>;
@@ -369,6 +403,7 @@ fn ReviewActions(
     refresh: Callback<()>,
     overrides: RwSignal<ReviewOverrides>,
     busy: RwSignal<bool>,
+    replacements: Memo<ReplacementPairs>,
 ) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let recommended = Memo::new(move |_| {
@@ -437,6 +472,19 @@ fn ReviewActions(
                 <button class=format!("{BUTTON} pointer-coarse:min-h-11") disabled=move || busy.get() on:click=move |_| run(true)>"Close stale without answering"</button>
             </details>
         </Show>
+        <Show when=move || !replacements.with(Vec::is_empty)>
+            <details class="space-y-2 rounded border border-zinc-200 p-3 text-sm dark:border-zinc-800">
+                <summary class="cursor-pointer font-medium">{move || format!("Possible replacements ({})", replacements.with(Vec::len))}</summary>
+                <p class="text-muted">"Compare the requests before deciding what to keep. These suggestions do not close or answer either card and aren't part of Apply all recommended."</p>
+                <ul class="list-disc space-y-2 pl-5">{move || replacements.get().into_iter().map(|(newer, newer_title, older, older_title, reason)| view! {
+                    <li class="[overflow-wrap:anywhere]">
+                        <div>"Older: "<Go to={View::Decision { id: older }} class="underline">{older_title}</Go></div>
+                        <div>"Newer: "<Go to={View::Decision { id: newer }} class="underline">{newer_title}</Go></div>
+                        <p class="text-muted">{reason}</p>
+                    </li>
+                }).collect_view()}</ul>
+            </details>
+        </Show>
         {move || error.get().map(|message| view! { <ErrorBox message /> })}
     }
 }
@@ -467,6 +515,8 @@ pub fn DecisionsPage() -> impl IntoView {
     });
     reload_quietly(tick);
     let refresh = Callback::new(move |()| tick.update(|t| *t += 1));
+    let due = StoredValue::new(false);
+    let refresh_after_backfill = Callback::new(move |()| tick_quietly(tick, due));
     view! {
         <main class="mx-auto max-w-3xl space-y-4 px-4 py-6">
             <div class="flex flex-wrap items-center gap-2">
@@ -483,6 +533,9 @@ pub fn DecisionsPage() -> impl IntoView {
                     <option value="superseded">"Superseded"</option>
                 </select>
             </div>
+            <Show when=move || state.with(|s| s == "open")>
+                <DecisionBackfill refresh=refresh_after_backfill />
+            </Show>
             <details class="text-sm text-muted">
                 <summary class="cursor-pointer font-medium">"Decision statistics"</summary>
                 <p class="mt-2">"For the current realm."</p>
@@ -493,6 +546,106 @@ pub fn DecisionsPage() -> impl IntoView {
             </details>
             <Cards list refresh />
         </main>
+    }
+}
+
+#[component]
+fn DecisionBackfill(refresh: Callback<()>) -> impl IntoView {
+    let realm = api::realm();
+    let shown = RwSignal::new(None::<(String, api::DecisionBackfillStatus)>);
+    let submitting = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let poll = RwSignal::new(0u32);
+    let idle_tick = ticking();
+    let loaded = LocalResource::new(move || {
+        let name = realm.get();
+        poll.track();
+        idle_tick.track();
+        let request = api::decision_backfill_status();
+        async move { (name, request.await) }
+    });
+    Effect::new(move || {
+        let Some((name, Ok(status))) = loaded.get() else { return };
+        if realm.get_untracked() != name || submitting.get_untracked() {
+            return;
+        }
+        let finished = !status.running
+            && shown.with_untracked(|current| current.as_ref().is_some_and(|(old_name, old)| *old_name == name && old.running));
+        shown.set(Some((name, status)));
+        if finished {
+            refresh.run(());
+        }
+    });
+    let handle = set_interval_with_handle(
+        move || {
+            if shown.with_untracked(|current| current.as_ref().is_some_and(|(_, status)| status.running)) && !submitting.get_untracked() {
+                poll.update(|n| *n += 1);
+            }
+        },
+        std::time::Duration::from_secs(2),
+    )
+    .ok();
+    on_cleanup(move || {
+        if let Some(handle) = handle {
+            handle.clear();
+        }
+    });
+    let start = move |_| {
+        if submitting.get_untracked() {
+            return;
+        }
+        submitting.set(true);
+        error.set(None);
+        let name = realm.get_untracked();
+        let request = api::rewrite_open_decisions();
+        spawn_local(async move {
+            let result = request.await;
+            if realm.try_get_untracked().as_ref() == Some(&name) {
+                match result {
+                    Ok(status) => {
+                        if !status.running {
+                            refresh.try_run(());
+                        }
+                        shown.try_set(Some((name, status)));
+                    }
+                    Err(message) => {
+                        error.try_set(Some(message));
+                    }
+                }
+            }
+            submitting.try_set(false);
+            poll.try_update(|n| *n += 1);
+        });
+    };
+    view! {
+        {move || {
+            let name = realm.get();
+            let (shown_realm, status) = shown.get()?;
+            if shown_realm != name || (!status.running && (!status.enabled || !status.route_available || status.pending_rewrite == 0)) {
+                return None;
+            }
+            let remaining = status.model_call_cap.saturating_sub(status.model_calls);
+            let count = status.pending_rewrite.min(status.batch_size).min(remaining);
+            let pending = status.pending_rewrite;
+            let running = status.running;
+            Some(view! {
+                <section aria-label="Rewrite open cards" class="space-y-2 rounded border border-zinc-200 p-3 text-sm dark:border-zinc-800">
+                    <p class="text-muted">{format!("{pending} open {} still eligible for a clarity rewrite.", if pending == 1 { "card is" } else { "cards are" })}
+                        " Rewriting changes wording only. It does not answer or close cards."
+                    </p>
+                    <p class="text-xs text-muted">{format!("Backfill model calls in this realm: {} of {} used.", status.model_calls, status.model_call_cap)}</p>
+                    {if running {
+                        view! { <p role="status">"Rewriting open cards…"</p> }.into_any()
+                    } else if count > 0 {
+                        let label = format!("Rewrite {count} open {}", if count == 1 { "card" } else { "cards" });
+                        view! { <button class=format!("{BUTTON} pointer-coarse:min-h-11") disabled=move || submitting.get() on:click=start>{label}</button> }.into_any()
+                    } else {
+                        view! { <p>"The backfill model-call limit has been reached. You can change it in Settings → Decision clarity."</p> }.into_any()
+                    }}
+                </section>
+            })
+        }}
+        {move || error.get().map(|message| view! { <ErrorBox message /> })}
     }
 }
 
@@ -1063,7 +1216,7 @@ fn discussion_messages(messages: Vec<c6_api::DecisionDiscussionMessage>, now: i6
 }
 
 struct RevisionField {
-    label: &'static str,
+    label: String,
     before: String,
     after: String,
     long: bool,
@@ -1076,7 +1229,7 @@ fn revision_fields(before: &serde_json::Value, after: &serde_json::Value) -> Vec
         Some(serde_json::Value::Array(a)) if !a.is_empty() => a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "),
         _ => "None".into(),
     };
-    [
+    let mut fields: Vec<_> = [
         ("Title", "/title", false),
         ("Why", "/document", true),
         ("What the new session is told", "/context/prompt", true),
@@ -1088,9 +1241,48 @@ fn revision_fields(before: &serde_json::Value, after: &serde_json::Value) -> Vec
     .into_iter()
     .filter_map(|(label, path, long)| {
         let (old, new) = (before.pointer(path), after.pointer(path));
-        (old != new).then(|| RevisionField { label, before: text(old), after: text(new), long })
+        (old != new).then(|| RevisionField { label: label.into(), before: text(old), after: text(new), long })
     })
-    .collect()
+    .collect();
+    let mut changed = |label: String, path: &str, long| {
+        let (old, new) = (text(before.pointer(path)), text(after.pointer(path)));
+        if old != new {
+            fields.push(RevisionField { label, before: old, after: new, long });
+        }
+    };
+    let option_count =
+        |path| [before, after].into_iter().filter_map(|v| v.pointer(path)?.as_array().map(Vec::len)).max().unwrap_or_default();
+    for i in 0..option_count("/options") {
+        for (field, label, long) in [("label", "label", false), ("does", "effect", true)] {
+            changed(format!("Option {} {label}", i + 1), &format!("/options/{i}/{field}"), long);
+        }
+    }
+    // Backfill records the structured presentation alongside the original
+    // case. Show readable fields, not the entire context or bound action data.
+    for (label, path, long) in [
+        ("Question", "/presentation/question", false),
+        ("Situation", "/presentation/situation", true),
+        ("Impact", "/presentation/impact", true),
+        ("Recommended option", "/presentation/recommendation/option", false),
+        ("Recommendation rationale", "/presentation/recommendation/why", true),
+        ("Recommendation confidence", "/presentation/recommendation/confidence", false),
+        ("Default if unanswered", "/presentation/default_if_unanswered", true),
+        ("Details", "/presentation/details", true),
+    ] {
+        changed(label.into(), path, long);
+    }
+    for i in 0..option_count("/presentation/options") {
+        for (field, label) in [
+            ("pros", "pros"),
+            ("cons", "cons"),
+            ("reversible", "reversibility"),
+            ("reversibility_note", "reversibility note"),
+            ("cost", "cost"),
+        ] {
+            changed(format!("Option {} {label}", i + 1), &format!("/presentation/options/{i}/{field}"), true);
+        }
+    }
+    fields
 }
 
 const REVISION_REMOVED: &str = "text-red-700/75 dark:text-red-300/75";
@@ -1135,14 +1327,21 @@ fn discussion_revisions(mut revisions: Vec<c6_api::DecisionRevision>, now: i64) 
     revisions.sort_by_key(|r| std::cmp::Reverse(r.created_at));
     view! {
         <details class="text-xs">
-            <summary class="cursor-pointer text-muted">"revised in discussion"</summary>
+            <summary class="cursor-pointer text-muted">"Card revisions"</summary>
             <ol class="mt-2 space-y-2" aria-label="Card revision history">
                 {revisions.into_iter().enumerate().map(|(i, r)| view! {
                     <li>
                         <details open=i == 0 class="rounded border border-zinc-200 p-2 dark:border-zinc-800">
                             <summary class="cursor-pointer text-muted">{ago(now - r.created_at)}</summary>
                             <div class="mt-2 space-y-3">
-                                {revision_fields(&r.before, &r.after).into_iter().map(revision_comparison).collect_view()}
+                                {{
+                                    let fields = revision_fields(&r.before, &r.after);
+                                    if fields.is_empty() {
+                                        view! { <p class="text-muted">"No wording changes to display."</p> }.into_any()
+                                    } else {
+                                        fields.into_iter().map(revision_comparison).collect_view().into_any()
+                                    }
+                                }}
                             </div>
                         </details>
                     </li>
@@ -1594,7 +1793,7 @@ mod tests {
         assert_eq!(word_diff("short", &long), None);
         let owner = Owner::new();
         let html = owner.with(|| {
-            revision_comparison(RevisionField { label: "Why", before: long.clone(), after: "short".into(), long: true }).to_html()
+            revision_comparison(RevisionField { label: "Why".into(), before: long.clone(), after: "short".into(), long: true }).to_html()
         });
         assert!(html.contains("Before: ") && html.contains("After: "));
         assert!(html.contains("Long text comparison") && html.contains("tabindex=\"0\""));
@@ -1628,7 +1827,7 @@ mod tests {
         after["context"]["worktree"] = json!(true);
         let fields = revision_fields(&before, &after);
         assert_eq!(
-            fields.iter().map(|f| f.label).collect::<Vec<_>>(),
+            fields.iter().map(|f| f.label.as_str()).collect::<Vec<_>>(),
             ["Title", "Why", "What the new session is told", "Labels", "Worktree"]
         );
         assert_eq!(fields.iter().map(|f| f.long).collect::<Vec<_>>(), [false, true, true, false, false]);
@@ -1636,7 +1835,59 @@ mod tests {
         assert_eq!((&fields[4].before[..], &fields[4].after[..]), ("No", "Yes"));
         let ordinary = revision_fields(&json!({}), &json!({"context":{"discussion":"Explanation"}}));
         assert_eq!(ordinary.len(), 1);
-        assert_eq!((ordinary[0].label, ordinary[0].before.as_str(), ordinary[0].after.as_str()), ("Context", "None", "Explanation"));
+        assert_eq!(
+            (ordinary[0].label.as_str(), ordinary[0].before.as_str(), ordinary[0].after.as_str()),
+            ("Context", "None", "Explanation")
+        );
+    }
+
+    #[test]
+    fn backfill_revision_shows_option_and_presentation_changes_without_action_context() {
+        let before = json!({
+            "options": [
+                {"label":"Allow", "does":"Record an agreement", "action":"internal-action-1"},
+                {"label":"Keep", "does":"Leave settings alone"}
+            ],
+            "presentation": null,
+            "context": {"action":"internal-context-1"}
+        });
+        let after = json!({
+            "options": [
+                {"label":"Agree in Settings", "does":"Record agreement only", "action":"internal-action-2"},
+                {"label":"Keep", "does":"Leave settings alone"}
+            ],
+            "presentation": {
+                "question":"Record agreement?", "situation":"A setting needs review.", "impact":"No policy will change.",
+                "recommendation":{"option":"Agree in Settings", "why":"This records intent.", "confidence":"medium"},
+                "default_if_unanswered":"Keep current settings.", "details":"<script>sample</script>",
+                "options":[{"pros":["Leaves permission intact"], "cons":[], "cost":null}]
+            },
+            "context": {"action":"internal-context-2"}
+        });
+        let fields = revision_fields(&before, &after);
+        assert_eq!(
+            fields.iter().map(|f| f.label.as_str()).collect::<Vec<_>>(),
+            [
+                "Option 1 label",
+                "Option 1 effect",
+                "Question",
+                "Situation",
+                "Impact",
+                "Recommended option",
+                "Recommendation rationale",
+                "Recommendation confidence",
+                "Default if unanswered",
+                "Details",
+                "Option 1 pros",
+            ]
+        );
+        assert_eq!((fields[0].before.as_str(), fields[0].after.as_str()), ("Allow", "Agree in Settings"));
+        assert_eq!((fields[1].before.as_str(), fields[1].after.as_str()), ("Record an agreement", "Record agreement only"));
+        let owner = Owner::new();
+        let html = owner.with(|| discussion_revisions(vec![c6_api::DecisionRevision { before, after, created_at: 1 }], 2).to_html());
+        assert!(html.contains("Option 1 effect") && html.contains("Recommendation rationale"));
+        assert!(html.contains("&lt;script&gt;sample&lt;/script&gt;"));
+        assert!(!html.contains("<script>") && !html.contains("internal-action") && !html.contains("internal-context"));
     }
 
     #[test]
@@ -1660,7 +1911,7 @@ mod tests {
             )
             .to_html()
         });
-        assert!(html.contains("revised in discussion"));
+        assert!(html.contains("Card revisions"));
         assert!(html.contains("Card revision history"));
         assert!(html.contains(">Title</p>") && html.contains(">Why</p>"));
         assert!(html.contains("What the new session is told"));

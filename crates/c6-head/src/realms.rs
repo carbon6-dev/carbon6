@@ -181,7 +181,7 @@ pub async fn admit(st: &HeadState, caller: &Caller, method: &Method, path: &str)
         // Not a session: the catalog for a new session, checked against the caller's realm by its handler.
         ["sessions", "subagent-connections"] => Ok(()),
         ["sessions", id, ..] => owned("sessions", "session", (*id).to_owned()).await,
-        ["decisions", "count" | "stats" | "review-recommended" | "close-stale"] => Ok(()),
+        ["decisions", "count" | "stats" | "backfill" | "review-recommended" | "close-stale"] => Ok(()),
         ["decisions", id, ..] => owned("decisions", "decision", (*id).to_owned()).await,
         ["memories", id, ..] => owned("memories", "note", (*id).to_owned()).await,
         ["automations" | "triggers", id, ..] => owned("triggers", "trigger", (*id).to_owned()).await,
@@ -359,6 +359,28 @@ pub async fn of_session(st: &HeadState, session_id: &str) -> anyhow::Result<Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn decision_backfill_is_admitted_as_a_collection_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let caller = Caller::in_realm(HOME);
+        for method in [Method::GET, Method::POST] {
+            // Admit only checks realm scope here; the POST handler still decides who can start a run.
+            assert_eq!(admit(&head.state, &caller, &method, "/api/v1/decisions/backfill").await, Ok(()));
+        }
+        let missing = admit(&head.state, &caller, &Method::GET, "/api/v1/decisions/987654321").await.unwrap_err();
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        head.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn subagent_catalog_http_admits_realm_callers_without_bypassing_realm_or_worker_checks() {

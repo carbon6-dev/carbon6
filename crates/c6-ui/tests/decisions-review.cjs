@@ -17,16 +17,22 @@ const watcher = (id, question, context) => ({ ...base, id, kind: 'approve', grou
 const initialCards = [watcher(201, 'Save the sample note?', { decision_class: 'housekeeping', watcher_session: 'parent' }),
   watcher(202, 'Save the sample standard?', { watcher_session: 'parent' }),
   watcher(203, 'Save the sample label?', { decision_class: 'housekeeping' }),
-  { ...base, id: 101, waiting: true, presentation: presentation('Use the synthetic sample?'),
-    context: { session: 'parent', session_event_seq: 42, decision_class: 'blocking', source_session_status: 'running' } },
+  { ...base, id: 101, created_at: 2, waiting: true, presentation: presentation('Use the synthetic sample?'),
+    context: { session: 'parent', session_event_seq: 42, decision_class: 'blocking', source_session_status: 'running',
+      supersede_candidates: [{ id: 104, title: 'Unstructured legacy request', reason: 'The newer request explicitly mentions decision #104.' }] } },
   { ...base, id: 103, waiting: true, title: 'Old request', context: { stale_reason: 'The raising session ended.' } },
   { ...base, id: 104, title: 'Unstructured legacy request', document: 'Read this **legacy case**.',
+    context: { session: 'parent' },
     options: [{ label: 'Original legacy answer', does: 'An unstructured option.' }] }];
 const layout = { tiles: [{ key: 2, columns: [{ key: 3, view: { view: 'decisions' } }], active: 3, cursor: 0,
   used: 3, back: [], forward: [], stack: 0, minimized: false }], focus: 0, next: 4, full: false };
 
 async function check(browser, origin, viewport) {
   const cards = new Map(initialCards.map(d => [d.id, d])), writes = [];
+  const rewriteWrites = [], settingsWrites = [];
+  let config = { enabled: true, batch_size: 10, model_call_cap: 50, stale_days: 7 };
+  let routeAvailable = false, allowCompletion = false, backfillReads = 0;
+  const backfill = { pending_rewrite: 1, model_calls: 0, running: false };
   const finish = (id, changes) => {
     const d = { ...cards.get(id), ...changes, updated_at: 2 };
     cards.set(id, d);
@@ -37,6 +43,18 @@ async function check(browser, origin, viewport) {
     f = await fixture(browser, origin, viewport, 'light', { choice: 'off', effective: 'off', os: 'reduce' }, () => {}, {}, {
       layout, path: '/decisions', ready: '#decision-101', setup: ({ context }) => context.route('**/api/**', route => {
         const request = route.request(), url = new URL(request.url());
+        if (url.pathname.endsWith('/system/activity')) return route.fulfill({ json: { decision_backfill: [
+          { realm: 'home', progress: { running: false, cards: 1, started_at: 1, ended_at: 2 } },
+        ] } });
+        if (url.pathname.endsWith('/settings/decision-clarity')) return route.fulfill({ json: true });
+        if (url.pathname.endsWith('/settings/decision-backfill')) {
+          if (request.method() === 'PUT') {
+            config = request.postDataJSON();
+            settingsWrites.push(config);
+            return route.fulfill({ status: 204 });
+          }
+          return route.fulfill({ json: config });
+        }
         const match = url.pathname.match(/\/decisions(?:\/(.*))?$/);
         if (!match) return route.fallback();
         const tail = match[1] || '';
@@ -48,6 +66,22 @@ async function check(browser, origin, viewport) {
         }
         if (tail === 'stats') return route.fulfill({ json: { blocking: 3, housekeeping: 3, answered_individually: 4,
           answered_in_review: 2, closed_stale: 1, superseded: 1, withdrawn: 0, rewritten: 1, reversed: 0, median_resolution_ms: 60_000 } });
+        if (tail === 'backfill') {
+          if (request.method() === 'POST') {
+            rewriteWrites.push({ method: request.method(), realm: url.searchParams.get('realm') });
+            backfill.running = true;
+          } else {
+            backfillReads++;
+            if (backfill.running && allowCompletion) {
+              const old = cards.get(104);
+              finish(104, { presentation: { ...presentation('Which legacy option should we use?'),
+                options: [{ ...presentation('').options[0], ...old.options[0] }], recommendation: undefined } });
+              Object.assign(backfill, { pending_rewrite: 0, model_calls: 1, running: false });
+            }
+          }
+          return route.fulfill({ json: { ...backfill, enabled: config.enabled, route_available: routeAvailable,
+            batch_size: config.batch_size, model_call_cap: config.model_call_cap } });
+        }
         if (tail === 'review-recommended' || tail === 'close-stale') {
           const { ids, expected_updated_at } = request.postDataJSON();
           writes.push(expected_updated_at ? { tail, ids, expected_updated_at } : { tail, ids });
@@ -98,6 +132,30 @@ async function check(browser, origin, viewport) {
     await button(card(104), 'Discuss').waitFor();
     assert.equal(await card(104).locator('[data-decision-presentation]').count(), 0);
 
+    await page.waitForFunction(() => !document.querySelector('[aria-label="Rewrite open cards"]'));
+    assert(backfillReads > 0, 'the page checks backfill status without starting a rewrite');
+    assert.deepEqual(rewriteWrites, []);
+    routeAvailable = true;
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    const rewrite = button(main, 'Rewrite 1 open card');
+    await rewrite.waitFor();
+    assert.deepEqual(rewriteWrites, [], 'a route alone must not start any rewrite');
+    const replacements = review.locator('details').filter({ hasText: 'Possible replacements (1)' });
+    await replacements.locator('summary').click();
+    assert.match(await replacements.getByRole('link', { name: 'Unstructured legacy request' }).getAttribute('href'), /\/decisions\/104$/);
+    assert.match(await replacements.getByRole('link', { name: 'Use the synthetic sample?' }).getAttribute('href'), /\/decisions\/101$/);
+    await replacements.getByText('The newer request explicitly mentions decision #104.').waitFor();
+    assert.equal(await replacements.getByRole('button').count(), 0, 'the candidate pair offers no privileged action');
+    assert.deepEqual(writes, []);
+    await rewrite.click();
+    await main.getByRole('status').filter({ hasText: 'Rewriting open cards' }).waitFor();
+    allowCompletion = true;
+    await card(104).getByText('Which legacy option should we use?', { exact: true }).waitFor();
+    await card(104).getByText('Original legacy answer', { exact: true }).first().waitFor();
+    await rewrite.waitFor({ state: 'detached' });
+    assert.deepEqual(rewriteWrites, [{ method: 'POST', realm: 'home' }]);
+    assert.deepEqual(writes, [], 'backfill does not answer or close either card');
+
     await main.getByText('Decision statistics', { exact: true }).click();
     await main.getByText('Answered from Review', { exact: true }).waitFor();
     const panel = await card(101).boundingBox();
@@ -134,6 +192,22 @@ async function check(browser, origin, viewport) {
     await page.goto(`${origin}/r/home/decisions/103`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('link', { name: 'All decisions', exact: true }).waitFor();
     await card(103).getByText('Closed without an answer: The raising session ended.').waitFor();
+    await page.goto(`${origin}/r/home/settings/decision-clarity`, { waitUntil: 'domcontentloaded' });
+    const batchSize = page.getByRole('spinbutton', { name: 'Cards per batch' });
+    const cap = page.getByRole('spinbutton', { name: 'Backfill model-call limit' });
+    const staleDays = page.getByRole('spinbutton', { name: 'Days without activity before suggesting stale closure' });
+    const enabled = page.getByRole('checkbox', { name: 'Allow upgrade backfill and on-demand retries' });
+    await batchSize.waitFor();
+    assert.deepEqual([await batchSize.inputValue(), await cap.inputValue(), await staleDays.inputValue(), await enabled.isChecked()], ['10', '50', '7', true]);
+    await enabled.uncheck();
+    await batchSize.fill('4');
+    await cap.fill('12');
+    await staleDays.fill('14');
+    await page.getByRole('button', { name: 'Save backfill and stale settings' }).click();
+    await page.getByText('Settings saved.', { exact: true }).waitFor();
+    assert.deepEqual(settingsWrites, [{ enabled: false, batch_size: 4, model_call_cap: 12, stale_days: 14 }]);
+    await page.goto(`${origin}/r/home/activity`, { waitUntil: 'domcontentloaded' });
+    await page.getByRole('region', { name: 'Decision backfill' }).getByText(/home · Finished · 1 card checked/).waitFor();
     assert.deepEqual(f.errors, []);
     console.log(`PASS decisions Review ${browser.browserType().name()} ${viewport.width}px`);
   } finally { await f?.context.close(); }

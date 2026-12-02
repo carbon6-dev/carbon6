@@ -114,7 +114,7 @@ pub async fn get(st: &HeadState) -> anyhow::Result<Value> {
     })
     .collect();
     Ok(json!({"calls": calls, "sessions": sessions, "connectors": connectors(st).await?, "memex": memex(st).await,
-              "liveness": crate::liveness::snapshot(st).await?}))
+              "liveness": crate::liveness::snapshot(st).await?, "decision_backfill": crate::decision_backfill::activity(st)}))
 }
 
 /// Each app's scheduled syncs: their schedule, the round going on (or the

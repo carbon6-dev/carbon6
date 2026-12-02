@@ -44,7 +44,7 @@ const GROUPS: &[(&str, &[Page])] = &[
             ("hooks", "Hooks", "Commands run around the agent's actions"),
             ("web-search", "Web search", "How agents search the web"),
             ("suggestions", "Suggestions", "Suggested next messages"),
-            ("decision-clarity", "Decision clarity", "Optional model rewrite for dense questions"),
+            ("decision-clarity", "Decision clarity", "Question rewrites, backfill, and stale requests"),
             ("secrets", "Secrets", "Tokens and passwords, used by name"),
             ("prompts", "Prompts", "What carbon6 tells models: sessions, the assistant, the memex"),
             ("topologies", "Topologies", "Lead playbooks and roles for sessions"),
@@ -1523,7 +1523,94 @@ fn DecisionClaritySetting() -> impl IntoView {
             <crate::components::Switch on=move || shown.get().unwrap_or(false) on_change=change
                 disabled=move || shown.get().is_none() || pending.get() label="Allow clarity rewrites" />
             {move || error.get().map(|err| view! { <p class="text-sm text-red-600">{err}</p> })}
+            <DecisionBackfillSettings />
         </section>
+    }
+}
+
+#[component]
+fn DecisionBackfillSettings() -> impl IntoView {
+    let realm = api::realm();
+    let loaded = LocalResource::new(move || {
+        realm.track();
+        api::decision_backfill_settings()
+    });
+    let pending = RwSignal::new(false);
+    let saved = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    Effect::new(move || {
+        realm.track();
+        saved.set(false);
+        error.set(None);
+    });
+    view! {
+        <div class="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+            <h3 class="font-medium">"Backfill and stale requests"</h3>
+            <p class="text-sm text-muted">"Once a task:decision model is routed, Decisions can retry skipped rewrites for cards that were already open at upgrade. Changing these settings does not start a retry. These settings apply to this realm."</p>
+            {move || loaded.get().map(|result| match result {
+                Err(message) => view! { <ErrorBox message /> }.into_any(),
+                Ok(settings) => {
+                    let enabled = NodeRef::<leptos::html::Input>::new();
+                    let batch = NodeRef::<leptos::html::Input>::new();
+                    let cap = NodeRef::<leptos::html::Input>::new();
+                    let stale = NodeRef::<leptos::html::Input>::new();
+                    let save = move |ev: leptos::ev::SubmitEvent| {
+                        ev.prevent_default();
+                        if pending.get_untracked() {
+                            return;
+                        }
+                        let number = |field: NodeRef<leptos::html::Input>| field.get_untracked()?.value().parse::<u64>().ok();
+                        let (Some(enabled), Some(batch_size), Some(model_call_cap), Some(stale_days)) =
+                            (enabled.get_untracked().map(|input| input.checked()), number(batch), number(cap), number(stale)) else {
+                            error.set(Some("Enter whole numbers for the backfill and stale-request limits.".into()));
+                            return;
+                        };
+                        pending.set(true);
+                        saved.set(false);
+                        error.set(None);
+                        let name = realm.get_untracked();
+                        let request = api::set_decision_backfill_settings(api::DecisionBackfillSettings { enabled, batch_size, model_call_cap, stale_days });
+                        spawn_local(async move {
+                            let result = request.await;
+                            if realm.try_get_untracked().as_ref() == Some(&name) {
+                                match result {
+                                    Ok(()) => { saved.try_set(true); }
+                                    Err(message) => { error.try_set(Some(message)); }
+                                }
+                            }
+                            pending.try_set(false);
+                        });
+                    };
+                    view! {
+                        <form on:submit=save on:input=move |_| { saved.set(false); error.set(None); }>
+                            <fieldset class="space-y-2" disabled=move || pending.get()>
+                                <label class="flex items-center gap-2 text-sm">
+                                    <input type="checkbox" node_ref=enabled prop:checked=settings.enabled />
+                                    "Allow upgrade backfill and on-demand retries"
+                                </label>
+                                <div class="grid gap-2 @lg/settings:grid-cols-3">
+                                    <label class="space-y-0.5 text-sm">
+                                        <span>"Cards per batch"</span>
+                                        <input type="number" min="1" max="50" required node_ref=batch class=format!("{INPUT} py-1") prop:value=settings.batch_size.to_string() />
+                                    </label>
+                                    <label class="space-y-0.5 text-sm">
+                                        <span>"Backfill model-call limit"</span>
+                                        <input type="number" min="0" max="10000" required node_ref=cap class=format!("{INPUT} py-1") prop:value=settings.model_call_cap.to_string() />
+                                    </label>
+                                    <label class="space-y-0.5 text-sm">
+                                        <span>"Days without activity before suggesting stale closure"</span>
+                                        <input type="number" min="1" max="3650" required node_ref=stale class=format!("{INPUT} py-1") prop:value=settings.stale_days.to_string() />
+                                    </label>
+                                </div>
+                                <button type="submit" class=BUTTON>"Save backfill and stale settings"</button>
+                            </fieldset>
+                        </form>
+                    }.into_any()
+                }
+            })}
+            <Show when=move || saved.get()><p class="text-sm text-muted" role="status">"Settings saved."</p></Show>
+            {move || error.get().map(|message| view! { <ErrorBox message /> })}
+        </div>
     }
 }
 

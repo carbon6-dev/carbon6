@@ -26,8 +26,11 @@ const APPROVAL_WAIT_MS: i64 = 60 * 60 * 1000;
 // The routing reference, never caller-supplied display context, determines
 // watcher housekeeping. Task offers stay out of attention, as before.
 pub(crate) const HOUSEKEEPING: &str = "(kind = 'task' OR ref LIKE 'watch:%')";
+#[cfg(test)]
 const STALE_MS: i64 = 7 * 86_400_000;
 const SELECT_DECISION: &str = "SELECT d.*, s.status AS source_status, s.title AS source_title, s.archived AS source_archived, \
+    COALESCE((SELECT value FROM settings WHERE key = 'decision_stale_days@' || d.realm), \
+             (SELECT value FROM settings WHERE key = 'decision_stale_days'), '7') AS stale_days, \
     EXISTS (SELECT 1 FROM records w WHERE w.realm = d.realm AND w.collection = 'work' \
       AND json_extract(w.fields, '$.status') IN ('done', 'dropped') \
       AND (w.id = json_extract(d.context, '$.work') OR EXISTS (SELECT 1 FROM json_each(w.fields, '$.attached') a \
@@ -35,6 +38,7 @@ const SELECT_DECISION: &str = "SELECT d.*, s.status AS source_status, s.title AS
     LEFT JOIN sessions s ON s.realm = d.realm AND s.id = CASE WHEN d.ref LIKE 'watch:%' \
     THEN json_extract(d.context, '$.watcher_session') ELSE json_extract(d.context, '$.session') END";
 
+#[allow(clippy::too_many_arguments)] // Pure predicate with an injected clock and threshold.
 fn stale_reason(
     d: &api::Decision,
     reference: &str,
@@ -42,6 +46,7 @@ fn stale_reason(
     source_archived: bool,
     work_closed: bool,
     now: i64,
+    days: u32,
 ) -> Option<&'static str> {
     if !matches!(d.state.as_str(), "open" | "snoozed")
         || d.deadline.is_some()
@@ -56,10 +61,19 @@ fn stale_reason(
         Some("The raising session ended.")
     } else if work_closed {
         Some("The referenced work was closed.")
-    } else if d.updated_at <= now.saturating_sub(STALE_MS) {
-        Some("The request has had no activity for seven days.")
+    } else if decision_activity_at(d) <= now.saturating_sub(i64::from(days.clamp(1, 3650)) * 86_400_000) {
+        Some("The request has had no activity for the configured stale threshold.")
     } else {
         None
+    }
+}
+
+fn decision_activity_at(d: &api::Decision) -> i64 {
+    let backfill = &d.context["_decision_backfill"];
+    if backfill["revised_at"].as_i64() == Some(d.updated_at) {
+        backfill["activity_at"].as_i64().unwrap_or(d.updated_at)
+    } else {
+        d.updated_at
     }
 }
 
@@ -86,6 +100,7 @@ fn decision_of(r: &sqlx::sqlite::SqliteRow) -> api::Decision {
     let source_status = r.try_get::<Option<String>, _>("source_status").ok().flatten();
     let source_archived = r.try_get::<Option<i64>, _>("source_archived").ok().flatten() == Some(1);
     let work_closed = r.try_get::<i64, _>("work_closed").ok() == Some(1);
+    let stale_days = r.try_get::<String, _>("stale_days").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(7);
     context["decision_class"] =
         json!(if reference.starts_with("watch:") || r.get::<String, _>("kind") == "task" { "housekeeping" } else { "blocking" });
     if let Some(status) = &source_status {
@@ -129,7 +144,7 @@ fn decision_of(r: &sqlx::sqlite::SqliteRow) -> api::Decision {
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     };
-    if let Some(reason) = stale_reason(&d, &reference, source_status.as_deref(), source_archived, work_closed, now_ms()) {
+    if let Some(reason) = stale_reason(&d, &reference, source_status.as_deref(), source_archived, work_closed, now_ms(), stale_days) {
         d.context["stale_reason"] = json!(reason);
     }
     d
@@ -175,6 +190,8 @@ async fn open_replacing(
     for key in [
         "_presentation",
         "_decision_metrics",
+        "_decision_backfill",
+        "supersede_candidates",
         "closed_without_answer",
         "supersedes",
         "superseded_by",
@@ -1854,24 +1871,42 @@ mod tests {
     }
 
     #[test]
+    fn presentation_migration_preserves_inactivity_until_real_activity() {
+        let now = STALE_MS + 100;
+        let mut card = api::Decision {
+            kind: "question".into(),
+            state: "open".into(),
+            updated_at: now,
+            context: json!({"_decision_backfill":{"activity_at":100,"revised_at":now}}),
+            ..Default::default()
+        };
+        let reference = "session:sample:request";
+        assert!(stale_reason(&card, reference, Some("running"), false, false, now, 7).is_some());
+        card.updated_at += 1;
+        assert_eq!(stale_reason(&card, reference, Some("running"), false, false, now + 1, 7), None);
+    }
+
+    #[test]
     fn stale_sweep_uses_injected_time_and_keeps_gated_cards_out() {
         let now = STALE_MS + 100;
         let mut card = api::Decision { kind: "question".into(), state: "open".into(), updated_at: 101, ..Default::default() };
         let reference = "session:sample:request";
-        assert_eq!(stale_reason(&card, reference, Some("running"), false, false, now), None);
+        assert_eq!(stale_reason(&card, reference, Some("running"), false, false, now, 7), None);
         card.updated_at = 100;
         assert_eq!(
-            stale_reason(&card, reference, Some("running"), false, false, now),
-            Some("The request has had no activity for seven days.")
+            stale_reason(&card, reference, Some("running"), false, false, now, 7),
+            Some("The request has had no activity for the configured stale threshold.")
         );
+        assert_eq!(stale_reason(&card, reference, Some("running"), false, false, now, 8), None);
+        assert!(stale_reason(&card, reference, Some("running"), false, false, now, 1).is_some());
         card.updated_at = now;
-        assert_eq!(stale_reason(&card, reference, Some("running"), true, false, now), Some("The raising session was archived."));
-        assert_eq!(stale_reason(&card, reference, Some("ended"), false, false, now), Some("The raising session ended."));
-        assert_eq!(stale_reason(&card, reference, Some("running"), false, true, now), Some("The referenced work was closed."));
+        assert_eq!(stale_reason(&card, reference, Some("running"), true, false, now, 7), Some("The raising session was archived."));
+        assert_eq!(stale_reason(&card, reference, Some("ended"), false, false, now, 7), Some("The raising session ended."));
+        assert_eq!(stale_reason(&card, reference, Some("running"), false, true, now, 7), Some("The referenced work was closed."));
         card.deadline = Some(now + 1);
-        assert_eq!(stale_reason(&card, reference, Some("ended"), true, true, now), None);
+        assert_eq!(stale_reason(&card, reference, Some("ended"), true, true, now, 7), None);
         card.deadline = None;
-        assert_eq!(stale_reason(&card, "approval:sample:request", Some("ended"), true, true, now), None);
+        assert_eq!(stale_reason(&card, "approval:sample:request", Some("ended"), true, true, now, 7), None);
     }
 
     async fn question_head() -> (tempfile::TempDir, crate::Head) {

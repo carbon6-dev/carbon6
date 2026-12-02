@@ -37,6 +37,47 @@ The rewrite must preserve option labels and bound actions exactly. Failed or
 unsafe rewrites must not silently change the question's authority. Usage and
 Activity retain the call, like other head model calls.
 
+### One-time upgrade backfill and later retries
+
+Before serving new sessions after upgrade, the head enrolls the already-open
+cards in a fixed cohort. It processes that cohort once in background batches,
+with a durable marker per card and a durable total model-call reservation count
+per realm. A restart resumes unfinished cards; completed cards are not enrolled
+again. Settings can disable the pass. A crash or timeout after reserving a call
+still consumes the reservation, so retries cannot exceed the cap.
+An attempt that provably never dispatched is refunded. If a card is edited
+while its rewrite is in flight, the newer revision wins and the migration is
+deferred to a later retry; any dispatched call still counts toward the cap.
+
+Open watcher memory, scope and policy suggestions get deterministic
+recommendations without a model call. Agreement-only Allow choices get honest
+labels, or the existing acting option where applicable. Every visible edit is a
+card revision whose history retains the old options. Already-answered or closed
+cards are never changed. Explicit references to an older question from the same
+session are proposed as replacement pairs in Review; no card is closed.
+
+An open choose or question card in the upgrade cohort that skipped a clarity
+rewrite because no `task:decision` model was routed can be reconsidered when a
+route is available. Cards raised after enrollment are not eligible for this
+retry, even if they have no route when raised.
+The open Decisions list offers **Rewrite N open cards** for the next eligible
+batch. Configuring a route or visiting the page does not start a rewrite. A
+browser user must start each retry batch, and the realm's batch size and
+model-call limit bound the retry. These limits are separate from the optional
+clarity pass when a new card is raised. A clarity retry rewrites wording only:
+it does not answer, approve, or close a card, or change its answer options and
+bound actions. Open **Card revisions** on a card to compare changed option
+labels, effects, and structured presentation.
+
+In Settings → Decision clarity, each realm can allow or disable upgrade backfill
+and on-demand retries (allowed by default), set the batch size (default 10 cards), and set
+the backfill model-call limit (default 50 calls). `GET /api/v1/decisions/backfill`
+reports availability, pending cards, call usage, and running status;
+`POST /api/v1/decisions/backfill` starts a bounded batch and requires browser-user
+origin. Use `GET` or `PUT /api/v1/settings/decision-backfill` to read or edit the
+backfill and stale-request settings. Activity shows the latest pass, including
+cards checked and errors; its Model calls section shows any clarity calls.
+
 ## Blocking versus Review
 
 Agent questions and requests on which an agent waits come first. They link to
@@ -69,6 +110,11 @@ may be superseded this way, and old and new cards retain reciprocal links.
 The raising agent, or the parent of a raising subagent, may withdraw a request
 with a reason. These are lifecycle operations, not substitute answer options.
 
+When a newer open request explicitly refers to an older open request from the
+same session as a possible replacement, Review can show the two cards with a
+reason and links to compare them. These suggestions do not close either card,
+choose an answer, or participate in **Apply all recommended**.
+
 Re-raising an existing grouped structured card increments its count and activity
 time but preserves its complete case and bound actions. Changed wording and new
 evidence must not be spliced onto an old recommendation: raise a replacement
@@ -81,10 +127,11 @@ user agreed. Closing emits **closed without an answer: reason**, never a ruling
 or an accepted-action callback. Superseded and stale closure reasons remain
 inspectable.
 
-The inactivity threshold is currently seven days. Cards with a deadline and
-specialized approvals are excluded: clearing those could strand their bound
-operation. Session archival and work closure are rechecked when applying a
-recommendation or requesting stale closure.
+The inactivity threshold defaults to seven days and is editable per realm in
+Settings → Decision clarity. Cards with a deadline and specialized approvals
+are excluded: clearing those could strand their bound operation. Session
+archival and work closure are rechecked when applying a recommendation or
+requesting stale closure.
 
 ## Honest actions
 

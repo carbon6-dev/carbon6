@@ -204,6 +204,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/view", get(get_session_view).put(put_session_view))
         .route("/api/v1/settings/suggestions", get(get_suggestion_settings).put(put_suggestion_settings))
         .route("/api/v1/settings/decision-clarity", get(get_decision_clarity).put(put_decision_clarity))
+        .route("/api/v1/settings/decision-backfill", get(get_decision_backfill_config).put(put_decision_backfill_config))
         .route("/api/v1/settings/task-shift/status", get(task_shift_status))
         .route("/api/v1/settings/session_grouping", get(get_session_grouping).put(put_session_grouping))
         .route("/api/v1/settings/session_facets", get(get_session_facets).put(put_session_facets))
@@ -231,6 +232,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/decisions", get(list_decisions).post(add_decision))
         .route("/api/v1/decisions/count", get(count_decisions))
         .route("/api/v1/decisions/stats", get(decision_stats))
+        .route("/api/v1/decisions/backfill", get(decision_backfill_status).post(start_decision_backfill))
         .route("/api/v1/decisions/review-recommended", post(review_decisions))
         .route("/api/v1/decisions/close-stale", post(close_stale_decisions))
         .route("/api/v1/decisions/task-batch", post(task_batch))
@@ -1596,7 +1598,24 @@ async fn put_decision_clarity(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The per-realm setting behind a Settings page's name.
+async fn get_decision_backfill_config(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<Json<crate::decision_backfill::Config>> {
+    Ok(Json(crate::decision_backfill::get_config(&st, &caller).await?))
+}
+
+async fn put_decision_backfill_config(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Json(config): Json<crate::decision_backfill::Config>,
+) -> ApiResult<StatusCode> {
+    crate::decision_backfill::put_config(&st, &caller, config).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The single per-realm setting behind a Settings page's name. Decision
+/// backfill uses grouped keys and does not have a page-wide inheritance toggle.
 fn per_realm_key(name: &str) -> ApiResult<&'static str> {
     match name {
         "suggestions" => Ok(crate::suggestions::KEY),
@@ -3177,8 +3196,14 @@ async fn get_version() -> Json<serde_json::Value> {
 }
 
 /// Updating carbon6 from GitHub releases (docs/updates.md).
-async fn get_activity(State(st): State<Arc<HeadState>>) -> ApiResult<Json<serde_json::Value>> {
-    Ok(Json(crate::activity::get(&st).await?))
+async fn get_activity(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+    let mut activity = crate::activity::get(&st).await?;
+    if let Some(realm) = caller.listing_realm()
+        && let Some(runs) = activity["decision_backfill"].as_array_mut()
+    {
+        runs.retain(|run| run["realm"].as_str() == Some(realm));
+    }
+    Ok(Json(activity))
 }
 
 async fn get_liveness(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
@@ -5642,6 +5667,20 @@ async fn count_decisions(State(st): State<Arc<HeadState>>, Extension(caller): Ex
 
 async fn decision_stats(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(crate::decisions::stats(&st, &caller).await?))
+}
+
+async fn decision_backfill_status(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(crate::decision_backfill::status(&st, &caller).await?))
+}
+
+async fn start_decision_backfill(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(crate::decision_backfill::start(st.clone(), &caller).await?))
 }
 
 async fn review_decisions(

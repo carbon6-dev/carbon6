@@ -266,6 +266,10 @@ pub const PER_REALM: &[&str] = &[
     "docs",
     "attention_seen",
     crate::decision_clarity::SETTING,
+    "decision_backfill_enabled",
+    "decision_backfill_batch_size",
+    "decision_backfill_model_call_cap",
+    "decision_stale_days",
 ];
 
 /// How many backups of each database upgrades keep (docs/os.md §13).

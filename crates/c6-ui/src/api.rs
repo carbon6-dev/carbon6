@@ -1745,6 +1745,43 @@ pub fn decision_stats() -> LocalBoxFuture<'static, Result<serde_json::Value, Str
     get_json("/api/v1/decisions/stats")
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct DecisionBackfillStatus {
+    pub enabled: bool,
+    pub route_available: bool,
+    pub pending_rewrite: u64,
+    pub model_calls: u64,
+    pub model_call_cap: u64,
+    pub batch_size: u64,
+    pub running: bool,
+}
+
+pub fn decision_backfill_status() -> LocalBoxFuture<'static, Result<DecisionBackfillStatus, String>> {
+    get_json(format!("/api/v1/decisions/backfill{}", in_realm('?')))
+}
+
+pub fn rewrite_open_decisions() -> LocalBoxFuture<'static, Result<DecisionBackfillStatus, String>> {
+    let url = format!("/api/v1/decisions/backfill{}", in_realm('?'));
+    Box::pin(async move { json(Request::post(&url).send().await).await })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct DecisionBackfillSettings {
+    pub enabled: bool,
+    pub batch_size: u64,
+    pub model_call_cap: u64,
+    pub stale_days: u64,
+}
+
+pub fn decision_backfill_settings() -> LocalBoxFuture<'static, Result<DecisionBackfillSettings, String>> {
+    get_json(format!("/api/v1/settings/decision-backfill{}", in_realm('?')))
+}
+
+pub fn set_decision_backfill_settings(settings: DecisionBackfillSettings) -> LocalBoxFuture<'static, Result<(), String>> {
+    let url = format!("/api/v1/settings/decision-backfill{}", in_realm('?'));
+    Box::pin(async move { empty(Request::put(&url).json(&settings).map_err(|e| e.to_string())?.send().await).await })
+}
+
 pub async fn decision_batch(stale: bool, cards: &[(i64, i64)]) -> Result<Vec<c6_api::Decision>, String> {
     let action = if stale { "close-stale" } else { "review-recommended" };
     let mut body = serde_json::json!({ "ids": cards.iter().map(|(id, _)| *id).collect::<Vec<_>>() });

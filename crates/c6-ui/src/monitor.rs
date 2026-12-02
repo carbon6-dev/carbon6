@@ -66,6 +66,34 @@ pub fn ActivityPage() -> impl IntoView {
             {move || data.get().and_then(Result::err).map(|e| view! { <ErrorBox message=e /> })}
             <crate::activity::LivenessIncidents liveness=Signal::derive(move || get("liveness")) now />
 
+            {move || {
+                let rows = get("decision_backfill").as_array()?.clone();
+                (!rows.is_empty()).then(|| view! {
+                    <section class="space-y-2" aria-label="Decision backfill">
+                        <h2 class="text-[11px] font-semibold uppercase tracking-wide text-muted">"Decision backfill"</h2>
+                        <ul class="divide-y divide-zinc-100 rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+                            {rows.into_iter().map(|row| {
+                                let progress = &row["progress"];
+                                let running = progress["running"] == true;
+                                let error = progress["error"].as_str().map(str::to_owned);
+                                let state = if running { "Running" } else if error.is_some() { "Stopped with an error" } else { "Finished" };
+                                let cards = progress["cards"].as_u64().unwrap_or(0);
+                                let deferred = progress["deferred"].as_u64().unwrap_or(0);
+                                let time = (if running { &progress["started_at"] } else { &progress["ended_at"] })
+                                    .as_i64().map(|at| format!(" · {} {}", if running { "started" } else { "ended" }, ago(now.get().saturating_sub(at))));
+                                view! {
+                                    <li class="px-3 py-2 text-sm [overflow-wrap:anywhere]">
+                                        <strong>{s(&row["realm"])}</strong>{format!(" · {state} · {cards} {} checked", if cards == 1 { "card" } else { "cards" })}{time}
+                                        {(deferred > 0).then(|| view! { <p class="text-xs text-muted">{format!("{deferred} deferred after concurrent edits; retry to reconsider the current cards.")}</p> })}
+                                        {error.map(|message| view! { <p class="text-xs text-red-600 dark:text-red-400">{message}</p> })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    </section>
+                })
+            }}
+
             <section class="space-y-2">
                 <div class="flex flex-wrap items-baseline gap-3">
                     <h2 class="text-[11px] font-semibold uppercase tracking-wide text-muted">"Model calls"</h2>

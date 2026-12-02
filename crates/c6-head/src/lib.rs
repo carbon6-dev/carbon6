@@ -23,6 +23,7 @@ pub mod commons;
 pub mod config;
 mod convert;
 mod cron;
+mod decision_backfill;
 mod decision_clarity;
 pub mod decisions;
 pub mod decks;
@@ -445,6 +446,10 @@ async fn start_bound(
     remote::recover(&state).await?;
     lines::recover(&state).await?;
 
+    // Freeze existing open cards before accepting sessions created after the
+    // upgrade; migration itself is bounded and runs in the background.
+    decision_backfill::prepare(&state).await?;
+
     // Scheduled automations.
     triggers::spawn_scheduler(state.clone());
     // Series thresholds and retention.
@@ -458,6 +463,7 @@ async fn start_bound(
     workflows::spawn(state.clone());
     memex::spawn(state.clone());
     decisions::spawn_sweeper(state.clone());
+    decision_backfill::spawn(state.clone(), &mut tasks).await?;
     tasks.spawn(session_moves::run_sweeper(state.clone()));
     attention::spawn(state.clone());
     // Nudges about work left open (docs/work.md §7).

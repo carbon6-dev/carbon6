@@ -162,6 +162,7 @@ pub fn scope(name: &str) -> Option<Scope> {
         "settings.claude_code_tools.",
         "settings.web_search.",
         "settings.decision_clarity.",
+        "settings.decision_backfill.",
         "settings.brief.",
         "settings.assistant.",
         "settings.own.",
@@ -510,6 +511,8 @@ fn build() -> Vec<Op> {
         op!("sessions.suggestions.settings.put", "sessions", "PUT" "/api/v1/settings/suggestions", Write, Input::Body(schema::<api::SuggestionSettings>), "Turns suggested next messages, and sessions naming themselves after their first turn, on or off, and sets whether new sessions start with the catch-up card and finished turns folded (per realm)."),
         op!("settings.decision_clarity.get", "settings", "GET" "/api/v1/settings/decision-clarity", Read, Input::None, "Whether the realm permits a clarity pass on dense decision cards when task:decision is configured."),
         op!("settings.decision_clarity.put", "settings", "PUT" "/api/v1/settings/decision-clarity", Write, Input::Body(schema::<bool>), "Whether to permit that clarity pass in this realm. A task:decision model route is also required."),
+        op!("settings.decision_backfill.get", "settings", "GET" "/api/v1/settings/decision-backfill", Read, Input::None, "The realm's decision backfill and staleness settings."),
+        op!("settings.decision_backfill.put", "settings", "PUT" "/api/v1/settings/decision-backfill", Write, Input::Body(schema::<crate::decision_backfill::Config>), "Set the realm's decision backfill and staleness settings."),
         op!("sessions.find", "sessions", "GET" "/api/v1/sessions/{id}/matches", Read, Input::Query(schema::<FindQuery>), "Finds text in one session (and its side chats).", choices = &[("id", "sessions.list")]),
         op!("sessions.search", "sessions", "GET" "/api/v1/search", Read, Input::Query(schema::<api::SearchQuery>), "Searches every session's messages, tool calls and outputs."),
         op!("commands.list", "settings", "GET" "/api/v1/commands", Read, Input::Query(schema::<ForSession>), "Slash commands available (for a session, by its labels)."),
@@ -704,6 +707,8 @@ fn build() -> Vec<Op> {
         op!("decisions.list", "decisions", "GET" "/api/v1/decisions", Read, Input::Query(schema::<DecisionQuery>), "Decisions (open by default): what waits first, then by priority."),
         op!("decisions.count", "decisions", "GET" "/api/v1/decisions/count", Read, Input::None, "How many actionable decisions are open, excluding housekeeping."),
         op!("decisions.stats", "decisions", "GET" "/api/v1/decisions/stats", Read, Input::None, "Decision counts, median time to answer, and lifecycle and review metrics in your realm."),
+        op!("decisions.backfill.status", "decisions", "GET" "/api/v1/decisions/backfill", Read, Input::None, "Read decision backfill status in your realm without starting a model run."),
+        op!("decisions.backfill.start", "decisions", "POST" "/api/v1/decisions/backfill", Write, Input::None, "Browser-user only: start a bounded decision backfill in your realm."),
         op!("decisions.review_recommended", "decisions", "POST" "/api/v1/decisions/review-recommended", Write, Input::Body(schema::<crate::decisions::ReviewBatch>), "Browser-user only: answer selected Review cards with their exact stored recommendations; include the displayed updated_at for each card."),
         op!("decisions.close_stale", "decisions", "POST" "/api/v1/decisions/close-stale", Write, Input::Body(schema::<crate::decisions::DecisionBatch>), "Browser-user only: close selected stale requests without answering them."),
         op!("decisions.get", "decisions", "GET" "/api/v1/decisions/{id}", Read, Input::None, "A decision: its case, options or form, context, and answer.", choices = &[("id", "decisions.list")]),
@@ -1546,6 +1551,24 @@ mod tests {
             assert_eq!(scope(name), Some(Scope::Realm), "{name}");
             let Via::Http { method, path } = op.via else { panic!("{name} must be an HTTP operation") };
             assert_eq!(route_scope(method, &path.replace("{id}", "42")), Scope::Realm, "{name}");
+        }
+    }
+
+    #[test]
+    fn decision_backfill_effects_and_scopes() {
+        let backfill = "/api/v1/decisions/backfill";
+        let settings = "/api/v1/settings/decision-backfill";
+        for (name, method, path, effect) in [
+            ("decisions.backfill.status", "GET", backfill, Effect::Read),
+            ("decisions.backfill.start", "POST", backfill, Effect::Write),
+            ("settings.decision_backfill.get", "GET", settings, Effect::Read),
+            ("settings.decision_backfill.put", "PUT", settings, Effect::Write),
+        ] {
+            let op = find(name).unwrap();
+            assert_eq!(op.effect, effect, "{name}");
+            assert_eq!(op.via, Via::Http { method, path }, "{name}");
+            assert_eq!(scope(name), Some(Scope::Realm), "{name}");
+            assert_eq!(route_scope(method, path), Scope::Realm, "{name}");
         }
     }
 
