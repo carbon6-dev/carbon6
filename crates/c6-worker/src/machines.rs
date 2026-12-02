@@ -883,23 +883,43 @@ mod tests {
         let stop = CancellationToken::new();
         let sampling = tokio::spawn(run(worker.clone(), tx, stop.clone()));
 
-        let telemetry = c6_testkit::within("critical machine telemetry", rx.recv()).await.unwrap();
-        assert!(matches!(telemetry.msg, Some(worker_msg::Msg::MachineSample(_))));
-        let request = c6_testkit::within("the build folder archive refresh", rx.recv()).await.unwrap();
-        let Some(worker_msg::Msg::HeadCall(request)) = request.msg else { panic!("expected the archive refresh") };
+        // Telemetry is bulk traffic; interactive RPCs may overtake it when
+        // both are queued. Require the sample without imposing cross-lane FIFO.
+        async fn next_call(rx: &mut c6_link::Receiver<WorkerMsg>, sampled: &mut bool) -> c6_proto::HeadCall {
+            c6_testkit::within("the next guardian RPC", async {
+                loop {
+                    match rx.recv().await.unwrap().msg {
+                        Some(worker_msg::Msg::MachineSample(sample)) => {
+                            let sample: MachineSample = serde_json::from_slice(&sample.sample_json).unwrap();
+                            assert_eq!(sample.disks[0].available, 1);
+                            *sampled = true;
+                        }
+                        Some(worker_msg::Msg::HeadCall(call)) => return call,
+                        _ => panic!("expected critical telemetry or a guardian RPC"),
+                    }
+                }
+            })
+            .await
+        }
+        let mut sampled = false;
+        let request = next_call(&mut rx, &mut sampled).await;
         assert_eq!(request.method, "build_folders.context");
         worker.link.on_call_reply(c6_proto::HeadCallReply {
             id: request.id,
             result_json: serde_json::to_vec(&serde_json::json!({"sessions": [{"session_id": "external", "archived_at_ms": 1}]})).unwrap(),
             ..Default::default()
         });
-        let pressure = c6_testkit::within("critical pressure escalation", rx.recv()).await.unwrap();
-        let Some(worker_msg::Msg::HeadCall(pressure)) = pressure.msg else { panic!("expected pressure escalation") };
+        let pressure = next_call(&mut rx, &mut sampled).await;
         assert_eq!(pressure.method, "resource_guardian.pressure");
         worker.link.on_call_reply(c6_proto::HeadCallReply { id: pressure.id, result_json: b"null".to_vec(), ..Default::default() });
-        let card = c6_testkit::within("an advisory cleanup card", rx.recv()).await.unwrap();
-        let Some(worker_msg::Msg::HeadCall(card)) = card.msg else { panic!("expected a cleanup card") };
+        let card = next_call(&mut rx, &mut sampled).await;
         assert_eq!(card.method, "build_folders.cleanup_card");
+        if !sampled {
+            let telemetry = c6_testkit::within("critical machine telemetry", rx.recv()).await.unwrap();
+            let Some(worker_msg::Msg::MachineSample(sample)) = telemetry.msg else { panic!("expected critical machine telemetry") };
+            let sample: MachineSample = serde_json::from_slice(&sample.sample_json).unwrap();
+            assert_eq!(sample.disks[0].available, 1);
+        }
         let params: serde_json::Value = serde_json::from_slice(&card.params_json).unwrap();
         assert_eq!(params["folders"][0]["path"], serde_json::json!(target));
         assert!(target.exists(), "advisory cards never delete external output");

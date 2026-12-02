@@ -56,6 +56,18 @@ fn control_goes_before_any_queued_data() {
 }
 
 #[test]
+fn guardian_rpc_can_overtake_earlier_machine_telemetry() {
+    let (tx, rx) = Outbox::new();
+    tx.try_send(WorkerMsg { msg: Some(worker_msg::Msg::MachineSample(c6_proto::MachineSample { sample_json: b"{}".to_vec() })) }).unwrap();
+    tx.push(WorkerMsg {
+        msg: Some(worker_msg::Msg::HeadCall(c6_proto::HeadCall { method: "build_folders.context".into(), ..Default::default() })),
+    })
+    .unwrap();
+    assert!(matches!(pop(&rx).unwrap().msg, Some(worker_msg::Msg::HeadCall(_))));
+    assert!(matches!(pop(&rx).unwrap().msg, Some(worker_msg::Msg::MachineSample(_))));
+}
+
+#[test]
 fn one_sessions_backlog_does_not_delay_another_session() {
     let (tx, rx) = Outbox::new();
     for i in 0..1000 {

@@ -666,7 +666,9 @@ async fn revise(st: &HeadState, d: &api::Decision, input: &Value) -> anyhow::Res
         return Ok(model_snapshot(&next));
     }
     let now = now_ms().max(d.updated_at.saturating_add(1));
-    let mut tx = st.store.pool.begin().await?;
+    // Reserve the writer before reading: a deferred WAL snapshot cannot be
+    // promoted after another writer commits, even with a busy timeout.
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
     // API reads hydrate presentation and add current session metadata; only
     // merge the editable fields back into the original stored context.
     let raw: String = sqlx::query_scalar("SELECT context FROM decisions WHERE id = ?").bind(d.id).fetch_one(&mut *tx).await?;
@@ -888,6 +890,40 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&rows[0].1).unwrap(), after);
         reopened.pool.close().await;
         head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revisions_preserve_context_while_unrelated_writers_commit() {
+        let (_dir, head, _mock, _) = routing_fixture().await;
+        let st = head.state.clone();
+        // Keep the competing writer explicit instead of relying on maintenance
+        // tasks happening to commit between the revision's read and write.
+        head.shutdown().await.unwrap();
+        let d = proposal(&st).await;
+        let writer = async {
+            for n in 0..64 {
+                let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+                sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('revision-test-writer', ?)")
+                    .bind(n.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+                tx.commit().await.unwrap();
+            }
+        };
+        let revisions = async {
+            for n in 0..16 {
+                let current = card(&st, d.id).await.unwrap();
+                revise(&st, &current, &json!({"title": format!("Revision {n}")})).await.unwrap();
+            }
+        };
+        c6_testkit::within("revisions alongside an unrelated database writer", async { tokio::join!(writer, revisions) }).await;
+        let current = card(&st, d.id).await.unwrap();
+        assert_eq!(current.title, "Revision 15");
+        assert_eq!(current.context, d.context);
+        assert_eq!(current.options, d.options);
+        assert_eq!(get(&st, d.id).await.unwrap().revisions.len(), 16);
     }
 
     #[tokio::test]

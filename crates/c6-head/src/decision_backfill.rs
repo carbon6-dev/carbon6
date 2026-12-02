@@ -556,7 +556,8 @@ async fn persist(
 ) -> anyhow::Result<bool> {
     anyhow::ensure!(before.options == next.options, "decision backfill cannot change bound option labels or actions");
     let _guard = crate::card_chat::lock(st, before.id).await;
-    let mut tx = st.store.pool.begin().await?;
+    // Read/merge/write under one writer reservation, not a stale WAL snapshot.
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
     let raw: Option<String> = sqlx::query_scalar(
         "SELECT context FROM decisions WHERE id = ? AND realm = ? AND state = 'open' AND answer IS NULL AND answered_at IS NULL AND updated_at = ?",
     ).bind(before.id).bind(&before.realm).bind(before.updated_at).fetch_optional(&mut *tx).await?;
@@ -871,6 +872,41 @@ mod tests {
         assert_eq!(crate::decisions::get(st, d.id).await.unwrap().unwrap(), answered);
         assert!(mock.requests().is_empty());
         head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_preserves_bindings_while_unrelated_writers_commit() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = head.state.clone();
+        head.shutdown().await.unwrap();
+        let d = crate::decisions::open(&st, &agent_card("Original sample."), crate::realms::HOME, "").await.unwrap();
+        let writer = async {
+            for n in 0..64 {
+                let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+                sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('backfill-test-writer', ?)")
+                    .bind(n.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+                tx.commit().await.unwrap();
+            }
+        };
+        let revisions = async {
+            for n in 0..16 {
+                let current = crate::decisions::get(&st, d.id).await.unwrap().unwrap();
+                let mut next = agent_card("Original sample.");
+                next.title = format!("Backfill revision {n}");
+                assert!(persist(&st, &current, &next, json!({"version": 1}), vec![]).await.unwrap());
+            }
+        };
+        c6_testkit::within("backfill alongside an unrelated database writer", async { tokio::join!(writer, revisions) }).await;
+        let current = crate::decisions::get(&st, d.id).await.unwrap().unwrap();
+        assert_eq!(current.title, "Backfill revision 15");
+        assert_eq!(current.options, d.options);
+        assert_eq!(current.state, "open");
+        assert!(current.answer.is_none() && current.answered_at.is_none());
+        assert_eq!(crate::card_chat::get(&st, d.id).await.unwrap().revisions.len(), 16);
     }
 
     #[tokio::test]
