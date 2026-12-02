@@ -471,3 +471,4 @@ carbon6.v1.TopologyAssignment 3 optional:string prompt
 carbon6.v1.CreateSession 61 optional:string topology_json
 carbon6.v1.CreateSession 62 optional:string topology_role_json
 carbon6.v1.CreateSession 63 optional:string topology_prompt
+carbon6.v1.CreateSession 64 repeated:string running_capabilities

@@ -148,6 +148,39 @@ mod tests {
     use prost::Message;
 
     #[test]
+    fn capability_scope_is_additive_for_older_worker_codecs() {
+        // Frozen subset of the pre-tag-64 worker schema. Its contract still
+        // carries the head's filtering even when the new ancestry hint is lost.
+        #[derive(Clone, PartialEq, Message)]
+        struct OlderCreateSession {
+            #[prost(string, tag = "2")]
+            cwd: String,
+            #[prost(string, optional, tag = "54")]
+            project_contract_json: Option<String>,
+            #[prost(string, optional, tag = "55")]
+            project_contract_prompt: Option<String>,
+        }
+        let current = CreateSession {
+            cwd: "/fixture".into(),
+            project_contract_json: Some(r#"{"content":{"capabilities":[]}}"#.into()),
+            project_contract_prompt: Some("Perform the declared procedure directly.".into()),
+            running_capabilities: vec!["inspect widget".into(), "check CI".into()],
+            ..Default::default()
+        };
+        let encoded = current.encode_to_vec();
+        let older = OlderCreateSession::decode(encoded.as_slice()).unwrap();
+        assert_eq!(older.cwd, current.cwd);
+        assert_eq!(older.project_contract_json, current.project_contract_json);
+        assert_eq!(older.project_contract_prompt, current.project_contract_prompt);
+        let older_bytes = older.encode_to_vec();
+        let upgraded = CreateSession::decode(older_bytes.as_slice()).unwrap();
+        assert!(upgraded.running_capabilities.is_empty());
+        assert_eq!(upgraded.project_contract_json, current.project_contract_json);
+        assert_eq!(upgraded.project_contract_prompt, current.project_contract_prompt);
+        assert_eq!(CreateSession::decode(encoded.as_slice()).unwrap().running_capabilities, current.running_capabilities);
+    }
+
+    #[test]
     fn derived_refresh_cannot_replace_session_state() {
         let model = ModelSpec { connection_id: "own".into(), model: "chosen".into(), ..Default::default() };
         let mut spec = CreateSession {
