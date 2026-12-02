@@ -27,6 +27,26 @@
   and await the specific rendered state (or controlled animation clock), not
   `isVisible()` followed later by a click or a generic network-idle signal.
 
+## Pressure advice and held-process ownership
+
+Use injected resource samples, never stress the host to exercise pressure.
+Agent starts and continuations must proceed immediately under extreme load,
+memory pressure and nearly full disks, with one quiet advisory per observed
+episode per session. Test a healthy sample between episodes, missing or slow
+samples, top-level and child turns, messages and report wakes. macOS advice
+uses CPU utilization and memory pressure, never load average; Linux load per
+core remains advisory. Journal write failures must return an error before
+model dispatch, without a pressure retry loop or partial input consumption.
+Foreground kit tools and head-dispatched kit jobs have no soft disk gate either;
+unpolled cancellation still prevents runtime setup.
+
+Held shell/native-process fixtures must own their process groups with an RAII
+guard. Drop must kill the whole group, not just the shell, on normal return,
+assertion failure and panic, before removing its temporary directory. Cover
+descendant cleanup and panic explicitly. Never leave `until [ -f … ]` loops
+or their `sleep` children running in deleted fixture directories. This fixture
+ownership rule does not change held processes belonging to live sessions.
+
 ## Push-oriented workflows
 
 Subagent completion regressions in worker `session`/`journal` tests and

@@ -43,6 +43,7 @@ async fn background_tasks_keep_a_session_running() {
         .await
         .unwrap();
     let p = project.path();
+    let gate = crate::shell_gate::ShellGate::new();
     // Keep completion reports held until explicitly released, so the status
     // assertions do not race the automatic merge timer.
     http.put(format!("{api}/settings/subagent-limits"))
@@ -52,7 +53,7 @@ async fn background_tasks_keep_a_session_running() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let wait_for = |f: &str| format!("until [ -f {f} ]; do sleep 0.05; done; echo {f}");
+    let wait_for = |f: &str| gate.command(&p.join(f), &format!("echo {f}"));
     mock.push(Reply::ToolCalls(vec![
         ("bash".into(), json!({"command": wait_for("build-done"), "run_in_background": true}).to_string()),
         ("bash".into(), json!({"command": wait_for("server-done"), "run_in_background": true, "notify": false}).to_string()),

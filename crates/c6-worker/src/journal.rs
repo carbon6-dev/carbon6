@@ -839,21 +839,6 @@ impl Journal {
             .flatten())
     }
 
-    pub(crate) async fn reject_queued_launches(&self, session: &str, epoch: u64, ids: &[String], reason: &str) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin().await?;
-        check_ownership_in(&mut tx, session, epoch).await?;
-        for id in ids {
-            sqlx::query("INSERT OR IGNORE INTO applied_commands (command_id, session_id, rejection) VALUES (?, ?, ?)")
-                .bind(id)
-                .bind(session)
-                .bind(reason)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Confirm one reset and every retry authorized before its confirmation
     /// atomically. A retry waiting in the actor's mailbox must not reset again
     /// over resumed input, or lose its durable ownership to another retry.

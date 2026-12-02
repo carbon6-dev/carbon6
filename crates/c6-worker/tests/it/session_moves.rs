@@ -604,12 +604,14 @@ async fn destination_realm_revoked_during_prepare_prevents_adoption() {
 async fn active_background_task_prevents_cross_worker_move_until_stopped() {
     let env = Env::new().await;
     let prompt = "Start a background reader that waits for an explicit stop";
+    let shell_gate = crate::shell_gate::ShellGate::new();
+    let wait = shell_gate.command(Path::new("move-test-unreleased"), "exit 0");
     env.mock.push_about(
         prompt,
         Reply::ToolCalls(vec![(
             "bash".into(),
             json!({
-                "command": "mkfifo move-test.fifo && exec cat move-test.fifo",
+                "command": format!("touch move-test-ready && {{ {wait}; }}"),
                 "run_in_background": true,
                 "notify": false,
             })
@@ -622,9 +624,9 @@ async fn active_background_task_prevents_cross_worker_move_until_stopped() {
     env.ended(id, 1).await;
     let task = format!("sessions/{id}/tasks/bg1");
     let before = env.placements(id).await;
-    let fifo = Path::new(before[0]["cwd"].as_str().unwrap()).join("move-test.fifo");
-    eventually("the background task to create its FIFO and report running", async || {
-        (fifo.exists()
+    let ready = Path::new(before[0]["cwd"].as_str().unwrap()).join("move-test-ready");
+    eventually("the background task to create its marker and report running", async || {
+        (ready.exists()
             && env.events(id).await.iter().any(
                 |event| matches!(&event.kind, EventKind::BackgroundTask { task_id, state, .. } if task_id == "bg1" && state == "started"),
             )
@@ -648,7 +650,7 @@ async fn active_background_task_prevents_cross_worker_move_until_stopped() {
         .then_some(())
     })
     .await;
-    std::fs::remove_file(fifo).unwrap();
+    std::fs::remove_file(ready).unwrap();
 
     assert_eq!(state, "failed", "{reason:?}");
     assert!(reason.as_deref().is_some_and(|reason| reason.contains("running background tasks")), "{reason:?}");

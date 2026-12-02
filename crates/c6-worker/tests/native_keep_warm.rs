@@ -1,5 +1,5 @@
 //! Exercise the native actor's maintenance loop with real provider requests.
-//! A FIFO, rather than a sleep, keeps the shell task alive; only Tokio's
+//! A fixture-controlled gate keeps the shell task alive; only Tokio's
 //! injected clock advances the cache deadlines.
 
 use std::sync::{
@@ -19,6 +19,9 @@ use c6_worker::{
     session::SessionManager,
 };
 use serde_json::{Value, json};
+
+#[path = "support/shell_gate.rs"]
+mod shell_gate;
 
 const SID: &str = "warm";
 const INTERVAL: Duration = Duration::from_secs(55 * 60);
@@ -54,28 +57,13 @@ impl LocalHead for Head {
 }
 
 struct Fixture {
+    gate: shell_gate::ShellGate,
     dir: tempfile::TempDir,
     journal: Arc<Journal>,
     manager: SessionManager,
     mock: MockLlm,
     head: Arc<Head>,
     _provider: Option<Provider>,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        // A held shell intentionally survives runtime shutdown. Clean it up
-        // even when a failed assertion prevents releasing the FIFO normally.
-        if let Ok(tasks) = std::fs::read_dir(self.dir.path().join("held").join(SID)) {
-            for task in tasks.flatten() {
-                let metadata =
-                    std::fs::read(task.path().join("meta.json")).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-                if let Some(pgid) = metadata.and_then(|value| value["pgid"].as_i64()).filter(|pgid| *pgid > 0) {
-                    let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid as i32), nix::sys::signal::Signal::SIGTERM);
-                }
-            }
-        }
-    }
 }
 
 // MockLlm deliberately spaces SSE frames using Tokio timers. Give it its own
@@ -160,7 +148,7 @@ impl Fixture {
             dir.path().join("worktrees"),
             c6_worker::ResourceMeasurement::default,
         );
-        Self { dir, journal, manager, mock, head, _provider: None }
+        Self { gate: shell_gate::ShellGate::new(), dir, journal, manager, mock, head, _provider: None }
     }
 
     async fn input(&self) {
@@ -213,11 +201,9 @@ impl Fixture {
     }
 
     async fn start_background(&self) {
-        let fifo = self.dir.path().join("release");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
         self.mock.push(Reply::ToolCalls(vec![(
             "bash".into(),
-            json!({"command": format!("cat '{}'", fifo.display()), "run_in_background":true}).to_string(),
+            json!({"command": self.gate.command(&self.dir.path().join("release"), "echo done"), "run_in_background":true}).to_string(),
         )]));
         self.mock.push(Reply::Text("The work is running.".into()));
         self.input().await;
@@ -228,8 +214,7 @@ impl Fixture {
     async fn finish_background(&self) {
         let turns = self.events().await.iter().filter(|e| matches!(&e.kind, Some(session_event::Kind::TurnEnded(_)))).count();
         self.mock.push(Reply::Text("The work finished.".into()));
-        let fifo = self.dir.path().join("release");
-        tokio::task::spawn_blocking(move || std::fs::write(fifo, "done\n")).await.unwrap().unwrap();
+        std::fs::write(self.dir.path().join("release"), "").unwrap();
         let deadline = Instant::now() + c6_testkit::wait::deadline();
         loop {
             if self.events().await.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::BackgroundTask(t)) if t.state == "finished"))

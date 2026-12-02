@@ -85,13 +85,18 @@ is governed by the evidence policy. Keep the **50-hop** ceiling as a last resort
 Use the default maximum subagent depth of **5** and default `max_running` of
 **0** (no count cap). An explicitly configured running count limit still applies.
 
-Independently, check the executing worker's available memory and system load
-before starting or continuing a subagent. If measured headroom is insufficient,
-show that the work is queued because the worker is busy, and retry automatically
-when headroom returns. Waiting must remain cancellable. A local pressure signal
-does not predict resources used by future tools or measure a remote SSH host;
-it is not an out-of-memory guarantee or a reason to interrupt useful running
-work. A busy worker is not evidence of a runaway session.
+Resource pressure is information, never admission. Starts and continuations
+(including messages, report delivery and wakes) must proceed: blocking the
+agent that could relieve pressure can deadlock the worker. Record one quiet
+notice per observed pressure episode per session and show resource warnings on
+Machines. On macOS use CPU utilization and memory pressure for advice, not raw
+load average (which includes I/O and kernel waits); Linux load per core is an
+advisory signal. The memory floor and disk-percentage floor are heuristics,
+not hard safety guarantees, so neither refuses agent work. A journal write
+failure still fails the write before unrecorded work reaches a model; existing
+durable recovery protects already accepted work. A local signal does not
+predict future tools or measure an SSH host. A busy worker is not evidence of
+a runaway session.
 
 ## Verification
 

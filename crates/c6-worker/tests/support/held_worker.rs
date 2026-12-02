@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 use c6_testkit::within;
 use c6_worker::{ConnState, Identity, Worker, conn};
@@ -12,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 pub struct HeldWorker {
     pub id: String,
+    worker: Weak<Worker>,
     state: Option<PathBuf>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -23,7 +25,7 @@ impl HeldWorker {
         let (ready, attached) = oneshot::channel();
         // Arm cleanup BEFORE opening a journal or starting any worker task:
         // a panic/cancellation during startup must still join and clean up.
-        let mut fixture = Self { id: String::new(), state: Some(state.to_owned()), stop: Some(stop), thread: None };
+        let mut fixture = Self { id: String::new(), worker: Weak::new(), state: Some(state.to_owned()), stop: Some(stop), thread: None };
         let state = state.to_owned();
         fixture.thread = Some(std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -33,6 +35,7 @@ impl HeldWorker {
                         .await
                         .unwrap();
                 let id = worker.identity.meta.worker_id.to_string();
+                let handle = Arc::downgrade(&worker);
                 let (tx, mut rx) = watch::channel(ConnState::Connecting);
                 tokio::spawn(conn::run(worker, tx, CancellationToken::new()));
                 tokio::select! {
@@ -41,14 +44,26 @@ impl HeldWorker {
                         attached.unwrap();
                     }
                 }
-                let _ = ready.send(id);
+                let _ = ready.send((id, handle));
                 let _ = stopped.await;
             });
             // Drop this entire runtime, not just its connection: all actors
             // and detached turn tasks are gone before held cleanup starts.
         }));
-        fixture.id = within("the fixture worker's ready signal", attached).await.unwrap();
+        (fixture.id, fixture.worker) = within("the fixture worker's ready signal", attached).await.unwrap();
         fixture
+    }
+
+    // The fixture never hands out a strong reference that could outlive the
+    // runtime and keep its state lock/actors alive during cleanup or restart.
+    #[allow(dead_code)]
+    pub fn holding(&self) -> Vec<(String, String)> {
+        self.worker.upgrade().expect("fixture worker is running").sessions.holding()
+    }
+
+    #[allow(dead_code)]
+    pub fn name(&self) -> String {
+        self.worker.upgrade().expect("fixture worker is running").identity.meta.worker_name.clone()
     }
 
     pub fn stop(mut self) {
@@ -61,7 +76,9 @@ impl HeldWorker {
             let _ = stop.send(());
         }
         let thread = self.thread.take().expect("fixture worker thread");
-        within("the old fixture worker runtime to stop", tokio::task::spawn_blocking(move || thread.join().unwrap())).await.unwrap();
+        // Joining before the next await closes the cancellation window where
+        // Drop could otherwise scan while an old actor can still publish.
+        thread.join().expect("old fixture worker must stop before restart");
         let next = Self::start(self.state.as_ref().expect("fixture state")).await;
         self.state.take();
         next
@@ -104,25 +121,51 @@ async fn clean_held(state: &Path) -> anyhow::Result<()> {
     };
     let mut records = Vec::new();
     let mut sessions = HashSet::new();
+    let mut errors = Vec::new();
     for entry in entries {
-        let path = entry?.path();
-        let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(path.join("meta.json"))?)?;
-        let session = meta["session"].as_str().ok_or_else(|| anyhow::anyhow!("fixture held session is missing"))?.to_owned();
-        let pg = i32::try_from(meta["pgid"].as_i64().ok_or_else(|| anyhow::anyhow!("fixture held PGID is missing"))?)?;
-        anyhow::ensure!(pg > 0, "fixture held PGID must be positive");
-        sessions.insert(session);
-        records.push((path, Pid::from_raw(pg)));
+        let record = (|| -> anyhow::Result<_> {
+            let path = entry?.path();
+            let bytes = match std::fs::read(path.join("meta.json")) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None), // Unpublished stub.
+                Err(error) => return Err(error.into()),
+            };
+            let meta: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let session = meta["session"].as_str().ok_or_else(|| anyhow::anyhow!("fixture held session is missing"))?.to_owned();
+            let pg = i32::try_from(meta["pgid"].as_i64().ok_or_else(|| anyhow::anyhow!("fixture held PGID is missing"))?)?;
+            anyhow::ensure!(pg > 0, "fixture held PGID must be positive");
+            Ok(Some((session, path, Pid::from_raw(pg))))
+        })();
+        match record {
+            Ok(Some((session, path, pg))) => {
+                sessions.insert(session);
+                records.push((path, pg));
+            }
+            Ok(None) => {}
+            Err(error) => errors.push(format!("reading fixture held record: {error:#}")),
+        }
     }
     let journal = c6_worker::journal::Journal::open(&state.join("journal.db")).await?;
     for session in sessions {
         // Production helper revalidates ownership before signaling and
         // requires whole-group ESRCH; saved fixture PIDs alone never suffice.
-        c6_worker::claude_code::stop_held_for_rewind(&held, &session, &journal).await?;
-        anyhow::ensure!(journal.claude_processes(&session).await?.is_empty(), "fixture retains a tracked Claude group");
+        match c6_worker::claude_code::stop_held_for_rewind(&held, &session, &journal).await {
+            Ok(()) => match journal.claude_processes(&session).await {
+                Ok(groups) if groups.is_empty() => {}
+                Ok(groups) => errors.push(format!("fixture session {session} retains tracked Claude groups: {groups:?}")),
+                Err(error) => errors.push(format!("checking fixture session {session}: {error:#}")),
+            },
+            Err(error) => errors.push(format!("stopping fixture session {session}: {error:#}")),
+        }
     }
     for (path, pg) in records {
-        anyhow::ensure!(killpg(pg, None) == Err(nix::errno::Errno::ESRCH), "fixture Claude group {pg} is still present");
-        anyhow::ensure!(!path.exists(), "fixture held metadata survived cleanup: {}", path.display());
+        if killpg(pg, None) != Err(nix::errno::Errno::ESRCH) {
+            errors.push(format!("fixture Claude group {pg} is still present"));
+        }
+        if path.exists() {
+            errors.push(format!("fixture held metadata survived cleanup: {}", path.display()));
+        }
     }
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())
 }

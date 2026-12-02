@@ -61,16 +61,7 @@ async fn kit_job_registered(
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
     anyhow::ensure!(worker.runs_kit_jobs(), "this worker doesn't run kit jobs (C6_KIT_JOBS=off)");
-    worker
-        .sessions
-        .launch_pressure
-        .wait_disk_with(cancel, || {
-            if let Some(job) = worker.kit_cancels.lock().unwrap().get_mut(id) {
-                job.status = "queued: disk nearly full";
-            }
-        })
-        .await
-        .map_err(|e| anyhow!(e))?;
+    anyhow::ensure!(!cancel.is_cancelled(), "kit job was stopped before it started");
     if let Some(job) = worker.kit_cancels.lock().unwrap().get_mut(id) {
         job.status = "running";
     }
@@ -921,11 +912,11 @@ async fn ssh_check(target: &str) -> anyhow::Result<Value> {
 }
 
 #[cfg(test)]
-mod kit_admission_tests {
+mod kit_registration_tests {
     use super::*;
 
     #[tokio::test]
-    async fn cancelled_queued_and_unpolled_jobs_never_reach_the_runtime() {
+    async fn cancelled_and_abandoned_unpolled_jobs_never_reach_the_runtime() {
         let dir = tempfile::tempdir().unwrap();
         let identity = crate::Identity {
             meta: crate::identity::IdentityMeta {
@@ -938,42 +929,19 @@ mod kit_admission_tests {
             cert_pem: String::new(),
             ca_pem: String::new(),
         };
-        let full = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let worker = Worker::open_with_resource_sampler(dir.path(), identity, {
-            let full = full.clone();
-            move || crate::ResourceMeasurement { disk_nearly_full: full.load(std::sync::atomic::Ordering::Relaxed), ..Default::default() }
+        let worker = Worker::open_with_resource_sampler(dir.path(), identity, || crate::ResourceMeasurement {
+            disk_nearly_full: true,
+            ..Default::default()
         })
         .await
         .unwrap();
         worker.overrides.lock().unwrap().kit_jobs = Some(true);
-        for poll in [false, true] {
-            full.store(true, std::sync::atomic::Ordering::Relaxed);
-            let job = kit_job(worker.clone(), json!({"job_id": "queued-job"}));
-            tokio::pin!(job);
-            let status = handle(&worker, "kit.status", json!({"job_id": "queued-job"})).await.unwrap();
-            assert_eq!(status["status"], "starting", "registered before the job future is polled");
-            if poll {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    loop {
-                        assert!(futures::poll!(job.as_mut()).is_pending());
-                        let status = handle(&worker, "kit.status", json!({"job_id": "queued-job"})).await.unwrap();
-                        if status["status"] == "queued: disk nearly full" {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .unwrap();
-                let status = handle(&worker, "kit.status", json!({"job_id": "queued-job"})).await.unwrap();
-                assert_eq!(status["status"], "queued: disk nearly full");
-            }
-            assert_eq!(handle(&worker, "kit.cancel", json!({"job_id": "queued-job"})).await.unwrap()["cancelled"], true);
-            // Space returns after abandonment: it must not resurrect the job.
-            full.store(false, std::sync::atomic::Ordering::Relaxed);
-            assert!(job.await.unwrap_err().to_string().contains("stopped before it started"));
-            assert!(handle(&worker, "kit.status", json!({"job_id": "queued-job"})).await.unwrap()["status"].is_null());
-        }
+        let job = kit_job(worker.clone(), json!({"job_id": "cancelled-job"}));
+        let status = handle(&worker, "kit.status", json!({"job_id": "cancelled-job"})).await.unwrap();
+        assert_eq!(status["status"], "starting", "registered before the job future is polled");
+        assert_eq!(handle(&worker, "kit.cancel", json!({"job_id": "cancelled-job"})).await.unwrap()["cancelled"], true);
+        assert!(job.await.unwrap_err().to_string().contains("stopped before it started"));
+        assert!(handle(&worker, "kit.status", json!({"job_id": "cancelled-job"})).await.unwrap()["status"].is_null());
         let abandoned = kit_job(worker.clone(), json!({"job_id": "unpolled-job"}));
         drop(abandoned);
         assert!(handle(&worker, "kit.status", json!({"job_id": "unpolled-job"})).await.unwrap()["status"].is_null());

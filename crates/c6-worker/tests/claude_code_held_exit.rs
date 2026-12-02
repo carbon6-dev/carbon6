@@ -12,20 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-struct Cleanup(std::path::PathBuf);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        for entry in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
-            if let Ok(bytes) = std::fs::read(entry.path().join("meta.json"))
-                && let Ok(meta) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(pg) = meta["pgid"].as_i64()
-            {
-                let _ = killpg(Pid::from_raw(pg as i32), Signal::SIGKILL);
-            }
-        }
-    }
-}
+#[path = "support/held_worker.rs"]
+mod held_worker;
 
 #[tokio::test]
 async fn held_exit_fails_the_running_turn_and_reaps_the_wrapper() {
@@ -66,14 +54,7 @@ done
     let http = reqwest::Client::new();
     let e = c6_head::api::new_enrollment(&head.state, None).await.unwrap();
     enroll::enroll(&e.token).await.unwrap().save(state.path()).unwrap();
-    let worker =
-        Worker::open_with_resource_sampler(state.path(), Identity::load(state.path()).unwrap(), c6_worker::ResourceMeasurement::default)
-            .await
-            .unwrap();
-    let (tx, mut rx) = watch::channel(ConnState::Connecting);
-    let stop = CancellationToken::new();
-    tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));
-    c6_testkit::within("worker attached", rx.wait_for(|s| matches!(s, ConnState::Attached { .. }))).await.unwrap();
+    let worker = held_worker::HeldWorker::start(state.path()).await;
     let cc: Value = http
         .post(format!("{api}/connections"))
         .json(&json!({"kind":"claude_code","name":"cc","base_url":""}))
@@ -84,7 +65,6 @@ done
         .await
         .unwrap();
     let held = state.path().join("claude/held");
-    let _cleanup = Cleanup(held.clone());
     for mode in ["cli_exit", "running_signal", "idle_signal"] {
         let idle = mode == "idle_signal";
         let wrapper_signal = mode != "cli_exit";
@@ -92,7 +72,7 @@ done
         nix::unistd::mkfifo(&project.path().join("gate"), nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
         let s: Value = http
             .post(format!("{api}/sessions"))
-            .json(&json!({"worker_id":worker.identity.meta.worker_id.0,
+            .json(&json!({"worker_id":worker.id,
                 "cwd":project.path().display().to_string(), "connection_id":cc["id"], "model":"default", "prompt":if idle { "IDLE" } else { "Work" }}))
             .send()
             .await
@@ -123,7 +103,7 @@ done
         if idle {
             eventually("the first turn to complete before killing its idle held wrapper", async || {
                 (events().await.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { reason: TurnEndReason::Completed, .. }))
-                    && worker.sessions.holding().iter().all(|(s, what)| s != id || what != "a turn"))
+                    && worker.holding().iter().all(|(s, what)| s != id || what != "a turn"))
                 .then_some(())
             })
             .await;
@@ -159,7 +139,7 @@ done
             let ev = eventually("a new input to complete after idle runtime cleanup", async || {
                 let ev = events().await;
                 (ev.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { turn: 2, reason: TurnEndReason::Completed }))
-                    && worker.sessions.holding().iter().all(|(s, what)| s != id || what != "a turn"))
+                    && worker.holding().iter().all(|(s, what)| s != id || what != "a turn"))
                 .then_some(ev)
             })
             .await;
@@ -191,12 +171,12 @@ done
             assert!(!dir.join("code").exists(), "SIGTERM must exercise exit without the wrapper's code file");
         }
         eventually("failed turn releases its running hold", async || {
-            worker.sessions.holding().iter().all(|(s, what)| s != id || what != "a turn").then_some(())
+            worker.holding().iter().all(|(s, what)| s != id || what != "a turn").then_some(())
         })
         .await;
     }
     held_subagent_exit_wakes_parent(&head, &http, &api, &worker, &cc, &held).await;
-    stop.cancel();
+    worker.stop();
     head.shutdown().await.unwrap();
 }
 
@@ -207,7 +187,7 @@ async fn held_subagent_exit_wakes_parent(
     head: &c6_head::Head,
     http: &reqwest::Client,
     api: &str,
-    child_worker: &Worker,
+    child_worker: &held_worker::HeldWorker,
     cc: &Value,
     held: &std::path::Path,
 ) {
@@ -245,7 +225,7 @@ async fn held_subagent_exit_wakes_parent(
     let response = http
         .put(format!("{api}/settings/templates"))
         .json(&json!([{
-            "name":"held-child", "workers":[child_worker.identity.meta.worker_name], "cwd":child_dir.path().canonicalize().unwrap(),
+            "name":"held-child", "workers":[child_worker.name()], "cwd":child_dir.path().canonicalize().unwrap(),
             "connection":cc["id"], "model":"default", "agents":true, "prompt":"{{input}}"
         }]))
         .send()

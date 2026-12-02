@@ -8,10 +8,11 @@ use std::path::Path;
 use c6_api::{EventKind, Session, SessionDetail, SessionStatus, TurnEndReason};
 use c6_head::HeadConfig;
 use c6_testkit::{MockLlm, Reply, eventually};
-use c6_worker::{ConnState, Identity, Worker, conn, enroll};
+use c6_worker::enroll;
 use serde_json::{Value, json};
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+
+#[path = "support/held_worker.rs"]
+mod held_worker;
 
 /// A `claude` that speaks MCP to the server its `--mcp-config` names (with
 /// curl): it lists the tools, then calls `Task` on the session's alias default,
@@ -71,14 +72,7 @@ async fn claude_code_delegates_to_carbon6_subagents() {
     let state = tempfile::tempdir().unwrap();
     let e = c6_head::api::new_enrollment(&head.state, None).await.unwrap();
     enroll::enroll(&e.token).await.unwrap().save(state.path()).unwrap();
-    let worker =
-        Worker::open_with_resource_sampler(state.path(), Identity::load(state.path()).unwrap(), c6_worker::ResourceMeasurement::default)
-            .await
-            .unwrap();
-    let (tx, mut rx) = watch::channel(ConnState::Connecting);
-    let stop = CancellationToken::new();
-    tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));
-    c6_testkit::within("the worker to attach", rx.wait_for(|s| matches!(s, ConnState::Attached { .. }))).await.unwrap();
+    let worker = held_worker::HeldWorker::start(state.path()).await;
 
     let add =
         async |body: Value| -> Value { http.post(format!("{api}/connections")).json(&body).send().await.unwrap().json().await.unwrap() };
@@ -102,7 +96,7 @@ async fn claude_code_delegates_to_carbon6_subagents() {
     std::fs::write(project.path().join("report.md"), "# Findings\n").unwrap();
     let s: Value = http
         .post(format!("{api}/sessions"))
-        .json(&json!({"worker_id": worker.identity.meta.worker_id.0, "cwd": project.path().display().to_string(),
+        .json(&json!({"worker_id": worker.id, "cwd": project.path().display().to_string(),
             "connection_id": cc["id"], "prompt": "delegate"}))
         .send()
         .await
@@ -232,6 +226,6 @@ async fn claude_code_delegates_to_carbon6_subagents() {
     assert_eq!(requests.len(), 3, "{}", mock.log());
     let names: Vec<&str> = requests[2]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["read", "publish_file"]);
-    stop.cancel();
+    worker.stop();
     head.shutdown().await.unwrap();
 }

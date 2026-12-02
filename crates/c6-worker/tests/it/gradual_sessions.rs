@@ -289,7 +289,9 @@ async fn a_running_background_task_prevents_moving_an_idle_session() {
     let source_dir = source.path().canonicalize().unwrap();
     let destination_dir = destination.path().canonicalize().unwrap();
     let prompt = "Start a quiet background task";
-    script_bash(&env, prompt, json!({"command": "exec sleep 60", "run_in_background": true, "notify": false}));
+    let shell_gate = crate::shell_gate::ShellGate::new();
+    let command = shell_gate.command(&source_dir.join("unreleased"), "exit 0");
+    script_bash(&env, prompt, json!({"command": command, "run_in_background": true, "notify": false}));
     let session = env.start(&source_dir, prompt).await;
     let id = &session.id;
     env.ended(id, 1).await;

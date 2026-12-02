@@ -551,12 +551,11 @@ async fn an_update_waits_for_background_work_and_says_on_what() {
         .unwrap();
 
     // A build awaited, and a server not to be waited for; then the turn ends.
-    // Keep the fixture's name in argv[0] after bash execs sleep, so the
-    // cleanup below also finds the actual process, not just its shell.
-    let (build, server) = (
-        format!("exec -a 'sleep 6001 # {}' sleep 6001", bin.path().display()),
-        format!("exec -a 'sleep 6002 # {}' sleep 6002", bin.path().display()),
-    );
+    // Keep the descriptions distinguishable without using a process-wide
+    // command-line search to clean up the detached fixtures.
+    let shell_gate = crate::shell_gate::ShellGate::new();
+    let wait = shell_gate.command(&bin.path().join("unreleased"), "exit 0");
+    let (build, server) = (format!(": 'fixture sleep 6001'; {wait}"), format!(": 'fixture sleep 6002'; {wait}"));
     mock.push(Reply::ToolCalls(vec![
         ("bash".into(), json!({"command": build, "run_in_background": true}).to_string()),
         ("bash".into(), json!({"command": server, "run_in_background": true, "notify": false}).to_string()),
@@ -601,7 +600,5 @@ async fn an_update_waits_for_background_work_and_says_on_what() {
     c6_testkit::within("the restart", stop.cancelled()).await;
     assert!(worker.update.restart_requested());
     assert_eq!(std::fs::read_to_string(&c6w).unwrap(), format!("c6w {v}"));
-    // The test's own processes (named by its folder) end with it.
-    let _ = std::process::Command::new("pkill").args(["-f", &bin.path().display().to_string()]).status();
     head.shutdown().await.unwrap();
 }

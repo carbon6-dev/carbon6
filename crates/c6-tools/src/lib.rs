@@ -190,7 +190,6 @@ pub trait HeadCaller: Send + Sync {
 pub struct SessionTools {
     pub polling: Mutex<subscriptions::PollingDetector>,
     polling_note: Mutex<String>,
-    kit_admission: Mutex<Option<Arc<dyn kits::Admission>>>,
     cwd: Mutex<PathBuf>,
     pub background: Background,
     subagents: Mutex<Option<Arc<dyn Subagents>>>,
@@ -231,7 +230,6 @@ impl SessionTools {
         Self {
             polling: Mutex::default(),
             polling_note: Mutex::new(subscriptions::POLLING_NOTE.into()),
-            kit_admission: Mutex::default(),
             cwd: Mutex::new(cwd),
             seen: Mutex::default(),
             background: Background::with_secrets(secrets.clone(), ssh.clone()),
@@ -269,14 +267,6 @@ impl SessionTools {
 
     pub fn polling_note(&self) -> String {
         self.polling_note.lock().unwrap().clone()
-    }
-
-    pub fn set_kit_admission(&self, admission: Arc<dyn kits::Admission>) {
-        *self.kit_admission.lock().unwrap() = Some(admission);
-    }
-
-    pub fn kit_admission(&self) -> Option<Arc<dyn kits::Admission>> {
-        self.kit_admission.lock().unwrap().clone()
     }
 
     pub fn memory(&self) -> Option<MemorySink> {

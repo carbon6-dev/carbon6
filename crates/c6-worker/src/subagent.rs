@@ -502,7 +502,9 @@ impl Subagents for Runner {
         // On Claude Code: a Claude Code session of its own, with Claude Code's
         // tools and prompt (carbon6's tools reach it over the bridge).
         let on_claude_code = model_spec.connection_kind == "claude_code";
-        let admission = self.wait_for_headroom(&cancel, true).await?;
+        if cancel.is_cancelled() {
+            return Err("subagent was stopped before it started".into());
+        }
         let limits = self.check_depth()?;
         let _working = self.permit(&root, limits.running as usize)?;
         // An alias retains its stable ID in the child spec. Its provider
@@ -723,7 +725,7 @@ impl Subagents for Runner {
             delegated_by: parent_call_id.to_owned(),
             ..Default::default()
         };
-        self.delegate(&child_id, &child, input, cancel, Some(admission)).await
+        self.delegate(&child_id, &child, input, cancel).await
     }
 
     async fn running(&self, to: &str) -> Result<bool, String> {
@@ -739,7 +741,7 @@ impl Subagents for Runner {
         let events =
             self.parent.manager.journal().events_after(&self.parent.session_id, 0, u32::MAX).await.map_err(|e| format!("{e:#}"))?;
         // A provider may reuse tool IDs. While this invocation is still
-        // waiting for admission, do not attach its task to an older child.
+        // setting up its delegation, do not attach its task to an older child.
         let invocation = events
             .iter()
             .rev()
@@ -895,23 +897,25 @@ impl Subagents for Runner {
         // Running: the message joins its turn; the report comes as it would.
         let running = p.manager.is_running(child_id);
         if running && background.is_none() {
-            child.send(crate::session::ActorMsg::Delegate(Box::new(input), None, None)).map_err(|_| format!("subagent {to} stopped"))?;
+            child.send(crate::session::ActorMsg::Delegate(Box::new(input), None)).map_err(|_| format!("subagent {to} stopped"))?;
             return Ok(None);
         }
         if running {
             // Steering joins already admitted work: it needs a report waiter,
-            // not another launch permit or a second resource admission.
+            // not another launch permit.
             self.link_continuation(&spawn, call_id, background).await?;
-            return self.delegate(child_id, &child, input, cancel, None).await.map(Some);
+            return self.delegate(child_id, &child, input, cancel).await.map(Some);
         }
         let root = p.spec.delegation.as_ref().map_or(p.session_id.as_str(), |d| d.root_session_id.as_str()).to_owned();
-        let admission = self.wait_for_headroom(&cancel, false).await?;
+        if cancel.is_cancelled() {
+            return Err("subagent continuation cancelled".into());
+        }
         let limits = self.check_depth()?;
         let _working = self.permit(&root, limits.running as usize)?;
         // A background invocation has its own waiter even if the child
         // became busy since the tool checked. Link that waiter before input.
         self.link_continuation(&spawn, call_id, background).await?;
-        self.delegate(child_id, &child, input, cancel, Some(admission)).await.map(Some)
+        self.delegate(child_id, &child, input, cancel).await.map(Some)
     }
 
     async fn peek(&self, to: &str) -> Result<String, String> {
@@ -935,21 +939,6 @@ impl Runner {
             return Err("this session is as deep as subagents nest; it may not start or continue subagents".into());
         }
         Ok(limits)
-    }
-
-    async fn wait_for_headroom(&self, cancel: &CancellationToken, new_work: bool) -> Result<crate::resource_pressure::Admission, String> {
-        let p = &self.parent;
-        let writer = p.log.as_ref();
-        let gate = if p.started.ssh_target.is_empty() {
-            p.manager.launch_pressure.scoped(std::path::Path::new(&p.started.cwd))
-        } else {
-            (*p.manager.launch_pressure).clone()
-        };
-        if new_work {
-            gate.wait(cancel, move |pressure| pressure.announce(writer)).await
-        } else {
-            gate.wait_continue(cancel, move |pressure| pressure.announce(writer)).await
-        }
     }
 
     /// Counts a delegation against its tree's limit while it runs.
@@ -1064,7 +1053,6 @@ impl Runner {
         child: &tokio::sync::mpsc::UnboundedSender<crate::session::ActorMsg>,
         input: PendingInput,
         cancel: CancellationToken,
-        admission: Option<crate::resource_pressure::Admission>,
     ) -> Result<String, String> {
         let p = &self.parent;
         let call_id = input.delegated_by.clone();
@@ -1087,7 +1075,7 @@ impl Runner {
             .map_err(|e| format!("could not record the local subagent wait: {e:#}"))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         child
-            .send(crate::session::ActorMsg::Delegate(Box::new(input), Some(tx), admission))
+            .send(crate::session::ActorMsg::Delegate(Box::new(input), Some(tx)))
             .map_err(|_| "the subagent stopped before it started".to_owned())?;
         // Stopping the parent's turn (or this background task) stops the
         // subagent's turn; its log keeps what it did. The delegation's

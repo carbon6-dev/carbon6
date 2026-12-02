@@ -279,12 +279,12 @@ async fn journal_failure_keeps_a_background_completion_before_its_first_event() 
     env.enroll(state.path()).await;
     let (worker, stop) = run_worker(state.path()).await;
     let project = tempfile::tempdir().unwrap();
-    let fifo = project.path().join("finish");
-    assert!(tokio::process::Command::new("mkfifo").arg(&fifo).status().await.unwrap().success());
+    let release = project.path().join("finish");
+    let shell_gate = crate::shell_gate::ShellGate::new();
     env.mock.push(Reply::ToolCalls(vec![(
         "bash".into(),
         json!({
-            "command": "read line < finish; printf '%s\\n' \"$line\"", "run_in_background": true
+            "command": shell_gate.command(&release, "printf 'completion output\\n'"), "run_in_background": true
         })
         .to_string(),
     )]));
@@ -306,13 +306,7 @@ async fn journal_failure_keeps_a_background_completion_before_its_first_event() 
     .execute(&db)
     .await
     .unwrap();
-    let mut release = tokio::process::Command::new("sh")
-        .args(["-c", "printf 'completion output\\n' > \"$1\"", "release-gate"])
-        .arg(fifo)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    assert!(c6_testkit::within("the background command to read its gate", release.wait()).await.unwrap().success());
+    std::fs::write(&release, "").unwrap();
     eventually("recovery to close the turn after its completion callback failed", async || {
         env.events(&id)
             .await
@@ -519,9 +513,10 @@ async fn a_background_command_outlives_a_worker_restart() {
     let (first, stop_first) = first_rt.spawn(async move { run_worker(&st).await }).await.unwrap();
     let project = tempfile::tempdir().unwrap();
     let gate = project.path().join("gate");
+    let shell_gate = crate::shell_gate::ShellGate::new();
     // Its output ("early-line", "late-line") differs from its text.
-    let command =
-        format!("printf 'early-%s\\n' line; while [ ! -f {} ]; do sleep 0.05; done; printf 'late-%s\\n' line; exit 3", gate.display());
+    let wait = shell_gate.command(&gate, "printf 'late-%s\\n' line; exit 3");
+    let command = format!("printf 'early-%s\\n' line; {wait}");
     env.mock.push(Reply::ToolCalls(vec![("bash".into(), json!({"command": command, "run_in_background": true}).to_string())]));
     env.mock.push(Reply::Text("started it".into()));
     let id = env.create(&first, project.path(), "run the long job").await;

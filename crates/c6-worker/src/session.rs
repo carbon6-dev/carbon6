@@ -364,7 +364,7 @@ pub(crate) enum ActorMsg {
     /// expansion, mentions or prompt hooks) and say how its turn ended.
     /// Without a sender it joins the running turn (or starts one), and the
     /// report goes to the parent as a notice unless a call waits on it.
-    Delegate(Box<PendingInput>, Option<tokio::sync::oneshot::Sender<Outcome>>, Option<crate::resource_pressure::Admission>),
+    Delegate(Box<PendingInput>, Option<tokio::sync::oneshot::Sender<Outcome>>),
     /// What a subagent did in a turn no call waited on, for its parent.
     ChildReport {
         command_id: String,
@@ -2511,7 +2511,6 @@ impl SessionManager {
         } else if spec.topology_json.is_some() {
             session_tools.background.set_command_guard(self.role_guard.guard(session_id));
         }
-        session_tools.set_kit_admission(launch_pressure.clone());
         configure_subscriptions(&session_tools, &spec);
         session_tools.background.set_shell_owner(self.journal.shell_owner(session_id, &on_behalf_of));
         // Unlogged starts still own IDs. Reserve before exposing tools, not
@@ -2645,7 +2644,6 @@ impl SessionManager {
             needs_config_rebuild,
             spec,
             launch_pressure,
-            disk_admitted: turns > 0,
             session_tools,
             hooks,
             policies,
@@ -4055,8 +4053,6 @@ struct Actor {
     needs_config_rebuild: bool,
     spec: CreateSession,
     launch_pressure: Arc<crate::resource_pressure::Gate>,
-    /// Disk admission is for a new child, not subsequent turns or recovery.
-    disk_admitted: bool,
     started: SessionStarted,
     session_tools: Arc<SessionTools>,
     hooks: Option<Arc<crate::hooks::HookRunner>>,
@@ -4754,8 +4750,6 @@ impl Actor {
         let mut adoption = None::<HeldAdoptionRecovery>;
         let adoption_budget = recovery_budget(self.spec.session_recovery_seconds);
         let adoption_writer = self.writer.clone();
-        let mut launch_queued = false;
-        let mut launch_admission = None::<(String, crate::resource_pressure::Admission)>;
         let mut maintenance_running = false;
         let mut cache_warm_job: Option<CacheWarmJob> = None;
         let mut cache_warm_key: Option<CacheWarmKey> = None;
@@ -4889,35 +4883,11 @@ impl Actor {
             // deliverable there (including instructions to finish that work).
             // The top-of-loop boundary installs pending configuration before
             // dispatch as soon as replacing that process is safe.
-            // New children require disk, memory and load admission. Existing
-            // child turns retain memory/load admission, but disk recovery
-            // resumes at its small headroom threshold, not the new-work 5%.
-            // A fresh Runner admission is good once for its queued input.
-            let pressure = if can_start && crate::subagent::depth_of(&self.spec) > 0 {
-                let admitted = launch_admission.take().is_some_and(|(id, admission)| {
-                    self.inbox.lock().unwrap().queue.iter().any(|(input, _)| input.command_id == id)
-                        && admission.redeem(!self.disk_admitted)
-                });
-                if admitted {
-                    None
-                } else if self.disk_admitted {
-                    self.launch_pressure.try_continue().err()
-                } else {
-                    self.launch_pressure.try_start().err()
-                }
-            } else {
-                None
-            };
-            if let Some(pressure) = pressure {
-                if !launch_queued && pressure != crate::resource_pressure::Pressure::Sampling {
-                    launch_queued = true;
-                    pressure.announce(&self.writer).await;
-                }
-            } else {
-                launch_queued = false;
-            }
-            let launch_retry = pressure.map(|_| crate::resource_pressure::retry_at());
-            if can_start && pressure.is_none() {
+            // Pressure is information, never admission. The work that clears
+            // pressure must be able to start, including top-level turns and
+            // continuations delivered by reports, messages, and wakes.
+            if can_start {
+                self.launch_pressure.advise(&self.writer).await;
                 let switch = self.inbox.lock().unwrap().next_switch();
                 if let Some((command_id, model)) = switch {
                     self.handoff_announced = false;
@@ -4989,7 +4959,7 @@ impl Actor {
                             return;
                         }
                         // A checkout may release its sender without writing (e.g.
-                        // cancelled SendMessage admission or a liveness read).
+                        // cancelled SendMessage or a liveness read).
                         dormant_retry = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                     }
                     Ok(_) => {}
@@ -5131,6 +5101,9 @@ impl Actor {
                             }
                         }
                         let wakes_wait = is_wait_waking_message(&input) && !self.inbox.lock().unwrap().seen.contains(&input.command_id);
+                        if turn_running {
+                            self.launch_pressure.advise(&self.writer).await;
+                        }
                         let held = if direct { std::mem::take(&mut self.deferred) } else { Vec::new() };
                         let command_id = input.command_id.clone();
                         // Send now in carbon6's own loop: the turn stops (it takes
@@ -5167,13 +5140,6 @@ impl Actor {
                         if let Some((_, cancel)) = running.as_ref() {
                             cancel.cancel();
                             self.stopping |= self.runs_claude_code();
-                        } else if launch_queued {
-                            // An interrupt while waiting for worker headroom
-                            // must not leave the parent's launch running later.
-                            if let Err(error) = self.interrupt_queued_launch().await {
-                                error!(session = %self.writer.session_id, %error, "stopping a queued subagent launch");
-                                return;
-                            }
                         }
                         if matches!(msg, ActorMsg::InterruptDelegation) {
                             let background = &self.session_tools.background;
@@ -5194,10 +5160,10 @@ impl Actor {
                             cancel.cancel();
                         }
                     }
-                    Some(ActorMsg::Delegate(input, done, admission)) => {
+                    Some(ActorMsg::Delegate(input, done)) => {
                         let wakes_wait = !self.inbox.lock().unwrap().seen.contains(&input.command_id);
-                        if (running.is_none() || maintenance_running) && let Some(admission) = admission {
-                            launch_admission = Some((input.command_id.clone(), admission));
+                        if turn_running {
+                            self.launch_pressure.advise(&self.writer).await;
                         }
                         if let Some(done) = done {
                             self.waiting.push((input.command_id.clone(), done));
@@ -5732,7 +5698,6 @@ impl Actor {
                         if released { return; }
                     }
                 },
-                _ = tokio::time::sleep_until(launch_retry.unwrap_or_else(tokio::time::Instant::now)), if launch_retry.is_some() => {}
                 _ = tokio::time::sleep_until(dormant_retry.unwrap_or_else(tokio::time::Instant::now)), if dormant_retry.is_some() => {}
                 result = async { (&mut cache_warm_job.as_mut().expect("checked").0).await }, if cache_warm_job.is_some() => {
                     cache_warm_job = None;
@@ -5847,7 +5812,7 @@ impl Actor {
                                 Ok(true) => {
                                     // The external CLI has already started native
                                     // work; this attaches a recorder, not a dispatch.
-                                    launch_admission = None;
+                                    self.launch_pressure.advise(&self.writer).await;
                                     *running = Some(self.start_turn());
                                     self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                                 }
@@ -6754,6 +6719,9 @@ impl Actor {
                 self.unrecorded_notices.push((input, wake));
             }
             return Err(e);
+        }
+        if busy {
+            self.launch_pressure.advise(&self.writer).await;
         }
         self.deliver_notice(input, busy, wake, true).await
     }
@@ -7865,47 +7833,6 @@ impl Actor {
         claude_code_system_prompt(&self.spec, &labels, tools)
     }
 
-    async fn interrupt_queued_launch(&mut self) -> anyhow::Result<()> {
-        // An explicit local delegation may already have a waiter even
-        // though its admission expired before dispatch. Settle it without
-        // dropping or publishing a head command it never had.
-        {
-            let mut inbox = self.inbox.lock().unwrap();
-            let mut waiting = std::mem::take(&mut self.waiting);
-            for (id, done) in waiting.drain(..) {
-                if matches!(inbox.remove(&id), QueueOp::Cancelled) {
-                    let _ = done.send(Outcome { reason: TurnEndReason::Interrupted, report: String::new(), error: String::new() });
-                } else {
-                    self.waiting.push((id, done));
-                }
-            }
-        }
-        // Head-created inputs have UUID command IDs. Leave internal inputs
-        // (e.g. a background report) in the inbox for the next turn.
-        let ids: Vec<_> = self
-            .inbox
-            .lock()
-            .unwrap()
-            .queue
-            .iter()
-            .filter(|(input, _)| uuid::Uuid::parse_str(&input.command_id).is_ok())
-            .map(|(input, _)| input.command_id.clone())
-            .collect();
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let reason = "subagent was stopped while queued for worker headroom";
-        let session = &self.writer.session_id;
-        let epoch = self.writer.ownership_epoch;
-        self.journal.reject_queued_launches(session, epoch, &ids, reason).await?;
-        let mut inbox = self.inbox.lock().unwrap();
-        for id in &ids {
-            inbox.remove(id);
-            self.link.reject_owned(session, id, reason, epoch);
-        }
-        Ok(())
-    }
-
     /// Quiet maintenance owns the same supervised slot as a turn, so cleanup
     /// can wait without blocking the mailbox or allowing adoption/rewind over
     /// its process group. It never takes input or changes the turn counter.
@@ -8000,7 +7927,6 @@ impl Actor {
     }
 
     fn start_turn(&mut self) -> (TurnTask, CancellationToken) {
-        self.disk_admitted = true;
         self.writer.set_activity(c6_proto::SessionActivityKind::Unspecified);
         self.turns += 1;
         let turn = self.turns;
@@ -9872,7 +9798,9 @@ impl EventSink for Writer {
             .enumerate()
             .map(|(offset, kind)| SessionEvent { seq: *next + offset as u64, ts_ms: self.now_ms(), kind: Some(kind) })
             .collect();
-        self.journal_result(self.journal.append_turn_owned(&self.session_id, &events, self.ownership_epoch).await).await?;
+        self.journal_result(self.journal.append_turn_owned(&self.session_id, &events, self.ownership_epoch).await)
+            .await
+            .context("worker journal could not record the turn; agent work was not sent")?;
         for event in &events {
             self.cache_observation.lock().unwrap().observe(event);
         }
@@ -12798,7 +12726,7 @@ mod notice_tests {
         })
         .await;
         // Holding this checkout models SendMessage's gap between resolving the
-        // actor and enqueueing, including headroom/permit and report setup.
+        // actor and enqueueing, including permit and report setup.
         assert!(manager.active().contains(&"child".into()));
         let (checked, ack) = tokio::sync::oneshot::channel();
         child.send(ActorMsg::TaskFence(checked)).unwrap();
@@ -12828,7 +12756,6 @@ mod notice_tests {
             .send(ActorMsg::Delegate(
                 Box::new(PendingInput { command_id: "second".into(), text: "Continue the synthetic task.".into(), ..Default::default() }),
                 Some(report),
-                None,
             ))
             .unwrap();
         let outcome = c6_testkit::within("the resumed delegation's oneshot report", done).await.unwrap();
@@ -12862,7 +12789,7 @@ mod notice_tests {
                 ..Default::default()
             };
             let message = if local {
-                ActorMsg::Delegate(Box::new(input), None, None)
+                ActorMsg::Delegate(Box::new(input), None)
             } else {
                 ActorMsg::Input(
                     Box::new(input),
@@ -13296,7 +13223,7 @@ mod notice_tests {
     }
 
     #[tokio::test]
-    async fn depth_positive_disk_recovery_resumes_below_new_work_floor_but_preserves_load_admission() {
+    async fn depth_positive_disk_recovery_resumes_despite_advisory_pressure() {
         disk_full_recovery(true, true).await;
     }
 
@@ -13316,13 +13243,14 @@ mod notice_tests {
             }
         }
         let (dir, mut manager, mock) = idle_session().await;
-        let admission_stage = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pressure_stage = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if child {
             manager.launch_pressure = Arc::new(crate::resource_pressure::Gate::immediate({
-                let stage = admission_stage.clone();
+                let stage = pressure_stage.clone();
                 move || crate::ResourceMeasurement {
-                    disk_nearly_full: stage.load(Ordering::SeqCst) > 0,
-                    load: Some(if stage.load(Ordering::SeqCst) == 1 { 2.0 } else { 0.0 }),
+                    disk_nearly_full: stage.load(Ordering::SeqCst),
+                    memory_pressure: stage.load(Ordering::SeqCst),
+                    load: Some(if stage.load(Ordering::SeqCst) { 8.7 } else { 0.0 }),
                     ..Default::default()
                 }
             }));
@@ -13372,7 +13300,7 @@ mod notice_tests {
             None
         };
         let full = Arc::new(AtomicBool::new(true));
-        admission_stage.store(1, Ordering::SeqCst);
+        pressure_stage.store(true, Ordering::SeqCst);
         manager.journal.inject_recovery_error(13, full.clone());
         manager.journal.inject_append_shmsize("report #2.").await;
         let actor = manager.actors.lock().unwrap().get("held").unwrap().clone();
@@ -13416,29 +13344,9 @@ mod notice_tests {
             // must now complete without manually advancing their retry and
             // acquire deadlines while they await external I/O.
             tokio::time::resume();
-            if child {
-                // Recovery is complete but continuation must still wait for
-                // high load. Disk remains below 5% throughout this proof.
-                let watchdog = std::time::Instant::now() + c6_testkit::wait::deadline();
-                loop {
-                    let events = manager.journal.events_after("held", 0, u32::MAX).await.unwrap();
-                    if events.iter().any(|e| {
-                        matches!(&e.kind,
-                        Some(session_event::Kind::Notice(n)) if n.message == crate::resource_pressure::Pressure::Load.message())
-                    }) {
-                        break;
-                    }
-                    assert!(std::time::Instant::now() < watchdog, "recovered child did not reach memory/load-only admission");
-                    tokio::task::yield_now().await;
-                }
-                assert_eq!(mock.requests().len(), 1, "high load must still hold the continuation");
-                admission_stage.store(2, Ordering::SeqCst);
-                assert_eq!(
-                    manager.launch_pressure.try_start(),
-                    Err(crate::resource_pressure::Pressure::Disk),
-                    "new work still waits below 5%"
-                );
-            }
+            // The injected sample remains pressured throughout recovery.
+            // Neither a low disk percentage nor memory/load advice can hold
+            // the continuation once SQLite can write again.
             let events = logged(&manager, |events| {
                 events.iter().any(|e| {
                     matches!(&e.kind,
@@ -16807,6 +16715,32 @@ mod writer_tests {
     }
 
     #[tokio::test]
+    async fn journal_full_refuses_turn_immediately_without_pressure_wait_or_partial_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+        let started = SessionEvent { seq: 1, kind: Some(session_event::Kind::Started(SessionStarted::default())), ..Default::default() };
+        journal.create_session("s", &CreateSession::default(), &started).await.unwrap();
+        let writer = Arc::new(Writer::new("s".into(), journal.clone(), Arc::new(HeadLink::default()), 2));
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let input =
+            PendingInput { command_id: "journal-full".into(), text: "synthetic unwritable journal input".into(), ..Default::default() };
+        inbox.lock().unwrap().in_flight.push_back(input.clone());
+        let sink = TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence: None, contract: None };
+        // Real SQLITE_FULL returned by SQLite, without exhausting the host.
+        journal.inject_append_error("synthetic unwritable journal input", 13).await;
+        let error = c6_testkit::within("an immediate journal failure, not a pressure wait", sink.start_turn(1, &[input.clone()]))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("worker journal could not record the turn; agent work was not sent"));
+        assert!(writer.resource_failure.load(Ordering::Acquire));
+        assert_eq!(journal.events_after("s", 0, u32::MAX).await.unwrap(), [started]);
+        assert!(journal.open_turns().await.unwrap().is_empty());
+        assert!(!journal.is_applied(&input.command_id).await.unwrap());
+        assert_eq!(inbox.lock().unwrap().in_flight.iter().cloned().collect::<Vec<_>>(), [input]);
+        assert_eq!(*writer.next_seq.lock().await, 2);
+    }
+
+    #[tokio::test]
     async fn initial_turn_failure_keeps_the_whole_unsent_batch() {
         for fail_boundary in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -17000,7 +16934,7 @@ mod inbox_tests {
         sqlx::query(trigger).execute(&mut fault).await.unwrap();
         let (done, outcome) = tokio::sync::oneshot::channel();
         let delegated = PendingInput { delegated_by: "parent-call".into(), ..input("delegated-input", "do not redeliver me") };
-        child.tx.send(ActorMsg::Delegate(Box::new(delegated), Some(done), None)).unwrap();
+        child.tx.send(ActorMsg::Delegate(Box::new(delegated), Some(done))).unwrap();
 
         c6_testkit::eventually("delegate ran into the failed append", async || {
             let attempted = if fail_turn_start {
@@ -17139,8 +17073,7 @@ mod steering_wait_tests {
         assert!(output.content.contains("next step"));
         let started = notices.recv().await.unwrap();
         assert_eq!(started.state, c6_tools::TaskState::Started);
-        let Some(ActorMsg::Delegate(input, Some(done), admission)) = child.recv().await else { panic!("expected a report-owning steer") };
-        assert!(admission.is_none(), "the running turn is already admitted");
+        let Some(ActorMsg::Delegate(input, Some(done))) = child.recv().await else { panic!("expected a report-owning steer") };
         assert_eq!(input.text, "Update the summary.");
         assert_eq!(input.delegated_by, "steer");
         assert!(notices.try_recv().is_err(), "the report has not arrived yet");

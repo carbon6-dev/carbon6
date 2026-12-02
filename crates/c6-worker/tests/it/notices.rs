@@ -141,14 +141,14 @@ fn refers_to_spending(text: &str) -> bool {
     text.contains("spend") || text.contains("budget") || text.contains("token")
 }
 
-fn shell_tasks(files: &[&str]) -> Reply {
+fn shell_tasks(gate: &crate::shell_gate::ShellGate, project: &Path, files: &[&str]) -> Reply {
     Reply::ToolCalls(
         files
             .iter()
             .map(|f| {
                 (
                     "bash".into(),
-                    json!({"command": format!("until [ -f {f} ]; do sleep 0.05; done; echo {f} done"),
+                    json!({"command": gate.command(&project.join(f), &format!("echo {f} done")),
             "run_in_background": true})
                     .to_string(),
                 )
@@ -173,8 +173,9 @@ async fn spending_pause(refresh_only: bool) {
     const HELD: [&str; 2] = ["task:bg2:finished", "task:bg3:finished"];
     let env = Env::new(json!({"notice_tokens_per_hour": BUDGET})).await;
     let (worker, stop) = run_worker(env.state.path()).await;
+    let gate = crate::shell_gate::ShellGate::new();
     let finish = |f: &str| std::fs::write(env.project.path().join(f), "").unwrap();
-    env.mock.push(shell_tasks(&["go1", "go2", "go3"]));
+    env.mock.push(shell_tasks(&gate, env.project.path(), &["go1", "go2", "go3"]));
     env.mock.push(Reply::Text("Started them.".into()));
     let id = env.create(&worker, "Start three background tasks.").await;
     let direct = env.idle(&id, 1).await;
@@ -252,7 +253,7 @@ async fn spending_pause(refresh_only: bool) {
     stop.cancel();
     drop(worker);
     let (_worker, stop) = run_worker(env.state.path()).await;
-    env.mock.push(shell_tasks(&["go4"]));
+    env.mock.push(shell_tasks(&gate, env.project.path(), &["go4"]));
     env.mock.push(Reply::Text("Saw both held completions and started another job.".into()));
     let r = env.http.post(format!("{}/sessions/{id}/notices/deliver", env.api)).send().await.unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::NO_CONTENT);
@@ -391,8 +392,9 @@ async fn a_notice_joining_a_user_turn_does_not_charge_its_tokens() {
     const BUDGET: u64 = 20;
     let env = Env::new(json!({"notice_tokens_per_hour": BUDGET})).await;
     let (worker, stop) = run_worker(env.state.path()).await;
+    let shell_gate = crate::shell_gate::ShellGate::new();
     env.mock.push(Reply::ToolCalls(["first", "second"].iter().map(|f| {
-        ("bash".into(), json!({"command": format!("until [ -f {f} ]; do sleep 0.05; done; printf '%s\\n' 'finished {f}'"), "run_in_background": true}).to_string())
+        ("bash".into(), json!({"command": shell_gate.command(&env.project.path().join(f), &format!("printf '%s\\n' 'finished {f}'")), "run_in_background": true}).to_string())
     }).collect()));
     env.mock.push(Reply::Text("Started two jobs.".into()));
     let id = env.create(&worker, "Start two background jobs.").await;

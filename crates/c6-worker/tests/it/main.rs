@@ -73,6 +73,8 @@ mod series;
 mod session;
 mod session_moves;
 mod session_specs;
+#[path = "../support/shell_gate.rs"]
+mod shell_gate;
 mod side_chat;
 mod subagent_models;
 mod subagents;

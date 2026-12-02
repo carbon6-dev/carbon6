@@ -1,60 +1,55 @@
-//! Best-effort admission from the worker's current local resources. This
-//! cannot predict the resources a model, tool, or an SSH host will need later.
+//! Best-effort advice from local worker resources. Neither agent turns nor kit
+//! jobs wait for these measurements.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 const MIB: u64 = 1024 * 1024;
-const START_WINDOW: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(1);
+pub(crate) const MACHINE_ADVISORY_KEY: &str = "worker_advisory";
+const USING_MACOS_CPU: bool = cfg!(target_os = "macos");
 
 #[derive(Clone, Copy, Default)]
 pub struct Measurement {
-    /// True when a relevant writable partition is below its admission floor.
+    /// True when a relevant writable partition is below its advisory floor.
     pub disk_nearly_full: bool,
     // Available bytes and capacity, for the most constrained observed domain.
     pub memory: Option<(u64, u64)>,
     pub memory_pressure: bool,
     // One-minute system load divided by the system's online CPUs.
     pub load: Option<f64>,
+    // Sampler's whole-machine utilization, 0–100%.
+    pub cpu_percent: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Pressure {
-    Sampling,
-    Disk,
-    Memory,
-    Load,
-}
-
-impl Pressure {
-    pub(crate) fn message(self) -> &'static str {
-        match self {
-            Self::Sampling => "Queued: checking worker resources. Starts when the check completes.",
-            Self::Disk => "queued: disk nearly full. Starts when space is available.",
-            Self::Memory => "Queued: worker busy (memory pressure). Starts when the worker has headroom.",
-            Self::Load => "Queued: worker busy (high system load). Starts when the worker has headroom.",
+impl Measurement {
+    fn reasons(self, using_macos_cpu: bool, disk_percent: f64) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.disk_nearly_full {
+            reasons.push(format!("disk nearly full (less than {disk_percent:.1}% available)"));
         }
-    }
-
-    pub(crate) async fn announce(self, writer: &crate::session::Writer) {
-        use c6_agent::EventSink;
-        use c6_proto::{Notice, session_event};
-        let notice = Notice { title: "Subagent queued".into(), message: self.message().into(), priority: "low".into(), quiet: true };
-        if let Err(error) = writer.append(session_event::Kind::Notice(notice)).await {
-            tracing::warn!(session = %writer.session_id, %error, "recording subagent admission delay");
+        if let Some((available, capacity)) = self.memory.filter(|&(_, capacity)| capacity > 0) {
+            let memory_status =
+                if available < floor(capacity) { Some("low available memory") } else { self.memory_pressure.then_some("memory pressure") };
+            if let Some(status) = memory_status {
+                reasons.push(format!("{status} ({available} of {capacity} bytes available)"));
+            }
+        } else if self.memory_pressure {
+            reasons.push("memory pressure reported by OS".into());
         }
+        if using_macos_cpu {
+            if let Some(cpu) = self.cpu_percent.filter(|cpu| cpu.is_finite() && *cpu >= 90.0) {
+                reasons.push(format!("high CPU utilization ({cpu:.1}%)"));
+            }
+        } else if let Some(load) = self.load.filter(|load| load.is_finite() && *load >= 1.25) {
+            reasons.push(format!("high system load ({load:.1}/core)"));
+        }
+        reasons
     }
-}
-
-#[derive(Default)]
-struct State {
-    starts: VecDeque<Instant>,
 }
 
 #[derive(Default)]
@@ -113,7 +108,8 @@ struct Scope {
 type DiskMeasure = dyn Fn(&Path, f64) -> bool + Send + Sync;
 
 struct Shared {
-    state: Mutex<State>,
+    advised_sessions: Mutex<BTreeSet<String>>,
+    macos_sample: Mutex<Option<(Instant, Measurement)>>,
     global: Arc<Probe>,
     disk_percent: Arc<std::sync::atomic::AtomicU64>,
     paths: Vec<PathBuf>,
@@ -126,16 +122,6 @@ struct Shared {
 pub(crate) struct Gate {
     shared: Arc<Shared>,
     scope: Option<Arc<Scope>>,
-}
-
-/// A charged start can be handed from Runner to its child once. Delayed
-/// setup cannot redeem it after the gate's startup accounting has expired.
-pub(crate) struct Admission(Instant, bool);
-
-impl Admission {
-    pub(crate) fn redeem(self, needs_disk: bool) -> bool {
-        self.0.elapsed() < START_WINDOW && (!needs_disk || self.1)
-    }
 }
 
 impl Default for Gate {
@@ -168,12 +154,12 @@ impl Gate {
         gate
     }
 
-    /// Original folders and externally mounted worktrees need admission on
+    /// Original folders and externally mounted worktrees need a disk check on
     /// their own filesystem, not just the partition containing the journal.
     /// A view checks only this cwd plus the mandatory global paths. Views of
     /// the same cwd share a probe; their last drop retires its registration,
     /// even if an OS call is still blocked. Never aggregate cwd checks into
-    /// global admission: an unrelated session must not inherit this disk.
+    /// global advice: an unrelated session must not inherit this disk.
     pub(crate) fn scoped(&self, path: &Path) -> Self {
         let Some(measure) = self.shared.disk_measure.clone().filter(|_| path.is_absolute()) else { return self.clone() };
         let mut scopes = self.shared.scopes.lock().unwrap();
@@ -209,37 +195,11 @@ impl Gate {
         self.shared.disk_percent.store(percent.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_disk(&self, cancel: &CancellationToken) -> Result<(), String> {
-        self.wait_disk_with(cancel, || {}).await
-    }
-
-    pub(crate) async fn wait_disk_with(&self, cancel: &CancellationToken, queued: impl FnOnce() + Send) -> Result<(), String> {
-        let mut queued = Some(queued);
-        loop {
-            if cancel.is_cancelled() {
-                return Err("kit job was stopped before it started".into());
-            }
-            match self.measurement() {
-                Ok(m) if !m.disk_nearly_full => return Ok(()),
-                Ok(_) => {
-                    if let Some(queued) = queued.take() {
-                        queued();
-                    }
-                }
-                Err(_) => {}
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => return Err("kit job was stopped before it started".into()),
-                _ = tokio::time::sleep(RETRY) => {}
-            }
-        }
-    }
-
     pub(crate) fn new(measure: impl Fn() -> Measurement + Send + Sync + 'static) -> Self {
         Self {
             shared: Arc::new(Shared {
-                state: Mutex::default(),
+                advised_sessions: Mutex::default(),
+                macos_sample: Mutex::default(),
                 global: Arc::new(Probe {
                     cache: Mutex::default(),
                     measure: Arc::new(measure),
@@ -262,106 +222,92 @@ impl Gate {
         gate
     }
 
-    fn measurement(&self) -> Result<Measurement, Pressure> {
-        let version = self.shared.disk_percent.load(std::sync::atomic::Ordering::Relaxed);
+    fn measurements(&self, version: u64) -> (Option<Measurement>, Option<Option<Measurement>>) {
         let global = self.shared.global.snapshot(version);
         let scoped = self.scope.as_ref().map(|scope| scope.probe.snapshot(version));
-        // A known full partition wins over a different pending probe, so the
-        // caller can show the useful disk queue reason immediately.
+        (global, scoped)
+    }
+
+    #[cfg(test)]
+    fn disk_full(&self) -> Option<bool> {
+        let version = self.shared.disk_percent.load(std::sync::atomic::Ordering::Relaxed);
+        let (global, scoped) = self.measurements(version);
         if global.is_some_and(|m| m.disk_nearly_full) || scoped.flatten().is_some_and(|m| m.disk_nearly_full) {
-            return Ok(Measurement { disk_nearly_full: true, ..global.unwrap_or_default() });
-        }
-        if scoped.is_some_and(|m| m.is_none()) {
-            return Err(Pressure::Sampling);
-        }
-        global.ok_or(Pressure::Sampling)
-    }
-
-    /// Budget briefly against starts that may not be visible in the sample
-    /// yet. Never retain a reservation for a whole (possibly nested) turn.
-    pub(crate) fn try_start(&self) -> Result<(), Pressure> {
-        self.try_turn(true)
-    }
-
-    pub(crate) fn try_continue(&self) -> Result<(), Pressure> {
-        self.try_turn(false)
-    }
-
-    fn try_turn(&self, new_work: bool) -> Result<(), Pressure> {
-        let now = Instant::now();
-        let m = if new_work {
-            self.measurement()?
+            Some(true)
         } else {
-            // Continuations retain memory/load admission, but neither the
-            // new-work disk floor nor an unrelated pending cwd probe may
-            // prevent a recovered existing session from making progress.
-            self.shared.global.snapshot(self.shared.disk_percent.load(std::sync::atomic::Ordering::Relaxed)).ok_or(Pressure::Sampling)?
+            (global.is_some() && !matches!(scoped, Some(None))).then_some(false)
+        }
+    }
+
+    /// Check the cache and kick off a bounded refresh, never wait for a probe.
+    /// A quiet journal notice does not participate in the turn's result.
+    pub(crate) async fn advise(&self, writer: &crate::session::Writer) {
+        use c6_agent::EventSink;
+        use c6_proto::{Notice, session_event};
+        let Some(message) = self.session_advice(&writer.session_id, USING_MACOS_CPU) else { return };
+        let notice = Notice { title: "Worker resource pressure".into(), message, priority: "low".into(), quiet: true };
+        if let Err(error) = writer.append(session_event::Kind::Notice(notice)).await {
+            tracing::warn!(session = %writer.session_id, %error, "recording worker resource advisory");
+        }
+    }
+
+    fn session_advice(&self, session_id: &str, using_macos_cpu: bool) -> Option<String> {
+        let mut advised = self.shared.advised_sessions.lock().unwrap();
+        let version = self.shared.disk_percent.load(std::sync::atomic::Ordering::Relaxed);
+        let (global, scoped) = self.measurements(version);
+        let mut m = global.unwrap_or_default();
+        m.disk_nearly_full |= scoped.flatten().is_some_and(|m| m.disk_nearly_full);
+        if using_macos_cpu {
+            // Reuse the Machines sampler's utilization deltas, not loadavg.
+            if let Some((at, observed)) = *self.shared.macos_sample.lock().unwrap()
+                && at.elapsed() <= Duration::from_secs(30)
+            {
+                m.cpu_percent = m.cpu_percent.or(observed.cpu_percent);
+                m.memory = m.memory.or(observed.memory);
+            }
+        }
+        let reasons = m.reasons(using_macos_cpu, f64::from_bits(version));
+        if reasons.is_empty() {
+            // Loading or a failed probe is not an observation of recovery.
+            if global.is_some() && !matches!(scoped, Some(None)) && (!using_macos_cpu || m.cpu_percent.is_some()) {
+                advised.remove(session_id);
+            }
+            return None;
+        }
+        if advised.contains(session_id) {
+            return None;
+        }
+        advised.insert(session_id.to_owned());
+        Some(format!("{}; started anyway.", reasons.join(", ")))
+    }
+
+    /// Surface the same advisory in Machines using its periodic telemetry.
+    /// `sample` includes only the disks relevant to this worker and its cwd scopes.
+    pub(crate) fn machine_advice(&self, sample: &c6_api::machines::MachineSample) -> Option<String> {
+        let version = self.shared.disk_percent.load(std::sync::atomic::Ordering::Relaxed);
+        let observed = Measurement {
+            disk_nearly_full: sample.disks.iter().any(|d| below_disk_floor(d.available, d.total, f64::from_bits(version))),
+            memory: (sample.memory_total > 0).then_some((sample.memory_available, sample.memory_total)),
+            load: (sample.cpu_count > 0).then(|| sample.load[0] / sample.cpu_count as f64),
+            cpu_percent: (sample.cpu_count > 0).then_some(sample.cpu_percent),
+            ..Measurement::default()
         };
-        let mut s = self.shared.state.lock().unwrap();
-        while s.starts.front().is_some_and(|at| now.saturating_duration_since(*at) >= START_WINDOW) {
-            s.starts.pop_front();
+        if USING_MACOS_CPU {
+            *self.shared.macos_sample.lock().unwrap() = Some((Instant::now(), observed));
         }
-        if new_work && m.disk_nearly_full {
-            return Err(Pressure::Disk);
+        let mut m = self.shared.global.snapshot(version).unwrap_or_default();
+        m.disk_nearly_full |= observed.disk_nearly_full;
+        m.memory = m.memory.or(observed.memory);
+        m.load = m.load.or(observed.load);
+        m.cpu_percent = m.cpu_percent.or(observed.cpu_percent);
+        let reasons = m.reasons(USING_MACOS_CPU, f64::from_bits(version));
+        if reasons.is_empty() {
+            // An idle session need not run during recovery to learn that a
+            // new episode has begun later. Periodic healthy telemetry ends
+            // the worker-wide episode for all previously advised sessions.
+            self.shared.advised_sessions.lock().unwrap().clear();
         }
-        if m.memory_pressure
-            || m.memory.is_some_and(|(available, capacity)| {
-                let allowance = (128 * MIB).min(capacity / 8).saturating_mul(1 + s.starts.len() as u64);
-                capacity == 0 || available < floor(capacity).saturating_add(allowance)
-            })
-        {
-            return Err(Pressure::Memory);
-        }
-        if m.load.is_some_and(|load| load >= 1.25) {
-            return Err(Pressure::Load);
-        }
-        if m.memory.is_some() {
-            s.starts.push_back(now);
-        }
-        Ok(())
-    }
-
-    /// The caller owns the queued work; dropping the future removes it.
-    pub(crate) async fn wait<F, Fut>(&self, cancel: &CancellationToken, queued: F) -> Result<Admission, String>
-    where
-        F: FnMut(Pressure) -> Fut + Send,
-        Fut: std::future::Future<Output = ()> + Send,
-    {
-        self.wait_turn(cancel, queued, true).await
-    }
-
-    pub(crate) async fn wait_continue<F, Fut>(&self, cancel: &CancellationToken, queued: F) -> Result<Admission, String>
-    where
-        F: FnMut(Pressure) -> Fut + Send,
-        Fut: std::future::Future<Output = ()> + Send,
-    {
-        self.wait_turn(cancel, queued, false).await
-    }
-
-    async fn wait_turn<F, Fut>(&self, cancel: &CancellationToken, mut queued: F, new_work: bool) -> Result<Admission, String>
-    where
-        F: FnMut(Pressure) -> Fut + Send,
-        Fut: std::future::Future<Output = ()> + Send,
-    {
-        let mut announced = false;
-        loop {
-            if cancel.is_cancelled() {
-                return Err("subagent was stopped before it started".into());
-            }
-            match if new_work { self.try_start() } else { self.try_continue() } {
-                Ok(()) => return Ok(Admission(Instant::now(), new_work)),
-                Err(Pressure::Sampling) => {}
-                Err(pressure) if !announced => {
-                    queued(pressure).await;
-                    announced = true;
-                }
-                Err(_) => {}
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => return Err("subagent was stopped before it started".into()),
-                _ = tokio::time::sleep(RETRY) => {}
-            }
-        }
+        (!reasons.is_empty()).then(|| reasons.join(", "))
     }
 }
 
@@ -396,50 +342,13 @@ fn disk_nearly_full(paths: &[std::path::PathBuf], percent: f64) -> bool {
     false
 }
 
-#[async_trait::async_trait]
-impl c6_tools::kits::Admission for Gate {
-    async fn wait(&self, ctx: &c6_tools::ToolCtx) -> Result<(), String> {
-        let gate = self.scoped(&ctx.session.cwd());
-        let mut announced = false;
-        loop {
-            if ctx.cancel.is_cancelled() {
-                return Err("kit job was stopped before it started".into());
-            }
-            // Kits only use disk admission, not the model-start memory budget.
-            let full = match gate.measurement() {
-                Ok(m) if !m.disk_nearly_full => return Ok(()),
-                Ok(_) => true,
-                Err(_) => false,
-            };
-            if full && !announced {
-                if let Some(sink) = ctx.session.notices() {
-                    let _ = sink.send(c6_tools::Notice {
-                        title: "Kit queued".into(),
-                        message: Pressure::Disk.message().into(),
-                        priority: "low".into(),
-                    });
-                }
-                announced = true;
-            }
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => return Err("kit job was stopped before it started".into()),
-                _ = tokio::time::sleep(RETRY) => {}
-            }
-        }
-    }
-}
-
-pub(crate) fn retry_at() -> Instant {
-    Instant::now() + RETRY
-}
-
 fn floor(capacity: u64) -> u64 {
     (capacity / 10).clamp(128 * MIB, 512 * MIB).min(capacity / 4)
 }
 
 fn system() -> Measurement {
     let mut m = Measurement::default();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         use nix::libc;
         let mut load = 0.0f64;
@@ -513,39 +422,78 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn continuations_skip_disk_but_preserve_memory_load_and_start_accounting() {
+    async fn advice_is_per_session_and_resets_only_after_a_healthy_observation() {
         let stage = Arc::new(AtomicUsize::new(0));
         let gate = Gate::immediate({
             let stage = stage.clone();
-            move || Measurement {
-                disk_nearly_full: true,
-                memory_pressure: stage.load(Ordering::Relaxed) == 0,
-                load: Some(if stage.load(Ordering::Relaxed) == 1 { 2.0 } else { 0.0 }),
-                ..Default::default()
+            move || match stage.load(Ordering::Relaxed) {
+                0 => Measurement { disk_nearly_full: true, memory: Some((64 * MIB, 4096 * MIB)), load: Some(2.0), ..Default::default() },
+                1 => Measurement { load: Some(2.0), ..Default::default() },
+                _ => Measurement::default(),
             }
         });
-        assert_eq!(gate.try_start(), Err(Pressure::Disk));
-        assert_eq!(gate.try_continue(), Err(Pressure::Memory));
+        assert_eq!(
+            gate.session_advice("a", false).as_deref(),
+            Some(
+                "disk nearly full (less than 5.0% available), low available memory (67108864 of 4294967296 bytes available), high system load (2.0/core); started anyway."
+            )
+        );
+        assert_eq!(gate.session_advice("a", false), None);
+        assert!(gate.session_advice("b", false).is_some());
+
+        // Invalidate a cached observation while a probe is in flight.
+        gate.configure_disk(Some(4.0));
+        gate.shared.global.cache.lock().unwrap().in_flight = true;
+        assert_eq!(gate.session_advice("a", false), None);
+        gate.shared.global.cache.lock().unwrap().in_flight = false;
         stage.store(1, Ordering::Relaxed);
-        tokio::time::advance(RETRY).await;
-        assert_eq!(gate.try_continue(), Err(Pressure::Load));
+        assert_eq!(gate.session_advice("a", false), None, "missing data and changed reasons are not recovery");
         stage.store(2, Ordering::Relaxed);
         tokio::time::advance(RETRY).await;
-        assert_eq!(gate.try_continue(), Ok(()));
-        let cancel = CancellationToken::new();
-        assert!(gate.wait_continue(&cancel, |_| std::future::ready(())).await.unwrap().redeem(false));
-        assert!(
-            !gate.wait_continue(&cancel, |_| std::future::ready(())).await.unwrap().redeem(true),
-            "a continuation permit cannot bypass first-start disk admission"
-        );
-        assert_eq!(gate.try_start(), Err(Pressure::Disk));
+        assert_eq!(gate.session_advice("a", false), None);
+        stage.store(1, Ordering::Relaxed);
+        tokio::time::advance(RETRY).await;
+        assert_eq!(gate.session_advice("a", false).as_deref(), Some("high system load (2.0/core); started anyway."));
+    }
 
-        let reserved =
-            Gate::immediate(|| Measurement { disk_nearly_full: true, memory: Some((600 * MIB, 4096 * MIB)), ..Default::default() });
-        assert_eq!(reserved.try_continue(), Ok(()));
-        assert_eq!(reserved.try_continue(), Err(Pressure::Memory));
-        tokio::time::advance(START_WINDOW).await;
-        assert_eq!(reserved.try_continue(), Ok(()));
+    #[test]
+    fn macos_uses_cpu_utilization_and_memory_not_load_average() {
+        let high_load = Measurement { load: Some(50.0), cpu_percent: Some(2.0), ..Default::default() };
+        assert!(high_load.reasons(true, 5.0).is_empty());
+        assert_eq!(high_load.reasons(false, 5.0), ["high system load (50.0/core)"]);
+        let busy = Measurement { load: Some(0.0), cpu_percent: Some(90.0), memory_pressure: true, ..Default::default() };
+        assert_eq!(busy.reasons(true, 5.0), ["memory pressure reported by OS", "high CPU utilization (90.0%)"]);
+        assert_eq!(busy.reasons(false, 5.0), ["memory pressure reported by OS"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_macos_cpu_sample_does_not_reset_but_healthy_telemetry_ends_episode() {
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate = Gate::immediate({
+            let busy = busy.clone();
+            move || {
+                if busy.load(Ordering::Relaxed) {
+                    Measurement { cpu_percent: Some(100.0), load: Some(2.0), ..Default::default() }
+                } else {
+                    Measurement::default()
+                }
+            }
+        });
+        assert!(gate.session_advice("idle-session", true).is_some());
+        busy.store(false, Ordering::Relaxed);
+        tokio::time::advance(RETRY).await;
+        assert_eq!(gate.session_advice("idle-session", true), None);
+        busy.store(true, Ordering::Relaxed);
+        tokio::time::advance(RETRY).await;
+        assert_eq!(gate.session_advice("idle-session", true), None, "missing CPU data is not recovery");
+
+        busy.store(false, Ordering::Relaxed);
+        tokio::time::advance(RETRY).await;
+        let healthy = c6_api::machines::MachineSample { cpu_count: 1, cpu_percent: 5.0, ..Default::default() };
+        assert!(gate.machine_advice(&healthy).is_none());
+        busy.store(true, Ordering::Relaxed);
+        tokio::time::advance(RETRY).await;
+        assert!(gate.session_advice("idle-session", true).is_some(), "periodic telemetry observed the intervening healthy episode");
     }
 
     #[tokio::test]
@@ -559,15 +507,15 @@ mod tests {
         assert!(Arc::ptr_eq(full.scope.as_ref().unwrap(), same.scope.as_ref().unwrap()));
         let healthy = gate.scoped(Path::new("/healthy"));
         tokio::time::timeout(Duration::from_secs(2), async {
-            while full.try_start() == Err(Pressure::Sampling) || healthy.try_start() == Err(Pressure::Sampling) {
+            while full.disk_full().is_none() || healthy.disk_full().is_none() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(full.try_start(), Err(Pressure::Disk));
-        assert_eq!(gate.try_start(), Ok(()), "external full disks never poison global admission");
-        assert_eq!(healthy.try_start(), Ok(()));
+        assert_eq!(full.disk_full(), Some(true));
+        assert_eq!(gate.disk_full(), Some(false), "external full disks never poison global disk checks");
+        assert_eq!(healthy.disk_full(), Some(false));
         drop(full);
         assert!(gate.disk_paths().contains(&PathBuf::from("/full")));
         drop(same);
@@ -577,7 +525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocked_measurement_is_shared_bounded_and_does_not_block_cancellation_or_locks() {
+    async fn blocked_measurement_does_not_block_advice_or_hold_cache_locks() {
         let count = Arc::new(AtomicUsize::new(0));
         let (entered, started) = tokio::sync::oneshot::channel();
         let entered = Mutex::new(Some(entered));
@@ -594,34 +542,19 @@ mod tests {
                 Measurement::default()
             }
         }));
-        assert_eq!(gate.try_start(), Err(Pressure::Sampling));
+        assert_eq!(gate.session_advice("first", USING_MACOS_CPU), None);
         started.await.unwrap();
-        let cancel = CancellationToken::new();
-        let mut waiters = Vec::new();
-        for n in 0..64 {
-            assert_eq!(gate.try_start(), Err(Pressure::Sampling));
-            let (gate, cancel) = (gate.clone(), cancel.clone());
-            waiters.push(tokio::spawn(async move {
-                if n % 2 == 0 { gate.wait_disk(&cancel).await } else { gate.wait(&cancel, |_| std::future::ready(())).await.map(|_| ()) }
-            }));
+        for _ in 0..64 {
+            assert_eq!(gate.session_advice("second", USING_MACOS_CPU), None);
         }
         assert_eq!(count.load(Ordering::Relaxed), 1);
-        assert!(gate.shared.state.try_lock().is_ok());
+        assert!(gate.shared.advised_sessions.try_lock().is_ok());
         assert!(gate.shared.global.cache.try_lock().is_ok());
         gate.configure_disk(Some(4.0));
-        tokio::task::yield_now().await;
-        cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            for waiter in waiters {
-                assert!(waiter.await.unwrap().is_err());
-            }
-        })
-        .await
-        .unwrap();
         assert_eq!(count.load(Ordering::Relaxed), 1);
         drop(release);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while gate.try_start() != Ok(()) {
+            while gate.disk_full() != Some(false) {
                 tokio::task::yield_now().await;
             }
         })
@@ -641,22 +574,22 @@ mod tests {
                 Measurement { disk_nearly_full: full.load(Ordering::Relaxed), ..Default::default() }
             }
         });
-        assert_eq!(gate.try_start(), Err(Pressure::Sampling));
+        assert_eq!(gate.disk_full(), None);
         while gate.shared.global.cache.lock().unwrap().in_flight {
             tokio::task::yield_now().await;
         }
-        assert_eq!(gate.try_start(), Err(Pressure::Disk));
+        assert_eq!(gate.disk_full(), Some(true));
         full.store(false, Ordering::Relaxed);
         for _ in 0..64 {
-            assert_eq!(gate.try_start(), Err(Pressure::Disk));
+            assert_eq!(gate.disk_full(), Some(true));
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         tokio::time::advance(RETRY).await;
-        assert_eq!(gate.try_start(), Err(Pressure::Disk), "refresh returns the last known sample without waiting");
+        assert_eq!(gate.disk_full(), Some(true), "refresh returns the last known sample without waiting");
         while gate.shared.global.cache.lock().unwrap().in_flight {
             tokio::task::yield_now().await;
         }
-        assert_eq!(gate.try_start(), Ok(()));
+        assert_eq!(gate.disk_full(), Some(false));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
@@ -676,141 +609,54 @@ mod tests {
         }));
         let scopes: Vec<_> = (0..64).map(|n| gate.scoped(Path::new(&format!("/external/{n}")))).collect();
         for scope in &scopes {
-            assert_eq!(scope.try_start(), Err(Pressure::Sampling));
+            assert_eq!(scope.disk_full(), None);
         }
         assert_eq!(gate.shared.scope_pool.available_permits(), 0);
         assert!(count.load(Ordering::Relaxed) <= 2);
-        assert_eq!(gate.try_start(), Ok(()), "scoped probes cannot starve the global probe");
+        assert_eq!(gate.disk_full(), Some(false), "scoped probes cannot starve the global probe");
         drop(scopes);
         assert!(gate.disk_paths().is_empty(), "blocking tasks own caches, not active-path registrations");
         drop(release);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn disk_holds_subagents_and_kits_releases_and_cancels() {
-        let full = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let gate = Arc::new(Gate::immediate({
-            let full = full.clone();
-            move || Measurement { disk_nearly_full: full.load(Ordering::Relaxed), ..Default::default() }
-        }));
-        let cancel = CancellationToken::new();
-        let (queued, mut reasons) = tokio::sync::mpsc::unbounded_channel();
-        let subagent = tokio::spawn({
-            let (gate, cancel) = (gate.clone(), cancel.clone());
-            async move {
-                gate.wait(&cancel, |reason| {
-                    queued.send(reason).unwrap();
-                    std::future::ready(())
-                })
-                .await
-            }
-        });
-        assert_eq!(reasons.recv().await, Some(Pressure::Disk));
-        let kit = tokio::spawn({
-            let (gate, cancel) = (gate.clone(), cancel.clone());
-            async move { gate.wait_disk(&cancel).await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!kit.is_finished());
-        full.store(false, Ordering::Relaxed);
-        tokio::time::advance(RETRY).await;
-        assert!(subagent.await.unwrap().is_ok());
-        assert!(kit.await.unwrap().is_ok());
-        full.store(true, Ordering::Relaxed);
-        tokio::time::advance(RETRY).await;
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        assert!(gate.wait_disk(&cancelled).await.is_err());
-        assert!(gate.wait(&cancelled, |_| std::future::ready(())).await.is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn session_kit_admission_announces_queue_and_is_cancellable() {
-        let gate = Arc::new(Gate::immediate(|| Measurement { disk_nearly_full: true, ..Default::default() }));
-        let session = Arc::new(c6_tools::SessionTools::new(std::path::PathBuf::from("/test")));
-        session.set_kit_admission(gate);
-        let (tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
-        session.set_notices(Some(tx));
-        let cancel = CancellationToken::new();
-        let ctx = c6_tools::ToolCtx { session, cancel: cancel.clone(), output: Arc::new(|_| {}), call_id: "kit-call".into() };
-        let wait = tokio::spawn(async move { ctx.session.kit_admission().unwrap().wait(&ctx).await });
-        let notice = notices.recv().await.unwrap();
-        assert!(notice.message.contains("queued: disk nearly full"));
-        assert!(!wait.is_finished());
-        cancel.cancel();
-        assert!(wait.await.unwrap().unwrap_err().contains("stopped"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn local_wait_queues_under_memory_and_load_and_starts_when_clear() {
-        let stage = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(Gate::immediate({
-            let stage = stage.clone();
-            move || match stage.load(Ordering::Relaxed) {
-                0 => Measurement { memory: Some((64 * MIB, 4_096 * MIB)), ..Default::default() },
-                1 => Measurement { memory: Some((2_048 * MIB, 4_096 * MIB)), load: Some(2.0), ..Default::default() },
-                _ => Measurement { memory: Some((2_048 * MIB, 4_096 * MIB)), load: Some(0.25), ..Default::default() },
-            }
-        }));
-        let (queued, mut reason) = tokio::sync::mpsc::unbounded_channel();
-        let waiting = tokio::spawn({
-            let gate = gate.clone();
-            async move {
-                gate.wait(&CancellationToken::new(), |pressure| {
-                    queued.send(pressure).unwrap();
-                    std::future::ready(())
-                })
-                .await
-            }
-        });
-        assert_eq!(reason.recv().await, Some(Pressure::Memory));
-        assert!(!waiting.is_finished());
-        stage.store(1, Ordering::Relaxed);
-        tokio::time::advance(RETRY).await;
-        assert_eq!(gate.try_start(), Err(Pressure::Load));
-        assert!(!waiting.is_finished());
-        assert!(reason.try_recv().is_err(), "one announcement per wait");
-        stage.store(2, Ordering::Relaxed);
-        tokio::time::advance(RETRY).await;
-        assert!(waiting.await.unwrap().unwrap().redeem(true));
-    }
-
     #[tokio::test]
-    async fn local_wait_can_be_stopped_before_admission() {
-        let gate = Gate::immediate(|| Measurement { memory_pressure: true, ..Default::default() });
-        let cancel = CancellationToken::new();
-        let result = gate
-            .wait(&cancel, |_| {
-                cancel.cancel();
-                std::future::ready(())
-            })
-            .await;
-        assert_eq!(result.err().unwrap(), "subagent was stopped before it started");
-    }
+    async fn root_child_head_inputs_and_local_delegates_complete_while_pressure_persists() {
+        use crate::{
+            journal::Journal,
+            link::{HeadLink, LocalHead},
+            session::{ActorMsg, SessionManager},
+        };
+        use c6_agent::PendingInput;
+        use c6_proto::{CreateSession, CredentialGrant, SessionCommand, TurnEndReason, UserInput, session_command, session_event};
 
-    #[tokio::test(start_paused = true)]
-    async fn a_burst_reserves_memory_only_during_the_start_window() {
-        let gate = Gate::immediate(|| Measurement { memory: Some((600 * MIB, 4_096 * MIB)), ..Default::default() });
-        let cancel = CancellationToken::new();
-        let admission = gate.wait(&cancel, |_| std::future::ready(())).await.unwrap();
-        assert_eq!(gate.try_start(), Err(Pressure::Memory));
-        tokio::time::advance(START_WINDOW).await;
-        assert!(!admission.redeem(true));
-        assert_eq!(gate.try_start(), Ok(()));
-    }
+        struct Head(String);
+        #[async_trait::async_trait]
+        impl LocalHead for Head {
+            async fn call(&self, _method: &str, _params: serde_json::Value) -> Result<serde_json::Value, String> {
+                Err("not needed by this test".into())
+            }
 
-    #[tokio::test]
-    async fn template_launch_stays_in_inbox_under_load_then_starts_or_can_be_stopped() {
-        use crate::{journal::Journal, link::HeadLink, session::SessionManager};
-        use c6_proto::{CreateSession, Interrupt, SessionCommand, UserInput, session_command, session_event};
+            async fn credential(&self, connection_id: &str) -> CredentialGrant {
+                CredentialGrant {
+                    connection_id: connection_id.into(),
+                    kind: "openai_compat".into(),
+                    base_url: self.0.clone(),
+                    ..Default::default()
+                }
+            }
+        }
 
         let dir = tempfile::tempdir().unwrap();
+        let mock = c6_testkit::MockLlm::start().await;
         let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
-        let mut manager = SessionManager::new(journal.clone(), Arc::new(HeadLink::default()), dir.path().join("worktrees"));
-        let overloaded = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        manager.launch_pressure = Arc::new(Gate::immediate({
-            let overloaded = overloaded.clone();
-            move || Measurement { load: Some(if overloaded.load(Ordering::Relaxed) { 2.0 } else { 0.0 }), ..Default::default() }
+        let link = Arc::new(HeadLink::local(Arc::new(Head(mock.base_url()))));
+        let mut manager = SessionManager::new(journal.clone(), link, dir.path().join("worktrees"));
+        manager.launch_pressure = Arc::new(Gate::immediate(|| Measurement {
+            disk_nearly_full: true,
+            memory: Some((0, 4096 * MIB)),
+            memory_pressure: true,
+            load: Some(50.0),
+            cpu_percent: Some(100.0),
         }));
         let uncapped: Vec<_> = (0..65).map(|_| manager.working("uncapped", 0).unwrap()).collect();
         assert_eq!(uncapped.len(), 65);
@@ -824,17 +670,16 @@ mod tests {
             kind: Some(kind),
             ..Default::default()
         };
-        let input = |session, id| command(session, id, session_command::Kind::Input(UserInput { text: "go".into(), ..Default::default() }));
-
-        for child in ["kept", "stopped", "local"] {
+        for child in ["root-session", "remote-child", "local-child"] {
+            let local = child == "local-child";
             manager
                 .handle(command(
                     child,
                     format!("create-{child}"),
                     session_command::Kind::Create(CreateSession {
                         cwd: dir.path().display().to_string(),
-                        depth: if child == "local" { 0 } else { 1 },
-                        delegation: (child == "local").then(|| c6_proto::Delegation {
+                        depth: if child == "remote-child" { 1 } else { 0 },
+                        delegation: local.then(|| c6_proto::Delegation {
                             parent_session_id: "parent".into(),
                             root_session_id: "parent".into(),
                             depth: 1,
@@ -851,50 +696,51 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-        }
-        let keep_id = uuid::Uuid::now_v7().to_string();
-        let stop_id = uuid::Uuid::now_v7().to_string();
-        let local_id = uuid::Uuid::now_v7().to_string();
-        manager.handle(input("kept", keep_id.clone())).await.unwrap();
-        manager.handle(input("stopped", stop_id.clone())).await.unwrap();
-        manager.handle(input("local", local_id.clone())).await.unwrap();
-        for (child, id) in [("kept", &keep_id), ("stopped", &stop_id), ("local", &local_id)] {
-            c6_testkit::eventually("a visible worker-busy notice", async || {
-                journal
-                    .events_after(child, 0, u32::MAX)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .any(|e| {
-                        matches!(e.kind,
-                            Some(session_event::Kind::Notice(n)) if n.quiet && n.message == Pressure::Load.message()
-                        )
+            for turn in 1..=2 {
+                let text = format!("Task {turn} for {child}.");
+                let report = format!("Finished task {turn} for {child}.");
+                let id = uuid::Uuid::now_v7().to_string();
+                // Match the actual chat user message, not a naming request quoting it.
+                mock.push_about(&format!("{text}\",\"role\":\"user\""), c6_testkit::Reply::Text(report.clone()));
+                if local {
+                    let actor = manager.actor_for(child).await.unwrap().unwrap();
+                    let (done, outcome) = tokio::sync::oneshot::channel();
+                    actor
+                        .send(ActorMsg::Delegate(Box::new(PendingInput { command_id: id.clone(), text, ..Default::default() }), Some(done)))
+                        .unwrap();
+                    let outcome = c6_testkit::within("local child report under pressure", outcome).await.unwrap();
+                    assert_eq!(outcome.reason, TurnEndReason::Completed);
+                    assert_eq!(outcome.report, report);
+                } else {
+                    manager
+                        .handle(command(child, id.clone(), session_command::Kind::Input(UserInput { text, ..Default::default() })))
+                        .await
+                        .unwrap();
+                }
+                let events = c6_testkit::eventually("completed child turn under pressure", async || {
+                    let events = journal.events_after(child, 0, u32::MAX).await.unwrap();
+                    events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::TurnEnded(end)) if end.turn == turn && end.reason == TurnEndReason::Completed as i32)).then_some(events)
+                }).await;
+                assert!(events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::User(u)) if u.command_id == id)));
+                let notices: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        Some(session_event::Kind::Notice(n)) if n.title == "Worker resource pressure" => Some(n),
+                        _ => None,
                     })
-                    .then_some(())
-            })
-            .await;
-            assert!(manager.inbox_holds(child, id));
-            assert!(!manager.is_running(child));
+                    .collect();
+                assert_eq!(notices.len(), 1, "{child} turn {turn}");
+                let notice = notices[0];
+                assert!(notice.quiet);
+                assert_eq!(notice.priority, "low");
+                let cpu = if USING_MACOS_CPU { "high CPU utilization (100.0%)" } else { "high system load (50.0/core)" };
+                assert_eq!(
+                    notice.message,
+                    format!(
+                        "disk nearly full (less than 5.0% available), low available memory (0 of 4294967296 bytes available), {cpu}; started anyway."
+                    )
+                );
+            }
         }
-        manager.handle(command("stopped", "interrupt".into(), session_command::Kind::Interrupt(Interrupt::default()))).await.unwrap();
-        let reason =
-            c6_testkit::eventually("the queued launch rejection", async || journal.command_rejection(&stop_id).await.unwrap()).await;
-        assert_eq!(manager.handle(input("stopped", stop_id.clone())).await.unwrap_err(), reason);
-        overloaded.store(false, Ordering::Relaxed);
-        for (child, id) in [("kept", &keep_id), ("local", &local_id)] {
-            c6_testkit::eventually("admitted worker input", async || {
-                journal
-                    .events_after(child, 0, u32::MAX)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .any(|e| matches!(e.kind, Some(session_event::Kind::User(u)) if u.command_id == *id))
-                    .then_some(())
-            })
-            .await;
-        }
-        assert!(!journal.events_after("stopped", 0, u32::MAX).await.unwrap().into_iter().any(|e| matches!(e.kind,
-            Some(session_event::Kind::User(u)) if u.command_id == stop_id
-        )));
     }
 }

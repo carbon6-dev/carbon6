@@ -84,7 +84,7 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
             _ = stop.cancelled() => return,
             sample = sample => sample,
         };
-        if let Ok(sample) = sample {
+        if let Ok(mut sample) = sample {
             let mut paths = worker.sessions.launch_pressure.disk_paths();
             paths.push(worker.state_dir.clone());
             if let Some(home) = dirs::home_dir() {
@@ -93,6 +93,9 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
             paths.push(std::env::temp_dir());
             let scoped = crate::resource_guardian::scoped_sample(&sample, &paths);
             let forecast = worker.resource_guardian.lock().unwrap().sample(&scoped);
+            if let Some(advice) = worker.sessions.launch_pressure.machine_advice(&scoped) {
+                sample.pressure.insert(crate::resource_pressure::MACHINE_ADVISORY_KEY.into(), advice);
+            }
             send_sample(&tx, &sample);
             if !forecast.disk_critical
                 && critical_reported
@@ -892,6 +895,7 @@ mod tests {
                         Some(worker_msg::Msg::MachineSample(sample)) => {
                             let sample: MachineSample = serde_json::from_slice(&sample.sample_json).unwrap();
                             assert_eq!(sample.disks[0].available, 1);
+                            assert!(sample.pressure[crate::resource_pressure::MACHINE_ADVISORY_KEY].contains("disk nearly full"));
                             *sampled = true;
                         }
                         Some(worker_msg::Msg::HeadCall(call)) => return call,
@@ -919,15 +923,12 @@ mod tests {
             let Some(worker_msg::Msg::MachineSample(sample)) = telemetry.msg else { panic!("expected critical machine telemetry") };
             let sample: MachineSample = serde_json::from_slice(&sample.sample_json).unwrap();
             assert_eq!(sample.disks[0].available, 1);
+            assert!(sample.pressure[crate::resource_pressure::MACHINE_ADVISORY_KEY].contains("disk nearly full"));
         }
         let params: serde_json::Value = serde_json::from_slice(&card.params_json).unwrap();
         assert_eq!(params["folders"][0]["path"], serde_json::json!(target));
         assert!(target.exists(), "advisory cards never delete external output");
         assert!(worker.sessions.role_guard.guard("ordinary").refusal("cargo build", &repository).is_none());
-        c6_testkit::within("ordinary disk admission despite the advisory forecast", worker.sessions.launch_pressure.wait_disk(&stop))
-            .await
-            .unwrap();
-
         stop.cancel();
         c6_testkit::within("the telemetry task to stop", sampling).await.unwrap();
     }

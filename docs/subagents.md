@@ -255,7 +255,7 @@ This comes from `history_from_events`. A tool call that was cut off gets its rep
 
   At the depth limit, the subagent isn't given `Task` or `SendMessage`. If you set an explicit running cap, `Task` refuses a launch above it and tells the agent how many are running. A named agent whose tool list leaves out `Task` can't nest, whatever its depth.
 
-  Independently of the count cap, a worker can hold a subagent launch or continuation when it detects low memory headroom or high system load. The transcript shows “Queued: worker busy” and the launch is retried as headroom returns. This is a best-effort check on the worker, not a memory limit or an OOM guarantee; it does not measure the SSH host or predict the resource use of later tools.
+  Resource pressure never holds a launch or continuation. `Task`, `SendMessage`, reports and wakes proceed even with high load, low memory or nearly full disks: the agent that relieves pressure must be able to run. A quiet transcript notice records pressure at most once per observed pressure episode per session; Machines shows resource warnings. On macOS the advisory uses CPU utilization and memory pressure, not load average; Linux can use load per core. These are soft signals, not an OOM guarantee, and do not measure an SSH host or predict later tools. Journal writes must still succeed before work is sent to a model: an unwritable journal returns an error rather than admitting unrecorded work. Durable recovery of already accepted work retains its separate data-safety behavior.
 
   Saved settings that match the previous defaults adopt the new defaults on upgrade. Custom caps stay in effect, and you can explicitly set an old value again after upgrading.
 - **Inheritance:**

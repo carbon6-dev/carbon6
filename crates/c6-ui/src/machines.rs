@@ -433,7 +433,10 @@ fn History(mut samples: Vec<MachineSample>, current: Option<MachineSample>, star
                 <div class="overflow-x-auto"><table class="w-full text-left"><thead class="text-muted"><tr><th class="py-1 pr-3">"Mount / filesystem"</th><th class="pr-3">"Used / total"</th><th class="pr-3">"Used %"</th><th class="pr-3">"Available"</th><th>"Inodes used"</th></tr></thead><tbody>{s.disks.into_iter().map(|d| view! {
                     <tr class="border-t border-zinc-200 dark:border-zinc-800"><td class="py-2 pr-3 font-mono">{d.mount}<span class="block text-muted">{d.filesystem}</span></td><td class="whitespace-nowrap pr-3">{format!("{} / {}", bytes(d.used), bytes(d.total))}</td><td class="pr-3">{if d.total > 0 { format!("{:.1}%", percent(d.used, d.total)) } else { "unknown".into() }}</td><td class="whitespace-nowrap pr-3">{bytes(d.available)}</td><td>{d.inodes_used.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())}</td></tr>
                 }).collect_view()}</tbody></table></div>
-                {(!s.pressure.is_empty()).then(|| view! { <details><summary>"Linux resource pressure"</summary><pre class="overflow-x-auto text-muted">{s.pressure.into_iter().map(|(k,v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")}</pre></details> })}
+                {s.pressure.get("worker_advisory").map(|advice| view! {
+                    <p class="text-amber-700 dark:text-amber-400">"Worker resource pressure (advisory): "{advice.clone()}". This does not hold agent turns or kit jobs."</p>
+                })}
+                {s.pressure.keys().any(|k| k != "worker_advisory").then(|| view! { <details><summary>"Linux resource pressure"</summary><pre class="overflow-x-auto text-muted">{s.pressure.into_iter().filter(|(k, _)| k != "worker_advisory").map(|(k,v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")}</pre></details> })}
             </div>
         })}
         <div class="grid min-w-0 gap-4 sm:grid-cols-2"><SessionUsage title="Top sessions by CPU" sessions=cpu_sessions /><SessionUsage title="Top sessions by memory" sessions=memory_sessions /></div>

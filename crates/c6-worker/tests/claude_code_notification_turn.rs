@@ -2,10 +2,11 @@
 use c6_api::{Event, EventKind};
 use c6_head::HeadConfig;
 use c6_testkit::eventually;
-use c6_worker::{ConnState, Identity, Worker, conn, enroll};
+use c6_worker::enroll;
 use serde_json::{Value, json};
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+
+#[path = "support/held_worker.rs"]
+mod held_worker;
 
 #[tokio::test]
 async fn notification_turns_end_on_result_or_authoritative_idle() {
@@ -77,11 +78,7 @@ done
     let http = reqwest::Client::new();
     let e = c6_head::api::new_enrollment(&head.state, None).await.unwrap();
     enroll::enroll(&e.token).await.unwrap().save(state.path()).unwrap();
-    let worker = Worker::open(state.path(), Identity::load(state.path()).unwrap()).await.unwrap();
-    let (tx, mut rx) = watch::channel(ConnState::Connecting);
-    let stop = CancellationToken::new();
-    tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));
-    c6_testkit::within("worker attached", rx.wait_for(|s| matches!(s, ConnState::Attached { .. }))).await.unwrap();
+    let worker = held_worker::HeldWorker::start(state.path()).await;
     let cc: Value = http
         .post(format!("{api}/connections"))
         .json(&json!({"kind":"claude_code","name":"cc","base_url":""}))
@@ -99,7 +96,7 @@ done
         let s: Value = http
             .post(format!("{api}/sessions"))
             .json(&json!({
-                "worker_id":worker.identity.meta.worker_id.0, "cwd":project.path().display().to_string(),
+                "worker_id":worker.id, "cwd":project.path().display().to_string(),
                 "connection_id":cc["id"], "model":"default", "prompt":format!("MODE {mode}")
             }))
             .send()
@@ -113,7 +110,7 @@ done
         eventually("first turn ended, tasks still hold update", async || {
             let ev = events().await;
             (ev.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count() == 1
-                && worker.sessions.holding().iter().filter(|(s, _)| s == id).count() == 3)
+                && worker.holding().iter().filter(|(s, _)| s == id).count() == 3)
                 .then_some(())
         })
         .await;
@@ -123,7 +120,7 @@ done
             eventually("notification turn remains running until proven idle", async || {
                 (events().await.iter().filter(|e| matches!(e.kind, EventKind::TurnStarted { .. })).count()
                     == if mode == "silent" { 1 } else { 2 }
-                    && worker.sessions.holding().iter().any(|(s, what)| s == id && what == "a turn"))
+                    && worker.holding().iter().any(|(s, what)| s == id && what == "a turn"))
                 .then_some(())
             })
             .await;
@@ -135,7 +132,7 @@ done
             let session: Value = http.get(format!("{api}/sessions/{id}")).send().await.ok()?.json().await.ok()?;
             (ev.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count() == 2
                 && session["session"]["status"] == "idle"
-                && worker.sessions.holding().iter().all(|(s, _)| s != id))
+                && worker.holding().iter().all(|(s, _)| s != id))
             .then_some(())
         })
         .await;
@@ -144,7 +141,7 @@ done
         http.post(format!("{api}/sessions/{id}/messages")).json(&json!({"text":"PING"})).send().await.unwrap();
         if mode == "silent" {
             eventually("next input admitted before the previous result", async || {
-                worker.sessions.holding().iter().any(|(s, what)| s == id && what == "a turn").then_some(())
+                worker.holding().iter().any(|(s, what)| s == id && what == "a turn").then_some(())
             })
             .await;
             let gate = project.path().join("trailing");
@@ -154,17 +151,11 @@ done
             let ev = events().await;
             (ev.iter().any(|e| matches!(&e.kind, EventKind::Assistant { blocks, .. } if format!("{blocks:?}").contains("Ready.")))
                 && ev.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count() == 3
-                && worker.sessions.holding().iter().all(|(s, _)| s != id))
+                && worker.holding().iter().all(|(s, _)| s != id))
             .then_some(())
         })
         .await;
     }
-    stop.cancel();
-    // Stop only this fixture's held CLIs, never a user's worker/process.
-    for d in std::fs::read_dir(state.path().join("claude/held")).into_iter().flatten().flatten() {
-        let meta: Value = serde_json::from_slice(&std::fs::read(d.path().join("meta.json")).unwrap()).unwrap();
-        let _ =
-            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(meta["pgid"].as_i64().unwrap() as i32), nix::sys::signal::Signal::SIGKILL);
-    }
+    worker.stop();
     head.shutdown().await.unwrap();
 }

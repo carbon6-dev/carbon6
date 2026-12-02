@@ -5953,6 +5953,142 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{}}
         }
     }
 
+    /// Direct test launches can remember who they started independently of
+    /// metadata that the test may later replace to simulate recovery faults.
+    struct SpawnedHeldFixtures(std::cell::RefCell<Vec<(PathBuf, PathBuf, Pid, Pid, String)>>);
+
+    impl SpawnedHeldFixtures {
+        fn new() -> Self {
+            Self(Default::default())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn spawn(
+            &self,
+            dir: &Path,
+            session: &str,
+            bin: &Path,
+            launch: Launch,
+            resume: bool,
+            cwd: &Path,
+            model: &str,
+            stdin: Stdin,
+            mcp: Option<crate::mcp_bridge::Registration>,
+            observer: Option<Arc<Observer>>,
+        ) -> std::io::Result<Process> {
+            let process = Process::spawn_held(dir, session, bin, launch, resume, cwd, model, stdin, mcp, observer)?;
+            if let (Some(held), Some(pg)) = (&process.held, process.pgid) {
+                self.0.borrow_mut().push((held.dir.clone(), bin.to_owned(), pg, held.keeper, process.launch.conversation.clone()));
+            }
+            Ok(process)
+        }
+    }
+
+    impl Drop for SpawnedHeldFixtures {
+        fn drop(&mut self) {
+            for (dir, bin, pg, keeper, conversation) in self.0.get_mut().drain(..) {
+                let replacement_keeper = || {
+                    read_held_metadata(&dir.join("meta.json"))
+                        .is_ok_and(|meta| meta.pgid == pg.as_raw() && keeper_holds_fifo(Pid::from_raw(meta.keeper), pg, &dir))
+                };
+                if keeper_holds_fifo(keeper, pg, &dir) || fixture_wrapper_owned(pg, &bin, &conversation) || replacement_keeper() {
+                    let _ = killpg(pg, Signal::SIGKILL);
+                }
+            }
+        }
+    }
+
+    fn fixture_wrapper_owned(pg: Pid, bin: &Path, conversation: &str) -> bool {
+        let exact_wrapper = |args: &[&str]| {
+            matches!(args, [_, "-c", r#""$@"; echo $? > "$C6_HELD_CODE""#, "sh", program, ..] if Path::new(program) == bin)
+                && claude_args_for(args, conversation)
+        };
+        if nix::unistd::getpgid(Some(pg)).ok() != Some(pg) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        return std::fs::read_to_string(format!("/proc/{pg}/cmdline"))
+            .is_ok_and(|data| exact_wrapper(&data.split_terminator('\0').collect::<Vec<_>>()));
+        #[cfg(target_os = "macos")]
+        return darwin_process_args(pg.as_raw())
+            .ok()
+            .and_then(|data| darwin_procargs(&data).map(|args| exact_wrapper(&args)))
+            .unwrap_or(false);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = exact_wrapper;
+            false
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn held_fixture_unwind_kills_descendants_without_signaling_a_forged_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(dir.path(), "claude-fixture", "#!/bin/sh\nwhile read -r line; do :; done\n");
+        let fixture = SpawnedHeldFixtures::new();
+        let sibling_fixture = SpawnedHeldFixtures::new();
+        let spawn = |fixture: &SpawnedHeldFixtures, root: &str| {
+            let launch = Launch { conversation: "fixture-conversation".into(), ..Default::default() };
+            fixture
+                .spawn(&dir.path().join(root), "fixture-session", &bin, launch, false, dir.path(), "opus", Arc::default(), None, None)
+                .unwrap()
+        };
+        let mut owned = spawn(&fixture, "owned");
+        let sibling = spawn(&sibling_fixture, "sibling");
+        let pg = owned.pgid.unwrap();
+        let sibling_pg = sibling.pgid.unwrap();
+        let owned_held = owned.held.as_ref().unwrap();
+        let sibling_held = sibling.held.as_ref().unwrap();
+        let mut member = tokio::process::Command::new("sleep").arg("300").process_group(pg.as_raw()).kill_on_drop(true).spawn().unwrap();
+        c6_testkit::eventually("both held fixture keepers to pin their groups", async || {
+            (keeper_holds_fifo(owned_held.keeper, pg, &owned_held.dir)
+                && keeper_holds_fifo(sibling_held.keeper, sibling_pg, &sibling_held.dir))
+            .then_some(())
+        })
+        .await;
+        std::fs::copy(sibling_held.dir.join("meta.json"), owned_held.dir.join("meta.json")).unwrap();
+        assert!(
+            std::panic::catch_unwind(move || {
+                let _fixture = fixture;
+                panic!("synthetic held-fixture panic");
+            })
+            .is_err()
+        );
+        let status = c6_testkit::within("the unwound fixture's group member to die", member.wait()).await.unwrap();
+        assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
+        c6_testkit::within("the unwound fixture's wrapper to exit", owned.wait_exit()).await;
+        assert!(keeper_holds_fifo(sibling_held.keeper, sibling_pg, &sibling_held.dir), "forged metadata must not signal the sibling");
+        sibling.close().await;
+    }
+
+    /// A directly spawned, unreaped standard child pins the group's leader
+    /// PID until the fixture waits. Signal the group first, then reap it.
+    struct FixtureChildGroup(Option<std::process::Child>);
+
+    impl FixtureChildGroup {
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("fixture group leader not yet reaped").id()
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            let status = self.0.as_mut().expect("fixture group leader not yet reaped").try_wait()?;
+            if status.is_some() {
+                let _ = self.0.take();
+            }
+            Ok(status)
+        }
+    }
+
+    impl Drop for FixtureChildGroup {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+                let _ = child.wait();
+            }
+        }
+    }
+
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         // A concurrent fork can inherit even a CLOEXEC writer until exec,
@@ -7263,14 +7399,14 @@ done
         for cut in ["before-output", "read-not-handled", "after-assistant"] {
             let dir = tempfile::tempdir().unwrap();
             let held = dir.path().join("held");
-            let _cleanup = HeldFixtureCleanup(held.clone());
+            let _cleanup = SpawnedHeldFixtures::new();
             let bin = warming_claude(dir.path());
             let recorded = Arc::new(VecSink::default());
             let sink: Arc<dyn EventSink> = recorded.clone();
             let tools = Arc::new(c6_tools::SessionTools::new(dir.path().to_owned()));
             let obs = observer(dir.path(), tools).await;
             let launch = Launch { conversation: "warm-resume".into(), ..Default::default() };
-            let mut p = Process::spawn_held(&held, "s", &bin, launch, false, dir.path(), "opus", Arc::default(), None, Some(obs)).unwrap();
+            let mut p = _cleanup.spawn(&held, "s", &bin, launch, false, dir.path(), "opus", Arc::default(), None, Some(obs)).unwrap();
             assert_eq!(run(&mut p, 1, &[input("build", "start-build")], &sink).await.reason, Some(TurnEndReason::Completed));
             assert!(p.tasks_running());
             let pg = p.pgid.unwrap();
@@ -7351,7 +7487,7 @@ done
     async fn keep_warm_usage_commit_before_metadata_ack_is_not_billed_twice_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = warming_claude(dir.path());
         let tools = Arc::new(c6_tools::SessionTools::new(dir.path().to_owned()));
         let obs = observer(dir.path(), tools).await;
@@ -7359,19 +7495,20 @@ done
         obs.journal.create_session(&obs.session_id, &obs.spec, &started).await.unwrap();
         let writer = Arc::new(crate::session::Writer::new(obs.session_id.clone(), obs.journal.clone(), obs.link.clone(), 2));
         let sink: Arc<dyn EventSink> = Arc::new(FailAfterWarmUsage { writer, fail: true.into() });
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "warm-accounting".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            Some(obs.clone()),
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "warm-accounting".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                Some(obs.clone()),
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         let keeper = p.held.as_ref().unwrap().keeper;
         c6_testkit::eventually("accounting fixture ownership", async || {
@@ -7425,25 +7562,26 @@ done
     async fn keep_warm_deadline_is_rechecked_after_tracking_before_stdin() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = warming_claude(dir.path());
         let recorded = Arc::new(VecSink::default());
         let sink: Arc<dyn EventSink> = recorded.clone();
         let tools = Arc::new(c6_tools::SessionTools::new(dir.path().to_owned()));
         let obs = observer(dir.path(), tools).await;
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "deadline".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            Some(obs),
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "deadline".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                Some(obs),
+            )
+            .unwrap();
         run(&mut p, 1, &[input("build", "start-build")], &sink).await;
         let pg = p.pgid.unwrap();
         assert!(p.send_keep_warm_until("expired", &sink, tokio::time::Instant::now()).await.is_err());
@@ -7500,25 +7638,26 @@ done
     async fn keep_warm_converted_output_survives_restart_before_normal_handler_finishes() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = warming_claude(dir.path());
         let recorded = Arc::new(VecSink::default());
         let sink: Arc<dyn EventSink> = recorded.clone();
         let tools = Arc::new(c6_tools::SessionTools::new(dir.path().to_owned()));
         let obs = observer(dir.path(), tools).await;
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "converted".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            Some(obs),
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "converted".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                Some(obs),
+            )
+            .unwrap();
         run(&mut p, 1, &[input("build", "start-build")], &sink).await;
         let pg = p.pgid.unwrap();
         let keeper = p.held.as_ref().unwrap().keeper;
@@ -8116,18 +8255,19 @@ done
             script(dir.path(), "claude-orphan", "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nprintf ready > \"$3\"\nread -r release\n");
         c6_testkit::runnable(&bin, &["--version"]).await;
         let ready = dir.path().join("ready");
-        let orphan = std::process::Command::new(&bin)
-            .args(["--resume", "conv-1"])
-            .arg(&ready)
-            .stdin(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let mut stranger = std::process::Command::new("sleep").arg("300").process_group(0).spawn().unwrap();
+        let mut orphan = FixtureChildGroup(Some(
+            std::process::Command::new(&bin)
+                .args(["--resume", "conv-1"])
+                .arg(&ready)
+                .stdin(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        ));
+        let mut stranger = FixtureChildGroup(Some(std::process::Command::new("sleep").arg("300").process_group(0).spawn().unwrap()));
         std::fs::create_dir_all(&records).unwrap();
         std::fs::write(records.join("conv-1.pid"), format!("{}\nconv-1\n", orphan.id())).unwrap();
         std::fs::write(records.join("conv-2.pid"), format!("{}\nconv-2\n", stranger.id())).unwrap();
-        let mut orphan = orphan;
         // An argv snapshot can become readable before Darwin finishes exec's
         // argument transition. Wait for the script itself, then keep it in a
         // shell builtin rather than repeatedly launching child processes.
@@ -8141,8 +8281,6 @@ done
         assert!(status.signal().is_some(), "the orphan is stopped");
         assert!(stranger.try_wait().unwrap().is_none(), "another program with a recorded id is left alone");
         assert_eq!(std::fs::read_dir(&records).unwrap().count(), 0, "the records are gone");
-        stranger.kill().unwrap();
-        let _ = stranger.wait();
     }
 
     /// A held process has its folder while it runs, outlives the
@@ -8931,21 +9069,22 @@ done
             for rewind in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
                 let held = dir.path().join("held");
-                let _cleanup = HeldFixtureCleanup(held.clone());
+                let _cleanup = SpawnedHeldFixtures::new();
                 let bin = live_claude(dir.path());
-                let mut p = Process::spawn_held(
-                    &held,
-                    "s",
-                    &bin,
-                    Launch { conversation: "legacy".into(), ..Default::default() },
-                    false,
-                    dir.path(),
-                    "opus",
-                    Arc::default(),
-                    None,
-                    None,
-                )
-                .unwrap();
+                let mut p = _cleanup
+                    .spawn(
+                        &held,
+                        "s",
+                        &bin,
+                        Launch { conversation: "legacy".into(), ..Default::default() },
+                        false,
+                        dir.path(),
+                        "opus",
+                        Arc::default(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
                 let pg = p.pgid.unwrap();
                 let record = held.join("legacy");
                 let original = p.held.as_ref().unwrap().keeper;
@@ -9677,21 +9816,22 @@ done
     async fn held_wrapper_process_identity_survives_spaces_in_the_program_path() {
         let dir = tempfile::Builder::new().prefix("held runtime ").tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = live_claude(dir.path());
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "fork".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "fork".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         c6_testkit::eventually("the wrapper's exact argv to prove ownership", async || is_claude_for(pg.as_raw(), "fork").then_some(()))
             .await;
@@ -9718,7 +9858,7 @@ done
         }
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = script(
             dir.path(),
             "claude-pin",
@@ -9738,19 +9878,20 @@ while True:
     signal.pause()
 "#,
         );
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "fork".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "fork".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         let keeper = p.held.as_ref().unwrap().keeper;
         let record = held.join("fork");
@@ -9806,25 +9947,26 @@ while True:
     async fn held_keeper_retains_fifo_ownership_through_group_interrupt() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = script(
             dir.path(),
             "claude-interrupt",
             "#!/bin/sh\ntrap 'printf interrupted > interrupted; exit 0' INT\nprintf ready > ready\nwhile :; do read -r line || exit 0; done\n",
         );
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "fork".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "fork".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         let keeper = p.held.as_ref().unwrap().keeper;
         let record = held.join("fork");
@@ -9849,35 +9991,37 @@ while True:
     async fn rewind_cleanup_stops_owned_descendants_after_the_wrapper_exits() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let journal = crate::journal::Journal::open(&dir.path().join("journal.db")).await.unwrap();
         let bin = live_claude(dir.path());
-        let mut old = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "old".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
-        let other = Process::spawn_held(
-            &held,
-            "other",
-            &bin,
-            Launch { conversation: "other".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let mut old = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "old".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        let other = _cleanup
+            .spawn(
+                &held,
+                "other",
+                &bin,
+                Launch { conversation: "other".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let pg = old.pgid.unwrap();
         let keeper = old.held.as_ref().unwrap().keeper;
         c6_testkit::eventually("fixture keeper owns its FIFO", async || keeper_holds_fifo(keeper, pg, &held.join("old")).then_some(()))
@@ -9899,21 +10043,22 @@ while True:
     async fn replacement_accepts_an_already_released_absent_held_runtime() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = live_claude(dir.path());
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "already-released".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "already-released".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         let keeper = p.held.as_ref().unwrap().keeper;
         c6_testkit::eventually("keeper ownership before ordinary runtime cleanup", async || {
@@ -9933,21 +10078,22 @@ while True:
     async fn a_retiring_held_record_is_cleanup_only_even_with_a_live_owner() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = live_claude(dir.path());
-        let p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "retired".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "retired".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         let keeper = p.held.as_ref().unwrap().keeper;
         let record = held.join("retired");
@@ -9970,22 +10116,23 @@ while True:
     async fn replacement_tracking_failure_remains_a_fatal_error_not_an_absence_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let obs = observer(dir.path(), Arc::new(c6_tools::SessionTools::new(dir.path().to_owned()))).await;
         let bin = live_claude(dir.path());
-        let p = Process::spawn_held(
-            &held,
-            &obs.session_id,
-            &bin,
-            Launch { conversation: "journal-failure".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            Some(obs.clone()),
-        )
-        .unwrap();
+        let p = _cleanup
+            .spawn(
+                &held,
+                &obs.session_id,
+                &bin,
+                Launch { conversation: "journal-failure".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                Some(obs.clone()),
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         let record = held.join("journal-failure");
         let metadata = std::fs::read(record.join("meta.json")).unwrap();
@@ -10097,24 +10244,24 @@ while True:
     async fn held_replacement_requires_group_absence_and_preserves_live_records() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = live_claude(dir.path());
         let launch = || Launch { conversation: "fork".into(), ..Default::default() };
-        let p = Process::spawn_held(&held, "s", &bin, launch(), false, dir.path(), "opus", Arc::default(), None, None).unwrap();
+        let p = _cleanup.spawn(&held, "s", &bin, launch(), false, dir.path(), "opus", Arc::default(), None, None).unwrap();
         let pg = p.pgid.unwrap();
         let path = held.join("fork/meta.json");
         let before = std::fs::read(&path).unwrap();
-        assert!(Process::spawn_held(&held, "s", &bin, launch(), true, dir.path(), "opus", Arc::default(), None, None).is_err());
+        assert!(_cleanup.spawn(&held, "s", &bin, launch(), true, dir.path(), "opus", Arc::default(), None, None).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before, "a live runtime's authority must not be overwritten");
         assert!(killpg(pg, None).is_ok());
         p.close_for_replacement().await.unwrap();
         assert_eq!(group_probe(pg), Err(nix::errno::Errno::ESRCH));
         let unknown = held.join("fork");
         std::fs::create_dir(&unknown).unwrap();
-        assert!(Process::spawn_held(&held, "s", &bin, launch(), true, dir.path(), "opus", Arc::default(), None, None).is_err());
+        assert!(_cleanup.spawn(&held, "s", &bin, launch(), true, dir.path(), "opus", Arc::default(), None, None).is_err());
         assert!(unknown.exists(), "an unconfirmed/corrupt record must not be discarded either");
         std::fs::remove_dir(unknown).unwrap();
-        let replacement = Process::spawn_held(&held, "s", &bin, launch(), true, dir.path(), "opus", Arc::default(), None, None).unwrap();
+        let replacement = _cleanup.spawn(&held, "s", &bin, launch(), true, dir.path(), "opus", Arc::default(), None, None).unwrap();
         replacement.close_for_replacement().await.unwrap();
     }
 
@@ -10122,21 +10269,22 @@ while True:
     async fn rewind_stop_without_a_ready_keeper_preserves_descendant_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = live_claude(dir.path());
-        let p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "fork".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "fork".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         let keeper = p.held.as_ref().unwrap().keeper;
         c6_testkit::eventually("owned fixture keeper readiness", async || keeper_holds_fifo(keeper, pg, &held.join("fork")).then_some(()))
@@ -10168,22 +10316,23 @@ while True:
     async fn rewind_cleanup_does_not_signal_a_reused_held_process_id() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let journal = crate::journal::Journal::open(&dir.path().join("journal.db")).await.unwrap();
         let bin = live_claude(dir.path());
-        let p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "fork".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "fork".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let path = held.join("fork").join("meta.json");
         let mut meta: HeldMeta = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         p.close().await;
@@ -10265,11 +10414,11 @@ while True:
 
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let journal = crate::journal::Journal::open(&dir.path().join("journal.db")).await.unwrap();
         let bin = script(dir.path(), "claude", "#!/bin/sh\nread -r release\n[ \"$release\" = quit ]\n");
         let launch = Launch { conversation: "retained-wrapper".into(), ..Default::default() };
-        let mut p = Process::spawn_held(&held, "s", &bin, launch, false, dir.path(), "opus", Arc::default(), None, None).unwrap();
+        let mut p = _cleanup.spawn(&held, "s", &bin, launch, false, dir.path(), "opus", Arc::default(), None, None).unwrap();
         let record = p.held.as_ref().unwrap().dir.clone();
         let keeper = p.held.as_ref().unwrap().keeper;
         let pg = p.pgid.unwrap();
@@ -10304,11 +10453,11 @@ while True:
 
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let journal = crate::journal::Journal::open(&dir.path().join("journal.db")).await.unwrap();
         let bin = script(dir.path(), "claude", "#!/bin/sh\nread -r release\n[ \"$release\" = quit ]\n");
         let launch = Launch { conversation: "exits-during-retirement".into(), ..Default::default() };
-        let mut p = Process::spawn_held(&held, "s", &bin, launch, false, dir.path(), "opus", Arc::default(), None, None).unwrap();
+        let mut p = _cleanup.spawn(&held, "s", &bin, launch, false, dir.path(), "opus", Arc::default(), None, None).unwrap();
         let record = p.held.as_ref().unwrap().dir.clone();
         let keeper = p.held.as_ref().unwrap().keeper;
         let pg = p.pgid.unwrap();
@@ -10392,21 +10541,22 @@ while True:
     async fn held_missing_conversation_is_detected_before_exit_cleanup_removes_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = script(dir.path(), "claude", "#!/bin/sh\nread -r line\nprintf 'No conversation found\\n' >&2\nexit 1\n");
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "missing".into(), ..Default::default() },
-            true,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "missing".into(), ..Default::default() },
+                true,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let sink: Arc<dyn EventSink> = Arc::new(VecSink::default());
         let end = run(&mut p, 2, &[input("retry", "continue")], &sink).await;
         assert_eq!(end, TurnEnd { reason: None, alive: false, no_conversation: true });
@@ -10416,22 +10566,23 @@ while True:
     async fn a_held_fixture_must_retain_its_writer_until_the_keeper_has_the_fifo() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin =
             script(dir.path(), "claude-fifo-lifetime", "#!/bin/sh\nwhile IFS= read -r line; do printf 'ack\\n'; done\nprintf 'eof\\n'\n");
-        let p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "fifo-lifetime".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "fifo-lifetime".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let record = held.join("fifo-lifetime");
         let pg = p.pgid.unwrap();
         let keeper = p.held.as_ref().unwrap().keeper;
@@ -10465,21 +10616,22 @@ while True:
 
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = live_claude(dir.path());
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "gated-idle-exit".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "gated-idle-exit".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         let record = held.join("gated-idle-exit");
         let original = p.held.as_ref().unwrap().keeper;
@@ -10560,21 +10712,22 @@ while True:
     async fn a_dead_held_wrapper_without_code_is_cleaned_not_readopted() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = live_claude(dir.path());
-        let mut p = Process::spawn_held(
-            &held,
-            "s",
-            &bin,
-            Launch { conversation: "dead-wrapper".into(), ..Default::default() },
-            false,
-            dir.path(),
-            "opus",
-            Arc::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let mut p = _cleanup
+            .spawn(
+                &held,
+                "s",
+                &bin,
+                Launch { conversation: "dead-wrapper".into(), ..Default::default() },
+                false,
+                dir.path(),
+                "opus",
+                Arc::default(),
+                None,
+                None,
+            )
+            .unwrap();
         let pg = p.pgid.unwrap();
         let keeper = p.held.as_ref().unwrap().keeper;
         let record = held.join("dead-wrapper");
@@ -10615,10 +10768,10 @@ while True:
     async fn a_held_process_outlives_its_worker_and_is_taken_up() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
-        let _cleanup = HeldFixtureCleanup(held.clone());
+        let _cleanup = SpawnedHeldFixtures::new();
         let bin = live_claude(dir.path());
         let launch = Launch { conversation: "conv-9".into(), ..Default::default() };
-        let mut p = Process::spawn_held(&held, "s-9", &bin, launch, false, dir.path(), "opus", Arc::default(), None, None).unwrap();
+        let mut p = _cleanup.spawn(&held, "s-9", &bin, launch, false, dir.path(), "opus", Arc::default(), None, None).unwrap();
         let meta: Value = serde_json::from_slice(&std::fs::read(held.join("conv-9").join("meta.json")).unwrap()).unwrap();
         assert_eq!(meta["session"], "s-9");
         let pg = Pid::from_raw(meta["pgid"].as_i64().unwrap() as i32);

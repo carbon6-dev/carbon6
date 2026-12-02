@@ -3,8 +3,8 @@
 Machines reports worker resource use and headroom; it does not schedule builds
 or reserve capacity for commands. Build commands run directly: build systems
 manage their own locking (including Cargo's target-directory lock), and the
-operating system schedules CPU and memory. The worker's resource checks for new
-subagents and kit jobs are described under Warnings and admission below.
+operating system schedules CPU and memory. Resource pressure is advisory, as
+described under Warnings below; kit tools also never wait on a disk threshold.
 
 ## Purpose and layout
 
@@ -186,17 +186,22 @@ The status response includes `config`, `status`, `install_command`, effective
 an estimate from a directly reported duration. A failed stats read may include
 `stats_error`.
 
-## Warnings and admission
+## Warnings
 
 By default warn below 10% free disk, sustained low available memory, or a new
 OOM kill. Warnings appear on cards and use the existing notification plumbing
 through a default-enabled `machine` event. Deduplicate unchanged warnings and
 notify again only on a new episode. Include the filesystem holding the worker
 journal or head database so SQLite's own ENOSPC error is not the first warning.
-Below 5% free on relevant writable disks, new subagents and kit jobs wait with
-“queued: disk nearly full”; existing work is not killed. Waiting is cancellable
-and admission resumes when space returns. Thresholds and sampling interval are
-settings, not predictions or guarantees against resource exhaustion.
+Agent starts and continuations never wait on pressure, including below 5%
+free disk. A quiet session notice records high pressure once per observed
+episode, with “started anyway”; macOS uses CPU utilization and memory pressure,
+not load average, while Linux can use load per core. The resource guardian
+continues to warn and request cleanup (see factory §2.5).
+Kit jobs also proceed without a disk-percentage wait, so a foreground kit tool
+cannot hold the agent behind a soft pressure gate. Actual filesystem and
+journal errors still fail the operation. Thresholds and sampling interval are
+settings, not predictions or guarantees against exhaustion.
 
 ## Self-updates
 
@@ -246,19 +251,18 @@ memory_warn_samples = 3
 maintenance_rows = 256
 ```
 
-Sampling and disk admission settings travel in optional Welcome fields; old
+Sampling and disk advisory settings travel in optional Welcome fields; old
 peers retain their defaults. Worker environment fallbacks are
-`C6_MACHINE_SAMPLE_SECONDS` and `C6_MACHINE_DISK_HOLD_PERCENT`. Admission reads
+`C6_MACHINE_SAMPLE_SECONDS` and `C6_MACHINE_DISK_HOLD_PERCENT` (the historical
+name now controls advice only). Pressure advice reads
 cached resource measurements from bounded blocking-pool probes rather than
 performing filesystem calls on Tokio threads. State, worktrees, kit scratch,
 temporary storage and home are mandatory checks; a session/job's additional
-cwd is scoped to that launch and cannot block unrelated future work. Queued
-kit RPCs carry cancellation IDs, so abandoning or timing out a caller cancels
-the worker's wait instead of starting the job later. A blocked OS filesystem
-call can occupy a bounded probe slot, but does not prevent waiter cancellation.
-Disk admission applies to new work, not subsequent turns or recovery of an
-existing child. Existing child turns still obey memory/load admission. The
-separate disk-exhaustion recovery path keeps its 16 MiB recovery headroom;
+cwd is scoped to that session and cannot block unrelated future work. Kit RPCs
+carry cancellation IDs; cancelling an unpolled job prevents it from starting.
+A blocked OS filesystem call can occupy a bounded probe slot, but cannot hold
+an agent or kit job. Neither low disk, memory nor CPU/load advice blocks new or
+existing work. The separate disk-exhaustion recovery path keeps its 16 MiB recovery headroom;
 its filesystem monitor uses two background slots and at most 64 cached paths,
 not synchronous filesystem calls on the ACK/cancellation read loop.
 
