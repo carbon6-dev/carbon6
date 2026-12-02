@@ -19,9 +19,9 @@ const initialCards = [watcher(201, 'Save the sample note?', { decision_class: 'h
   watcher(203, 'Save the sample label?', { decision_class: 'housekeeping' }),
   { ...base, id: 101, created_at: 2, waiting: true, presentation: presentation('Use the synthetic sample?'),
     context: { session: 'parent', session_event_seq: 42, decision_class: 'blocking', source_session_status: 'running',
-      supersede_candidates: [{ id: 104, title: 'Unstructured legacy request', reason: 'The newer request explicitly mentions decision #104.' }] } },
+      supersede_candidates: [{ id: 100, title: 'Unstructured legacy request', reason: 'The newer request explicitly mentions decision #100.' }] } },
   { ...base, id: 103, waiting: true, title: 'Old request', context: { stale_reason: 'The raising session ended.' } },
-  { ...base, id: 104, title: 'Unstructured legacy request', document: 'Read this **legacy case**.',
+  { ...base, id: 100, title: 'Unstructured legacy request', document: 'Read this **legacy case**.',
     context: { session: 'parent' },
     options: [{ label: 'Original legacy answer', does: 'An unstructured option.' }] }];
 const layout = { tiles: [{ key: 2, columns: [{ key: 3, view: { view: 'decisions' } }], active: 3, cursor: 0,
@@ -73,8 +73,8 @@ async function check(browser, origin, viewport) {
           } else {
             backfillReads++;
             if (backfill.running && allowCompletion) {
-              const old = cards.get(104);
-              finish(104, { presentation: { ...presentation('Which legacy option should we use?'),
+              const old = cards.get(100);
+              finish(100, { presentation: { ...presentation('Which legacy option should we use?'),
                 options: [{ ...presentation('').options[0], ...old.options[0] }], recommendation: undefined } });
               Object.assign(backfill, { pending_rewrite: 0, model_calls: 1, running: false });
             }
@@ -128,9 +128,9 @@ async function check(browser, origin, viewport) {
     assert.equal(await card(101).getByText('Original technical wording.').isVisible(), false);
     await card(101).getByText('Details', { exact: true }).click();
     await card(101).getByText('Original technical wording.').waitFor();
-    await card(104).getByText('legacy case').waitFor();
-    await button(card(104), 'Discuss').waitFor();
-    assert.equal(await card(104).locator('[data-decision-presentation]').count(), 0);
+    await card(100).getByText('legacy case').waitFor();
+    await button(card(100), 'Discuss').waitFor();
+    assert.equal(await card(100).locator('[data-decision-presentation]').count(), 0);
 
     await page.waitForFunction(() => !document.querySelector('[aria-label="Rewrite open cards"]'));
     assert(backfillReads > 0, 'the page checks backfill status without starting a rewrite');
@@ -142,16 +142,16 @@ async function check(browser, origin, viewport) {
     assert.deepEqual(rewriteWrites, [], 'a route alone must not start any rewrite');
     const replacements = review.locator('details').filter({ hasText: 'Possible replacements (1)' });
     await replacements.locator('summary').click();
-    assert.match(await replacements.getByRole('link', { name: 'Unstructured legacy request' }).getAttribute('href'), /\/decisions\/104$/);
+    assert.match(await replacements.getByRole('link', { name: 'Unstructured legacy request' }).getAttribute('href'), /\/decisions\/100$/);
     assert.match(await replacements.getByRole('link', { name: 'Use the synthetic sample?' }).getAttribute('href'), /\/decisions\/101$/);
-    await replacements.getByText('The newer request explicitly mentions decision #104.').waitFor();
+    await replacements.getByText('The newer request explicitly mentions decision #100.').waitFor();
     assert.equal(await replacements.getByRole('button').count(), 0, 'the candidate pair offers no privileged action');
     assert.deepEqual(writes, []);
     await rewrite.click();
     await main.getByRole('status').filter({ hasText: 'Rewriting open cards' }).waitFor();
     allowCompletion = true;
-    await card(104).getByText('Which legacy option should we use?', { exact: true }).waitFor();
-    await card(104).getByText('Original legacy answer', { exact: true }).first().waitFor();
+    await card(100).getByText('Which legacy option should we use?', { exact: true }).waitFor();
+    await card(100).getByText('Original legacy answer', { exact: true }).first().waitFor();
     await rewrite.waitFor({ state: 'detached' });
     assert.deepEqual(rewriteWrites, [{ method: 'POST', realm: 'home' }]);
     assert.deepEqual(writes, [], 'backfill does not answer or close either card');
