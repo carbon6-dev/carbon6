@@ -32,6 +32,7 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
                 description: if description.is_empty() { &template } else { &description },
                 call_id: &call_id,
                 depth: params["depth"].as_u64().unwrap_or(0) as u32,
+                capability: None,
             };
             let (session, remote) = crate::templates::start_subagent(st, parent, &req).await?;
             Ok(json!({"child_session_id": session.id, "remote": remote, "connection_id": session.connection_id, "model": session.model,
@@ -539,7 +540,20 @@ async fn send_turn_reports(
         .await?
         .ok_or_else(|| anyhow::anyhow!("parent session {parent_id} is missing"))?;
     let worker_id: WorkerId = worker.parse()?;
+    // A capability is a single run, not an ongoing conversation. Automatic
+    // retries or later child turns must not flood the caller with outcomes.
+    // Keep this identity check in the same transaction as settling obligations
+    // and inserting the command, so concurrent ends and replay are idempotent.
+    let capability_run: Option<String> =
+        sqlx::query_scalar("SELECT id FROM project_capability_runs WHERE child_id = ?").bind(&child.id).fetch_optional(&mut *tx).await?;
     for (id, ended) in reports {
+        // Keep explicit SendMessage waiters independent. Only the initial run
+        // call and its automatic follow-up notices share the run outcome ID.
+        let id = capability_run
+            .as_ref()
+            .filter(|run| ended.call_id.is_empty() || ended.call_id == run.as_str())
+            .map(|run| format!("capability:{run}:report"))
+            .unwrap_or(id);
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?)").bind(&id).fetch_one(&mut *tx).await?;
         if !exists {
             let cmd = SessionCommand {

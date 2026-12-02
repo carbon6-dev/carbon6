@@ -12,6 +12,30 @@ use serde_json::{Value, json};
 /// The process's private, lifetime-managed output root owns this state file.
 pub const STATE_ENV: &str = "C6_CAPABILITY_HOOK_STATE";
 
+const NATIVE_COMMAND_TOOLS: &[&str] = &["Bash", "WebFetch", "mcp__carbon6__WebFetch"];
+
+/// Extract only the command or fetch URL from an exact registered tool name.
+/// Built-in Codex shell calls carry argv; other shell calls carry a string.
+pub(crate) fn command_text(tool: &str, input: &Value) -> Option<String> {
+    match tool {
+        "Bash" | "bash" => input["command"].as_str().map(str::to_owned),
+        "shell" => {
+            let args = input["command"].as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+            match args.as_slice() {
+                [] => None,
+                [sh, flag, script]
+                    if matches!(*sh, "bash" | "sh" | "zsh" | "/bin/bash" | "/bin/sh") && flag.starts_with('-') && flag.ends_with('c') =>
+                {
+                    Some((*script).to_owned())
+                }
+                _ => Some(args.join(" ")),
+            }
+        }
+        "WebFetch" | "web_fetch" | "mcp__carbon6__WebFetch" => input["url"].as_str().map(str::to_owned),
+        _ => None,
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Policy {
     pub capabilities: Vec<Triggers>,
@@ -43,9 +67,6 @@ pub(crate) fn configure(settings: &mut Value, spec: &CreateSession, reminder: St
     let Some(contract) = spec.project_contract_json.as_deref().and_then(|s| serde_json::from_str::<ProjectContract>(s).ok()) else {
         return;
     };
-    if contract.content.capabilities.is_empty() {
-        return;
-    }
     // Only capability definitions are needed by this local matcher. Do not put
     // the project's environment, commands, decisions or history in argv.
     let policy = Policy {
@@ -53,6 +74,7 @@ pub(crate) fn configure(settings: &mut Value, spec: &CreateSession, reminder: St
             .content
             .capabilities
             .into_iter()
+            .filter(|item| !spec.running_capabilities.contains(&item.value.name))
             .map(|item| Triggers {
                 name: item.value.name,
                 trigger_phrases: item.value.trigger_phrases,
@@ -61,6 +83,9 @@ pub(crate) fn configure(settings: &mut Value, spec: &CreateSession, reminder: St
             .collect(),
         reminder,
     };
+    if policy.capabilities.is_empty() {
+        return;
+    }
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "c6w".into());
     let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
@@ -70,7 +95,11 @@ pub(crate) fn configure(settings: &mut Value, spec: &CreateSession, reminder: St
     }
     for event in ["PreToolUse", "UserPromptSubmit"] {
         let handler = json!({"type":"command","command":command,"timeout":10,"onFailure":"block"});
-        let group = if event == "PreToolUse" { json!({"matcher":"*","hooks":[handler]}) } else { json!({"hooks":[handler]}) };
+        let group = if event == "PreToolUse" {
+            json!({"matcher":format!("^({})$", NATIVE_COMMAND_TOOLS.join("|")),"hooks":[handler]})
+        } else {
+            json!({"hooks":[handler]})
+        };
         match settings["hooks"][event].as_array_mut() {
             Some(groups) => groups.push(group),
             None => settings["hooks"][event] = json!([group]),
@@ -103,39 +132,16 @@ pub fn handle(policy: &Policy, state_path: &Path, input: &str) -> anyhow::Result
     if !matches!(event, "PreToolUse" | "UserPromptSubmit") {
         return Ok(None);
     }
-    let tool = input["tool_name"].as_str().unwrap_or_default();
-    if event == "PreToolUse" && matches!(tool, "mcp__carbon6__Capability" | "mcp__carbon6__capability" | "Capability" | "capability") {
-        return Ok(None);
-    }
     let names = if event == "UserPromptSubmit" {
         // Prompt reminders use trigger phrases, not shell-command fragments.
         policy.matches(input["prompt"].as_str().unwrap_or_default(), false)
     } else {
-        fn strings(value: &Value, policy: &Policy, names: &mut Vec<String>) {
-            match value {
-                Value::String(text) => {
-                    for name in policy.matches(text, true) {
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    }
-                }
-                Value::Array(values) => {
-                    for value in values {
-                        strings(value, policy, names);
-                    }
-                }
-                Value::Object(values) => {
-                    for value in values.values() {
-                        strings(value, policy, names);
-                    }
-                }
-                _ => {}
-            }
+        let tool = input["tool_name"].as_str().unwrap_or_default();
+        if !NATIVE_COMMAND_TOOLS.contains(&tool) {
+            return Ok(None);
         }
-        let mut names = policy.matches(tool, true);
-        strings(&input["tool_input"], policy, &mut names);
-        names
+        let Some(text) = command_text(tool, &input["tool_input"]) else { return Ok(None) };
+        policy.matches(&text, true)
     };
     // File::lock is released on every exit, including a killed hook. Keep the
     // same inode while rewriting so parallel tool hooks cannot both claim it.
@@ -204,18 +210,53 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_tools_and_the_capability_bridge_have_no_verdict() {
+    fn non_command_tools_and_metadata_do_not_claim_the_shell_denial() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
-        for (tool, input) in [("Bash", json!({"command":"other"})), ("mcp__carbon6__Capability", json!({"input":"widget status"}))] {
+        let policy = policy();
+        for (tool, input) in [
+            ("mcp__carbon6__TaskPropose", json!({"title":"widget status", "prompt":"Run widget-check"})),
+            ("mcp__carbon6__SendMessage", json!({"to":"child", "message":"widget status from widget-check"})),
+            ("mcp__carbon6__Capability", json!({"input":"widget status"})),
+            ("mcp__other__Bash", json!({"command":"widget-check"})),
+            ("Write", json!({"file_path":"notes.md", "content":"widget status"})),
+            ("Edit", json!({"file_path":"notes.md", "new_string":"widget-check"})),
+            ("Bash", json!({"command":"other", "description":"widget status"})),
+            ("WebFetch", json!({"url":"https://example.test/other", "prompt":"widget status"})),
+        ] {
             assert!(
-                handle(&policy(), &state, &json!({"hook_event_name":"PreToolUse","tool_name":tool,"tool_input":input}).to_string())
+                handle(&policy, &state, &json!({"hook_event_name":"PreToolUse","tool_name":tool,"tool_input":input}).to_string())
                     .unwrap()
-                    .is_none()
+                    .is_none(),
+                "{tool}"
             );
         }
-        let fetch = json!({"hook_event_name":"PreToolUse","tool_name":"WebFetch","tool_input":{"prompt":"widget status"}});
-        assert!(handle(&policy(), &state, &fetch.to_string()).unwrap().is_some());
+        let bash = json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"widget-check"}}).to_string();
+        assert_eq!(handle(&policy, &state, &bash).unwrap().unwrap()["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(handle(&policy, &state, &bash).unwrap().is_none());
+    }
+
+    #[test]
+    fn native_and_bridged_web_fetch_match_only_the_url() {
+        let dir = tempfile::tempdir().unwrap();
+        for tool in ["WebFetch", "mcp__carbon6__WebFetch"] {
+            let state = dir.path().join(tool);
+            let fetch = json!({"hook_event_name":"PreToolUse","tool_name":tool,
+                "tool_input":{"url":"https://example.test/widget-check", "prompt":"ordinary work"}});
+            let verdict = handle(&policy(), &state, &fetch.to_string()).unwrap().unwrap();
+            assert_eq!(verdict["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+    }
+
+    #[test]
+    fn command_text_supports_built_in_profiles_without_reading_other_fields() {
+        assert_eq!(command_text("bash", &json!({"command":"widget-check", "description":"ignore"})).as_deref(), Some("widget-check"));
+        let script = json!({"command":["bash", "-lc", "widget-check \"ready\""]});
+        assert_eq!(command_text("shell", &script).as_deref(), Some("widget-check \"ready\""));
+        let argv = json!({"command":["widget-check", "ready"], "workdir":"ignore"});
+        assert_eq!(command_text("shell", &argv).as_deref(), Some("widget-check ready"));
+        assert_eq!(command_text("web_fetch", &json!({"prompt":"widget-check"})), None);
+        assert_eq!(command_text("exec", &json!({"command":"widget-check"})), None);
     }
 
     #[test]
@@ -277,8 +318,41 @@ mod tests {
         configure(&mut settings, &spec, "reminder".into());
         assert_eq!(settings["hooks"]["PreToolUse"][0], original["hooks"]["PreToolUse"][0]);
         assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        assert_eq!(settings["hooks"]["PreToolUse"][1]["matcher"], "^(Bash|WebFetch|mcp__carbon6__WebFetch)$");
         assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
         let command = settings["hooks"]["PreToolUse"][1]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains(" claude-capability "));
+    }
+
+    #[test]
+    fn configuration_excludes_running_capabilities_from_a_stale_full_contract() {
+        let contract = json!({"version":1,"provenance":{"by":"you","at":1},"content":{
+        "capabilities":[
+            {"value":{"name":"inspect widget","description":"inspect","location":{"kind":"template","name":"inspect"},
+                "inputs":{},"result_schema":{},"trigger_phrases":["widget status"],"command_patterns":["widget-check"]}},
+            {"value":{"name":"inspect gadget","description":"inspect","location":{"kind":"template","name":"inspect"},
+                "inputs":{},"result_schema":{},"trigger_phrases":["gadget status"],"command_patterns":["gadget-check"]}}
+        ]}});
+        let mut spec = CreateSession {
+            project_contract_json: Some(contract.to_string()),
+            running_capabilities: vec!["inspect widget".into()],
+            ..Default::default()
+        };
+        let mut settings = json!({});
+        configure(&mut settings, &spec, "Use capability {{capabilities}}.".into());
+        for event in ["PreToolUse", "UserPromptSubmit"] {
+            let command = settings["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
+            for trigger in ["inspect widget", "widget status", "widget-check"] {
+                assert!(!command.contains(trigger), "{event}: {trigger}");
+            }
+            for trigger in ["inspect gadget", "gadget status", "gadget-check"] {
+                assert!(command.contains(trigger), "{event}: {trigger}");
+            }
+        }
+
+        spec.running_capabilities.push("inspect gadget".into());
+        let mut settings = json!({});
+        configure(&mut settings, &spec, "reminder".into());
+        assert_eq!(settings, json!({}));
     }
 }

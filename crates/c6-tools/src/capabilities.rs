@@ -123,6 +123,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inconclusive_capability_results_wake_the_caller_once_per_run() {
+        for status in ["unknown", "infrastructure-failed"] {
+            let session = Arc::new(SessionTools::new(".".into()));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            session.background.set_sink(Some(tx));
+            let ctx = ToolCtx { session, cancel: CancellationToken::new(), output: Arc::new(|_| {}), call_id: "start".into() };
+            ctx.session.background.observe_capability_result("run-a", "check CI", "running", "Checking");
+            while rx.try_recv().is_ok() {}
+            let wait = crate::subscriptions::WaitFor::default();
+            assert!(!wait.call(&ctx, json!({"capability_run":"run-a","until":"finished","timeout":60})).await.is_error);
+            for _ in 0..3 {
+                ctx.session.background.observe_capability_result("run-a", "check CI", status, "No conclusive result");
+            }
+            ctx.session.background.observe_capability_result("run-a", "check CI", "running", "Late retry");
+            let changes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert_eq!(changes.iter().filter(|event| event.notify).count(), 1, "{status}");
+            assert!(!ctx.session.background.list().iter().any(|task| task.running));
+        }
+    }
+
+    #[tokio::test]
     async fn forwards_run_status_and_list_without_rewriting() {
         let ctx = ToolCtx {
             session: Arc::new(SessionTools::new(".".into())),

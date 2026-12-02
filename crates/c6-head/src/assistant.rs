@@ -1690,6 +1690,7 @@ impl Tool for Delegate {
             description: &description,
             call_id: &ctx.call_id,
             depth: 0,
+            capability: None,
         };
         let (child, remote) = match crate::templates::start_subagent(st, &row, &req).await {
             Ok(x) => x,

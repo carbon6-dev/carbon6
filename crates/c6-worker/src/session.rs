@@ -8451,7 +8451,7 @@ struct ProjectContractGuardian {
 
 impl ProjectContractGuardian {
     fn new(spec: &CreateSession) -> Option<Self> {
-        let contract = match serde_json::from_str(spec.project_contract_json.as_deref()?) {
+        let mut contract: ProjectContract = match serde_json::from_str(spec.project_contract_json.as_deref()?) {
             Ok(contract) => contract,
             Err(err) => {
                 // Don't log project contract content or offending strings.
@@ -8459,6 +8459,7 @@ impl ProjectContractGuardian {
                 return None;
             }
         };
+        contract.content.capabilities.retain(|c| !spec.running_capabilities.contains(&c.value.name));
         Some(Self {
             contract,
             template: spec_prompt(spec, "project.contract_reminder", c6_agent::PROJECT_CONTRACT_REMINDER),
@@ -8470,14 +8471,12 @@ impl ProjectContractGuardian {
     fn matched_capabilities(&self, evidence: &[(&str, &str, &str)]) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut names = Vec::new();
-        for &(name, input, output) in evidence {
-            // Match fields separately: adjoining arbitrary fields must not
-            // manufacture a literal match across their boundary.
-            for field in [name, input, output] {
-                for capability in self.contract.reminders(field) {
-                    if !capability.trim().is_empty() && seen.insert(capability.clone()) {
-                        names.push(capability);
-                    }
+        for &(name, input, _) in evidence {
+            let Ok(input) = serde_json::from_str::<serde_json::Value>(input) else { continue };
+            let Some(command) = crate::claude_capability::command_text(name, &input) else { continue };
+            for capability in self.contract.reminders(&command) {
+                if !capability.trim().is_empty() && seen.insert(capability.clone()) {
+                    names.push(capability);
                 }
             }
         }
@@ -8934,7 +8933,12 @@ fn builtin_tools(
     if spec.topology_json.is_some() || spec.topology_role_json.is_some() {
         tools.push(Arc::new(c6_tools::batches::Batches(profile == ToolProfile::Claude)));
     }
-    if spec.project_contract_json.is_some() {
+    if spec
+        .project_contract_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<ProjectContract>(json).ok())
+        .is_some_and(|contract| contract.content.capabilities.iter().any(|c| !spec.running_capabilities.contains(&c.value.name)))
+    {
         tools.push(Arc::new(c6_tools::capabilities::Capability::new(profile == ToolProfile::Claude)));
     }
     tools.push(Arc::new(c6_tools::apps::AppCall::new(profile == ToolProfile::Claude)));
@@ -10207,7 +10211,7 @@ mod route_tool_tests {
         spec.prompts_json = r#"{"project.contract_reminder":"Available: {{capabilities}}"}"#.into();
         let guardian = ProjectContractGuardian::new(&spec).unwrap();
         assert_eq!(
-            guardian.reminder(&[("Inspect_Widget", r#"{"cmd":"WIDGET-CHECK [ALL]"}"#, "sample status")]).as_deref(),
+            guardian.reminder(&[("bash", r#"{"command":"WIDGET-CHECK [ALL]; SAMPLE STATUS"}"#, "ignored")]).as_deref(),
             Some("Available: inspect widget, read sample"),
         );
         assert_eq!(guardian.reminder(&[("unrelated", r#"{"cmd":"widget-check a"}"#, "sample"), ("status", "{}", "ok")]), None);
@@ -10221,11 +10225,13 @@ mod route_tool_tests {
         let spec = contract_spec(3);
         let guardian = ProjectContractGuardian::new(&spec).unwrap();
         assert!(guardian.claim_failure("other_tool", "{}", "unrelated failure").is_none());
-        let (names, detail) = guardian.claim_failure("Inspect_Widget", "{}", "sample status: omit this text").unwrap();
+        let (names, detail) = guardian.claim_failure("bash", r#"{"command":"inspect_widget; SAMPLE STATUS"}"#, "omit this text").unwrap();
         assert_eq!(names, ["inspect widget", "read sample"]);
-        assert!(detail.contains("Inspect_Widget") && !detail.contains("omit this text"));
-        assert!(guardian.claim_failure("Inspect_Widget", "{}", "failed again").is_none());
-        assert!(ProjectContractGuardian::new(&spec).unwrap().claim_failure("Inspect_Widget", "{}", "new turn").is_some());
+        assert!(detail.contains("bash") && !detail.contains("omit this text"));
+        assert!(guardian.claim_failure("bash", r#"{"command":"inspect_widget"}"#, "failed again").is_none());
+        assert!(
+            ProjectContractGuardian::new(&spec).unwrap().claim_failure("bash", r#"{"command":"inspect_widget"}"#, "new turn").is_some()
+        );
     }
 
     #[test]
@@ -10249,6 +10255,40 @@ mod route_tool_tests {
         assert_eq!(guardian.defer_tools(std::slice::from_ref(&matches), &|_| true), [None]);
         assert!(guardian.defer_tools(&[call("bash", r#"{"command":"read-sample"}"#)], &|_| true)[0].is_some());
         assert!(ProjectContractGuardian::new(&spec).unwrap().defer_tools(&[matches], &|_| true)[0].is_some());
+    }
+
+    #[test]
+    fn project_guardian_ignores_messages_edits_and_tool_metadata() {
+        let guardian = ProjectContractGuardian::new(&contract_spec(3)).unwrap();
+        for tool in ["Task", "SendMessage", "TaskPropose", "mcp__carbon6__TaskPropose", "mcp__carbon6__SendMessage", "write", "edit"] {
+            let input = r#"{"command":"widget-check [all]", "text":"inspect_widget"}"#;
+            assert!(guardian.reminder(&[(tool, input, "sample status")]).is_none(), "{tool}");
+            assert!(guardian.claim_failure(tool, input, "sample status").is_none(), "{tool}");
+        }
+        assert!(guardian.reminder(&[("bash", r#"{"command":"true","description":"inspect_widget"}"#, "sample status")]).is_none());
+        assert!(guardian.reminder(&[("bash", r#"{"command":"widget-check [all]"}"#, "")]).is_some());
+    }
+
+    #[test]
+    fn capability_run_excludes_its_own_tools_and_guards_but_keeps_other_capabilities() {
+        let mut spec = contract_spec(3);
+        spec.running_capabilities = vec!["inspect widget".into()];
+        let guardian = ProjectContractGuardian::new(&spec).unwrap();
+        assert!(guardian.reminder(&[("bash", r#"{"command":"widget-check [all]"}"#, "")]).is_none());
+        assert_eq!(
+            guardian.defer_tools(&[("call".into(), "bash".into(), r#"{"command":"widget-check [all]"}"#.into())], &|_| true),
+            [None]
+        );
+        assert!(guardian.reminder(&[("bash", r#"{"command":"read-sample"}"#, "")]).is_some());
+        for profile in [ToolProfile::Generic, ToolProfile::Claude] {
+            let (tools, _) = builtin_tools(&spec, profile, &[], None);
+            assert!(tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("capability")));
+        }
+        spec.running_capabilities.push("read sample".into());
+        for profile in [ToolProfile::Generic, ToolProfile::Claude] {
+            let (tools, _) = builtin_tools(&spec, profile, &[], None);
+            assert!(!tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("capability")));
+        }
     }
 
     #[test]

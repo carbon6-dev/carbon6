@@ -58,6 +58,171 @@ async fn snapshot(st: &HeadState, id: &str) -> CreateSession {
     spec
 }
 
+const CI_CAPABILITY: &str = "check CI";
+const OTHER_CAPABILITY: &str = "inspect widget";
+const CI_CHILD: &str = "ci-observer";
+const CI_RUN: &str = "check-ci-run";
+
+async fn ci_run_fixture(st: &HeadState) -> (String, ProjectContract) {
+    let project_id = project(st).await;
+    crate::projects::add_session(st, &project_id, "session", "you").await.unwrap();
+    let mut draft = change(0, &["Keep the widget interface stable."]);
+    for (name, template, command) in [(CI_CAPABILITY, CI_CHILD, "gh run view"), (OTHER_CAPABILITY, "inspect", "widget-check")] {
+        draft.contract.capabilities.push(ContractItem {
+            value: Capability {
+                name: name.into(),
+                description: name.into(),
+                location: CapabilityLocation::Template { name: template.into() },
+                inputs: json!({"type":"object","properties":{}}),
+                result_schema: json!({"type":"object","properties":{}}),
+                trigger_phrases: vec![],
+                command_patterns: vec![command.into()],
+            },
+            provenance: Provenance::default(),
+        });
+    }
+    let accepted = contract::set(st, &project_id, &draft, &human()).await.unwrap();
+    child_row(st, CI_CHILD, "session", HOME).await;
+    sqlx::query("UPDATE sessions SET parent_call_id = ?, remote_template = ? WHERE id = ?")
+        .bind(CI_RUN)
+        .bind(CI_CHILD)
+        .bind(CI_CHILD)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_capability_runs (id,parent_id,child_id,project_id,capability,contract,created_at) VALUES (?,'session',?,?,?,?,1)",
+    )
+    .bind(CI_RUN)
+    .bind(CI_CHILD)
+    .bind(&project_id)
+    .bind(CI_CAPABILITY)
+    .bind(serde_json::to_string(&accepted).unwrap())
+    .execute(&st.store.pool)
+    .await
+    .unwrap();
+    (project_id, accepted)
+}
+
+#[tokio::test]
+async fn capability_run_scope_hides_its_own_capability_and_rejects_reentry() {
+    let (_dir, head, _mock, _work) = routing_fixture().await;
+    let st = &head.state;
+    let (project_id, accepted) = ci_run_fixture(st).await;
+    child_row(st, "ci-observer-leaf", CI_CHILD, HOME).await;
+    child_row(st, "ci-observer-sibling", "session", HOME).await;
+
+    let mut filtered = accepted.clone();
+    filtered.content.capabilities.retain(|cap| cap.value.name != CI_CAPABILITY);
+    let filtered_prompt = contract::render(st, HOME, &filtered).await;
+    let full_prompt = contract::render(st, HOME, &accepted).await;
+    assert_ne!(filtered_prompt, full_prompt);
+    let session_count = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sessions").fetch_one(&st.store.pool);
+    let run_count = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM project_capability_runs").fetch_one(&st.store.pool);
+    let before = (session_count().await.unwrap(), run_count().await.unwrap());
+
+    for (id, running) in [("session", false), (CI_CHILD, true), ("ci-observer-leaf", true), ("ci-observer-sibling", false)] {
+        let row = st.store.session(id).await.unwrap().unwrap();
+        let names = if running { vec![CI_CAPABILITY.to_owned()] } else { vec![] };
+        assert_eq!(contract::running_capabilities(st, &row).await.unwrap(), names, "{id}");
+        let spec = snapshot(st, id).await;
+        assert_eq!(spec.running_capabilities, names, "{id}");
+        let effective: ProjectContract = serde_json::from_str(spec.project_contract_json.as_deref().unwrap()).unwrap();
+        let (expected, prompt) = if running { (&filtered, &filtered_prompt) } else { (&accepted, &full_prompt) };
+        assert_eq!(&effective, expected, "{id}");
+        assert_eq!(spec.project_contract_prompt.as_ref(), Some(prompt), "{id}");
+        let ci_reminders = if running { vec![] } else { vec![CI_CAPABILITY.to_owned()] };
+        assert_eq!(effective.reminders("gh run view"), ci_reminders, "{id}");
+        assert_eq!(effective.reminders("widget-check"), [OTHER_CAPABILITY.to_owned()], "{id}");
+        let list = contract::capability(st, &row, &json!({"action":"list"})).await.unwrap();
+        assert_eq!(list, json!({"version":expected.version,"capabilities":expected.content.capabilities}), "{id}");
+        if running {
+            let err = contract::capability(st, &row, &json!({"name":CI_CAPABILITY,"input":{}})).await.unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<UserError>(), Some(UserError::BadRequest(message))
+                    if message == "you are running the 'check CI' capability; perform it directly"),
+                "{id}: {err:#}"
+            );
+        }
+    }
+    assert_eq!((session_count().await.unwrap(), run_count().await.unwrap()), before);
+    assert_eq!(contract::for_session(st, CI_CHILD).await.unwrap(), Some((project_id, accepted)));
+    head.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn capability_run_reports_dedupe_without_swallowing_explicit_followups() {
+    use c6_proto::TurnEndReason;
+
+    assert_capability_report_deduplication(TurnEndReason::Error, "infrastructure-failed").await;
+    assert_capability_report_deduplication(TurnEndReason::Completed, "unknown").await;
+}
+
+async fn assert_capability_report_deduplication(reason: c6_proto::TurnEndReason, expected_status: &str) {
+    use c6_proto::{SessionEvent, TurnEnded, TurnStarted, UserMessage, session_event::Kind};
+
+    let (_dir, head, _mock, _work) = routing_fixture().await;
+    let st = &head.state;
+    ci_run_fixture(st).await;
+    let worker = c6_core::WorkerId::new();
+    sqlx::query("UPDATE sessions SET worker_id = ? WHERE id IN ('session', ?)")
+        .bind(worker.to_string())
+        .bind(CI_CHILD)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    st.store.add_remote_delegation("ci-input", CI_CHILD, "session", CI_RUN).await.unwrap();
+
+    const FOLLOWUP_INPUT: &str = "explicit-ci-message";
+    const FOLLOWUP_CALL: &str = "ci-follow-up";
+    let event = |seq, kind| SessionEvent { seq, ts_ms: seq as i64, kind: Some(kind) };
+    let user =
+        |command_id: &str| Kind::User(UserMessage { command_id: command_id.into(), delegated_by: "session".into(), ..Default::default() });
+    let start = |turn| Kind::TurnStarted(TurnStarted { turn, ..Default::default() });
+    let reason = reason as i32;
+    let end = |turn| Kind::TurnEnded(TurnEnded { turn, reason });
+    let first = [event(1, user("ci-input")), event(2, start(1)), event(3, end(1))];
+    let retry = [event(4, start(2)), event(5, end(2))];
+    let followup = [event(6, user(FOLLOWUP_INPUT)), event(7, start(3)), event(8, end(3))];
+    for (events, explicit) in [(&first[..], false), (&retry[..], false), (&followup[..], true)] {
+        if explicit {
+            st.store.add_remote_delegation(FOLLOWUP_INPUT, CI_CHILD, "session", FOLLOWUP_CALL).await.unwrap();
+        }
+        let end_seq = events.last().unwrap().seq;
+        assert_eq!(st.store.ingest(worker, CI_CHILD, events).await.unwrap().unwrap().last_seq, end_seq);
+        let marker = crate::remote::turn_report_id(CI_CHILD, end_seq);
+        assert!(st.store.waiting_delegations(CI_CHILD).await.unwrap().iter().any(|(id, _)| id == &marker));
+        crate::remote::turn_ended(st, CI_CHILD, end_seq, reason).await;
+        assert!(st.store.waiting_delegations(CI_CHILD).await.unwrap().is_empty(), "end {end_seq} left an obligation waiting");
+
+        let rows: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT data FROM commands WHERE session_id = 'session'").fetch_all(&st.store.pool).await.unwrap();
+        let reports: Vec<_> = rows
+            .iter()
+            .map(|data| c6_proto::decode_stored_command(data).unwrap())
+            .filter_map(|cmd| match cmd.kind {
+                Some(session_command::Kind::DelegationEnded(report)) if report.child_session_id == CI_CHILD => {
+                    Some((cmd.command_id, report))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), if explicit { 2 } else { 1 }, "end {end_seq}");
+        let (id, report) = reports.iter().find(|(_, report)| report.call_id == CI_RUN).expect("run report");
+        assert_eq!(id.as_str(), format!("capability:{CI_RUN}:report"));
+        assert_eq!(report.reason, reason);
+        if explicit {
+            let (id, report) = reports.iter().find(|(_, report)| report.call_id == FOLLOWUP_CALL).expect("explicit follow-up report");
+            assert_eq!(id.as_str(), format!("subagent:{CI_CHILD}:{end_seq}:{FOLLOWUP_CALL}"));
+            assert_eq!(report.reason, reason);
+        }
+        let parent = st.store.session("session").await.unwrap().unwrap();
+        let result = contract::capability(st, &parent, &json!({"run_id":CI_RUN})).await.unwrap();
+        assert_eq!(result["status"], expected_status);
+    }
+    head.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn human_edits_persist_version_and_provenance_but_stale_edits_do_not() {
     let (_dir, head, _mock, _work) = routing_fixture().await;

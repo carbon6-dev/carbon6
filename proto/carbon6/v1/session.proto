@@ -894,6 +894,8 @@ message CreateSession {
   optional string topology_role_json = 62;
   // Derived lead or role instructions, appended to system prompts.
   optional string topology_prompt = 63;
+  // Capability runs in this session's ancestry, resolved by the head from run records.
+  repeated string running_capabilities = 64;
 }
 
 // How a new git worktree is made: the branch ({{id}} is the session's

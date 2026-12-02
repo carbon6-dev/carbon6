@@ -729,6 +729,16 @@ impl Store {
     /// wait for `release_held`. Returns its colour (picked here when `s`
     /// has none).
     pub async fn create_session(&self, s: &SessionRow, commands: &[NewCommand<'_>], held: bool) -> anyhow::Result<String> {
+        self.create_session_with_capability(s, commands, held, None).await
+    }
+
+    pub(crate) async fn create_session_with_capability(
+        &self,
+        s: &SessionRow,
+        commands: &[NewCommand<'_>],
+        held: bool,
+        capability: Option<&crate::project_contract::RunStart>,
+    ) -> anyhow::Result<String> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let colour = match (s.colour.is_empty(), &s.parent_id) {
             (true, None) => least_used_colour(&mut tx, &s.realm).await?,
@@ -769,6 +779,11 @@ impl Store {
         .bind(&s.topology_models)
         .execute(&mut *tx)
         .await?;
+        if let Some(run) = capability {
+            sqlx::query("INSERT INTO project_capability_runs (id, parent_id, child_id, project_id, capability, contract, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                .bind(&run.id).bind(&s.parent_id).bind(&s.id).bind(&run.project)
+                .bind(&run.name).bind(&run.contract).bind(c6_core::now_ms()).execute(&mut *tx).await?;
+        }
         for c in commands {
             insert_command(&mut tx, c, held).await?;
         }

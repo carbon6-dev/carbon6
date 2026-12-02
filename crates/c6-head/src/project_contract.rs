@@ -299,6 +299,50 @@ pub async fn render(st: &HeadState, realm: &str, contract: &ProjectContract) -> 
     text
 }
 
+/// Trusted head-only metadata, persisted before the first capability turn.
+#[derive(Clone)]
+pub struct RunStart {
+    pub id: String,
+    pub project: String,
+    pub name: String,
+    pub contract: String,
+}
+
+/// Resolve all enclosing runs, including a newly constructed child whose row
+/// has not yet been inserted. Never derive authority from user-editable labels.
+pub(crate) async fn running_capabilities(st: &HeadState, origin: &crate::store::SessionRow) -> anyhow::Result<Vec<String>> {
+    let mut current = Some(origin.clone());
+    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::new();
+    while let Some(row) = current {
+        if row.realm != origin.realm || !seen.insert(row.id.clone()) {
+            break;
+        }
+        let runs: Vec<String> = sqlx::query_scalar("SELECT capability FROM project_capability_runs WHERE child_id = ?")
+            .bind(&row.id)
+            .fetch_all(&st.store.pool)
+            .await?;
+        for name in runs {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        current = match row.parent_id {
+            Some(parent) => st.store.session(&parent).await?,
+            None => None,
+        };
+    }
+    Ok(names)
+}
+
+pub(crate) async fn filter_spec(st: &HeadState, realm: &str, spec: &mut c6_proto::CreateSession, snapshot: &str) -> anyhow::Result<()> {
+    let mut contract: ProjectContract = serde_json::from_str(snapshot)?;
+    contract.content.capabilities.retain(|c| !spec.running_capabilities.contains(&c.value.name));
+    spec.project_contract_json = Some(worker_json(&contract)?);
+    spec.project_contract_prompt = Some(render(st, realm, &contract).await);
+    Ok(())
+}
+
 /// Starts only the declared procedure. Missing targets and transport failures
 /// are infrastructure outcomes, never evidence that the product failed.
 pub async fn capability(st: &HeadState, session: &crate::store::SessionRow, p: &Value) -> anyhow::Result<Value> {
@@ -308,10 +352,15 @@ pub async fn capability(st: &HeadState, session: &crate::store::SessionRow, p: &
     let Some((pid, contract)) = for_session(st, &session.id).await? else {
         return Err(bad_request("this session has no project contract"));
     };
+    let running = running_capabilities(st, session).await?;
     if p["action"] == "list" || p["name"].as_str().is_none() {
-        return Ok(json!({"version":contract.version,"capabilities":contract.content.capabilities}));
+        let capabilities: Vec<_> = contract.content.capabilities.iter().filter(|c| !running.contains(&c.value.name)).collect();
+        return Ok(json!({"version":contract.version,"capabilities":capabilities}));
     }
     let name = p["name"].as_str().unwrap_or_default();
+    if running.iter().any(|running| running == name) {
+        return Err(bad_request(format!("you are running the '{name}' capability; perform it directly")));
+    }
     let cap = contract.content.capabilities.iter().find(|c| c.value.name == name).ok_or_else(|| not_found("no such project capability"))?;
     let direct = match &cap.value.location {
         CapabilityLocation::Worker { worker, folder } => Some(c6_api::Template {
@@ -337,7 +386,13 @@ pub async fn capability(st: &HeadState, session: &crate::store::SessionRow, p: &
         "result_statuses":["queued","running","infrastructure-failed","product-failed","skipped","unknown","succeeded"]});
     let run_id = uuid::Uuid::now_v7().to_string();
     let template_prompt = crate::prompts::get(st, "project.capability", &session.realm).await;
-    let prompt = c6_api::prompts::fill(&template_prompt, &[("invocation", &input.to_string())]);
+    let prompt = format!(
+        "{}\n\nYou are running the '{name}' capability. Perform it directly; do not invoke this capability or delegate a retry of it. \
+         Make at most two direct attempts at the overall procedure in this run, even if other instructions request retries. \
+         If completion is inconclusive or blocked by infrastructure, return one final unknown or infrastructure-failed result \
+         with the evidence; do not start another run. An evidenced product failure remains product-failed.",
+        c6_api::prompts::fill(&template_prompt, &[("invocation", &input.to_string())]),
+    );
     let on = match &cap.value.location {
         CapabilityLocation::Worker { worker, .. } => worker.as_str(),
         _ => "",
@@ -351,21 +406,24 @@ pub async fn capability(st: &HeadState, session: &crate::store::SessionRow, p: &
         }
         ancestor = st.store.session(&id).await?.and_then(|s| s.parent_id);
     }
-    let request = crate::templates::SubagentStart { template, on, prompt: &prompt, description: name, call_id: &run_id, depth };
+    let request = crate::templates::SubagentStart {
+        template,
+        on,
+        prompt: &prompt,
+        description: name,
+        call_id: &run_id,
+        depth,
+        capability: Some(RunStart { id: run_id.clone(), project: pid, name: name.to_owned(), contract: serde_json::to_string(&contract)? }),
+    };
     let started = match direct {
         Some(ref template) => crate::templates::start_subagent_with(st, session, &request, template, "").await,
         None => crate::templates::start_subagent(st, session, &request).await,
     };
     match started {
-        Ok((child, _)) => {
-            sqlx::query("INSERT INTO project_capability_runs (id, parent_id, child_id, project_id, capability, contract, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-                .bind(&run_id).bind(&session.id).bind(&child.id).bind(&pid).bind(name)
-                .bind(serde_json::to_string(&contract)?).bind(now_ms()).execute(&st.store.pool).await?;
-            Ok(serde_json::to_value(CapabilityResult {
-                status: CapabilityStatus::Queued,
-                details: json!({"run_id":run_id,"sessions":[child.id],"errors":[]}),
-            })?)
-        }
+        Ok((child, _)) => Ok(serde_json::to_value(CapabilityResult {
+            status: CapabilityStatus::Queued,
+            details: json!({"run_id":run_id,"sessions":[child.id],"errors":[]}),
+        })?),
         Err(error) => Ok(serde_json::to_value(CapabilityResult {
             status: CapabilityStatus::InfrastructureFailed,
             details: json!({"error":error.to_string()}),

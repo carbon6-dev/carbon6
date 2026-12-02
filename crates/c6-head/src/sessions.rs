@@ -209,6 +209,7 @@ pub struct Link {
     pub depth: u32,
     pub template: String,
     pub colour: String,
+    pub capability: Option<crate::project_contract::RunStart>,
 }
 
 /// A session, linked to a parent's call when `link` is set: the parent's
@@ -365,6 +366,10 @@ async fn create_linked_with_origin(
         None => row,
     };
     let mut spec = session_spec(st, &row, Vec::new(), Some(&req)).await?;
+    if let Some(run) = link.as_ref().and_then(|l| l.capability.as_ref()) {
+        spec.running_capabilities.push(run.name.clone());
+        crate::project_contract::filter_spec(st, &row.realm, &mut spec, &run.contract).await?;
+    }
     if spec.topology_json.is_some() && !worker_supports_topology(st, worker_id) {
         return Err(bad_request(format!("connect or update {} before starting a topology session there", worker.name)));
     }
@@ -433,7 +438,7 @@ async fn create_linked_with_origin(
         task_card_origin: if task_card { c6_proto::TaskCardOrigin::Start as i32 } else { 0 },
         ..Default::default()
     });
-    insert(st, row, spec, first, input_id, Some(brief)).await
+    insert(st, row, spec, first, input_id, Some(brief), link.and_then(|l| l.capability)).await
 }
 
 /// A conversation with the assistant (it runs in the head).
@@ -570,7 +575,7 @@ async fn create_assistant_with_origin(
     };
     crate::naming::expect(st, &row.id).await?;
     let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
-    let session = insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None).await?;
+    let session = insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None).await?;
     crate::assistant::started(&session.id);
     Ok(session)
 }
@@ -667,7 +672,7 @@ async fn create_side_chat_with_origin(
     let seed = fork_seed(st, &parent, req.anchor_seq).await?;
     let spec = session_spec(st, &row, seed, None).await?;
     let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
-    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None).await
+    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None).await
 }
 
 fn check_effort(effort: Option<String>) -> anyhow::Result<Option<String>> {
@@ -881,6 +886,12 @@ async fn session_config(
     row: &SessionRow,
     contract: Option<&api::project_contract::ProjectContract>,
 ) -> anyhow::Result<CreateSession> {
+    let running_capabilities = crate::project_contract::running_capabilities(st, row).await?;
+    let mut effective = contract.cloned();
+    if let Some(contract) = &mut effective {
+        contract.content.capabilities.retain(|c| !running_capabilities.contains(&c.value.name));
+    }
+    let contract = effective.as_ref();
     let project_contract_json = contract.map(crate::project_contract::worker_json).transpose()?;
     let project_contract_prompt = match contract {
         Some(contract) => Some(crate::project_contract::render(st, &row.realm, contract).await),
@@ -899,6 +910,7 @@ async fn session_config(
         base_prompt,
         project_contract_json,
         project_contract_prompt,
+        running_capabilities,
         mcp_servers_json: st.store.setting_in(MCP_SERVERS, &row.realm, &row.instance).await?.unwrap_or_else(|| "[]".into()),
         skills_json: st.store.setting_in(SKILLS, &row.realm, &row.instance).await?.unwrap_or_else(|| "[]".into()),
         hooks_json: st.store.setting_in(HOOKS, &row.realm, &row.instance).await?.unwrap_or_else(|| "[]".into()),
@@ -1364,6 +1376,7 @@ async fn insert(
     first: Option<UserInput>,
     input_id: String,
     brief: Option<Brief>,
+    capability: Option<crate::project_contract::RunStart>,
 ) -> anyhow::Result<api::Session> {
     let worker_id: WorkerId = row.worker_id.parse()?;
     let session_id = row.id.clone();
@@ -1388,7 +1401,8 @@ async fn insert(
             text: text.as_deref(),
         });
     }
-    let colour = st.store.create_session(&row, &commands, brief.is_some()).await?;
+    // Persist the run with the session and its first commands, before dispatch.
+    let colour = st.store.create_session_with_capability(&row, &commands, brief.is_some(), capability.as_ref()).await?;
     match brief {
         Some(brief) => hand_over_later(st, worker_id, create, &realm, brief).await,
         None => st.registry.deliver(worker_id),

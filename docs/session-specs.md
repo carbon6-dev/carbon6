@@ -71,6 +71,7 @@ and saved routing constraints. **Mixed** has explicit provenance.
 | 61 | `topology_json` | Derived: the latest accepted definition and revision of the session's chosen topology. The choice itself is session state. |
 | 62 | `topology_role_json` | Derived: instructions and permissions for the assigned role. A refresh cannot change the assigned role or remove its restrictions by omitting it. |
 | 63 | `topology_prompt` | Derived: rendered lead or role instructions and playbook for either runtime. |
+| 64 | `running_capabilities` | Derived from durable capability-run ancestry: names excluded from this session's effective capabilities, tools and guards. Not caller-supplied labels. |
 
 Topology changes use the normal quiet-boundary refresh. The worker journals
 `SpecRefreshed` with the revision before installing the new permissions. Native

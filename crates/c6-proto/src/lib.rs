@@ -49,6 +49,7 @@ impl CreateSession {
             base_prompt,
             project_contract_json,
             project_contract_prompt,
+            running_capabilities,
             mcp_servers_json,
             skills_json,
             hooks_json,
@@ -173,6 +174,7 @@ mod tests {
             base_prompt: "today's prompt".into(),
             project_contract_json: Some(r#"{"version":1}"#.into()),
             project_contract_prompt: Some("Widget contract".into()),
+            running_capabilities: vec!["check CI".into()],
             topology_json: Some(r#"{"id":"widget","name":"Widget","kind":"review","playbook":"Edited","roles":[]}"#.into()),
             topology_role_json: Some(r#"{"name":"reviewer","count":1,"prompt":"Edit","capabilities":{"may_build":true}}"#.into()),
             topology_prompt: Some("Edited role instructions".into()),
@@ -186,6 +188,7 @@ mod tests {
         expected.base_prompt.clone_from(&fresh.base_prompt);
         expected.project_contract_json.clone_from(&fresh.project_contract_json);
         expected.project_contract_prompt.clone_from(&fresh.project_contract_prompt);
+        expected.running_capabilities.clone_from(&fresh.running_capabilities);
         expected.tools.clone_from(&fresh.tools);
         expected.subagent_connections_json.clone_from(&fresh.subagent_connections_json);
         expected.set_topology_assignment(fresh.topology_assignment().unwrap());
@@ -199,6 +202,7 @@ mod tests {
         assert_eq!(snapshot.topology_assignment(), fresh.topology_assignment());
         assert_eq!(snapshot.project_contract_json, fresh.project_contract_json);
         assert_eq!(snapshot.project_contract_prompt, fresh.project_contract_prompt);
+        assert_eq!(snapshot.running_capabilities, fresh.running_capabilities);
         spec.apply_derived(&CreateSession::default());
         assert!(spec.project_contract_json.is_none());
         assert!(spec.project_contract_prompt.is_none());

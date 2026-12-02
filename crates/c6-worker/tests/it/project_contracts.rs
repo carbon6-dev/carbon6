@@ -1,3 +1,4 @@
+use c6_api::project_contract::ProjectContract;
 use c6_api::{Event, EventKind, Session, TurnEndReason};
 use c6_head::HeadConfig;
 use c6_testkit::{MockLlm, Reply, eventually_or, within};
@@ -15,6 +16,16 @@ const STATUS: &str = "WIDGET-STATUS";
 const WAIT: &str = "WIDGET-WAIT";
 const POLICY_V1: &str = "Keep the widget interface stable.";
 const POLICY_V2: &str = "Keep widget adapters separate.";
+const CI_CAPABILITY: &str = "check CI";
+const OTHER_CAPABILITY: &str = "inspect widget";
+const CI_COMMAND_PATTERN: &str = "gh run view";
+
+// Match the end of the actual Chat user message, not a naming request
+// quoting the session's opening prompt.
+fn user_prompt_scope(prompt: &str) -> String {
+    let message = json!({"content": prompt, "role": "user"}).to_string();
+    message.strip_prefix("{\"content\":\"").unwrap().to_owned()
+}
 
 async fn write(http: &Client, api: &str, method: Method, path: &str, body: Value) -> Value {
     let r = http.request(method.clone(), format!("{api}/{path}")).json(&body).send().await.unwrap();
@@ -70,10 +81,16 @@ fn contract_edit(expected_version: u64, rule: &str) -> Value {
     json!({"expected_version": expected_version, "contract": {
         "architecture_rules": [{"value": rule}],
         "capabilities": [{"value": {
-            "name": "inspect-widget", "description": "Inspect a widget",
-            "location": {"kind": "template", "name": "widget-procedure"},
+            "name": CI_CAPABILITY, "description": "Observe synthetic CI",
+            "location": {"kind": "template", "name": "ci-observer"},
+            "command_patterns": [CI_COMMAND_PATTERN],
             "inputs": {"type": "object", "properties": {"part": {"type": "string"}}, "required": ["part"], "additionalProperties": false},
             "result_schema": {"type": "object", "properties": {"observation": {"type": "string"}}, "required": ["observation"], "additionalProperties": false}
+        }}, {"value": {
+            "name": OTHER_CAPABILITY, "description": "Inspect a widget",
+            "location": {"kind": "template", "name": "ci-observer"},
+            "inputs": {"type": "object", "properties": {}},
+            "result_schema": {"type": "object", "properties": {}}
         }}]
     }})
 }
@@ -133,8 +150,8 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
         Method::PUT,
         "settings/templates",
         json!([{
-            "name": "widget-procedure", "workers": ["worker-a"], "cwd": folder.path(),
-            "connection": "widget-model", "model": "widget-model", "agents": true, "prompt": format!("{CHILD}\n\n{{{{input}}}}")
+            "name": "ci-observer", "workers": ["worker-a"], "cwd": folder.path(),
+            "connection": "widget-model", "model": "widget-model", "agents": true, "prompt": format!("{{{{input}}}}\n\n{CHILD}")
         }]),
     )
     .await;
@@ -171,7 +188,8 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     write(&http, &api, Method::POST, &messages_path, json!({"text": LIST})).await;
     let listed = tool_result(&completed_turn(&http, &api, &session.id, LIST, &mock).await);
     assert_eq!(listed["version"], 1);
-    assert_eq!(listed["capabilities"][0]["value"]["name"], "inspect-widget");
+    assert_eq!(listed["capabilities"][0]["value"]["name"], CI_CAPABILITY);
+    assert_eq!(listed["capabilities"][1]["value"]["name"], OTHER_CAPABILITY);
     let v1 = system_for(&mock, LIST);
     assert!(v1.contains(POLICY_V1) && !v1.contains(POLICY_V2));
 
@@ -196,10 +214,16 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     )
     .await;
 
-    mock.push_about(LAUNCH, tool_reply(json!({"name": "inspect-widget", "input": {"part": "widget-panel"}})));
-    mock.push_about(LAUNCH, Reply::Text("The widget inspection was queued.".into()));
+    let launch_scope = user_prompt_scope(LAUNCH);
+    mock.push_about(&launch_scope, tool_reply(json!({"name": CI_CAPABILITY, "input": {"part": "widget-panel"}})));
+    mock.push_about(&launch_scope, Reply::Text("The synthetic CI observation was queued.".into()));
     let terminal = json!({"status": "succeeded", "details": {"observation": "widget-panel-ready"}});
-    let child_gate = mock.push_gated_about(CHILD, Reply::Text(terminal.to_string()));
+    // Match the real guard pattern but shadow gh with a shell function. This
+    // exercises the first attempt without credentials, network, or a gh binary.
+    let command = format!("gh() {{ printf '%s\\n' 'synthetic-ci-observed'; }}; {CI_COMMAND_PATTERN}");
+    let child_scope = user_prompt_scope(CHILD);
+    let child_gate = mock.push_gated_about(&child_scope, Reply::ToolCalls(vec![("bash".into(), json!({"command": command}).to_string())]));
+    mock.push_about(&child_scope, Reply::Text(terminal.to_string()));
     write(&http, &api, Method::POST, &messages_path, json!({"text": LAUNCH})).await;
     let started = tool_result(&completed_turn(&http, &api, &session.id, LAUNCH, &mock).await);
     assert_eq!(started["status"], "queued");
@@ -207,6 +231,7 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     let child_id = started["details"]["sessions"][0].as_str().unwrap();
     let v2 = system_for(&mock, LAUNCH);
     assert!(v2.contains(POLICY_V2) && !v2.contains(POLICY_V1));
+    assert!(v2.contains(CI_CAPABILITY) && v2.contains(CI_COMMAND_PATTERN));
 
     mock.push_about(
         WAIT,
@@ -232,7 +257,22 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     mock.push_about_all(&[&finished, "widget-panel-ready"], Reply::Text("Received the capability subscription result.".into()));
     mock.push_about_all(&["Subagent ", "widget-panel-ready"], Reply::Text("Received the widget report.".into()));
     child_gate.notify_one();
-    completed_turn(&http, &api, child_id, CHILD, &mock).await;
+    let child_turn = completed_turn(&http, &api, child_id, CHILD, &mock).await;
+    let bash_results: Vec<_> = child_turn
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolResult { tool, output, is_error, .. } if tool == "bash" => Some((output, *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bash_results.len(), 1);
+    let (output, is_error) = bash_results[0];
+    assert!(!is_error && output.contains("synthetic-ci-observed") && !output.contains("Deferred:"), "{output}");
+    let (child_spec, _) = worker.journal.load_session(child_id).await.unwrap().unwrap();
+    assert_eq!(child_spec.running_capabilities, [CI_CAPABILITY.to_owned()]);
+    let effective: ProjectContract = serde_json::from_str(child_spec.project_contract_json.as_deref().unwrap()).unwrap();
+    let capabilities: Vec<_> = effective.content.capabilities.iter().map(|cap| cap.value.name.as_str()).collect();
+    assert_eq!(capabilities, [OTHER_CAPABILITY]);
     let notified = completed_turn(&http, &api, &session.id, &finished, &mock).await;
     assert_eq!(
         notified
@@ -242,9 +282,11 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
             .count(),
         1
     );
-    let child_system = system_for(&mock, CHILD);
+    let child_system = system_for(&mock, &child_scope);
     assert!(child_system.contains(POLICY_V2) && !child_system.contains(POLICY_V1));
-    let child_request = mock.requests().into_iter().find(|r| r["messages"].to_string().contains(CHILD)).unwrap();
+    assert!(child_system.contains(OTHER_CAPABILITY));
+    assert!(!child_system.contains(CI_COMMAND_PATTERN));
+    let child_request = mock.requests().into_iter().find(|r| r["messages"].to_string().contains(&child_scope)).unwrap();
     assert!(child_request["messages"].to_string().contains("widget-panel"));
     let children: Vec<Session> =
         http.get(format!("{api}/sessions/{}/children", session.id)).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();

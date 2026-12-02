@@ -358,6 +358,7 @@ pub struct SubagentStart<'a> {
     pub call_id: &'a str,
     /// The parent's depth in its tree (a top-level session is 0).
     pub depth: u32,
+    pub capability: Option<crate::project_contract::RunStart>,
 }
 
 /// The prompt a template gives a subagent's task: its prompt with
@@ -483,6 +484,7 @@ pub(crate) async fn start_subagent_with(
         depth: req.depth + 1,
         template: name.to_owned(),
         colour: parent.colour.clone(),
+        capability: req.capability.clone(),
     };
     let session = crate::sessions::create_linked(st, create, acting, Some(link)).await?;
     let remote = api::RemoteSubagent {
