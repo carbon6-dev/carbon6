@@ -32,16 +32,41 @@ pub(crate) struct Inventory {
 /// A generic cache tag is not proof of Cargo output. Cargo's own tag or the
 /// rustc marker is required, and a symlink cannot establish either identity.
 pub(crate) fn cargo_target(path: &Path) -> bool {
-    let regular = |name: &str| std::fs::symlink_metadata(path.join(name)).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
-    if regular(".rustc_info.json") {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+        .open(path)
+        .is_ok_and(|directory| cargo_target_at(&directory))
+}
+
+/// Validate markers relative to the held directory, including on the removal
+/// path. Replacing the pathname after inventory cannot authorize another tree.
+pub(crate) fn cargo_target_at(directory: &std::fs::File) -> bool {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let regular = |name: &std::ffi::CStr| {
+        let fd = unsafe {
+            nix::libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                nix::libc::O_RDONLY | nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        file.metadata().is_ok_and(|m| m.is_file()).then_some(file)
+    };
+    if regular(c".rustc_info.json").is_some() {
         return true;
     }
-    if !regular("CACHEDIR.TAG") {
+    let Some(file) = regular(c"CACHEDIR.TAG") else {
         return false;
-    }
-    use std::io::Read;
+    };
     let mut tag = String::new();
-    std::fs::File::open(path.join("CACHEDIR.TAG")).and_then(|f| f.take(1024).read_to_string(&mut tag)).is_ok()
+    file.take(1024).read_to_string(&mut tag).is_ok()
         && tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
         && tag.contains("created by cargo")
 }
@@ -63,7 +88,7 @@ impl Inventory {
         if self.stack.is_empty() && self.pending.is_empty() {
             // Cache a completed sweep for five minutes; under pressure callers
             // advance unfinished sweeps on each sample, not at every syscall.
-            if self.started_ms.is_some_and(|at| now_ms.saturating_sub(at) < 300_000) && !self.rows.is_empty() {
+            if self.started_ms.is_some_and(|at| now_ms.saturating_sub(at) < 300_000) {
                 return self.snapshot(references);
             }
             self.completed = self.rows.values().cloned().collect();
@@ -85,7 +110,7 @@ impl Inventory {
             roots.push(temp.to_owned());
             // References last: the stack visits them before generic home data.
             roots.extend(references.iter().map(|r| r.path.clone()));
-            self.pending = roots.into_iter().filter_map(|p| p.canonicalize().ok()).collect();
+            self.pending = roots.into_iter().filter_map(|p| p.canonicalize().ok()).filter(|p| p.parent().is_some()).collect();
         }
         let start = Instant::now();
         for _ in 0..budget {
@@ -235,9 +260,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_sweeps_are_cached_and_filesystem_root_is_not_a_scan_root() {
+        let tree = tempfile::tempdir().unwrap();
+        let temp = tree.path().join("not-yet-created");
+        let mut scan = Inventory::default();
+        assert!(scan.advance_with(None, &temp, &[], 1, 10, Duration::from_secs(1)).is_empty());
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::write(temp.join(".rustc_info.json"), "{}").unwrap();
+        assert!(scan.advance_with(None, &temp, &[], 2, 10, Duration::from_secs(1)).is_empty());
+        assert!(!scan.advance_with(None, &temp, &[], 300_001, 10, Duration::from_secs(1)).is_empty());
+        let mut scan = Inventory::default();
+        assert!(scan.advance_with(None, Path::new("/"), &[], 1, 10, Duration::from_secs(1)).is_empty());
+        assert!(scan.visited.is_empty());
+    }
+
+    #[test]
     fn incremental_nested_output_preserves_adjacent_evidence() {
         let tree = tempfile::tempdir().unwrap();
-        let home = tree.path().join("home");
+        let home = tree.path().canonicalize().unwrap().join("home");
         std::fs::create_dir_all(tree.path().join("tmp")).unwrap();
         let target = home.join("sample/target");
         let evidence = home.join("sample/evidence");
@@ -271,7 +311,8 @@ mod tests {
     #[test]
     fn idle_external_target_is_attributed_to_its_lead_not_containing_scope() {
         let tree = tempfile::tempdir().unwrap();
-        let target = tree.path().join("outputs");
+        let root = tree.path().canonicalize().unwrap();
+        let target = root.join("outputs");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
         let reference = |path: PathBuf, session: &str, scope| Reference {
@@ -284,13 +325,13 @@ mod tests {
             archived_at_ms: None,
             last_used_ms: Some(123),
         };
-        let refs = vec![reference(tree.path().to_owned(), "child", true), reference(target.clone(), "lead", false)];
+        let refs = vec![reference(root.clone(), "child", true), reference(target.clone(), "lead", false)];
         let mut scan = Inventory::default();
-        let rows = scan.advance_with(None, tree.path(), &refs, 1_000, 1000, Duration::from_secs(1));
+        let rows = scan.advance_with(None, &root, &refs, 1_000, 1000, Duration::from_secs(1));
         let folder = rows.iter().find(|r| Path::new(&r.path) == target).unwrap();
         assert_eq!(folder.session_ids, ["lead"]);
         assert!(!folder.active);
-        let plan = crate::resource_guardian::plan(&[folder.clone()]);
+        let plan = crate::resource_guardian::plan(std::slice::from_ref(folder));
         assert!(plan.sessions.contains_key("lead"));
         assert!(!plan.sessions.contains_key("child"));
     }

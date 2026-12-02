@@ -94,14 +94,20 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
             let scoped = crate::resource_guardian::scoped_sample(&sample, &paths);
             let forecast = worker.resource_guardian.lock().unwrap().sample(&scoped);
             send_sample(&tx, &sample);
-            if !forecast.disk_critical && critical_reported {
-                if worker.link.call("resource_guardian.pressure", serde_json::json!({"critical": false})).await.is_ok() {
-                    critical_reported = false;
-                }
+            if !forecast.disk_critical
+                && critical_reported
+                && worker.link.call("resource_guardian.pressure", serde_json::json!({"critical": false})).await.is_ok()
+            {
+                critical_reported = false;
             }
             if forecast.warning || forecast.critical {
                 let available = scoped.disks.iter().map(|d| d.available).min().unwrap_or(0);
-                if let Err(error) = pressure_inventory(&worker, usage.clone(), sample.at_ms, available, forecast.disk_critical).await {
+                let inventory = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    result = pressure_inventory(&worker, usage.clone(), sample.at_ms, available, forecast.disk_critical) => result,
+                };
+                if let Err(error) = inventory {
                     tracing::warn!(%error, "resource pressure inventory deferred");
                     if forecast.disk_critical {
                         let notify = worker.resource_guardian.lock().unwrap().needs_critical_notice();
@@ -155,17 +161,14 @@ async fn pressure_inventory(
             worker.link.call("build_folders.context", serde_json::json!({"session_ids": ids})),
         )
         .await;
-        if let Ok(Ok(context)) = context {
-            if let Some(states) = context["sessions"].as_array() {
-                for state in states {
-                    if let Some(id) = state["session_id"].as_str().filter(|id| archives.contains_key(*id)) {
-                        let archived = if state["archived_at_ms"].is_null() {
-                            None
-                        } else {
-                            Some(state["archived_at_ms"].as_i64().unwrap_or(i64::MAX))
-                        };
-                        archives.insert(id.to_owned(), archived);
-                    }
+        if let Ok(Ok(context)) = context
+            && let Some(states) = context["sessions"].as_array()
+        {
+            for state in states {
+                if let Some(id) = state["session_id"].as_str().filter(|id| archives.contains_key(*id)) {
+                    let archived =
+                        if state["archived_at_ms"].is_null() { None } else { Some(state["archived_at_ms"].as_i64().unwrap_or(i64::MAX)) };
+                    archives.insert(id.to_owned(), archived);
                 }
             }
             // Unlike maintenance, advice needs no lifecycle lock or durable
@@ -412,7 +415,12 @@ pub(crate) async fn remove_build_folders(worker: &Worker, params: serde_json::Va
         // no-follow bounded removal; never widen this to a containing folder.
         if !request.incremental_only && request.confirmed && resource_usage::cargo_target(&request.path) {
             let folder = c6_api::machines::MachineBuildFolder { path: request.path.to_string_lossy().into_owned(), ..Default::default() };
-            return Ok::<_, anyhow::Error>(build_folders::cleanup_with(&[folder], false, |_| false, build_folders::remove_local));
+            return Ok::<_, anyhow::Error>(build_folders::cleanup_with(
+                &[folder],
+                false,
+                |_| false,
+                build_folders::remove_cargo_target_local,
+            ));
         }
         let scan_root = if request.incremental_only {
             build_folders::incremental_scan_root(&build_folders::LocalFs, &request.path)
@@ -839,6 +847,15 @@ mod tests {
             ca_pem: String::new(),
         };
         let worker = Worker::open_with_resource_sampler(&state, identity, crate::ResourceMeasurement::default).await.unwrap();
+        let home = root.join("synthetic-home");
+        let temp = root.join("synthetic-temp");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&temp).unwrap();
+        {
+            let mut overrides = worker.overrides.lock().unwrap();
+            overrides.guardian_home = Some(home);
+            overrides.guardian_temp = Some(temp);
+        }
         worker
             .journal
             .create_session(
@@ -874,6 +891,10 @@ mod tests {
             result_json: serde_json::to_vec(&serde_json::json!({"sessions": [{"session_id": "external", "archived_at_ms": 1}]})).unwrap(),
             ..Default::default()
         });
+        let pressure = c6_testkit::within("critical pressure escalation", rx.recv()).await.unwrap();
+        let Some(worker_msg::Msg::HeadCall(pressure)) = pressure.msg else { panic!("expected pressure escalation") };
+        assert_eq!(pressure.method, "resource_guardian.pressure");
+        worker.link.on_call_reply(c6_proto::HeadCallReply { id: pressure.id, result_json: b"null".to_vec(), ..Default::default() });
         let card = c6_testkit::within("an advisory cleanup card", rx.recv()).await.unwrap();
         let Some(worker_msg::Msg::HeadCall(card)) = card.msg else { panic!("expected a cleanup card") };
         assert_eq!(card.method, "build_folders.cleanup_card");

@@ -6,7 +6,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { serve, fixture, settle, within, launchBrowser } = require('./motion.cjs');
+const { serve, fixture, settle, within, launchBrowser, session } = require('./motion.cjs');
 const playwright = require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const EVIDENCE = process.env.EVIDENCE || process.env.SCREENSHOTS;
 
@@ -66,7 +66,10 @@ async function check(browser, origin, engine, viewport) {
               name: i ? `Worker ${i}` : 'Head fixture', role: i ? 'worker' : 'head',
               hostname: `machine-${i}.fixture`, version: `fixture-v${generation + 1}`,
               online: true, sample_secs: 15, last_sample: sample(at, generation),
-              warnings: [], worker: null, head: null }));
+              warnings: i ? [] : ['Critical disk pressure', 'Top disk consumer: /tmp/fixture-target (4096 bytes)'],
+              update: i ? null : { machine: 'head', name: 'Head fixture', running: 'fixture', version: 'next',
+                state: 'failed', method: 'tarball', detail: 'fixture: insufficient disk space', updated_at: at },
+              worker: null, head: null }));
           if (hold) await new Promise(resolve => {
             pending.push({ history, resolve });
             for (let i = arrivals.length - 1; i >= 0; i--)
@@ -121,6 +124,10 @@ async function check(browser, origin, engine, viewport) {
         .every(path => path.getAttribute('d')));
     await settle(page);
     await page.locator('[data-machine-panel]').getByRole('heading', { name: 'Current partitions', exact: true }).waitFor();
+    for (const surface of ['[data-machine-card="head"]', '[data-machine-panel]']) {
+      await page.locator(surface).getByText('Top disk consumer: /tmp/fixture-target (4096 bytes)', { exact: true }).waitFor();
+      await page.locator(surface).getByText(/failed · next · fixture: insufficient disk space/).waitFor();
+    }
     assert.equal(countHistory(), 11, 'one history request per card plus the selected machine detail');
     const timers = await page.evaluate(() => __machinesPoll.ids());
     assert(timers.length >= 2, 'inventory and selected-detail polling timers installed');
@@ -229,6 +236,41 @@ async function check(browser, origin, engine, viewport) {
   }
 }
 
+async function pressureBanner(browser, origin, engine, width) {
+  const f = await fixture(browser, origin, { width, height: 700 }, 'light',
+    { choice: 'off', effective: 'off', os: 'no-preference' }, () => {}, {}, { instrumentation: false });
+  try {
+    const owner = session();
+    const worker = { id: owner.worker_id, name: 'Warning fixture', hostname: 'fixture', os: 'linux',
+      arch: 'x86_64', version: 'fixture', status: 'online', enrolled_at: 1, last_seen: 1 };
+    const warning = 'Critical disk pressure on this worker. Free space before continuing.';
+    const banner = f.page.locator('[data-resource-guardian-warning]');
+    f.setWorkers([{ ...worker, guardian_warning: warning }]);
+    await banner.waitFor();
+    assert.equal(await banner.textContent(), warning);
+    assert.equal(await banner.count(), 1, 'standalone session has exactly one pinned warning');
+    const box = await banner.boundingBox();
+    assert(box && box.x >= 0 && box.x + box.width <= width + 1, 'warning fits the viewport');
+    await banner.evaluate(el => {
+      const transcript = el.parentElement.querySelector('.overflow-y-auto');
+      if (!transcript || transcript.contains(el)) throw new Error('warning must be outside the transcript scroller');
+      transcript.scrollTop = transcript.scrollHeight;
+    });
+    assert(await banner.isVisible(), 'warning stays outside transcript scrolling');
+    f.setWorkers([worker]);
+    await banner.waitFor({ state: 'detached' });
+    f.setWorkers([{ ...worker, guardian_warning: warning }]);
+    await banner.waitFor();
+    await f.setState('idle', { on_head: true });
+    await banner.waitFor({ state: 'detached' });
+    await f.setState('idle', { on_head: false });
+    await banner.waitFor();
+    assert.deepEqual(f.errors, []);
+    if (EVIDENCE) await f.page.screenshot({ path: path.join(EVIDENCE, `${engine}-${width}-guardian-warning.png`) });
+    console.log(`PASS ${engine} ${width}: pinned guardian warning, recovery and head exclusion`);
+  } finally { await f.context.close(); }
+}
+
 if (require.main === module) (async () => {
   const engines = !process.env.ENGINE ? ['chromium'] : process.env.ENGINE === 'both' ? ['chromium', 'webkit'] : process.env.ENGINE.split(',');
   assert(engines.every(engine => ['chromium', 'webkit'].includes(engine)), 'ENGINE must select chromium or webkit');
@@ -237,7 +279,10 @@ if (require.main === module) (async () => {
     for (const engine of engines) {
       const browser = await launchBrowser(playwright, engine);
       try {
-        for (const width of [1280, 390]) await within(`${engine} machines ${width}`, () => check(browser, origin, engine, { width, height: 700 }));
+        for (const width of [1280, 390]) {
+          await within(`${engine} machines ${width}`, () => check(browser, origin, engine, { width, height: 700 }));
+          await within(`${engine} guardian warning ${width}`, () => pressureBanner(browser, origin, engine, width));
+        }
       } finally { await browser.close(); }
     }
   } finally { server.close(); }

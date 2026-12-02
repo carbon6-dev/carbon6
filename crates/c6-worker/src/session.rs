@@ -12234,6 +12234,17 @@ mod notice_tests {
         });
     }
 
+    #[tokio::test]
+    async fn reclaim_notice_wakes_an_idle_owner_without_a_new_protocol() {
+        let (_dir, manager, mock) = idle_session().await;
+        mock.push(c6_testkit::Reply::Text("Reviewed the synthetic Cargo output.".into()));
+        manager.machine_reclaim_notice("held", "synthetic Cargo output; preserve adjacent results").await.unwrap();
+        let (events, request) = completed_batch_in_real_time_after(&manager, &mock, 0).await;
+        assert!(events.iter().any(|e| matches!(&e.kind,
+            Some(session_event::Kind::NoticeQueued(n)) if n.command == "machine-reclaim" && n.wake)));
+        assert!(request.contains("synthetic Cargo output; preserve adjacent results"));
+    }
+
     async fn idle_session() -> (tempfile::TempDir, SessionManager, c6_testkit::MockLlm) {
         let dir = tempfile::tempdir().unwrap();
         let mock = c6_testkit::MockLlm::start().await;
@@ -16384,31 +16395,6 @@ mod inbox_tests {
         assert!(inbox.drain().is_empty(), "the model write has not succeeded yet");
         inbox.finish_switch("switch");
         assert_eq!(inbox.drain(), vec![input("switch", "fourth")]);
-    }
-
-    #[tokio::test]
-    async fn reclaim_notice_wakes_an_idle_owner_without_a_new_protocol() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
-        let manager = SessionManager::new(journal.clone(), Arc::new(HeadLink::default()), dir.path().join("worktrees"));
-        let cwd = dir.path().display().to_string();
-        let spec = CreateSession { cwd: cwd.clone(), ..Default::default() };
-        let started = SessionEvent {
-            seq: 1,
-            kind: Some(session_event::Kind::Started(SessionStarted { cwd, tool_profile: "generic".into(), ..Default::default() })),
-            ..Default::default()
-        };
-        journal.create_session("idle-owner", &spec, &started).await.unwrap();
-        manager.machine_reclaim_notice("idle-owner", "synthetic Cargo output; preserve adjacent results").await.unwrap();
-        c6_testkit::eventually("idle owner takes the reclaim notice as an ordinary turn", async || {
-            let events = journal.events_after("idle-owner", 0, u32::MAX).await.unwrap();
-            let wake = events
-                .iter()
-                .any(|e| matches!(&e.kind, Some(session_event::Kind::NoticeQueued(n)) if n.command == "machine-reclaim" && n.wake));
-            let turn = events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::TurnStarted(_))));
-            (wake && turn).then_some(())
-        })
-        .await;
     }
 
     async fn delegated_append_failure(fail_turn_start: bool) {

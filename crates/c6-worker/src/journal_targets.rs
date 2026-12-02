@@ -59,6 +59,7 @@ impl Journal {
             .await?)
     }
 
+    #[cfg(test)]
     pub(crate) async fn resource_target_references(&self, worker: &str) -> anyhow::Result<Vec<Reference>> {
         self.resource_target_references_with_archives(worker, &BTreeMap::new()).await
     }

@@ -311,6 +311,7 @@ async function fixture(browser, origin, viewport, theme, motion, started, contex
   return Object.assign(progress, {
     pingAttention: () => { for (const socket of lives) socket.send(JSON.stringify({ type: 'attention' })); },
     setMarks: given => { marks = given; for (const live of lives) live.send(JSON.stringify({ type: 'marks', marks })); },
+    setWorkers: given => { for (const live of lives) live.send(JSON.stringify({ type: 'workers', workers: given })); },
     setSuggestion: text => { suggestion = text === null ? null : { text, for_seq: 65 }; },
     deferViewWrite: () => {
       let received, release;

@@ -489,6 +489,15 @@ pub(crate) fn cleanup_with(
 /// every ancestor. No child symlink is ever followed, even if entries change
 /// during removal. The caller must exclude cache acquisition throughout.
 pub(crate) fn remove_local(path: &Path) -> io::Result<()> {
+    remove_local_with(path, false)
+}
+
+/// Explicit large-target removal may bypass byte inventory, not identity.
+pub(crate) fn remove_cargo_target_local(path: &Path) -> io::Result<()> {
+    remove_local_with(path, true)
+}
+
+fn remove_local_with(path: &Path, require_cargo: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -503,6 +512,9 @@ pub(crate) fn remove_local(path: &Path) -> io::Result<()> {
     }
     let name = c_name(path.file_name().ok_or_else(|| io::Error::other("build folder has no name"))?.as_bytes())?;
     let root = open_directory(parent.as_raw_fd(), &name)?;
+    if require_cargo && !super::resource_usage::cargo_target_at(&root) {
+        return Err(io::Error::other("selected directory no longer has Cargo output markers"));
+    }
     let started = Instant::now();
     let mut remaining = 1_000_000;
     remove_contents(&root, root.metadata()?.dev(), 0, &mut remaining, &started)?;
@@ -622,11 +634,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_target_removal_revalidates_held_markers_without_following_links() {
+        use std::os::unix::fs::symlink;
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let target = root.join("selected");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), "source").unwrap();
+        assert!(remove_cargo_target_local(&target).is_err());
+        let marker = root.join("marker");
+        std::fs::write(&marker, "{}").unwrap();
+        symlink(&marker, target.join(".rustc_info.json")).unwrap();
+        assert!(remove_cargo_target_local(&target).is_err());
+        assert!(target.join("keep").exists());
+        std::fs::remove_file(target.join(".rustc_info.json")).unwrap();
+        std::fs::write(target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+        assert!(remove_cargo_target_local(&target).is_err(), "generic cache tags are not Cargo output");
+        std::fs::write(target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n# This file is created by cargo")
+            .unwrap();
+        remove_cargo_target_local(&target).unwrap();
+        assert!(!target.exists());
+        assert!(marker.exists(), "an unselected sibling must survive");
+    }
+
+    #[test]
     fn interrupted_large_target_removal_keeps_marker_for_explicit_retry() {
         use std::os::unix::fs::MetadataExt;
         let tree = tempfile::tempdir().unwrap();
-        let target = tree.path().join("target");
-        let evidence = tree.path().join("evidence");
+        let root = tree.path().canonicalize().unwrap();
+        let target = root.join("target");
+        let evidence = root.join("evidence");
         std::fs::create_dir(&target).unwrap();
         std::fs::create_dir(&evidence).unwrap();
         std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
