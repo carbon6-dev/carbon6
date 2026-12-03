@@ -16,6 +16,33 @@ the next turn. Their call-based notice identity also prevents recovery from
 replacing an already queued or consumed result. A lost observer is reported as
 unavailable, never as successful completion. See [Subscriptions](subscriptions.md).
 
+### Quiet subagent progress
+
+A child's foreground turn can end while its background work continues. That
+is **progress, not completion**. These updates never start a parent turn, join
+a merge window, finish a fan-in member, count as notice-wake loop evidence or
+spending, or enter the held-notices set. The subagent strip shows the latest
+status without requiring the parent model to read it.
+
+Substantive progress waits for the parent's next natural turn: a user input,
+completion, failure, or another waking notice. Only the latest update per child
+is included in context, including after worker restart. Empty reports and the
+placeholder “Waiting for background work.” are strip status only; they are not
+sent to the model. Progress cannot put completions or questions behind a hold.
+When a real notice is held by a guard, the held count and reason refer only to
+those real notices, not quiet progress.
+
+To request a wake for the **next substantive update**, use
+`wait_for(task: "<background-task-id>", until: "progress", timeout: 600)`.
+This is a one-shot subscription result, not a change to the child's lifecycle;
+`until: "finished"` still waits for actual completion. Alternatively,
+`SendMessage` / `send_message` accepts `wake_on_progress: true` to request
+waking updates from that child until a later call sets it to `false`.
+Omitting the option preserves the previous setting (initially quiet).
+Requested updates are ordinary waking notices and retain the usual guard and
+spending protections. Explicit messages addressed to the parent, questions,
+failures and final reports retain their existing waking behavior.
+
 ## Fan-in
 
 Task accepts `group` and `wake` (`all`, the default, `count:N`, or `any`). A group
@@ -57,6 +84,8 @@ backoff rounds and maximum delay. Group failures bypass batching, not the guard.
 The liveness monitor ([liveness](liveness.md)) still notifies you of an actual
 work loss independently of notice delivery. Multiple waiters or deliveries for
 one incident are not evidence of multiple failures.
+Observational subagent progress is excluded, even when replaying older journal
+entries that marked progress as waking. It neither advances nor resets the guard.
 
 ## Spending
 

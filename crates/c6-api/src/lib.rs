@@ -2736,6 +2736,25 @@ mod notice_settings_tests {
         *reason = "paused".into();
         assert_eq!(serde_json::to_value(&notice).unwrap()["reason"], "paused");
     }
+
+    #[test]
+    fn queued_task_notice_metadata_is_optional_and_round_trips() {
+        let plain = serde_json::json!({"type": "notice_queued", "command_id": "notice", "text": "finished"});
+        let mut explicit_null = plain.clone();
+        explicit_null["task_notice"] = serde_json::Value::Null;
+        for wire in [plain, explicit_null] {
+            let notice: EventKind = serde_json::from_value(wire).unwrap();
+            assert!(matches!(&notice, EventKind::NoticeQueued { task_notice: None, text, .. } if text == "finished"));
+            assert!(serde_json::to_value(&notice).unwrap().get("task_notice").is_none());
+        }
+
+        let task = serde_json::json!({"kind": "subagent", "session_id": "child", "status": "progress", "title": "", "markdown": ""});
+        let wire = serde_json::json!({"type": "notice_queued", "command_id": "progress", "text": "", "task_notice": task});
+        let notice: EventKind = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(&notice, EventKind::NoticeQueued { task_notice: Some(task), text, .. }
+            if task.kind == "subagent" && task.session_id == "child" && task.status == "progress" && task.markdown.is_empty() && text.is_empty()));
+        assert_eq!(serde_json::to_value(&notice).unwrap()["task_notice"], wire["task_notice"]);
+    }
 }
 
 /// Extra Claude Code settings when none are set: no Claude co-author or
@@ -3241,10 +3260,9 @@ pub enum EventKind {
         #[serde(default)]
         effort: String,
     },
-    /// A notice for the agent was queued (a background task's end, a
-    /// subagent's report, a session message); a `User` event with the same
-    /// `command_id` is the turn that took it. Until then it waits
-    /// (docs/background.md §5).
+    /// A notice was journaled (a background task's end, a subagent's report,
+    /// a session message). A `User` event with the same `command_id` is the
+    /// turn that took it. Subagent progress does not hold or start a turn.
     NoticeQueued {
         command_id: String,
         text: String,
@@ -3260,6 +3278,9 @@ pub enum EventKind {
         /// How this notice will proceed, independent of its display wording.
         #[serde(default)]
         hold: NoticeHoldReason,
+        /// Structured display metadata, including quiet subagent progress.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_notice: Option<Box<TaskNotice>>,
     },
 }
 

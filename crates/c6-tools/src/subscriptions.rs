@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::{Concurrency, TaskEvent, TaskSink, TaskState, Tool, ToolCtx, ToolOutput};
 
-pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task or capability_run id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. Continue independent work before waiting.";
+pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task or capability_run id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. Use until=progress to opt in to the next substantive subagent update. Continue independent work before waiting.";
 pub const POLLING_NOTE: &str = "This looks like repeated status polling. Don't spend turns or run a sleep loop waiting: start the observer in the background, then use wait_for. If no observer exists, report observer unavailable instead of silently polling.";
 pub const WAIT_ACCEPTED: &str = "Subscribed. End this turn now;";
 pub const WAIT_ALREADY: &str = "already waiting for this task and condition";
@@ -49,6 +49,7 @@ impl Default for ProgressSettings {
 
 struct Observation {
     event: TaskEvent,
+    progress_generation: u64,
     phase: Option<String>,
     // A bounded suffix also catches patterns split across pipe reads.
     pending: String,
@@ -62,6 +63,7 @@ struct Wait {
     command_id: String,
     target: String,
     until: String,
+    progress_generation: u64,
     deadline: Instant,
     cancelled: tokio_util::sync::CancellationToken,
 }
@@ -111,6 +113,7 @@ fn terminal(state: TaskState) -> bool {
 fn matches(wait: &Wait, task: &Observation) -> bool {
     match wait.until.as_str() {
         "finished" => terminal(task.event.state),
+        "progress" => task.progress_generation != wait.progress_generation,
         "failure" => {
             matches!(task.event.state, TaskState::Failed | TaskState::Lost)
                 || (terminal(task.event.state) && task.event.exit_code.is_some_and(|c| c != 0))
@@ -222,6 +225,7 @@ impl Subscriptions {
         let subscribed = state.wait.as_ref().is_some_and(|w| w.target == id);
         let observation = state.tasks.entry(id.clone()).or_insert_with(|| Observation {
             event: event.clone(),
+            progress_generation: 0,
             phase: None,
             pending: String::new(),
             last_output: Instant::now(),
@@ -280,6 +284,21 @@ impl Subscriptions {
                 }
             });
         }
+    }
+
+    /// Record a substantive child progress update against an observed background task ID.
+    /// The only notice this update can trigger is the result of a matching `progress`
+    /// wait. Unknown and terminal tasks are ignored; no task lifecycle event is emitted.
+    /// Returns whether this update resolved that one-shot wait.
+    pub fn child_progress(&self, task_id: &str, output: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        self.expire(&mut state);
+        let waiting = state.wait.as_ref().is_some_and(|w| w.target == task_id && w.until == "progress");
+        let Some(task) = state.tasks.get_mut(task_id).filter(|t| !terminal(t.event.state)) else { return false };
+        task.event.output = output.to_owned();
+        task.progress_generation = task.progress_generation.wrapping_add(1);
+        self.resolve(&mut state, task_id);
+        waiting && state.wait.is_none()
     }
 
     pub(crate) fn output(&self, id: &str, text: &str) {
@@ -394,12 +413,14 @@ impl Subscriptions {
     fn subscribe_as(self: &Arc<Self>, target: &str, until: &str, timeout: Duration, call_id: Option<&str>) -> Result<Registration, String> {
         let mut state = self.state.lock().unwrap();
         self.expire(&mut state);
-        if !matches!(until, "finished" | "failure") && !until.strip_prefix("phase:").is_some_and(|s| !s.is_empty()) {
-            return Err("until must be finished, failure or phase:<name>".into());
+        if !matches!(until, "finished" | "failure" | "progress") && !until.strip_prefix("phase:").is_some_and(|s| !s.is_empty()) {
+            return Err("until must be finished, failure, progress or phase:<name>".into());
         }
-        if !state.tasks.contains_key(target) {
+        let Some(task) = state.tasks.get(target) else {
             return Err(OBSERVER_UNAVAILABLE.into());
-        }
+        };
+        // Progress waits are edge-triggered, never satisfied by stored output.
+        let progress_generation = task.progress_generation;
         self.yield_turn.store(true, std::sync::atomic::Ordering::Release);
         let registration = match state.wait.as_ref() {
             Some(wait) if wait.target == target && wait.until == until => return Ok(Registration::Already),
@@ -411,7 +432,15 @@ impl Subscriptions {
         let command_id = call_id.map(|id| format!("subscription:{id}")).unwrap_or_else(|| format!("wait-{id}"));
         let deadline = Instant::now() + timeout.min(Duration::from_secs(86400));
         let cancelled = tokio_util::sync::CancellationToken::new();
-        state.wait = Some(Wait { id, command_id, target: target.into(), until: until.into(), deadline, cancelled: cancelled.clone() });
+        state.wait = Some(Wait {
+            id,
+            command_id,
+            target: target.into(),
+            until: until.into(),
+            progress_generation,
+            deadline,
+            cancelled: cancelled.clone(),
+        });
         self.resolve(&mut state, target);
         if state.wait.is_none() {
             return Ok(registration);
@@ -448,8 +477,9 @@ impl Tool for WaitFor {
             name: "wait_for".into(),
             description: self.0.clone(),
             parameters: json!({"type":"object", "properties": {
-                "task":{"type":"string"}, "capability_run":{"type":"string"},
-                "until":{"type":"string", "description":"finished, failure, or phase:<name>"},
+                "task":{"type":"string", "description":"Observed task ID (for a subagent, use its background task ID)"},
+                "capability_run":{"type":"string"},
+                "until":{"type":"string", "description":"finished, failure, progress (opt in to the next substantive subagent update), or phase:<name>"},
                 "timeout":{"type":"integer", "minimum":1, "maximum":86400, "description":"Seconds before one timeout notice (does not stop the task)"}
             }, "required":["until","timeout"], "additionalProperties":false}),
         }
@@ -632,6 +662,67 @@ mod tests {
         tokio::time::advance(Duration::from_secs(30)).await;
         tokio::task::yield_now().await;
         assert!(drain(&mut rx).is_empty(), "the old timeout cannot wake a completed wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn child_progress_is_quiet_until_the_next_update_resolves_a_wait_once() {
+        let (observer, mut rx) = observer();
+        let mut started = event("bg1", TaskState::Started);
+        started.kind = TaskKind::Agent;
+        observer.send(started);
+        drain(&mut rx);
+
+        observer.child_progress("bg1", "Earlier update");
+        let timeout = Duration::from_secs(20);
+        observer.subscribe_as("bg1", "progress", timeout, Some("first")).unwrap();
+        assert!(observer.waiting());
+        assert!(drain(&mut rx).is_empty(), "stored progress must not publish or resolve a new wait");
+
+        observer.child_progress("unknown", "Unrelated update");
+        assert!(!observer.contains("unknown"));
+        assert!(observer.waiting());
+        observer.child_progress("bg1", "New update");
+        observer.child_progress("bg1", "Latest update");
+        let notices = drain(&mut rx);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].state, TaskState::Subscription);
+        assert_eq!(notices[0].id, "subscription:first");
+        assert_eq!(notices[0].output, "bg1 reached progress.\nNew update");
+        assert!(!observer.waiting());
+        {
+            let state = observer.state.lock().unwrap();
+            assert_eq!(state.tasks["bg1"].event.output, "Latest update");
+            assert_eq!(state.tasks["bg1"].event.state, TaskState::Started);
+        }
+        tokio::time::advance(timeout).await;
+        tokio::task::yield_now().await;
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn child_progress_does_not_wake_a_finished_wait_or_replace_the_final_report() {
+        let (observer, mut rx) = observer();
+        let mut started = event("bg1", TaskState::Started);
+        started.kind = TaskKind::Agent;
+        observer.send(started);
+        drain(&mut rx);
+
+        observer.subscribe("bg1", "finished", Duration::from_secs(20)).unwrap();
+        observer.child_progress("bg1", "Still working");
+        assert!(observer.waiting());
+        assert!(drain(&mut rx).is_empty());
+
+        let mut finished = event("bg1", TaskState::Finished);
+        finished.kind = TaskKind::Agent;
+        finished.output = "Final report".into();
+        observer.send(finished);
+        observer.child_progress("bg1", "Late update");
+        assert!(!observer.waiting());
+        let notices: Vec<_> = drain(&mut rx).into_iter().filter(|e| e.notify).collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].state, TaskState::Subscription);
+        assert_eq!(notices[0].output, "bg1 reached finished.\nFinal report");
+        assert_eq!(observer.state.lock().unwrap().tasks["bg1"].event.output, "Final report");
     }
 
     #[tokio::test(start_paused = true)]

@@ -439,6 +439,16 @@ pub(crate) fn evaluate(events: &[SessionEvent], now_ms: i64, limits: Limits, eli
             Some(Kind::User(u)) if u.blocked.is_empty() => {
                 let queued = notices.get(u.command_id.as_str());
                 consumed.insert(u.command_id.as_str());
+                // Quiet child status can accompany any natural turn, but is
+                // not wake, repetition, or spending evidence. This also
+                // excludes legacy progress inputs that used to wake parents.
+                if u.task_notice
+                    .as_ref()
+                    .or_else(|| queued.and_then(|q| q.task_notice.as_ref()))
+                    .is_some_and(|n| n.kind == "subagent" && n.status == "progress")
+                {
+                    continue;
+                }
                 // The CLI logs its own task notifications without NoticeQueued.
                 // Only a notification before the turn can establish its start.
                 let native_report = u.command == "task-notification"
@@ -658,6 +668,33 @@ mod tests {
 
     const NOW: i64 = 10 * HOUR_MS;
     const TEST_LIMITS: Limits = Limits { evidence_observations: 1, failure_observations: 1, rounds: 0, max_seconds: 0, tokens_per_hour: 0 };
+
+    #[test]
+    fn legacy_progress_wakes_are_neither_loop_nor_spending_evidence() {
+        let mut log = Log::default();
+        for number in 0..20 {
+            let id = format!("progress-{number}");
+            let task_notice = Some(TaskNotice {
+                kind: "subagent".into(),
+                session_id: "synthetic-child".into(),
+                status: "progress".into(),
+                markdown: "Waiting for background work.".into(),
+                ..Default::default()
+            });
+            log.push(Kind::NoticeQueued(NoticeQueued {
+                command_id: id.clone(),
+                task_notice: task_notice.clone(),
+                wake: true,
+                ..Default::default()
+            }));
+            log.push(Kind::User(UserMessage { command_id: id, task_notice, ..Default::default() }));
+            log.start();
+            log.usage(100, 0, 0, 0);
+            log.output("Still waiting.");
+            log.end();
+            assert_eq!(log.guard(Limits { tokens_per_hour: 1, ..TEST_LIMITS }), Guard::Proceed);
+        }
+    }
 
     #[test]
     fn keep_warm_does_not_spend_or_reset_an_incomplete_notice_turn() {

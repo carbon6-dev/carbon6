@@ -17,7 +17,11 @@ Continue independent work before waiting. Then call, for example:
 ```
 
 `wait_for` accepts exactly one of `task` or `capability_run`, an `until` of
-`finished`, `failure`, or `phase:<name>`, and a timeout in **seconds** (1–86400).
+`finished`, `failure`, `progress`, or `phase:<name>`, and a timeout in **seconds** (1–86400).
+For a subagent, `progress` opts in to its next substantive progress update;
+use its observed background-task ID. Earlier progress does not satisfy a new
+wait, and contentless updates do not resolve it. Ordinary subagent progress is
+otherwise quiet; see [Notice scheduling](notices.md#quiet-subagent-progress).
 There is one active wait per session. An unknown observer is an explicit error,
 not permission to start a polling loop. A successful subscription ends the
 current turn, including when its condition was already observed.

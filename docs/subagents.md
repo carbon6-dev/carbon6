@@ -300,12 +300,18 @@ A `Task` call's card turns into a thread under the call, like a side chat but in
 - **Head query:** `GET /api/v1/sessions/{id}/waiting` returns `AttentionItem` rows for the session's open decisions/cards (including decisions naming it as a working session), plus approvals/questions in its subagent tree. It includes snoozed decisions only once due, is realm-scoped, and does not depend on the top-level live session list or the loaded transcript window. Attention pings and reconnects refresh it. No schema migration is needed: it reads the existing decisions and session ancestry.
 - **When it completes,** the thread collapses to the header and the report shows as the call's result. Turns are labelled by delegation: "from its parent (this call)", "continued by its parent ↗ call", "from you".
 - **A `SendMessage` call** gets a small card ("↻ continued *Find all callers…*", or "→ sent to *…* while running") that scrolls to the subagent's thread. The new turn appears there, so one subagent stays in one place.
+- **Progress while background work continues** is quiet: it updates the subagent strip but never wakes the parent or occupies a held-notice slot. The parent's next natural turn receives only the latest substantive progress per child. Empty progress and “Waiting for background work.” stay out of model context. Completions, failures, questions and explicit messages to the parent retain their normal delivery; progress cannot hold them back.
+- **Requested updates:** `wait_for` with the child's background task ID and `until: "progress"` wakes once for its next substantive update (or timeout), without treating it as completion. For ongoing updates, send `wake_on_progress: true` with `SendMessage` / `send_message`; send `false` to return to quiet progress. Omission preserves the setting, initially quiet. Requested updates are real waking notices, subject to the ordinary [notice guards](notices.md).
 - **Nested subagents** are threads inside threads. Beyond two levels of indentation, a nested subagent shows as a one-line row (header only) that opens in its own column, so deep trees don't squeeze the page.
 - **Controls:** Stop while it runs (it stops the subagent's own foreground subagents too); Resume after a turn that did not complete; the reply box at any time; ↳ Ask (a side chat on the subagent) on its messages. Observed (Claude Code) threads have none of these.
 
 ### The subagents strip
 
 This answers the open item in architecture §17 about rendering a session with many subagents. Next to `RunningTasks`, the session header gets a **Subagents** pill with counts for the whole tree (`3 running · 5 done · 1 interrupted`). It opens the tree: an indented list showing each subagent's state, agent, description, elapsed time and cost. Clicking one scrolls to its thread, expanding the threads above it. Several `Task` calls in one message show as a stack of compact one-line threads, so a fan-out of 8 doesn't push the conversation off screen.
+
+Each row also shows its latest progress report from the loaded parent history.
+This status is independent of model turns and held notices; a contentless update
+replaces stale prose with a neutral status, not another parent wake.
 
 ### A subagent's own page
 

@@ -3166,6 +3166,113 @@ fn is_wait_waking_message(input: &PendingInput) -> bool {
         && input.blocked.is_empty()
 }
 
+/// Progress is context for the next independently started turn, never an
+/// input that starts one. Keep the structured status even for empty reports.
+fn progress_child(input: &PendingInput) -> Option<&str> {
+    input.task_notice.as_ref().filter(|n| n.kind == "subagent" && n.status == "progress").map(|n| n.session_id.as_str())
+}
+
+fn substantive_progress(input: &PendingInput) -> bool {
+    input.task_notice.as_ref().is_some_and(|n| {
+        let report = n.markdown.trim();
+        !report.is_empty() && !report.eq_ignore_ascii_case("Waiting for background work.")
+    })
+}
+
+fn take_quiet_progress(deferred: &mut Vec<(PendingInput, bool)>) -> Vec<(PendingInput, bool)> {
+    let (progress, held) = std::mem::take(deferred).into_iter().partition(|(input, _)| progress_child(input).is_some());
+    *deferred = held;
+    progress
+}
+
+fn progress_already_carried(input: &PendingInput, events: &[SessionEvent]) -> bool {
+    let Some(child) = progress_child(input) else { return false };
+    let report = input.task_notice.as_ref().unwrap();
+    let end = events.iter().position(|e| {
+        matches!(&e.kind,
+        Some(session_event::Kind::NoticeQueued(n)) if n.command_id == input.command_id)
+    });
+    let aliases: HashSet<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Some(session_event::Kind::SubagentSpawned(s)) if s.child_session_id == child && !s.background_task_id.is_empty() => {
+                Some(s.background_task_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    // Check queued and consumed results, but only after this update's receipt.
+    end.map_or(events, |index| &events[index + 1..]).iter().any(|e| {
+        let notice = match &e.kind {
+            Some(session_event::Kind::NoticeQueued(n)) => n.task_notice.as_ref(),
+            Some(session_event::Kind::User(u)) => u.task_notice.as_ref(),
+            _ => None,
+        };
+        notice.is_some_and(|n| {
+            (n.kind == "subagent" && n.status == "update" && n.session_id == child && n.markdown == report.markdown)
+                || n.kind == "task"
+                    && aliases.iter().any(|task| {
+                        n.title == format!("Wait for {task} (progress)")
+                            && n.markdown == format!("{task} reached progress.\n{}", report.markdown)
+                    })
+        })
+    })
+}
+
+fn requested_progress_input(input: &PendingInput, events: &[SessionEvent]) -> Option<PendingInput> {
+    let child = progress_child(input)?;
+    if !substantive_progress(input) || progress_already_carried(input, events) {
+        return None;
+    }
+    // Evaluate intent as of receipt, not a later instruction on replay.
+    let end = events.iter().position(|e| {
+        matches!(&e.kind,
+        Some(session_event::Kind::NoticeQueued(n)) if n.command_id == input.command_id)
+    });
+    let events = end.map_or(events, |index| &events[..=index]);
+    let aliases: HashSet<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Some(session_event::Kind::SubagentSpawned(s)) if s.child_session_id == child && !s.background_task_id.is_empty() => {
+                Some(s.background_task_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let report = input.task_notice.as_ref()?;
+    let requested = events
+        .iter()
+        .rev()
+        .find_map(|e| {
+            let Some(session_event::Kind::Assistant(a)) = &e.kind else { return None };
+            a.blocks.iter().rev().find_map(|b| {
+                let Some(c6_proto::content_block::Block::ToolUse(t)) = &b.block else { return None };
+                if !c6_tools::SendMessage::is_send(&t.name) && t.name != "mcp__carbon6__SendMessage" {
+                    return None;
+                }
+                let args: serde_json::Value = serde_json::from_str(&t.input_json).ok()?;
+                let to = args["to"].as_str()?.trim();
+                if to != child && !aliases.contains(to) {
+                    return None;
+                }
+                args["wake_on_progress"].as_bool()
+            })
+        })
+        .unwrap_or(false);
+    if !requested {
+        return None;
+    }
+    let mut update = report.clone();
+    update.status = "update".into();
+    Some(PendingInput {
+        command_id: format!("{}:requested-update", input.command_id),
+        text: format!("Requested update from subagent {child}:\n{}", report.markdown),
+        command: "task-notification".into(),
+        task_notice: Some(update),
+        ..Default::default()
+    })
+}
+
 /// What a log says about its notices (docs/background.md §5): when notices
 /// started turns (a turn whose inputs were all notices), the id of every
 /// notice recorded, and the notices no turn took, with whether each wakes
@@ -3194,7 +3301,12 @@ fn notices_of(events: &[SessionEvent]) -> (Vec<i64>, Vec<String>, Vec<(PendingIn
         match &e.kind {
             Some(session_event::Kind::User(u)) => inputs.push(&u.command_id),
             Some(session_event::Kind::TurnStarted(_)) => {
-                if !inputs.is_empty() && inputs.iter().all(|i| latest.contains_key(*i)) {
+                if !inputs.is_empty()
+                    && inputs.iter().all(|i| latest.contains_key(*i))
+                    && inputs
+                        .iter()
+                        .any(|i| !latest[*i].task_notice.as_ref().is_some_and(|n| n.kind == "subagent" && n.status == "progress"))
+                {
                     auto_turns.push(e.ts_ms);
                 }
                 inputs.clear();
@@ -3203,27 +3315,54 @@ fn notices_of(events: &[SessionEvent]) -> (Vec<i64>, Vec<String>, Vec<(PendingIn
         }
     }
     // Scheduling snapshots update the payload, not the notice's place in line.
-    let pending = noticed
+    // Progress has a per-turn receipt identity but only its latest snapshot
+    // per child belongs in context. Include consumed snapshots in this map so
+    // replay cannot resurrect an older, superseded update.
+    let latest_progress: HashMap<_, _> = noticed
         .iter()
-        .filter(|id| !taken.contains(*id))
-        .map(|id| {
+        .filter_map(|id| {
             let n = latest[id.as_str()];
-            (
-                PendingInput {
-                    command_id: n.command_id.clone(),
-                    text: n.text.clone(),
-                    command: n.command.clone(),
-                    prompt: n.prompt.clone(),
-                    from_session_id: n.from_session_id.clone(),
-                    from_title: n.from_title.clone(),
-                    hops: n.hops,
-                    task_notice: n.task_notice.clone(),
-                    ..Default::default()
-                },
-                n.wake,
-            )
+            n.task_notice.as_ref().filter(|t| t.kind == "subagent" && t.status == "progress").map(|t| (t.session_id.as_str(), id.as_str()))
         })
         .collect();
+    let mut pending: Vec<_> = noticed
+        .iter()
+        .filter(|id| !taken.contains(*id))
+        .filter_map(|id| {
+            let n = latest[id.as_str()];
+            let input = PendingInput {
+                command_id: n.command_id.clone(),
+                text: n.text.clone(),
+                command: n.command.clone(),
+                prompt: n.prompt.clone(),
+                from_session_id: n.from_session_id.clone(),
+                from_title: n.from_title.clone(),
+                hops: n.hops,
+                task_notice: n.task_notice.clone(),
+                ..Default::default()
+            };
+            if let Some(child) = progress_child(&input) {
+                if latest_progress.get(child).copied() != Some(id.as_str())
+                    || !substantive_progress(&input)
+                    || progress_already_carried(&input, &events)
+                {
+                    return None;
+                }
+                return Some((input, false));
+            }
+            Some((input, n.wake))
+        })
+        .collect();
+    // Receipt -> requested wake is recoverable even if a crash split their
+    // writes. Include the derived obligation in startup's decision to load the
+    // actor; delivery persists it before admitting any model turn.
+    let requested: Vec<_> = pending
+        .iter()
+        .filter_map(|(input, _)| requested_progress_input(input, &events))
+        .filter(|input| !latest.contains_key(input.command_id.as_str()))
+        .map(|input| (input, true))
+        .collect();
+    pending.extend(requested);
     (auto_turns, noticed, pending)
 }
 
@@ -3356,6 +3495,9 @@ fn backfill_finished(events: &[SessionEvent]) -> bool {
                 results.insert(result.call_id.as_str(), (event.seq, &result.output));
             }
             Some(Kind::NoticeQueued(notice)) => {
+                if notice.task_notice.as_ref().is_some_and(|t| t.kind == "subagent" && matches!(t.status.as_str(), "progress" | "update")) {
+                    continue;
+                }
                 collecting.insert(notice.command_id.as_str(), notice.reason.starts_with("collecting reports"));
                 if let Some(task) = &notice.task_notice
                     && task.kind == "subagent"
@@ -5122,7 +5264,7 @@ impl Actor {
                         if turn_running {
                             self.launch_pressure.advise(&self.writer).await;
                         }
-                        let held = if direct { std::mem::take(&mut self.deferred) } else { Vec::new() };
+                        let held = if direct { std::mem::take(&mut self.deferred) } else { take_quiet_progress(&mut self.deferred) };
                         let command_id = input.command_id.clone();
                         // Send now in carbon6's own loop: the turn stops (it takes
                         // no input once stopping), and this starts the next. A
@@ -5701,14 +5843,14 @@ impl Actor {
                     Some(ActorMsg::RewindIdle(reply)) => {
                         let idle = running.is_none()
                             && self.inbox.lock().unwrap().queue.is_empty()
-                            && self.deferred.is_empty()
+                            && self.deferred.iter().all(|(input, _)| progress_child(input).is_some())
                             && !self.session_tools.background.list().iter().any(|t| t.running)
                             && rx.is_empty();
                         let _ = reply.send(idle);
                     }
                     Some(ActorMsg::ChangePlace(command_id, place, reply)) => {
                         let result = if running.is_some() || rewind_blocked || adoption_blocked
-                            || !self.inbox.lock().unwrap().queue.is_empty() || !self.deferred.is_empty()
+                            || !self.inbox.lock().unwrap().queue.is_empty() || self.deferred.iter().any(|(input, _)| progress_child(input).is_none())
                         {
                             Err(anyhow::anyhow!("Wait for the current turn and queued work before changing place"))
                         } else {
@@ -5718,7 +5860,7 @@ impl Actor {
                     }
                     Some(ActorMsg::FreezeMove { move_id, epoch, reply }) => {
                         let result = if running.is_some() || rewind_blocked || adoption_blocked
-                            || !self.inbox.lock().unwrap().queue.is_empty() || !self.deferred.is_empty()
+                            || !self.inbox.lock().unwrap().queue.is_empty() || self.deferred.iter().any(|(input, _)| progress_child(input).is_none())
                             || !self.rewinds.is_empty() || !rx.is_empty()
                         {
                             Err(anyhow::anyhow!("Wait for the current turn and queued work before moving workers"))
@@ -6301,7 +6443,7 @@ impl Actor {
     async fn continue_notices(&mut self, explicit: bool) -> anyhow::Result<()> {
         let paused = self.notice_pause.take().is_some();
         let warning = self.notice_warning.take().is_some();
-        if paused || (explicit && (warning || !self.deferred.is_empty())) {
+        if paused || (explicit && (warning || self.deferred.iter().any(|(input, _)| progress_child(input).is_none()))) {
             self.writer
                 .append(session_event::Kind::Notice(c6_proto::Notice {
                     title: crate::notice_guard::CONTINUED_TITLE.into(),
@@ -6427,7 +6569,10 @@ impl Actor {
                     // Attribute a session-only report where it first arrived.
                     // Later scheduling snapshots must not move it to a new run.
                     if !n.command_id.starts_with("task:")
-                        && !n.task_notice.as_ref().is_some_and(|t| t.kind == "recovery")
+                        && !n
+                            .task_notice
+                            .as_ref()
+                            .is_some_and(|t| t.kind == "recovery" || matches!(t.status.as_str(), "progress" | "update"))
                         && !previous.contains_key(&n.command_id)
                         && let Some(s) = n.task_notice.as_ref().and_then(|t| children.get(&t.session_id))
                     {
@@ -6442,7 +6587,7 @@ impl Actor {
         // remote reports name the session. Both belong to the same fan-in.
         let mut orphan_outcomes = HashMap::new();
         for n in previous.values() {
-            if n.task_notice.as_ref().is_some_and(|t| t.kind == "recovery") {
+            if n.task_notice.as_ref().is_some_and(|t| t.kind == "recovery" || matches!(t.status.as_str(), "progress" | "update")) {
                 continue; // observations do not complete fan-in members
             }
             let failure = n.task_notice.as_ref().is_some_and(|t| matches!(t.status.as_str(), "failed" | "lost" | "error"));
@@ -6510,9 +6655,14 @@ impl Actor {
             (arrivals.iter().max().copied().unwrap_or(now) + quiet).min(arrivals.iter().min().copied().unwrap_or(now) + max_wait);
         let mut candidates = Vec::new();
         let mut eligible = HashSet::new();
-        let count = self.deferred.len();
+        let count = self.deferred.iter().filter(|(input, _)| progress_child(input).is_none()).count();
         let mut represented = HashSet::new();
         for (input, wake) in &mut self.deferred {
+            // Quiet context is neither a held report nor guard evidence. It
+            // piggybacks on a real wake in release_held, without a deadline.
+            if progress_child(input).is_some() {
+                continue;
+            }
             let member = member_of(input);
             // One representative carries each barrier's live count and ETA.
             // Rewriting every report on every arrival would copy O(N²) report
@@ -6606,6 +6756,10 @@ impl Actor {
                 "merging reports".into()
             };
             candidates.push((Self::queued_notice(input, *wake, reason, 0), at, representative));
+        }
+
+        if candidates.is_empty() {
+            return Ok(());
         }
 
         // A fresh report behind an unfinished group cannot be delivered with
@@ -6731,7 +6885,7 @@ impl Actor {
     /// A notice for the agent (docs/background.md §5). It is recorded first
     /// (`NoticeQueued`), so a reload delivers it if no turn took it, then
     /// delivered (`deliver_notice`). One already recorded is ignored.
-    async fn notice(&mut self, input: PendingInput, busy: bool, wake: bool) -> anyhow::Result<()> {
+    async fn notice(&mut self, mut input: PendingInput, busy: bool, wake: bool) -> anyhow::Result<()> {
         if self.withdrawn_input(&input) {
             return Ok(());
         }
@@ -6740,7 +6894,18 @@ impl Actor {
         }
         // The first durable receipt precedes scheduling. Do not briefly mark
         // an automatic input as needing the user while its snapshot catches up.
-        let reason = if wake || busy { "collecting reports for delivery" } else { "waiting for your next message" };
+        let progress = progress_child(&input).is_some();
+        let wake = wake && !progress;
+        if progress && !substantive_progress(&input) {
+            input.text.clear();
+        }
+        let reason = if progress {
+            "quiet progress; included with the next natural turn"
+        } else if wake || busy {
+            "collecting reports for delivery"
+        } else {
+            "waiting for your next message"
+        };
         let queued = Self::queued_notice(&input, wake, reason.into(), 0);
         if let Err(e) = self.writer.append(session_event::Kind::NoticeQueued(queued)).await {
             self.noticed.remove(&input.command_id);
@@ -6755,7 +6920,46 @@ impl Actor {
         if busy {
             self.launch_pressure.advise(&self.writer).await;
         }
-        self.deliver_notice(input, busy, wake, true).await
+        let (requested_update, waited) =
+            if progress && substantive_progress(&input) { self.requested_progress_update(&input).await? } else { (None, false) };
+        if requested_update.is_some() || waited {
+            let child = progress_child(&input);
+            self.deferred.retain(|(old, _)| progress_child(old) != child);
+        } else {
+            self.deliver_notice(input, busy, wake, true).await?;
+        }
+        if let Some(update) = requested_update {
+            // An explicit request creates a real waking input, separately
+            // attributed from the observational strip/context snapshot.
+            Box::pin(self.notice(update, busy, true)).await?;
+        }
+        Ok(())
+    }
+
+    async fn requested_progress_update(&mut self, input: &PendingInput) -> anyhow::Result<(Option<PendingInput>, bool)> {
+        let Some(child) = progress_child(input) else { return Ok((None, false)) };
+        let events = self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await?;
+        let events = c6_agent::effective_events(&events);
+        let tasks: HashSet<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Some(session_event::Kind::SubagentSpawned(s)) if s.child_session_id == child && !s.background_task_id.is_empty() => {
+                    Some(s.background_task_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let report = input.task_notice.as_ref().unwrap();
+        let mut waited = false;
+        for task in tasks {
+            waited |= self.session_tools.background.subscriptions().child_progress(task, &report.markdown);
+        }
+        if waited {
+            // A one-shot wait takes precedence over the ongoing opt-in: one
+            // report must not produce two separately waking notifications.
+            return Ok((None, true));
+        }
+        Ok((requested_progress_input(input, &events), false))
     }
 
     async fn wake_wait_for_message(&mut self, busy: bool) -> anyhow::Result<()> {
@@ -6789,6 +6993,24 @@ impl Actor {
         if self.withdrawn_input(&input) {
             return Ok(());
         }
+        if input.command_id.ends_with(":requested-update") && !self.noticed.contains(&input.command_id) {
+            // A replay-derived obligation must be durable before delivery.
+            return Box::pin(self.notice(input, busy, wake)).await;
+        }
+        if let Some(child) = progress_child(&input) {
+            // Never inject progress into a running model step: keep only the
+            // latest per child until a user input or genuine notice supplies a
+            // natural turn. Contentless updates are UI status only.
+            self.deferred.retain(|(old, _)| progress_child(old) != Some(child));
+            if substantive_progress(&input) {
+                self.deferred.push((input, false));
+            }
+            return Ok(());
+        }
+        if let Some(update) = input.task_notice.as_ref().filter(|n| n.kind == "subagent" && n.status == "update") {
+            // A replay-derived requested update carries this report itself.
+            self.deferred.retain(|(old, _)| progress_child(old) != Some(update.session_id.as_str()));
+        }
         // What the agent does next follows from this message's chain.
         if input.hops > 0 {
             self.session_tools.set_message_hops(input.hops);
@@ -6803,6 +7025,12 @@ impl Actor {
                 self.notice_ready.clear();
                 for (held, _) in std::mem::take(&mut self.deferred) {
                     inbox.push(held, None);
+                }
+            } else {
+                // A genuine hold only fences waking inputs. Quiet progress
+                // still belongs with this independently supplied boundary.
+                for (progress, _) in take_quiet_progress(&mut self.deferred) {
+                    inbox.push(progress, None);
                 }
             }
             inbox.push(input, None);
@@ -13039,6 +13267,281 @@ mod notice_tests {
         barrier(manager, &format!("queued-{}-{}", reports.start, reports.end)).await;
     }
 
+    fn progress_notice(child: &str, number: usize, report: &str) -> c6_proto::NoticeQueued {
+        let mut metadata = crate::subagent::task_report_notice("Synthetic child", child, TurnEndReason::Completed, report);
+        metadata.status = "progress".into();
+        metadata.markdown = report.into();
+        c6_proto::NoticeQueued {
+            command_id: format!("subagent:progress:{child}:{number}"),
+            command: "task-notification".into(),
+            text: report.into(),
+            task_notice: Some(metadata),
+            // Deliberately model an old producer asking for a wake. The
+            // receiving parent must enforce quiet delivery, including replay.
+            wake: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn progress_replay_collapses_per_child_and_drops_contentless_snapshots() {
+        use session_event::Kind;
+        let mut events = Vec::new();
+        for number in 0..20 {
+            events.push(ev(number + 1, 0, Kind::NoticeQueued(progress_notice("child-a", number as usize, &format!("update {number}")))));
+        }
+        events.push(ev(21, 0, Kind::NoticeQueued(progress_notice("child-b", 0, "Another child's findings so far."))));
+        events.push(ev(22, 0, Kind::NoticeQueued(progress_notice("child-c", 0, "Now superseded."))));
+        events.push(ev(23, 0, Kind::NoticeQueued(progress_notice("child-c", 1, "Waiting for background work."))));
+        events.push(ev(24, 0, Kind::NoticeQueued(progress_notice("child-d", 0, "   "))));
+        let (_, _, pending) = notices_of(&events);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].0.text, "update 19");
+        assert_eq!(pending[1].0.text, "Another child's findings so far.");
+        assert!(pending.iter().all(|(_, wake)| !wake));
+        for (input, _) in pending {
+            events.push(ev(events.len() as u64 + 1, 0, input.event()));
+        }
+        assert!(notices_of(&events).2.is_empty(), "consumption must not resurrect superseded progress");
+    }
+
+    #[tokio::test]
+    async fn explicit_progress_wait_or_send_message_request_can_wake_the_parent() {
+        use session_event::Kind;
+        for wait in [true, false] {
+            let (_dir, manager, mock) = idle_session().await;
+            manager
+                .journal
+                .append(
+                    "held",
+                    &ev(
+                        2,
+                        0,
+                        Kind::SubagentSpawned(c6_proto::SubagentSpawned {
+                            child_session_id: "child-a".into(),
+                            background_task_id: "capability:synthetic".into(),
+                            ..Default::default()
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+            {
+                manager
+                    .journal
+                    .append(
+                        "held",
+                        &ev(
+                            3,
+                            0,
+                            Kind::Assistant(c6_proto::AssistantMessage {
+                                blocks: vec![c6_proto::ContentBlock {
+                                    block: Some(c6_proto::content_block::Block::ToolUse(c6_proto::ToolUse {
+                                        id: "request-updates".into(),
+                                        name: "send_message".into(),
+                                        input_json: r#"{"to":"child-a","message":"Send substantive updates.","wake_on_progress":true}"#
+                                            .into(),
+                                    })),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let actor = manager.actor("held").await.unwrap().unwrap();
+            let tools = manager.actors.lock().unwrap()["held"].tools.clone();
+            let _clock = pause_clock();
+            if wait {
+                tools.background.observe_capability_result("synthetic", "Synthetic observed child", "running", "Started.");
+                tools.background.subscriptions().subscribe("capability:synthetic", "progress", 600 * SECOND).unwrap();
+            }
+            mock.push(c6_testkit::Reply::Text("Received the requested update.".into()));
+            let queued = progress_notice("child-a", 1, "A substantive requested update.");
+            actor
+                .send(ActorMsg::ChildReport {
+                    command_id: queued.command_id,
+                    text: queued.text,
+                    wake: false,
+                    task_notice: queued.task_notice,
+                    inline: None,
+                    recorded: tokio::sync::oneshot::channel().0,
+                })
+                .unwrap();
+            let waking_id = if wait { "wait-1" } else { "subagent:progress:child-a:1:requested-update" };
+            logged(&manager, |events| {
+                events.iter().any(|e| {
+                    matches!(&e.kind,
+                Some(Kind::NoticeQueued(n)) if n.command_id == waking_id)
+                })
+            })
+            .await;
+            barrier(&manager, "requested-progress-received").await;
+            tokio::time::advance(QUIET + TICK).await;
+            let (events, request) = completed_batch(&manager, &mock).await;
+            assert_eq!(request.matches("A substantive requested update.").count(), 1);
+            assert!(!events.iter().any(|e| matches!(&e.kind, Some(Kind::User(u))
+                if u.task_notice.as_ref().is_some_and(|n| n.kind == "subagent" && n.status == "progress"))));
+            assert!(events.iter().any(|e| matches!(&e.kind, Some(Kind::User(u))
+                if u.command_id == if wait { "wait-1" } else { "subagent:progress:child-a:1:requested-update" })));
+            if wait {
+                assert!(!events.iter().any(|e| matches!(&e.kind, Some(Kind::NoticeQueued(n))
+                    if n.command_id.ends_with(":requested-update"))));
+                assert!(notices_of(&events).2.is_empty(), "replay must not duplicate the one-shot result");
+            }
+        }
+    }
+
+    #[test]
+    fn requested_progress_replay_recovers_missing_wake_and_preserves_older_task_aliases() {
+        use session_event::Kind;
+        let queued = progress_notice("child-a", 1, "Synthetic resumable update.");
+        let mut events = vec![
+            ev(
+                1,
+                0,
+                Kind::SubagentSpawned(c6_proto::SubagentSpawned {
+                    child_session_id: "child-a".into(),
+                    background_task_id: "bg-original".into(),
+                    ..Default::default()
+                }),
+            ),
+            ev(
+                2,
+                0,
+                Kind::Assistant(c6_proto::AssistantMessage {
+                    blocks: vec![c6_proto::ContentBlock {
+                        block: Some(c6_proto::content_block::Block::ToolUse(c6_proto::ToolUse {
+                            id: "ask-for-updates".into(),
+                            name: "send_message".into(),
+                            input_json: r#"{"to":"bg-original","message":"Updates please.","wake_on_progress":true}"#.into(),
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            ),
+            ev(
+                3,
+                0,
+                Kind::SubagentSpawned(c6_proto::SubagentSpawned {
+                    child_session_id: "child-a".into(),
+                    background_task_id: "bg-newer".into(),
+                    ..Default::default()
+                }),
+            ),
+            ev(4, 0, Kind::NoticeQueued(queued)),
+        ];
+        let (_, _, pending) = notices_of(&events);
+        assert_eq!(pending.len(), 2, "startup must discover the missing waking obligation");
+        assert!(!pending[0].1);
+        assert!(pending[1].1);
+        let derived = &pending[1].0;
+        events.push(ev(
+            5,
+            0,
+            Kind::NoticeQueued(c6_proto::NoticeQueued {
+                command_id: derived.command_id.clone(),
+                text: derived.text.clone(),
+                task_notice: derived.task_notice.clone(),
+                wake: true,
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(notices_of(&events).2.len(), 1, "the persisted wake carries the report without a quiet duplicate");
+        events.push(ev(6, 0, derived.event()));
+        assert!(notices_of(&events).2.is_empty(), "a consumed requested wake stays consumed");
+    }
+
+    #[tokio::test]
+    async fn twenty_progress_updates_never_wake_or_hold_parent_and_join_next_natural_turn() {
+        for completion in [false, true] {
+            let (_dir, manager, mock) = idle_session().await;
+            let _clock = pause_clock();
+            let actor = manager.actor("held").await.unwrap().unwrap();
+            for number in 0..20 {
+                let queued = progress_notice("child-a", number, &format!("synthetic-update-{number}."));
+                let (recorded, ack) = tokio::sync::oneshot::channel();
+                actor
+                    .send(ActorMsg::ChildReport {
+                        command_id: queued.command_id,
+                        text: queued.text,
+                        wake: queued.wake,
+                        task_notice: queued.task_notice,
+                        inline: None,
+                        recorded,
+                    })
+                    .unwrap();
+                c6_testkit::within("a quiet progress receipt", ack).await.unwrap();
+                tokio::time::advance(MAX_WAIT + TICK).await;
+            }
+            for (child, report) in
+                [("child-b", "Synthetic second child update."), ("child-c", "Waiting for background work."), ("child-d", "")]
+            {
+                let queued = progress_notice(child, 0, report);
+                actor
+                    .send(ActorMsg::ChildReport {
+                        command_id: queued.command_id,
+                        text: queued.text,
+                        wake: true,
+                        task_notice: queued.task_notice,
+                        inline: None,
+                        recorded: tokio::sync::oneshot::channel().0,
+                    })
+                    .unwrap();
+            }
+            barrier(&manager, "all-progress-received").await;
+            tokio::time::advance(MAX_WAIT + TICK).await;
+            barrier(&manager, "progress-never-wakes").await;
+            assert_waiting(&manager, &mock, 2).await;
+            let events = manager.journal.events_after("held", 0, u32::MAX).await.unwrap();
+            assert!(events.iter().all(|e| !matches!(&e.kind,
+                Some(session_event::Kind::NoticeQueued(n)) if n.wake || n.reason.starts_with("paused:"))));
+            assert!(events.iter().all(|e| !matches!(&e.kind,
+                Some(session_event::Kind::Notice(n)) if !n.quiet)));
+
+            mock.push(c6_testkit::Reply::Text("Saw the natural turn and latest updates.".into()));
+            if completion {
+                enqueue_reports(&manager, 100..101, true).await;
+                tokio::time::advance(QUIET + TICK).await;
+            } else {
+                actor
+                    .send(ActorMsg::Input(
+                        Box::new(PendingInput {
+                            command_id: "natural-user".into(),
+                            text: "Continue the synthetic review.".into(),
+                            human_origin: true,
+                            ..Default::default()
+                        }),
+                        None,
+                        Box::new(CommandChoice { candidates_json: String::new(), labels: Vec::new(), claude_code: None }),
+                    ))
+                    .unwrap();
+            }
+            let (events, request) = completed_batch(&manager, &mock).await;
+            assert!(request.contains("synthetic-update-19."));
+            assert!(request.contains("Synthetic second child update."));
+            for number in 0..19 {
+                assert!(!request.contains(&format!("synthetic-update-{number}.")));
+            }
+            assert!(!request.contains("Waiting for background work."));
+            let progress: Vec<_> = events
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    Some(session_event::Kind::User(u)) if u.task_notice.as_ref().is_some_and(|n| n.status == "progress") => Some(u),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(progress.len(), 2);
+            assert_eq!(
+                crate::notice_guard::evaluate(&events, c6_core::now_ms(), crate::notice_guard::Limits::default(), &HashSet::new()),
+                crate::notice_guard::Guard::Proceed
+            );
+        }
+    }
+
     fn notice_turn_running(manager: &SessionManager) -> bool {
         manager.actors.lock().unwrap().get("held").is_some_and(|actor| actor.running.load(std::sync::atomic::Ordering::SeqCst))
     }
@@ -13726,6 +14229,37 @@ mod notice_tests {
         for number in 1..=GROUP_SIZE {
             manager.journal.append("held", &ev(number as u64 + 1, now, audit_spawn(number, wake))).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn quiet_progress_does_not_finish_a_group_member_or_delay_its_completion() {
+        let (_dir, manager, mock) = idle_session().await;
+        seed_audit_group(&manager, "all").await;
+        let _clock = pause_clock();
+        enqueue_audit_reports(&manager, 1..=4, TurnEndReason::Completed).await;
+        let actor = manager.actor("held").await.unwrap().unwrap();
+        let queued = progress_notice("audit-child-5", 1, "Still reviewing the final synthetic slice.");
+        actor
+            .send(ActorMsg::ChildReport {
+                command_id: queued.command_id,
+                text: queued.text,
+                wake: true,
+                task_notice: queued.task_notice,
+                inline: None,
+                recorded: tokio::sync::oneshot::channel().0,
+            })
+            .unwrap();
+        barrier(&manager, "group-progress-received").await;
+        tokio::time::advance(MAX_WAIT + TICK).await;
+        barrier(&manager, "group-still-waits-for-completion").await;
+        assert_waiting(&manager, &mock, 5).await;
+        mock.push(c6_testkit::Reply::Text("Received all actual completions.".into()));
+        enqueue_audit_reports(&manager, 5..=5, TurnEndReason::Completed).await;
+        tokio::time::advance(TICK).await;
+        let (_, request) = completed_batch(&manager, &mock).await;
+        assert!(request.contains("group audit: 5 of 5 finished"));
+        assert!(request.contains("Still reviewing the final synthetic slice."));
+        assert!(request.contains("audit report #5."));
     }
 
     async fn enqueue_audit_reports(manager: &SessionManager, reports: std::ops::RangeInclusive<usize>, reason: TurnEndReason) {

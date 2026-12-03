@@ -52,15 +52,7 @@ pub fn event(ev: &SessionEvent) -> Option<api::Event> {
                 u.origin_recorded.then_some(api::MessageOrigin::Unknown)
             })
             .map(Box::new),
-            task_notice: u.task_notice.as_ref().map(|n| {
-                Box::new(api::TaskNotice {
-                    kind: n.kind.clone(),
-                    title: n.title.clone(),
-                    session_id: n.session_id.clone(),
-                    status: n.status.clone(),
-                    markdown: n.markdown.clone(),
-                })
-            }),
+            task_notice: u.task_notice.as_ref().map(task_notice),
         },
         Kind::SubagentSpawned(s) => api::EventKind::SubagentSpawned {
             call_id: s.call_id.clone(),
@@ -237,9 +229,20 @@ pub fn event(ev: &SessionEvent) -> Option<api::Event> {
             deliver_at_ms: n.deliver_at_ms,
             reason: n.reason.clone(),
             hold: api::NoticeHoldReason::parse(&n.reason),
+            task_notice: n.task_notice.as_ref().map(task_notice),
         },
     };
     Some(api::Event { seq: ev.seq, ts: ev.ts_ms, kind })
+}
+
+fn task_notice(n: &c6_proto::TaskNotice) -> Box<api::TaskNotice> {
+    Box::new(api::TaskNotice {
+        kind: n.kind.clone(),
+        title: n.title.clone(),
+        session_id: n.session_id.clone(),
+        status: n.status.clone(),
+        markdown: n.markdown.clone(),
+    })
 }
 
 /// What a session's viewers see of it; `None` for what is the head's only

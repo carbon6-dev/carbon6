@@ -1796,7 +1796,12 @@ impl Store {
         .await?;
         let mut notices = Vec::with_capacity(rows.len());
         for (data, first_at) in rows {
-            if let Some(mut event) = crate::convert::event(&c6_proto::SessionEvent::decode(data.as_slice())?) {
+            let queued = c6_proto::SessionEvent::decode(data.as_slice())?;
+            // Defend against stale projections from a head that held progress.
+            if matches!(&queued.kind, Some(c6_proto::session_event::Kind::NoticeQueued(n)) if is_subagent_progress(n)) {
+                continue;
+            }
+            if let Some(mut event) = crate::convert::event(&queued) {
                 // Preserve the grace period's origin while exposing the latest reason.
                 event.ts = first_at;
                 notices.push(event);
@@ -1817,12 +1822,18 @@ impl Store {
     }
 }
 
+/// Progress is journaled for viewers, not queued for the agent. Old wake
+/// flags and reason strings do not change that distinction.
+pub(crate) fn is_subagent_progress(notice: &c6_proto::NoticeQueued) -> bool {
+    notice.task_notice.as_ref().is_some_and(|n| n.kind == "subagent" && n.status == "progress")
+}
+
 /// An updated queue snapshot replaces its previous reason. A User event
 /// consumes a notice by command id, even if another snapshot arrives later.
 async fn apply_notice_hold(tx: &mut sqlx::SqliteConnection, session: &str, ev: &c6_proto::SessionEvent) -> anyhow::Result<bool> {
     use c6_proto::session_event::Kind;
     match &ev.kind {
-        Some(Kind::NoticeQueued(n)) => Ok(sqlx::query(
+        Some(Kind::NoticeQueued(n)) if !is_subagent_progress(n) => Ok(sqlx::query(
             "INSERT INTO notice_holds (session_id, command_id, at, needs_you, event_seq, first_at, first_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?5) \
              ON CONFLICT (session_id, command_id) DO UPDATE SET at = excluded.at, needs_you = excluded.needs_you, \
              event_seq = excluded.event_seq WHERE consumed = 0",
@@ -1883,7 +1894,7 @@ async fn rebuild_notice_holds(tx: &mut sqlx::SqliteConnection, session: &str) ->
     let mut projection = std::collections::HashMap::new();
     for event in c6_agent::effective_events(&events) {
         match event.kind {
-            Some(Kind::NoticeQueued(n)) => {
+            Some(Kind::NoticeQueued(n)) if !is_subagent_progress(&n) => {
                 let seq = event.seq as i64;
                 let state = projection.entry(n.command_id).or_insert((0, false, false, None, Some(event.ts_ms), Some(seq)));
                 if !state.2 {
@@ -3053,6 +3064,87 @@ pub(crate) mod tests {
             assert!(waits[0].0.ends_with("queued:bg3"));
             reopened.pool.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn quiet_progress_never_holds_and_legacy_projections_are_rebuilt() {
+        use c6_proto::{NoticeQueued, Rewound, SessionEvent, TaskNotice, session_event::Kind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c6h.db");
+        let store = Store::open(&path).await.unwrap();
+        let worker = WorkerId::new();
+        store.create_session(&session("s", worker), &[], false).await.unwrap();
+        let queued = |seq, reason: &str, wake, progress, markdown: &str| SessionEvent {
+            seq,
+            ts_ms: seq as i64,
+            kind: Some(Kind::NoticeQueued(NoticeQueued {
+                command_id: format!("report-{seq}"),
+                reason: reason.into(),
+                wake,
+                task_notice: Some(TaskNotice {
+                    kind: "subagent".into(),
+                    session_id: "child".into(),
+                    status: if progress { "progress" } else { "completed" }.into(),
+                    markdown: markdown.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        };
+        let flags = |store: Store| async move {
+            sqlx::query_as::<_, (Option<i64>, bool)>("SELECT notice_waiting_at, notices_proceeding FROM sessions WHERE id = 's'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+        };
+        let ing = store
+            .ingest(
+                worker,
+                "s",
+                &[queued(1, "paused: limit", true, true, "First report"), queued(2, "collecting reports for delivery", true, true, "")],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ing.pending_notices_changed);
+        assert_eq!(flags(store.clone()).await, (None, false));
+        assert!(store.pending_notices("s").await.unwrap().is_empty());
+        for (event, expected) in ing.events.iter().zip(["First report", ""]) {
+            let converted = crate::convert::event(event).unwrap();
+            assert!(matches!(
+                converted.kind,
+                c6_api::EventKind::NoticeQueued { task_notice: Some(n), .. }
+                    if n.kind == "subagent" && n.session_id == "child" && n.status == "progress" && n.markdown == expected
+            ));
+        }
+
+        // Both progress events survive the rewind; replay still must not hold them.
+        let rewind = SessionEvent { seq: 4, ts_ms: 4, kind: Some(Kind::Rewound(Rewound { to_seq: 3, ..Default::default() })) };
+        store.ingest(worker, "s", &[queued(3, "paused: limit", false, false, "Final report"), rewind]).await.unwrap().unwrap();
+        assert_eq!(flags(store.clone()).await, (None, false));
+        assert!(store.pending_notices("s").await.unwrap().is_empty());
+
+        store.ingest(worker, "s", &[queued(5, "paused: limit", false, false, "Final report")]).await.unwrap().unwrap();
+        // Simulate stale rows from a head that still projected progress, along
+        // with a genuine pending report that must survive startup backfill.
+        sqlx::query(
+            "INSERT INTO notice_holds (session_id, command_id, at, needs_you, event_seq, first_at, first_seq) \
+             VALUES ('s', 'report-1', 1, 1, 1, 1, 1), ('s', 'report-2', 2, 0, 2, 2, 2)",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET notices_proceeding = 1 WHERE id = 's'").execute(&store.pool).await.unwrap();
+        assert_eq!(store.pending_notices("s").await.unwrap().iter().map(|event| event.seq).collect::<Vec<_>>(), [5]);
+        sqlx::query(include_str!("../migrations/0085_quiet_progress_holds.sql")).execute(&store.pool).await.unwrap();
+        store.pool.close().await;
+
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(flags(store.clone()).await, (Some(5), false));
+        let holds: Vec<String> =
+            sqlx::query_scalar("SELECT command_id FROM notice_holds WHERE session_id = 's'").fetch_all(&store.pool).await.unwrap();
+        assert_eq!(holds, ["report-5"]);
     }
 
     #[tokio::test]

@@ -1199,7 +1199,11 @@ pub(crate) fn local_progress_end(events: &[SessionEvent]) -> Option<u64> {
                 notices.clear();
                 end = None;
             }
-            Some(Kind::NoticeQueued(n)) if (n.wake || n.reason.starts_with("collecting reports")) && n.command == "task-notification" => {
+            Some(Kind::NoticeQueued(n))
+                if (n.wake || n.reason.starts_with("collecting reports"))
+                    && n.command == "task-notification"
+                    && !n.task_notice.as_ref().is_some_and(|t| t.kind == "subagent" && t.status == "progress") =>
+            {
                 notices.insert(n.command_id.as_str());
             }
             Some(Kind::User(u)) => {
@@ -1251,7 +1255,11 @@ pub(crate) fn local_report_windows(
                 task_notices.clear();
                 foreground = false;
             }
-            Some(Kind::NoticeQueued(n)) if (n.wake || n.reason.starts_with("collecting reports")) && n.command == "task-notification" => {
+            Some(Kind::NoticeQueued(n))
+                if (n.wake || n.reason.starts_with("collecting reports"))
+                    && n.command == "task-notification"
+                    && !n.task_notice.as_ref().is_some_and(|t| t.kind == "subagent" && t.status == "progress") =>
+            {
                 follow_ups.insert(n.command_id.as_str());
                 task_notices.insert(n.command_id.clone());
             }

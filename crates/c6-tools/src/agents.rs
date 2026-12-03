@@ -482,7 +482,8 @@ impl Tool for SendMessage {
                 let mut p = json!({"type": "object", "properties": {
                     "to": {"type": "string", "description": "The subagent's id (from Task's result or notice), or its background task id"},
                     "message": {"type": "string", "description": "What to tell it"},
-                    "run_in_background": {"type": "boolean", "description": "Continue it in the background; its report arrives as a notice"}
+                    "run_in_background": {"type": "boolean", "description": "Continue it in the background; its report arrives as a notice"},
+                    "wake_on_progress": {"type": "boolean", "description": "Set true to receive substantive progress updates until disabled; set false to turn them off. Omit to keep the current setting (initially quiet)."}
                 }, "required": ["to", "message"], "additionalProperties": false});
                 if !self.background {
                     p["properties"].as_object_mut().unwrap().remove("run_in_background");
@@ -773,6 +774,20 @@ mod tests {
             assert!(futures_util::poll!(&mut call).is_pending());
             child.release.notify_one();
             assert_eq!(call.await.content, "Finished the delegated work.");
+        }
+    }
+
+    #[test]
+    fn send_message_advertises_optional_progress_opt_in_in_all_profiles() {
+        for tool in [
+            SendMessage::generic(),
+            SendMessage::claude(),
+            SendMessage::generic().foreground_only(),
+            SendMessage::claude().foreground_only(),
+        ] {
+            let parameters = tool.spec().parameters;
+            assert_eq!(parameters["properties"]["wake_on_progress"]["type"], "boolean");
+            assert_eq!(parameters["required"], json!(["to", "message"]));
         }
     }
 

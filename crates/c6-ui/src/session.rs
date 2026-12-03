@@ -4359,7 +4359,7 @@ fn waiting_notices(evs: &[Event], now: i64) -> Vec<WaitingNotice> {
             continue;
         }
         let EventKind::NoticeQueued { command_id, .. } = &e.kind else { continue };
-        if taken.contains(command_id.as_str()) {
+        if subagent_progress(&e.kind).is_some() || taken.contains(command_id.as_str()) {
             continue;
         }
         let next = pending.len();
@@ -6268,12 +6268,38 @@ fn thinking_view(text: Signal<String>, show: Signal<bool>, open: RwSignal<bool>)
 
 /// A session's subagents: by the call that started each (from the log's
 /// `SubagentSpawned`, so a thread shows as soon as one starts, else from
-/// the child's row), by background task id, and their rows as last read.
+/// the child's row), by background task id, and their rows and progress.
 #[derive(Clone, Copy)]
 struct Subagents {
     by_call: Memo<HashMap<String, String>>,
     by_task: Memo<HashMap<String, String>>,
     rows: Memo<HashMap<String, Session>>,
+    progress: Memo<HashMap<String, String>>,
+}
+
+fn subagent_progress(kind: &EventKind) -> Option<&c6_api::TaskNotice> {
+    let EventKind::NoticeQueued { task_notice, .. } = kind else { return None };
+    task_notice.as_deref().filter(|n| n.kind == "subagent" && n.status == "progress")
+}
+
+pub(crate) fn latest_subagent_progress(events: &[Event]) -> HashMap<String, String> {
+    let (rewound, _) = rewound_events(events);
+    events
+        .iter()
+        .filter(|e| !rewound.contains_key(&e.seq))
+        .filter_map(|e| subagent_progress(&e.kind))
+        .filter(|n| !n.session_id.is_empty())
+        // In journal order; even a contentless update supersedes the previous report.
+        .map(|n| {
+            let report = n.markdown.trim();
+            let markdown = if report.is_empty() || report.eq_ignore_ascii_case("Waiting for background work.") {
+                String::new()
+            } else {
+                n.markdown.clone()
+            };
+            (n.session_id.clone(), markdown)
+        })
+        .collect()
 }
 
 impl Subagents {
@@ -6302,7 +6328,8 @@ impl Subagents {
         let rows = Memo::new(move |_| {
             children.with(|cs| cs.iter().filter(|c| c.parent_call_id.is_some()).map(|c| (c.id.clone(), c.clone())).collect())
         });
-        Self { by_call, by_task, rows }
+        let progress = Memo::new(move |_| events.with(|evs| latest_subagent_progress(evs)));
+        Self { by_call, by_task, rows, progress }
     }
 
     /// A subagent named as a SendMessage call names it: its session id or
@@ -6429,11 +6456,12 @@ fn subagent_thread(id: String, subagents: Subagents, waiting: Signal<bool>) -> A
     });
     let live = move || open.get() || busy.get();
     let sid = StoredValue::new(id.clone());
+    let progress = Memo::new(move |_| sid.with_value(|id| subagents.progress.with(|m| m.get(id).cloned())));
     let connections = crate::resources::connections();
     view! {
         <div id=format!("sub-{id}") class="mt-1 border-l-2 border-violet-300 pl-3 dark:border-violet-800">
             {move || if live() {
-                view! { <SubagentLive id=sid.get_value() row open toggle=Callback::new(toggle) /> }.into_any()
+                view! { <SubagentLive id=sid.get_value() row open progress toggle=Callback::new(toggle) /> }.into_any()
             } else {
                 let (pill, tone) = row.with(|r| subagent_state(false, r.as_ref().and_then(|r| r.end_reason)));
                 let badge = subagent_liveness_loss(row).map_or_else(
@@ -6446,6 +6474,7 @@ fn subagent_thread(id: String, subagents: Subagents, waiting: Signal<bool>) -> A
                         <span class="shrink-0 font-medium text-violet-700 dark:text-violet-400">"Subagent"</span>
                         {move || row.with(|r| r.as_ref().and_then(subagent_name)).map(|a| view! { <span class="shrink-0 whitespace-nowrap font-mono" title="Started from this template, where it says">{a}</span> })}
                         {badge}
+                        {move || progress.get().map(subagent_progress_badge)}
                         // Where and on what it runs gives way first (cut
                         // short, whole on hover): squeezed, the name went a
                         // letter a line.
@@ -6459,6 +6488,13 @@ fn subagent_thread(id: String, subagents: Subagents, waiting: Signal<bool>) -> A
         </div>
     }
     .into_any()
+}
+
+pub(crate) fn subagent_progress_badge(markdown: String) -> impl IntoView {
+    let summary = markdown.lines().find(|line| !line.trim().is_empty());
+    let label = summary.map_or_else(|| "Progress reported".to_owned(), |line| format!("Progress: {}", line.trim()));
+    let title = if summary.is_some() { markdown } else { label.clone() };
+    view! { <span class="min-w-0 truncate text-violet-700 dark:text-violet-400" title=title>{label}</span> }
 }
 
 fn subagent_liveness_loss(row: Memo<Option<Session>>) -> Option<String> {
@@ -6493,7 +6529,13 @@ fn subagent_background_wait(running: bool, tasks_running: u32, events: &[Event])
 /// A subagent's thread while it is followed: header with its numbers, its
 /// last steps (running, not opened) or its whole conversation (opened).
 #[component]
-fn SubagentLive(id: String, row: Memo<Option<Session>>, open: RwSignal<bool>, toggle: Callback<web_sys::MouseEvent>) -> impl IntoView {
+fn SubagentLive(
+    id: String,
+    row: Memo<Option<Session>>,
+    open: RwSignal<bool>,
+    progress: Memo<Option<String>>,
+    toggle: Callback<web_sys::MouseEvent>,
+) -> impl IntoView {
     let feed = Feed::open(id.clone(), Window::Tail);
     let running = Signal::derive(move || subagent_liveness_loss(row).is_none() && feed.running());
     let error = RwSignal::new(None::<String>);
@@ -6559,6 +6601,7 @@ fn SubagentLive(id: String, row: Memo<Option<Session>>, open: RwSignal<bool>, to
                 let (pill, tone) = subagent_state(active, end.get());
                 view! { <span class=format!("shrink-0 {tone}")>{pill}</span> }.into_any()
             }}
+            {move || progress.get().map(subagent_progress_badge)}
             <span class="shrink-0 whitespace-nowrap">{move || {
                 let n = calls.get();
                 let mut parts = vec![format!("{n} call{}", if n == 1 { "" } else { "s" })];
@@ -6586,6 +6629,9 @@ fn SubagentLive(id: String, row: Memo<Option<Session>>, open: RwSignal<bool>, to
                 }.into_any(),
                 Some(s) => view! {
                     <div class="space-y-3 pb-2 pt-1">
+                        {move || progress.get().filter(|markdown| !markdown.trim().is_empty()).map(|markdown| view! {
+                            <div class="md min-w-0 break-words text-sm" aria-label="Latest subagent progress" inner_html=crate::markdown::with_citations(&markdown, &[])></div>
+                        })}
                         <Transcript session=s feed running />
                         {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
                         <div class="flex flex-wrap items-center gap-2">
@@ -9408,6 +9454,61 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn subagent_strip_shows_only_the_latest_effective_progress_per_child() {
+        let queued = |seq, child, status, markdown, reason| {
+            logged(
+                seq,
+                serde_json::json!({
+                    "type": "notice_queued", "command_id": format!("report-{seq}"), "text": "not the strip text", "reason": reason,
+                    "task_notice": {"kind": "subagent", "session_id": child, "status": status, "markdown": markdown}
+                }),
+            )
+        };
+        let events = [
+            queued(1, "a", "progress", "Retired update", "paused: limit"),
+            queued(2, "b", "progress", "\nChecking output\nMore detail", "waiting for group steps"),
+            queued(3, "a", "progress", "", ""),
+            queued(4, "b", "completed", "Final report", ""),
+            queued(5, "b", "progress", "Rewound update", ""),
+            logged(6, serde_json::json!({"type": "rewound", "to_seq": 5, "restored_files": false})),
+        ];
+        let progress = latest_subagent_progress(&events);
+        let a = subagent_progress_badge(progress["a"].clone()).to_html();
+        let b = subagent_progress_badge(progress["b"].clone()).to_html();
+        assert!(a.contains(">Progress reported</span>"), "{a}");
+        assert!(!a.contains("Retired update"), "{a}");
+        assert!(b.contains(">Progress: Checking output</span>") && b.contains("More detail"), "{b}");
+        assert!(!b.contains("Final report") && !b.contains("Rewound update") && !b.contains("not the strip text"), "{b}");
+    }
+
+    #[test]
+    fn quiet_progress_is_not_a_held_notice_even_with_legacy_reasons() {
+        let events = [
+            "",
+            "paused: limit",
+            "collecting reports for delivery",
+            "waiting for group steps",
+            "quiet progress; included with the next natural turn",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, reason)| {
+            let i = i as u64 + 1;
+            logged(
+                i,
+                serde_json::json!({
+                    "type": "notice_queued", "command_id": format!("progress-{i}"), "text": if i % 2 == 0 { "Progress" } else { "" },
+                    "reason": reason, "hold": c6_api::NoticeHoldReason::parse(reason),
+                    "task_notice": {"kind": "subagent", "status": "progress"}
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+        assert!(waiting_notices(&events, 20_000 + NOTICE_GRACE_MS).is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn thinking_preference_remount_preserves_matching_details_and_body_state() {
         let owner = Owner::new();
         owner.with(|| {
@@ -9794,6 +9895,7 @@ mod tests {
             deliver_at_ms: 42,
             reason: String::new(),
             hold: c6_api::NoticeHoldReason::NeedsYou,
+            task_notice: None,
         };
         let user = |id: &str| EventKind::User {
             command_id: id.into(),
@@ -9864,6 +9966,7 @@ mod tests {
                 deliver_at_ms: 0,
                 reason: reason.into(),
                 hold: c6_api::NoticeHoldReason::parse(reason),
+                task_notice: None,
             },
         };
         let events = [
@@ -9901,6 +10004,7 @@ mod tests {
                         deliver_at_ms: 0,
                         reason: reason.into(),
                         hold,
+                        task_notice: None,
                     },
                 }]);
                 let now = RwSignal::new(10_000 + NOTICE_GRACE_MS);
@@ -9937,6 +10041,7 @@ mod tests {
                     deliver_at_ms: 0,
                     reason: "group audit: 2 of 3 finished; waiting for 1 (Audit evidence)".into(),
                     hold: c6_api::NoticeHoldReason::Group,
+                    task_notice: None,
                 },
             }]);
             let now = RwSignal::new(10_000 + NOTICE_GRACE_MS);
@@ -10000,6 +10105,7 @@ mod tests {
                     deliver_at_ms: 0,
                     reason: "waiting for your next message".into(),
                     hold: c6_api::NoticeHoldReason::NeedsYou,
+                    task_notice: None,
                 },
             },
             Event {
@@ -10053,6 +10159,7 @@ mod tests {
                     deliver_at_ms: 0,
                     reason: "waiting for your next message".into(),
                     hold: c6_api::NoticeHoldReason::NeedsYou,
+                    task_notice: None,
                 },
             };
             let events = RwSignal::new(Vec::<Event>::new());
@@ -10081,6 +10188,7 @@ mod tests {
                 deliver_at_ms: 0,
                 reason: String::new(),
                 hold: c6_api::NoticeHoldReason::NeedsYou,
+                task_notice: None,
             },
         };
         let expected = |at| {

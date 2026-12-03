@@ -3678,8 +3678,10 @@ async fn ingest_batch(
     }
     // Turns and notice queue updates can both change what needs a look.
     use session_event::Kind;
-    if ing.events.iter().any(|e| {
-        matches!(e.kind, Some(Kind::TurnEnded(_) | Kind::TurnStarted(_) | Kind::NoticeQueued(_) | Kind::User(_) | Kind::Rewound(_)))
+    if ing.events.iter().any(|e| match &e.kind {
+        Some(Kind::NoticeQueued(n)) => !crate::store::is_subagent_progress(n),
+        Some(Kind::TurnEnded(_) | Kind::TurnStarted(_) | Kind::User(_) | Kind::Rewound(_)) => true,
+        _ => false,
     }) {
         st.attention.changed();
     }

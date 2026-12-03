@@ -179,6 +179,7 @@ pub(crate) struct Job {
     task: Task,
     child: Option<Session>,
     task_ids: Vec<String>,
+    progress: Option<String>,
 }
 
 impl Job {
@@ -193,6 +194,7 @@ fn native_identity(id: &str) -> Option<String> {
 }
 
 pub(crate) fn jobs(events: &[Event], children: &[Session]) -> Vec<Job> {
+    let mut progress = crate::session::latest_subagent_progress(events);
     // A log can straddle the worker upgrade that began linking native
     // mirrors. Resolve all explicit scope/task aliases before grouping so
     // unlinked runs share the linked child's identity in either order.
@@ -238,7 +240,8 @@ pub(crate) fn jobs(events: &[Event], children: &[Session]) -> Vec<Job> {
         } else {
             let child = child_id.and_then(|id| children_by_id.get(id)).copied().cloned();
             job_indices.insert(id.clone(), out.len());
-            out.push(Job { id, task_ids: vec![task.id.clone()], task, child });
+            let progress = child_id.and_then(|child| progress.remove(child));
+            out.push(Job { id, task_ids: vec![task.id.clone()], task, child, progress });
         }
     }
     for child in children.iter().filter(|s| !s.observed) {
@@ -266,6 +269,7 @@ pub(crate) fn jobs(events: &[Event], children: &[Session]) -> Vec<Job> {
             id: child.id.clone(),
             child: Some(child.clone()),
             task_ids: Vec::new(),
+            progress: progress.remove(child.id.as_str()),
             task: Task {
                 id: child.id.clone(),
                 kind: "agent".into(),
@@ -392,10 +396,14 @@ pub(crate) fn JobRows(
                     let actions = format!("Actions for {name}");
                     let inspect = format!("Inspect {name}");
                     let stop = format!("Stop {name}");
+                    let progress = job.progress;
                     view! {
                         <div class="flex min-h-11 items-center gap-2 text-[13px]" data-background-job=id.get_value()>
                             <span role="img" aria-label=kind class="shrink-0 text-sky-600 dark:text-sky-400">{icon(if agent { Icon::Bot } else { Icon::SquareTerminal }, Size::S16)}</span>
-                            <button class="min-h-11 min-w-0 flex-1 truncate text-left" on:click=move |ev| navigate.run((Page::Inspect(id.get_value()), ev))>{name}</button>
+                            <button class="min-h-11 min-w-0 flex-1 truncate text-left" on:click=move |ev| navigate.run((Page::Inspect(id.get_value()), ev))>
+                                <span class="block truncate">{name}</span>
+                                {progress.map(|report| view! { <span class="block truncate text-xs">{crate::session::subagent_progress_badge(report)}</span> })}
+                            </button>
                             <span class="shrink-0 text-xs tabular-nums text-muted">{move || task.elapsed(now.get())}</span>
                             <span class="c6-job-direct shrink-0">
                                 <button class=crate::components::SESSION_BAR_BUTTON aria-label=inspect.clone() title=inspect
@@ -470,6 +478,15 @@ pub(crate) fn JobDetail(
             view! {
                 <h3 class="break-words font-semibold">{job.task.description.clone()}</h3>
                 <p class="text-xs text-muted">{format!("{} · {}", if agent { "Agent" } else { "Command" }, job.task.status())}" · "{move || task.get().map(|t| t.elapsed(now.get()))}</p>
+                {job.progress.map(|report| view! {
+                    <div aria-label="Latest subagent progress">
+                        {if report.is_empty() {
+                            view! { <p class="text-xs text-muted">"Progress reported"</p> }.into_any()
+                        } else {
+                            view! { <div class="md min-w-0 break-words text-sm" inner_html=crate::markdown::with_citations(&report, &[])></div> }.into_any()
+                        }}
+                    </div>
+                })}
             }
         })}
         <Show when=move || matches!(page.get(), Page::Actions(_)) fallback=move || view! {
@@ -747,6 +764,33 @@ mod tests {
     }
 
     #[test]
+    fn background_job_rows_use_latest_progress_for_linked_and_child_only_agents() {
+        let progress = |seq: u64, child: &str, markdown: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "seq": seq, "ts": 0, "type": "notice_queued", "command_id": format!("report-{seq}"), "text": "",
+                "task_notice": {"kind": "subagent", "session_id": child, "status": "progress", "markdown": markdown}
+            }))
+            .unwrap()
+        };
+        let events = [
+            spawn_event(1, "linked", "task", "Linked agent"),
+            agent(2, "task", "started", "Linked agent"),
+            event(3, "shell", "started"),
+            progress(4, "linked", "Old report"),
+            progress(5, "linked", "Latest report"),
+            progress(6, "child", "Superseded report"),
+            progress(7, "child", " Waiting for background work.\n"),
+            progress(8, "shell", "Not a subagent job"),
+        ];
+        let rows = jobs(&events, &[child_session("child", "Child-only agent", "running", false)]);
+        assert_eq!(background_count(&rows), 3, "progress does not create jobs or change their running state");
+        let report = |id: &str| rows.iter().find(|job| job.id == id).unwrap().progress.as_deref();
+        assert_eq!(report("linked"), Some("Latest report"));
+        assert_eq!(report("child"), Some(""), "the contentless update clears the earlier report");
+        assert_eq!(report("shell"), None, "only a subagent job picks up progress");
+    }
+
+    #[test]
     fn background_agents_are_claude_codes_running_agents_not_in_the_turn() {
         let evs = [
             native(1, "bg-agent", "started", "local_agent", false),
@@ -887,7 +931,7 @@ mod tests {
     #[test]
     fn job_stop_controls_require_a_live_controllable_target() {
         let task = lifecycle(&[event(1, "shell", "started")]).remove(0);
-        let mut job = Job { id: "shell".into(), task, child: None, task_ids: vec!["shell".into()] };
+        let mut job = Job { id: "shell".into(), task, child: None, task_ids: vec!["shell".into()], progress: None };
         assert!(job.can_stop(), "a live command has a real task target");
         job.child = Some(child_session("mirror", "Read-only mirror", "running", true));
         assert!(job.can_stop(), "a linked native task remains stoppable, not its mirror");
