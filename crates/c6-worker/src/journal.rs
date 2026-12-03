@@ -17,6 +17,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 use sqlx::{Connection, Row, Sqlite, Transaction};
 use tokio::sync::Notify;
 
+#[path = "journal_target_index.rs"]
+mod target_index;
 #[path = "journal_targets.rs"]
 mod targets;
 
@@ -927,7 +929,7 @@ impl Journal {
             .await
             .with_context(|| format!("opening {}", path.display()))?;
         sqlx::migrate!("./migrations").run(&pool).await.context("journal migrations")?;
-        Ok(Self {
+        let journal = Self {
             pool,
             build_folder_lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             #[cfg(test)]
@@ -935,7 +937,9 @@ impl Journal {
             claude_rewind_ownership: tokio::sync::Mutex::new(()),
             appended: Notify::new(),
             acknowledged: Notify::new(),
-        })
+        };
+        journal.backfill_target_index().await.context("backfilling resource target index")?;
+        Ok(journal)
     }
 
     /// Discard the journal's single connection before recovery reads or writes.
@@ -1109,6 +1113,7 @@ impl Journal {
             .execute(&mut *tx)
             .await?;
         save_build_folder_place_in(&mut tx, session_id, &BuildFolderPlace::from_spec(spec)).await?;
+        target_index::initialize(&mut tx, session_id, spec, 0).await?;
         append_in(&mut tx, session_id, started).await?;
         tx.commit().await?;
         self.appended.notify_one();
@@ -1780,12 +1785,13 @@ async fn import_in(
         .execute(&mut *tx)
         .await?;
     save_build_folder_place_in(tx, session_id, &BuildFolderPlace::from_spec(spec)).await?;
+    let last = events.last().map(|e| e.seq).unwrap_or(0) as i64;
+    target_index::initialize(tx, session_id, spec, last).await?;
     // An adoption may replace a blocked incarnation. Import is the only
     // writer allowed to bypass append_in's barrier; its result stays blocked.
     for event in events {
         write_event_in(tx, session_id, event).await?;
     }
-    let last = events.last().map(|e| e.seq).unwrap_or(0) as i64;
     sqlx::query("UPDATE sessions SET acked_seq = ?, imported_through = ? WHERE id = ?")
         .bind(last)
         .bind(last)
@@ -1823,6 +1829,7 @@ async fn write_event_in(tx: &mut sqlx::SqliteConnection, session_id: &str, event
         place.apply(event);
         save_build_folder_place_in(tx, session_id, &place).await?;
     }
+    target_index::append(tx, session_id, event).await?;
     let open_turn: Option<Option<i64>> = match &event.kind {
         Some(session_event::Kind::TurnStarted(t)) => Some(Some(t.turn as i64)),
         Some(session_event::Kind::TurnEnded(_)) => Some(None),

@@ -113,12 +113,25 @@ managed worktrees. `CARGO_TARGET_DIR` and `--target-dir` references provide
 ownership; subagent output is addressed to its root lead. An idle owner can be
 woken for reclamation. Archived/ended owners are not woken; an available root
 lead is used instead, otherwise the output is unowned.
-Journal attribution is deliberately bounded (eight recent events per session,
-256 in total, with a 16 KiB event limit) and parses only literal shell syntax.
-It does not execute scripts or source environment files such as `.envrc`.
-For example, `./run-checks` or `direnv exec . cargo test` can hide a target's
-owner. Missing ownership is not evidence of recovery: independently discovered
-output is still eligible for an unowned-consumer review card.
+Journal attribution uses a durable, append-maintained index of up to 128
+distinct target paths per session, rather than a recent-event window. Unrelated
+events do not age references out. Index updates share the event transaction;
+existing journals are backfilled in checkpointed pages on open. Pressure-time
+reads load only indexed paths and lifecycle metadata, not event history or
+large specs. Placement changes fence old references instead of rebasing them
+onto a new worker or directory.
+
+Extraction inspects shell command text, recorded tool environment hints and
+the spec's declared target environment; it never searches tool output for
+paths. Large assistant events and commands are not excluded by the old 16 KiB
+event or 8 KiB command limits. Literal assignments and Cargo target flags
+survive pipes, compound commands and redirections. Paths must be literal or
+expand only the known home directory; command substitutions and other variable
+expansion are not evaluated. The index does not execute scripts or source
+environment files such as `.envrc`. Thus, an opaque `./run-checks` invocation
+can still hide a target unless its command or recorded environment declares
+it. Missing ownership is not evidence of recovery: independently discovered
+output remains eligible for an unowned-consumer review card.
 
 A read-only, incremental sweep searches direct home directories and temporary
 storage for Cargo markers. Each sample spends at most 20,000 traversal steps
