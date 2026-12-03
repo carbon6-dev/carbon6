@@ -190,12 +190,11 @@ hooks: ## Opt in to the local private-term pre-push guard (docs/testing.md)
 	@mkdir -p "$$(git rev-parse --git-path hooks)"
 	@install -m 755 scripts/hooks/pre-push "$$(git rev-parse --git-path hooks)/pre-push"
 
-test: ## Run the test suite: every test at once with cargo nextest when it's installed (brew install cargo-nextest), else cargo test
-	@export RUST_BACKTRACE=$${RUST_BACKTRACE:-1}; \
-	if cargo nextest --version >/dev/null 2>&1; then cargo nextest run --workspace --no-fail-fast; else cargo test; fi
+test: ## Run every test with cargo nextest's per-test hang guard (brew install cargo-nextest)
+	@export RUST_BACKTRACE=$${RUST_BACKTRACE:-1}; cargo nextest run --workspace --no-fail-fast
 
-test-under-load: ## Run the test suite with every CPU core kept busy (RUNS=1; NEXTEST=1 for cargo nextest); it must pass as it does otherwise (docs/testing.md)
-	NEXTEST=$(NEXTEST) scripts/test-under-load.sh $(or $(RUNS),1)
+test-under-load: ## Run bounded nextest tests with every CPU core kept busy (RUNS=1); it must pass as it does otherwise (docs/testing.md)
+	scripts/test-under-load.sh $(or $(RUNS),1)
 
 check: ## Check formatting, clippy every target (including wasm), lint tests and ratchet built UI size (docs/testing.md)
 	@python3 scripts/check-session-tags.py --self-test
@@ -237,7 +236,7 @@ site-serve: site ## Build the website and serve it on http://127.0.0.1:8000 (SIT
 site-check: ## Check the website generator's formatting (cargo fmt), test it, and fail on any clippy warning
 	cargo fmt --manifest-path site/Cargo.toml --all --check
 	cargo clippy --locked --manifest-path site/Cargo.toml --all-targets -- -D warnings
-	cargo test --locked --manifest-path site/Cargo.toml
+	cargo nextest run --locked --manifest-path site/Cargo.toml --config-file .config/nextest.toml
 
 site-publish: site ## Push dist/site to the GitHub Pages repository (SITE_REPOSITORY, default carbon6-dev/carbon6.dev)
 	site/publish.sh dist/site

@@ -4,7 +4,7 @@ mod held_worker;
 
 use c6_api::{Event, EventKind};
 use c6_head::HeadConfig;
-use c6_testkit::eventually;
+use c6_testkit::{eventually, eventually_or};
 use c6_worker::enroll;
 use serde_json::{Value, json};
 
@@ -27,7 +27,9 @@ def emit(**v): print(json.dumps(dict(session_id=sid, **v)), flush=True)
 def answer(text):
     emit(type='assistant', parent_tool_use_id=None, message=dict(content=[dict(type='text', text=text)], stop_reason='end_turn'))
 def gate(name):
+    with open('gates.jsonl', 'a') as log: log.write(json.dumps(dict(sid=sid, pid=os.getpid(), gate=name, stage='opening')) + '\n')
     with open(name) as f: assert f.readline() == 'go\n'
+    with open('gates.jsonl', 'a') as log: log.write(json.dumps(dict(sid=sid, pid=os.getpid(), gate=name, stage='released')) + '\n')
 def post(method, params, id=1):
     config = json.loads(args[args.index('--mcp-config') + 1])
     url = config['mcpServers']['carbon6']['url']
@@ -49,6 +51,7 @@ for line in sys.stdin:
         # Task's returned session annotation is the real local child's id.
         import re
         child = re.search(r'\[subagent session ([^\]]+)\]', result['result']['content'][0]['text']).group(1)
+        Path('child-session').write_text(child)
         emit(type='user', parent_tool_use_id=None, message=dict(content=[dict(type='tool_result', tool_use_id='task1', content='ready')]))
         emit(type='assistant', parent_tool_use_id=None, message=dict(content=[dict(type='tool_use', id='send1', name='mcp__carbon6__SendMessage', input=dict(to=child, message='CHILD_HOLD'))], stop_reason='tool_use'))
         answer('Parent waiting for restart.')
@@ -64,7 +67,7 @@ for line in sys.stdin:
         Path('child-waiting').touch()
         gate('child-gate')
         answer('Child final report.')
-    elif text.endswith('CHILD_INITIAL'): answer('Child ready.')
+    elif text.split('\n\n---\n', 1)[0].endswith('CHILD_INITIAL'): answer('Child ready.')
     else: answer('Parent received report.')
     emit(type='result', subtype='success', usage={})
 "#).unwrap();
@@ -111,10 +114,56 @@ for line in sys.stdin:
         (says(&events().await, "Parent waiting for restart.") && project.path().join("child-waiting").exists()).then_some(())
     })
     .await;
+    // Restart after the worker consumed the child's latest native output,
+    // not just after Python wrote it. Unread output can otherwise hide an
+    // adoption/retirement race by starting a fresh turn immediately.
+    let child = std::fs::read_to_string(project.path().join("child-session")).unwrap();
+    eventually("the held child's waiting output to be durable", async || {
+        let child_events: Vec<Event> = http.get(format!("{api}/sessions/{child}/events")).send().await.ok()?.json().await.ok()?;
+        says(&child_events, "Child waiting.").then_some(())
+    })
+    .await;
+    eprintln!("phantom-turn fixture: parent and held child ready for restart");
     let second = first.restart().await;
+    eprintln!("phantom-turn fixture: replacement worker attached");
     let release = async |name: &str| {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        eprintln!("phantom-turn fixture: releasing {name}");
         let path = project.path().join(name);
-        tokio::task::spawn_blocking(move || std::fs::write(path, "go\n").unwrap()).await.unwrap();
+        // A lost reader must fail the claim, not leave an uncancellable FIFO
+        // open in spawn_blocking (which also prevents runtime teardown).
+        eventually_or(
+            "the held process to read its fixture gate",
+            async || match std::fs::OpenOptions::new().write(true).custom_flags(nix::libc::O_NONBLOCK).open(&path) {
+                Ok(mut writer) => {
+                    writer.write_all(b"go\n").unwrap();
+                    Some(())
+                }
+                Err(error) if error.raw_os_error() == Some(nix::libc::ENXIO) => None,
+                Err(error) => panic!("opening {name}: {error}"),
+            },
+            || {
+                let mut context = format!("gate: {name}");
+                for file in ["launches.jsonl", "gates.jsonl", "inputs.jsonl"] {
+                    context.push_str(&format!("\n{file}: {}", std::fs::read_to_string(project.path().join(file)).unwrap_or_default()));
+                }
+                if let Ok(entries) = std::fs::read_dir(state.path().join("claude/held")) {
+                    for entry in entries.flatten() {
+                        for file in ["meta.json", "retiring", "code", "offset", "err", "out"] {
+                            if let Ok(text) = std::fs::read_to_string(entry.path().join(file)) {
+                                let tail = text.lines().rev().take(16).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+                                context.push_str(&format!("\nheld {} {file}: {tail}", entry.file_name().to_string_lossy()));
+                            }
+                        }
+                    }
+                }
+                context
+            },
+        )
+        .await;
+        eprintln!("phantom-turn fixture: released {name}");
     };
     release("parent-gate").await;
     eventually("adopted parent's turn finished", async || {
@@ -123,11 +172,17 @@ for line in sys.stdin:
         (says(&ev, "Parent resumed and done.") && detail["session"]["status"] == "idle").then_some(())
     })
     .await;
+    eprintln!("phantom-turn fixture: adopted parent idle");
     release("child-gate").await;
     eventually("local child report sent to the parent's held process and answered", async || {
         let ev = events().await;
         let detail: Value = http.get(format!("{api}/sessions/{id}")).send().await.ok()?.json().await.ok()?;
-        (says(&ev, "Parent received report.") && detail["session"]["status"] == "idle").then_some(())
+        let final_report = ev.iter().any(|event| {
+            matches!(&event.kind,
+            EventKind::User { command_id, text, .. }
+                if command_id.starts_with("subagent:local:") && text.contains("Child final report."))
+        });
+        (final_report && says(&ev, "Parent received report.") && detail["session"]["status"] == "idle").then_some(())
     })
     .await;
     let ev = events().await;

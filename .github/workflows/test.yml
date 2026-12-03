@@ -64,6 +64,9 @@ jobs:
         run: sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y poppler-utils unrtf
       - name: A git identity, for tests that commit
         run: git config --global user.email test@c6 && git config --global user.name test
-      # cargo test here: nextest's process per test, on top of a busy loop
-      # per core, made this job half again as long.
+      # Bound each test, including blocked syscalls and teardown, rather than
+      # allowing one hang to consume the whole job's wall-clock budget.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - run: make test-under-load

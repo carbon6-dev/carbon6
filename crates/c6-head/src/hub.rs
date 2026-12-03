@@ -591,6 +591,14 @@ async fn ordered_work(
             }
             Some(worker_msg::Msg::Events(batch)) => {
                 let session_id = batch.session_id.clone();
+                #[cfg(test)]
+                {
+                    let gate = INGEST_GATES.lock().unwrap().remove(&worker_id);
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        let _ = release.await;
+                    }
+                }
                 // `ingest` propagates errors only before the durable commit;
                 // publication, notifications, and triggers run only afterward.
                 match retry_sqlite_busy(|| ingest_batch(&st, worker_id, &batch)).await {
@@ -634,6 +642,13 @@ async fn ingest_batch(st: &HeadState, worker_id: WorkerId, batch: &c6_proto::Ses
 
 #[cfg(test)]
 static INGEST_FAILURES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<WorkerId, sqlx::Error>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+type IngestGate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+
+#[cfg(test)]
+static INGEST_GATES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<WorkerId, IngestGate>>> =
     std::sync::LazyLock::new(Default::default);
 
 #[derive(Debug, thiserror::Error)]
@@ -997,6 +1012,13 @@ mod tests {
         let busy = probe.begin_with("BEGIN IMMEDIATE").await.unwrap_err();
         assert_eq!(busy.as_database_error().and_then(|e| e.code()).as_deref(), Some("5"));
         assert!(INGEST_FAILURES.lock().unwrap().insert(worker, busy).is_none());
+        // Prove control traffic while the ordered lane is occupied, without
+        // racing its legitimate SQLite busy/reconnect deadline. Once control
+        // replies arrive, release the writer and exercise the one real BUSY
+        // result above through the production retry on this same stream.
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        assert!(INGEST_GATES.lock().unwrap().insert(worker, (entered, released)).is_none());
         for seq in 1..=2 {
             send(worker_msg::Msg::Events(SessionEventBatch {
                 session_id: "session".into(),
@@ -1010,6 +1032,7 @@ mod tests {
             .await
             .unwrap();
         }
+        c6_testkit::within("the ordered event lane to reach its persistence gate", waiting).await.unwrap();
         send(worker_msg::Msg::Ping(Ping { nonce: 42, ..Default::default() })).await.unwrap();
         send(worker_msg::Msg::CredentialRequest(c6_proto::CredentialRequest {
             request_id: 123,
@@ -1036,6 +1059,7 @@ mod tests {
         })
         .await;
         writer.rollback().await.unwrap();
+        release.send(()).unwrap();
 
         for expected in 1..=2 {
             let ack = c6_testkit::within("ack after the writer is released", inbound.message()).await.unwrap().unwrap();

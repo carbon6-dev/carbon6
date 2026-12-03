@@ -3,3 +3,6 @@
 # the end, where long parallel runs and tailed CI logs won't bury the panic.
 failure-output = "immediate-final"
 final-status-level = "fail"
+# A hang guard, not a readiness wait: twice the testkit's five-minute deadline
+# leaves room for diagnostics and process cleanup even on a loaded runner.
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }

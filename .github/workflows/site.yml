@@ -51,6 +51,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: site
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - run: make site-check
       - run: make site
       - name: Publish

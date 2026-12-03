@@ -5,19 +5,15 @@
 #
 #   test-under-load.sh [runs (default 1)] [test arguments…]
 #
-# NEXTEST=1 runs the suite with cargo nextest (every test its own process)
-# instead of cargo test.
+# Every test has nextest's configured hang deadline. cargo test cannot bound
+# one stuck test (or teardown), so there is no unbounded pipeline fallback.
 set -euo pipefail
+export RUST_BACKTRACE=${RUST_BACKTRACE:-1}
 runs=${1:-1}
 shift || true
 cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)
-if [ "${NEXTEST:-}" = 1 ]; then
-    run() { cargo nextest run --locked --workspace --no-fail-fast "$@"; }
-    cargo nextest run --locked --workspace --no-run "$@" >/dev/null
-else
-    run() { cargo test --locked "$@"; }
-    cargo test --locked --no-run "$@" >/dev/null
-fi
+run() { cargo nextest run --locked --workspace --no-fail-fast "$@"; }
+cargo nextest run --locked --workspace --no-run "$@" >/dev/null
 burners=()
 cleanup() { [ ${#burners[@]} -eq 0 ] || kill "${burners[@]}" 2>/dev/null || true; }
 trap cleanup EXIT

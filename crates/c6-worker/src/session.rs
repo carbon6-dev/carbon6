@@ -3277,9 +3277,13 @@ fn dormant_work_log(events: &[SessionEvent]) -> bool {
     for e in &events {
         match &e.kind {
             Some(Kind::TurnStarted(_)) => open_turn = true,
-            Some(Kind::TurnEnded(_)) => {
+            Some(Kind::TurnEnded(end)) => {
                 open_turn = false;
-                ended = true;
+                // Recovery closes the journal turn, not the native work a
+                // held Claude process is still doing. An adopted process can
+                // have no unread output while blocked inside that work; its
+                // empty mapper is not proof that it may be retired.
+                ended = end.reason != TurnEndReason::WorkerRestarted as i32;
             }
             Some(Kind::BackgroundTask(task)) if task.state == "started" => {
                 tasks.insert(&task.task_id);
@@ -12499,6 +12503,22 @@ mod notice_tests {
         assert!(!dormant_work_log(&events), "the retained task still blocks dormancy");
         events.push(ev(6, 6, Kind::Rewound(Rewound { to_seq: 3, ..Default::default() })));
         assert!(dormant_work_log(&events));
+    }
+
+    #[test]
+    fn dormant_work_requires_completion_after_worker_restart() {
+        use session_event::Kind;
+        let mut events = vec![
+            ev(1, 1, turn()),
+            ev(2, 2, Kind::TurnEnded(TurnEnded { reason: TurnEndReason::Completed as i32, ..Default::default() })),
+            ev(3, 3, turn()),
+            ev(4, 4, Kind::TurnEnded(TurnEnded { reason: TurnEndReason::WorkerRestarted as i32, ..Default::default() })),
+        ];
+        assert!(!dormant_work_log(&events), "an earlier completion cannot retire native work surviving a restart");
+        events.push(ev(5, 5, turn()));
+        assert!(!dormant_work_log(&events));
+        events.push(ev(6, 6, Kind::TurnEnded(TurnEnded { reason: TurnEndReason::Completed as i32, ..Default::default() })));
+        assert!(dormant_work_log(&events), "the adopted process's actual completion permits retirement");
     }
 
     fn queued(id: &str, wake: bool) -> session_event::Kind {

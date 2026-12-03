@@ -1943,9 +1943,11 @@ A test is a claim: *this invariant holds*. It must fail **if and only if** the i
 
 ## Failure diagnostics
 
-`make test` enables panic backtraces (`RUST_BACKTRACE=1` unless already set, for both nextest and its `cargo test` fallback). Use `RUST_BACKTRACE=full make test` for every stack frame.
+`make test`, `make test-under-load`, and `make site-check` require cargo-nextest. The normal and under-load targets enable panic backtraces (`RUST_BACKTRACE=1` unless already set). Use `RUST_BACKTRACE=full make test` for every stack frame. Install nextest with `brew install cargo-nextest` on macOS or the official nextest installer on Linux; CI installs it for these test pipelines.
 
 `.config/nextest.toml` shows each failure's complete captured stdout and stderr both immediately and at the end of the run (`failure-output = "immediate-final"`, `final-status-level = "fail"`). The final status list alone does not include that output: nextest's default only prints it immediately, where a long parallel run can bury it. Keep capture enabled so concurrent tests' diagnostics stay together.
+
+Every nextest test has a ten-minute hang guard: `slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }`. It reports slow tests each minute, then terminates a stuck test's process group, allowing ten seconds for cleanup before a forced kill. This is deliberately longer than the testkit's five-minute readiness deadline: it catches blocked syscalls and teardown that cannot reach that deadline, not ordinary slow progress. Integration pipelines must use nextest for normal and under-load runs so this guard applies to both; a pipeline must not silently fall back to an unbounded `cargo test` run.
 
 ### Background-subagent recovery fixtures
 
@@ -2219,7 +2221,7 @@ portal to the owning tile's surface, with both sheet and scrim contained there
 (see the sheet regressions below); image previews and the other viewport
 overlays still escape.
 
-Use `NEXTEST=1 make test-under-load RUNS=5` for repeated workspace runs. Do not rebuild test binaries in the same target directory while nextest is running: Cargo can remove binaries nextest has listed but not yet started.
+Use `make test-under-load RUNS=5` for repeated workspace runs. It always uses nextest, including in CI, so the same per-test hang guard applies under load. Do not rebuild test binaries in the same target directory while nextest is running: Cargo can remove binaries nextest has listed but not yet started.
 
 SQLite contention regressions use a real temporary WAL database and simultaneous operations on its connection pool, not just an in-memory database or serial calls. A transaction that reads before writing must take the writer with `BEGIN IMMEDIATE` before its first read: `busy_timeout` cannot repair a stale read snapshot's upgrade to a write. Related rows must commit together too (for example, a claim and all its evidence); fault injection should verify that a failed insert leaves none of a partial operation behind. Neither a longer timeout nor a retry is a fix for these atomicity bugs.
 
