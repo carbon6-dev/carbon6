@@ -183,10 +183,11 @@ impl Machines {
             warnings.push(report.message.clone());
             warnings.extend(report.folders.iter().map(|folder| {
                 format!(
-                    "Top disk consumer: {} ({} bytes{})",
+                    "Top disk consumer: {} ({}{} bytes{})",
                     folder.path,
+                    if folder.partial { "at least " } else { "" },
                     folder.bytes,
-                    if folder.partial { ", partial or unidentified" } else { "" }
+                    if folder.partial { ", scan incomplete" } else { "" }
                 )
             }));
         }

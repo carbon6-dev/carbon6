@@ -439,7 +439,8 @@ const CLEANUP_FIELD: &str = "folder_numbers";
 const CLEANUP_MAX_SELECTED: usize = 5;
 
 fn offered_for_cleanup(folder: &MachineBuildFolder) -> bool {
-    !folder.partial
+    folder.cargo_target
+        && !folder.partial
         && !folder.active
         && folder.path.starts_with('/')
         && folder.path.len() > 1
@@ -493,10 +494,12 @@ async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Valu
             .iter()
             .enumerate()
             .map(|(i, f)| format!(
-                "- **{}**: `{}` — {} bytes; {}",
+                "- **{}**: `{}` — {}{} bytes{}; {}",
                 i + 1,
                 serde_json::to_string(&f.path).unwrap_or_default().replace('`', "\\u0060"),
+                if f.partial { "at least " } else { "" },
                 f.bytes,
+                if f.partial { " (scan incomplete)" } else { "" },
                 if offered_for_cleanup(f) { "removable" } else { "review only (active, unidentified, or partial)" }
             ))
             .collect::<Vec<_>>()
@@ -670,7 +673,7 @@ mod tests {
     use super::*;
 
     fn synthetic_folder(path: &str, bytes: u64, partial: bool, active: bool) -> MachineBuildFolder {
-        MachineBuildFolder { path: path.into(), bytes, partial, active, ..Default::default() }
+        MachineBuildFolder { path: path.into(), bytes, partial, active, cargo_target: true, ..Default::default() }
     }
 
     async fn guardian_worker(st: &HeadState) -> WorkerId {
@@ -749,6 +752,25 @@ mod tests {
         .await;
         assert!(answered.unwrap().note.contains("cargo-b: removed"));
         assert!(rx.try_recv().is_err(), "unselected folders must not receive RPCs");
+    }
+
+    #[tokio::test]
+    async fn old_or_unidentified_inventory_never_authorizes_cleanup() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = guardian_worker(st).await;
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        let _live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
+        let mut old = serde_json::to_value(synthetic_folder("/synthetic/unknown", 123, false, false)).unwrap();
+        old.as_object_mut().unwrap().remove("cargo_target");
+        let decoded: MachineBuildFolder = serde_json::from_value(old.clone()).unwrap();
+        assert!(!decoded.cargo_target && !offered_for_cleanup(&decoded));
+        let partial = synthetic_folder("/synthetic/partial", 456, true, false);
+        let card = handle(st, worker, "build_folders.cleanup_card", json!({"folders": [old, partial], "pressure": true})).await.unwrap();
+        let decision = crate::decisions::get(st, card["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        assert!(!decision.options.iter().any(|option| option.label == CLEANUP_REMOVE));
+        assert!(decision.form.is_empty());
+        assert!(decision.document.contains("at least 456 bytes (scan incomplete)"));
     }
 
     #[tokio::test]

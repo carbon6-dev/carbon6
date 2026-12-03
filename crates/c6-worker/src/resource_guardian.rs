@@ -159,17 +159,13 @@ impl Guardian {
             .iter()
             .all(|mount| observed.disks.iter().any(|disk| &disk.mount == mount && thresholds.recovered(disk.total, disk.available)));
         recovered &= !self.folder_episode || observed.disks.iter().any(|disk| disk.total > 0);
-        let predicted_memory = self
-            .previous
-            .as_ref()
-            .map(|old| {
-                projected(sample.memory_available, old.memory_available, sample.at_ms.saturating_sub(old.at_ms), config.forecast_secs)
-            })
-            .unwrap_or(sample.memory_available);
         if sample.memory_total > 0 {
-            forecast.warning |= predicted_memory < config.memory_reserve;
+            // Transient allocation trends are not a measured memory shortage.
+            // Disk growth can motivate reclaim advice; CPU/load and predicted
+            // memory consumption alone must not start a reclaim episode.
+            forecast.warning |= sample.memory_available < config.memory_reserve;
             forecast.critical |= sample.memory_available < config.memory_reserve;
-            self.memory_pressure |= predicted_memory < config.memory_reserve;
+            self.memory_pressure |= sample.memory_available < config.memory_reserve;
             recovered &= sample.memory_available >= config.memory_reserve.saturating_add(config.memory_reserve / 10);
         }
         recovered &= !self.memory_pressure || sample.memory_total > 0;
@@ -300,9 +296,11 @@ pub(crate) fn listing(folders: &[MachineBuildFolder]) -> String {
         .map(|f| {
             // JSON quoting keeps paths from becoming instructions/Markdown syntax.
             format!(
-                "- {}: {} bytes; last used {} ms; modified {} ms; owners {}; active {}; partial {}",
+                "- {}: {}{} bytes{}; last used {} ms; modified {} ms; owners {}; active {}; partial {}",
                 serde_json::to_string(&f.path).unwrap_or_default(),
+                if f.partial { "at least " } else { "" },
                 f.bytes,
+                if f.partial { " (scan incomplete)" } else { "" },
                 f.last_used_ms.map_or_else(|| "unknown".into(), |ms| ms.to_string()),
                 f.modified_ms.map_or_else(|| "unknown".into(), |ms| ms.to_string()),
                 serde_json::to_string(&f.session_ids).unwrap_or_default(),
@@ -317,6 +315,43 @@ pub(crate) fn listing(folders: &[MachineBuildFolder]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_load_alone_never_starts_a_reclaim_episode() {
+        let mut guardian = Guardian::default();
+        for at_ms in [1, 15_001, 30_001] {
+            let sample = MachineSample {
+                at_ms,
+                load: [1000.0; 3],
+                cpu_percent: 100.0,
+                cpu_count: 8,
+                memory_total: 100 * GIB,
+                memory_available: 83 * GIB,
+                disks: vec![MachineDisk { mount: "/".into(), total: 7300 * GIB, available: 1900 * GIB, ..Default::default() }],
+                ..Default::default()
+            };
+            let forecast = guardian.sample(&sample);
+            assert!(!forecast.warning && !forecast.critical && !forecast.disk_critical);
+            assert!(!guardian.episode_active && guardian.notice_ids.is_empty());
+        }
+    }
+
+    #[test]
+    fn declining_but_available_memory_does_not_start_reclaim() {
+        let mut guardian = Guardian::default();
+        for (at_ms, available) in [(1, 90 * GIB), (1001, 40 * GIB), (2001, 20 * GIB)] {
+            let result =
+                guardian.sample(&MachineSample { at_ms, memory_total: 100 * GIB, memory_available: available, ..Default::default() });
+            assert!(!result.warning && !result.critical);
+            assert!(!guardian.episode_active);
+        }
+    }
+
+    #[test]
+    fn partial_inventory_sizes_are_explicit_lower_bounds() {
+        let text = listing(&[MachineBuildFolder { path: "/synthetic/target".into(), bytes: 123, partial: true, ..Default::default() }]);
+        assert!(text.contains("at least 123 bytes (scan incomplete)"));
+    }
 
     #[test]
     fn followup_uses_injected_time_and_actual_space_not_session_replies() {

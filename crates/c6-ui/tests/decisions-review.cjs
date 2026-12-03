@@ -208,6 +208,16 @@ async function check(browser, origin, viewport) {
     assert.deepEqual(settingsWrites, [{ enabled: false, batch_size: 4, model_call_cap: 12, stale_days: 14 }]);
     await page.goto(`${origin}/r/home/activity`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('region', { name: 'Decision backfill' }).getByText(/home · Finished · 1 card checked/).waitFor();
+    cards.set(401, { ...base, id: 401, title: 'Review worker disk pressure',
+      document: 'Disk space is low. The scan has not identified a consumer. No files will be deleted.',
+      source: '', context: {}, options: [{ label: 'Keep folders', does: 'Leave every folder unchanged.' }] });
+    await page.goto(`${origin}/r/home/decisions/401`, { waitUntil: 'domcontentloaded' });
+    await card(401).getByText(/scan has not identified a consumer/).waitFor();
+    await button(card(401), 'Keep folders').waitFor();
+    assert.equal(await card(401).getByRole('button', { name: /Remove/ }).count(), 0,
+      'unattributed-pressure fallback offers no deleting action');
+    assert.equal(await card(401).getByRole('textbox', { name: /folder numbers/i }).count(), 0,
+      'fallback does not request folder numbers (the ordinary answer comment remains available)');
     assert.deepEqual(f.errors, []);
     console.log(`PASS decisions Review ${browser.browserType().name()} ${viewport.width}px`);
   } finally { await f?.context.close(); }

@@ -131,6 +131,10 @@ pub struct MachineBuildFolder {
     pub repositories: Vec<String>,
     /// An incremental subdirectory can be explicitly removed independently.
     pub incremental: bool,
+    /// Proven Cargo markers, not a generic directory or a path-only hint.
+    /// Older workers omit this; omission never authorizes a removal card.
+    #[serde(default)]
+    pub cargo_target: bool,
     /// Size or attribution could not be fully determined; never auto-cleaned.
     pub partial: bool,
 }

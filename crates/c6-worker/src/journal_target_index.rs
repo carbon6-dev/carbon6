@@ -309,6 +309,18 @@ pub(super) async fn append(tx: &mut SqliteConnection, id: &str, event: &SessionE
     if let Some(mut state) = State::load(tx, id).await?
         && !state.blocked
     {
+        // A legacy session can receive work while historical indexing is
+        // pending. Leave its complete prefix for the background replay; a
+        // real missing event still fences attribution rather than skipping it.
+        if state.checkpoint_seq.checked_add(1) != Some(event.seq as i64)
+            && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ? AND seq = ?)")
+                .bind(id)
+                .bind(state.checkpoint_seq + 1)
+                .fetch_one(&mut *tx)
+                .await?
+        {
+            return Ok(());
+        }
         state.apply(tx, id, event).await?;
         state.save(tx, id).await?;
     }
@@ -316,7 +328,7 @@ pub(super) async fn append(tx: &mut SqliteConnection, id: &str, event: &SessionE
 }
 
 impl Journal {
-    pub(super) async fn backfill_target_index(&self) -> anyhow::Result<()> {
+    pub(crate) async fn backfill_target_index(&self) -> anyhow::Result<()> {
         let mut after: Option<String> = None;
         loop {
             let ids: Vec<String> = sqlx::query_scalar(
@@ -385,6 +397,7 @@ impl Journal {
                     }
                     state.save(&mut tx, id).await?;
                     tx.commit().await?;
+                    tokio::task::yield_now().await;
                     if state.blocked || state.checkpoint_seq >= last_seq {
                         break;
                     }
@@ -482,9 +495,138 @@ mod tests {
         journal.append("s", &shell(7, "cargo check --target-dir unknown-relative", false)).await.unwrap();
         let paths: Vec<_> = refs(&journal, "s").await.into_iter().map(|row| row.0).collect();
         assert_eq!(paths, ["/override/env-out", "/recorded-home/home-out", "/workspace/session-out"]);
-        let state = State::load(&mut *journal.pool.acquire().await.unwrap(), "s").await.unwrap().unwrap();
+        let state = State::load(&mut journal.pool.acquire().await.unwrap(), "s").await.unwrap().unwrap();
         assert!(state.known && state.shell_cwd.is_none());
         assert_eq!(state.cwd, "/workspace");
+    }
+
+    #[tokio::test]
+    async fn pending_historical_prefix_allows_live_append_without_fencing() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();
+        journal.create_session("s", &CreateSession::default(), &started()).await.unwrap();
+        journal.append("s", &shell(2, "cargo check --target-dir /synthetic/old", false)).await.unwrap();
+        // Simulate a committed first replay page while a later historical
+        // event already exists. Live append must not mistake lag for a gap.
+        sqlx::query("UPDATE resource_target_state SET checkpoint_seq = 1 WHERE session_id = 's'").execute(&journal.pool).await.unwrap();
+        sqlx::query("DELETE FROM resource_target_refs").execute(&journal.pool).await.unwrap();
+        journal.append("s", &shell(3, "cargo check --target-dir /synthetic/new", false)).await.unwrap();
+        assert!(refs(&journal, "s").await.is_empty());
+        let state = State::load(&mut journal.pool.acquire().await.unwrap(), "s").await.unwrap().unwrap();
+        assert!(!state.blocked);
+        assert_eq!(state.checkpoint_seq, 1);
+        journal.backfill_target_index().await.unwrap();
+        assert_eq!(refs(&journal, "s").await, [("/synthetic/new".into(), 3, 3), ("/synthetic/old".into(), 2, 2)]);
+    }
+
+    #[tokio::test]
+    async fn migration_on_large_synthetic_copy_defers_replay_and_preserves_every_event() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("synthetic-v12.db");
+        let copy = dir.path().join("scratch-v13.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&original).create_if_missing(true))
+            .await
+            .unwrap();
+        let mut older = sqlx::migrate!("./migrations");
+        older.migrations = std::borrow::Cow::Owned(older.iter().filter(|m| m.version < 13).cloned().collect());
+        older.run(&pool).await.unwrap();
+        let spec = CreateSession { cwd: "/synthetic/workspace".into(), ..Default::default() }.encode_to_vec();
+        let events: Vec<_> = (1..=128)
+            .map(|seq| {
+                match seq {
+                    1 => started(),
+                    2 => shell(seq, "cargo check --target-dir /synthetic/output", false),
+                    _ => event(
+                        seq,
+                        session_event::Kind::Assistant(AssistantMessage {
+                            blocks: vec![ContentBlock { block: Some(content_block::Block::Text("x".repeat(4096))), ..Default::default() }],
+                            ..Default::default()
+                        }),
+                    ),
+                }
+                .encode_to_vec()
+            })
+            .collect();
+        let mut tx = pool.begin().await.unwrap();
+        for n in 0..256 {
+            let id = format!("synthetic-{n:03}");
+            sqlx::query("INSERT INTO sessions (id, spec, created_at, last_seq, acked_seq) VALUES (?, ?, 1, 128, 64)")
+                .bind(&id)
+                .bind(&spec)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO session_ownership (session_id, epoch) VALUES (?, 7)").bind(&id).execute(&mut *tx).await.unwrap();
+            for (i, data) in events.iter().enumerate() {
+                sqlx::query("INSERT INTO events (session_id, seq, data) VALUES (?, ?, ?)")
+                    .bind(&id)
+                    .bind((i + 1) as i64)
+                    .bind(data)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+        pool.close().await;
+        std::fs::copy(&original, &copy).unwrap();
+        assert!(std::fs::metadata(&copy).unwrap().len() > 128 * 1024 * 1024);
+        let started_at = Instant::now();
+        let journal = tokio::time::timeout(Duration::from_secs(60), Journal::open(&copy)).await.unwrap().unwrap();
+        let open_elapsed = started_at.elapsed();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resource_target_state").fetch_one(&journal.pool).await.unwrap();
+        assert_eq!(count, 0, "opening a legacy journal must not replay historical events");
+        let replay_at = Instant::now();
+        let live = shell(129, "cargo check --target-dir /synthetic/live-output", false);
+        let (replayed, appended) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(180), journal.backfill_target_index()),
+            tokio::time::timeout(Duration::from_secs(30), journal.append_owned("synthetic-255", &live, 7)),
+        );
+        replayed.unwrap().unwrap();
+        appended.unwrap().unwrap();
+        eprintln!("synthetic 128MiB migration open={open_elapsed:?}, background replay={:?}", replay_at.elapsed());
+        let states: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resource_target_state t JOIN sessions s ON s.id = t.session_id WHERE t.checkpoint_seq = s.last_seq AND NOT t.blocked")
+            .fetch_one(&journal.pool)
+            .await
+            .unwrap();
+        assert_eq!(states, 256);
+        let targets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resource_target_refs WHERE path = '/synthetic/output'")
+            .fetch_one(&journal.pool)
+            .await
+            .unwrap();
+        assert_eq!(targets, 256);
+        // Byte-for-byte comparison is stronger than comparing a digest. Read
+        // one session at a time, keeping the validation's memory bounded.
+        for n in 0..256 {
+            let id = format!("synthetic-{n:03}");
+            let data: Vec<Vec<u8>> = sqlx::query_scalar("SELECT data FROM events WHERE session_id = ? ORDER BY seq")
+                .bind(&id)
+                .fetch_all(&journal.pool)
+                .await
+                .unwrap();
+            if n == 255 {
+                let mut expected = events.clone();
+                expected.push(live.encode_to_vec());
+                assert_eq!(data, expected);
+                assert_eq!(refs(&journal, &id).await, [("/synthetic/live-output".into(), 129, 129), ("/synthetic/output".into(), 2, 2)]);
+            } else {
+                assert_eq!(data, events);
+            }
+            let metadata: (Vec<u8>, i64, i64, i64) = sqlx::query_as(
+                "SELECT s.spec, s.last_seq, s.acked_seq, o.epoch FROM sessions s JOIN session_ownership o ON o.session_id = s.id WHERE s.id = ?")
+                .bind(&id).fetch_one(&journal.pool).await.unwrap();
+            assert_eq!(metadata, (spec.clone(), if n == 255 { 129 } else { 128 }, 64, 7));
+        }
+        journal.backfill_target_index().await.unwrap();
+        assert_eq!(refs(&journal, "synthetic-000").await, [("/synthetic/output".into(), 2, 2)]);
+        journal.pool.close().await;
+        let reopened = Journal::open(&copy).await.unwrap();
+        assert_eq!(refs(&reopened, "synthetic-000").await, [("/synthetic/output".into(), 2, 2)]);
     }
 
     #[tokio::test]
@@ -535,7 +677,8 @@ mod tests {
         let expected =
             vec![("/later".to_owned(), 299, 299), ("/workspace/configured".to_owned(), 1, 1), ("/workspace/old".to_owned(), 2, 2)];
         let journal = Journal::open(&path).await.unwrap();
-        let state = State::load(&mut *journal.pool.acquire().await.unwrap(), "legacy").await.unwrap().unwrap();
+        journal.backfill_target_index().await.unwrap();
+        let state = State::load(&mut journal.pool.acquire().await.unwrap(), "legacy").await.unwrap().unwrap();
         assert_eq!((state.checkpoint_seq, state.last_event_ms), (300, Some(300)));
         assert_eq!(refs(&journal, "legacy").await, expected);
         // First append following replay uses the durable, proved shell cwd.
@@ -654,7 +797,7 @@ mod tests {
         let journal = Journal::open(&path).await.unwrap();
         journal.append("s", &shell(5, "cargo check --target-dir /still-fenced", false)).await.unwrap();
         assert!(refs(&journal, "s").await.is_empty());
-        let state = State::load(&mut *journal.pool.acquire().await.unwrap(), "s").await.unwrap().unwrap();
+        let state = State::load(&mut journal.pool.acquire().await.unwrap(), "s").await.unwrap().unwrap();
         assert_eq!(state.checkpoint_seq, 2);
         assert!(state.blocked && !state.known);
     }

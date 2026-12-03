@@ -45,6 +45,9 @@ pub(crate) fn cargo_target(path: &Path) -> bool {
 pub(crate) fn cargo_target_at(directory: &std::fs::File) -> bool {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
+    if super::build_folders::contains_source(directory).unwrap_or(true) {
+        return false;
+    }
     let regular = |name: &std::ffi::CStr| {
         let fd = unsafe {
             nix::libc::openat(
@@ -177,7 +180,7 @@ impl Inventory {
         self.snapshot(references)
     }
 
-    fn enter(&mut self, path: PathBuf, depth: usize, device: Option<u64>, mut consumers: Vec<PathBuf>, top: bool) {
+    fn enter(&mut self, path: PathBuf, depth: usize, device: Option<u64>, mut consumers: Vec<PathBuf>, _top: bool) {
         if self.visited.len() >= 100_000 {
             self.pending.clear();
             self.stack.clear();
@@ -203,12 +206,13 @@ impl Inventory {
             return;
         }
         let cargo = cargo_target(&path);
-        if cargo || top {
+        if cargo {
             let modified_ms =
                 meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis().min(i64::MAX as u128) as i64);
             self.rows.entry(path.clone()).or_insert_with(|| MachineBuildFolder {
                 path: path.to_string_lossy().into_owned(),
                 partial: !cargo,
+                cargo_target: true,
                 modified_ms,
                 last_used_ms: modified_ms,
                 bytes: meta.blocks().saturating_mul(512),
@@ -264,7 +268,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unowned_temporary_test_data_remains_informational_without_cargo_markers() {
+    fn checkout_or_source_root_is_never_a_reclaim_candidate_even_with_cargo_markers() {
+        for source in [".git", "Cargo.toml", "src", "main.rs"] {
+            let tree = tempfile::tempdir().unwrap();
+            let root = tree.path().canonicalize().unwrap();
+            std::fs::write(root.join(source), "synthetic source").unwrap();
+            std::fs::write(root.join(".rustc_info.json"), "{}").unwrap();
+            let target = root.join("target");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+            assert!(!cargo_target(&root), "{source} is protected even with a stray marker");
+            let mut inventory = Inventory::default();
+            let rows = inventory.advance_with(None, &root, &[], 0, 1000, Duration::from_secs(1));
+            assert!(rows.iter().all(|row| Path::new(&row.path) != root));
+            assert!(rows.iter().any(|row| Path::new(&row.path) == target && row.cargo_target));
+            assert!(super::super::build_folders::remove_cargo_target_local(&root).is_err());
+            assert!(root.join(source).exists(), "revalidation preserves source");
+        }
+    }
+
+    #[test]
+    fn unowned_temporary_test_data_is_not_a_build_folder_without_cargo_markers() {
         let tree = tempfile::tempdir().unwrap();
         let temp = tree.path().canonicalize().unwrap().join("temporary");
         let data = temp.join("test-data");
@@ -277,11 +301,7 @@ mod tests {
         for _ in 0..20 {
             rows = scan.advance_with(None, &temp, &[], 1, 1, Duration::from_secs(60));
         }
-        let consumer = rows.iter().find(|row| Path::new(&row.path) == temp).unwrap();
-        assert!(consumer.partial, "generic data is never proven removable Cargo output");
-        assert!(consumer.session_ids.is_empty());
-        assert!(consumer.bytes >= 8192);
-        assert_eq!(crate::resource_guardian::plan(&rows).foreign.len(), rows.len());
+        assert!(rows.is_empty(), "generic data is not build output or a reclaim candidate");
         assert!(data.join("result").exists());
     }
 
@@ -321,7 +341,7 @@ mod tests {
         assert!(!output.partial);
         assert!(output.bytes >= 8192);
         assert!(rows.iter().filter(|r| !r.partial).all(|r| Path::new(&r.path) == target));
-        assert!(rows.iter().any(|r| Path::new(&r.path) == home.join("sample") && r.partial));
+        assert!(rows.iter().all(|r| Path::new(&r.path) != home.join("sample")));
         assert!(evidence.join("result").exists());
     }
 

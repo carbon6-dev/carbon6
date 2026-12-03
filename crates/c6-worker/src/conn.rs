@@ -195,11 +195,7 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
             info!(worker = %w.worker_id, name = %w.worker_name, head = %w.head_version, "attached to head");
             worker.machine_sample_secs.store(w.machine_sample_secs.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
             // The head owns runtime warning thresholds. Older heads may omit either field.
-            let defaults = DiskWarningThresholds::default();
-            let warning = DiskWarningThresholds {
-                percent: w.machine_disk_warn_percent.filter(|n| (0.0..=100.0).contains(n)).unwrap_or(defaults.percent),
-                bytes: w.machine_disk_warn_bytes.unwrap_or(defaults.bytes),
-            };
+            let warning = disk_warning_thresholds(&w);
             worker.machine_disk_warn_percent.store(warning.percent.to_bits(), std::sync::atomic::Ordering::Relaxed);
             worker.resource_guardian.lock().unwrap().configure_disk_warning(warning);
             worker.sessions.launch_pressure.configure_disk(w.machine_disk_hold_percent);
@@ -768,9 +764,48 @@ fn jitter(d: Duration) -> Duration {
     d.mul_f64(rand::random_range(0.5..1.0))
 }
 
+fn disk_warning_thresholds(welcome: &c6_proto::Welcome) -> DiskWarningThresholds {
+    let defaults = DiskWarningThresholds::default();
+    DiskWarningThresholds {
+        percent: welcome.machine_disk_warn_percent.filter(|n| (0.0..=100.0).contains(n)).unwrap_or(defaults.percent),
+        bytes: welcome.machine_disk_warn_bytes.unwrap_or(defaults.bytes),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_disk_thresholds_preserve_old_wire_tags_defaults_and_explicit_zero() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct LegacyWelcome {
+            #[prost(double, optional, tag = "8")]
+            percent: Option<f64>,
+            #[prost(uint64, tag = "13")]
+            data_window: u64,
+        }
+        let old = LegacyWelcome { percent: Some(12.0), data_window: 4096 };
+        let decoded = c6_proto::Welcome::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(disk_warning_thresholds(&decoded), DiskWarningThresholds { percent: 12.0, ..Default::default() });
+        assert_eq!(disk_warning_thresholds(&c6_proto::Welcome::default()), DiskWarningThresholds::default());
+        let new = c6_proto::Welcome {
+            machine_disk_warn_percent: Some(0.0),
+            machine_disk_warn_bytes: Some(0),
+            data_window: 4096,
+            ..Default::default()
+        };
+        assert_eq!(disk_warning_thresholds(&new), DiskWarningThresholds { percent: 0.0, bytes: 0 });
+        let bytes = new.encode_to_vec();
+        assert!(bytes.ends_with(&[0x70, 0]), "absolute threshold must use optional varint field 14");
+        assert_eq!(LegacyWelcome::decode(bytes.as_slice()).unwrap(), LegacyWelcome { percent: Some(0.0), data_window: 4096 });
+        for percent in [f64::NAN, -1.0, 101.0] {
+            assert_eq!(
+                disk_warning_thresholds(&c6_proto::Welcome { machine_disk_warn_percent: Some(percent), ..Default::default() }).percent,
+                15.0
+            );
+        }
+    }
 
     #[test]
     fn journal_upload_batch_counts_envelope_and_keeps_a_contiguous_prefix() {

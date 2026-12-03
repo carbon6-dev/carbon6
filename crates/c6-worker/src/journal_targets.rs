@@ -186,6 +186,9 @@ pub(super) fn configured_path(value: &str, cwd: Option<&Path>, home: Option<&Pat
 }
 
 pub(super) fn shell_paths(name: &str, input: &str, cwd: Option<&Path>, home: Option<&Path>) -> (Vec<PathBuf>, bool) {
+    if input.len() > 65_536 {
+        return (Vec::new(), false);
+    }
     let Ok(input) = serde_json::from_str::<Value>(input) else { return (Vec::new(), false) };
     if name != "shell" {
         return input["command"].as_str().map_or((Vec::new(), false), |command| script_paths(command, cwd, home));
@@ -260,6 +263,9 @@ enum Edge {
 /// Subshells get a scoped context; substitutions and redirection operands are
 /// opaque. Unsupported grammar stops the walk rather than inventing commands.
 pub(super) fn script_paths(script: &str, cwd: Option<&Path>, home: Option<&Path>) -> (Vec<PathBuf>, bool) {
+    if script.len() > 65_536 {
+        return (Vec::new(), false);
+    }
     let mut context = ScriptContext {
         cwd: cwd.map(Path::to_owned),
         exported: None,
@@ -862,6 +868,22 @@ mod tests {
             script_paths("cargo check --target-dir /known <<'EOF'\ncargo test --target-dir /heredoc\nEOF\n", cwd, home).0,
             [PathBuf::from("/known")]
         );
+    }
+
+    #[test]
+    fn extraction_never_executes_substitutions_and_bounds_oversized_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("must-not-exist");
+        for command in [
+            format!("cargo check --target-dir $(touch {})", sentinel.display()),
+            format!("cargo check --target-dir `touch {}`", sentinel.display()),
+        ] {
+            assert!(script_paths(&command, Some(dir.path()), None).0.is_empty());
+            assert!(!sentinel.exists());
+        }
+        let oversized = format!("{}; cargo check --target-dir /synthetic/output", "x".repeat(65_537));
+        assert_eq!(script_paths(&oversized, Some(dir.path()), None), (Vec::new(), false));
+        assert_eq!(shell_paths("Bash", &json!({"command": oversized}).to_string(), Some(dir.path()), None), (Vec::new(), false));
     }
 
     #[test]

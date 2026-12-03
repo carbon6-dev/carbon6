@@ -56,6 +56,10 @@ async function check(browser, origin, engine, viewport) {
         await page.addInitScript(polling);
         await context.route('**/api/v1/machines**', async route => {
           const url = new URL(route.request().url());
+          if (url.pathname === '/api/v1/machines/head/disk_scan') return route.fulfill({ json: {
+            at_ms: Date.now(), entries: 3, partial: true,
+            folders: [{ path: '/synthetic/partial-output', bytes: 4096, modified_ms: null }], build_folders: [],
+          } });
           if (!/^\/api\/v1\/machines(?:\/[^/]+\/samples)?$/.test(url.pathname)) return route.fallback();
           const history = url.pathname.endsWith('/samples');
           const call = { path: url.pathname, history, generation };
@@ -67,7 +71,7 @@ async function check(browser, origin, engine, viewport) {
               name: i ? `Worker ${i}` : 'Head fixture', role: i ? 'worker' : 'head',
               hostname: `machine-${i}.fixture`, version: `fixture-v${generation + 1}`,
               online: true, sample_secs: 15, last_sample: sample(at, generation),
-              warnings: i ? [] : ['Critical disk pressure', 'Top disk consumer: /tmp/fixture-target (4096 bytes)'],
+              warnings: i ? [] : ['Disk space warning', 'Top disk consumer: /tmp/fixture-target (at least 4096 bytes, scan incomplete)'],
               update: i ? null : { machine: 'head', name: 'Head fixture', running: 'fixture', version: 'next',
                 state: 'failed', method: 'tarball', detail: 'fixture: insufficient disk space', updated_at: at },
               worker: null, head: null }));
@@ -134,7 +138,8 @@ async function check(browser, origin, engine, viewport) {
       'worker advice is rendered once, not mislabeled as Linux PSI');
     await pressure.locator('summary').click();
     for (const surface of ['[data-machine-card="head"]', '[data-machine-panel]']) {
-      await page.locator(surface).getByText('Top disk consumer: /tmp/fixture-target (4096 bytes)', { exact: true }).waitFor();
+      await page.locator(surface).getByText('Disk space warning', { exact: true }).waitFor();
+      await page.locator(surface).getByText('Top disk consumer: /tmp/fixture-target (at least 4096 bytes, scan incomplete)', { exact: true }).waitFor();
       await page.locator(surface).getByText(/failed · next · fixture: insufficient disk space/).waitFor();
     }
     assert.equal(countHistory(), 11, 'one history request per card plus the selected machine detail');
@@ -228,6 +233,12 @@ async function check(browser, origin, engine, viewport) {
     logGeometry('PASS', final);
     await page.evaluate(() => { __machineSnapshot.watching = false; });
 
+    // Investigation is a console-only action. Keep the realm's read-only
+    // geometry assertions above, then navigate through the real console UI.
+    await page.goto(`${origin}/admin/machines`, { waitUntil: 'domcontentloaded' });
+    await panel.getByRole('button', { name: "What's using the disk?", exact: true }).click();
+    await panel.getByText('/synthetic/partial-output', { exact: true }).waitFor();
+    await panel.getByText(/at least .*scan incomplete/).last().waitFor();
     assert.deepEqual(f.errors, []);
     await evidence(true, null, final);
     console.log(`PASS ${engine} ${viewport.width}x${viewport.height}: held polling, scroll geometry, retained DOM, live metadata and chart paths`);
@@ -252,7 +263,7 @@ async function pressureBanner(browser, origin, engine, width) {
     const owner = session();
     const worker = { id: owner.worker_id, name: 'Warning fixture', hostname: 'fixture', os: 'linux',
       arch: 'x86_64', version: 'fixture', status: 'online', enrolled_at: 1, last_seen: 1 };
-    const warning = 'Critical disk pressure on this worker. Free space before continuing.';
+    const warning = 'Disk space warning on this worker. Review disk usage; no consumer has been identified.';
     const banner = f.page.locator('[data-resource-guardian-warning]');
     f.setWorkers([{ ...worker, guardian_warning: warning }]);
     await banner.waitFor();

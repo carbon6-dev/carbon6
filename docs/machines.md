@@ -106,9 +106,11 @@ guardian settings, including the forecast horizon and follow-up delay, remain
 local. A warning is advisory, never an admission hold. Projected pressure uses
 the same thresholds and is reported on Machines even before measured space
 crosses them.
+CPU utilization or load alone never starts a reclaim episode. Memory reclaim
+requires measured available memory below the reserve, not a projected trend.
 
 Automatic pressure investigation includes targets referenced by worker-local
-session settings/environment and recent journaled shell commands, not just
+session settings/environment and journaled shell commands, not just
 managed worktrees. `CARGO_TARGET_DIR` and `--target-dir` references provide
 ownership; subagent output is addressed to its root lead. An idle owner can be
 woken for reclamation. Archived/ended owners are not woken; an available root
@@ -116,7 +118,10 @@ lead is used instead, otherwise the output is unowned.
 Journal attribution uses a durable, append-maintained index of up to 128
 distinct target paths per session, rather than a recent-event window. Unrelated
 events do not age references out. Index updates share the event transaction;
-existing journals are backfilled in checkpointed pages on open. Pressure-time
+existing journals are backfilled after worker startup in checkpointed pages of
+at most 128 events, yielding the writer between pages. Opening the journal does
+not replay command history. Incomplete indexes withhold attribution until their
+checkpoint reaches the session's current event sequence. Pressure-time
 reads load only indexed paths and lifecycle metadata, not event history or
 large specs. Placement changes fence old references instead of rebasing them
 onto a new worker or directory.
@@ -127,8 +132,9 @@ paths. Large assistant events and commands are not excluded by the old 16 KiB
 event or 8 KiB command limits. Literal assignments and Cargo target flags
 survive pipes, compound commands and redirections. Paths must be literal or
 expand only the known home directory; command substitutions and other variable
-expansion are not evaluated. The index does not execute scripts or source
-environment files such as `.envrc`. Thus, an opaque `./run-checks` invocation
+expansion are not evaluated. Shell envelopes and scripts larger than 64 KiB are
+excluded conservatively rather than partially interpreted. The index does not
+execute scripts or source environment files such as `.envrc`. Thus, an opaque `./run-checks` invocation
 can still hide a target unless its command or recorded environment declares
 it. Missing ownership is not evidence of recovery: independently discovered
 output remains eligible for an unowned-consumer review card.
@@ -139,10 +145,15 @@ and 150 ms, retaining traversal progress; complete sweeps are cached for five
 minutes. Discovery depth is 12, with recognized Cargo output sized to depth 64;
 directory tracking is bounded to 100,000 paths. Symlinks and other devices are
 not followed. Sizes use allocated blocks and unfinished sizes are lower bounds.
-Generic directories remain informational, not deletion candidates. A Cargo tag
+Partial sizes are displayed as “at least” with “scan incomplete”, never as exact
+totals. Generic directories are not build-folder candidates. A Cargo tag
 must identify Cargo, not just an arbitrary cache; `.rustc_info.json` also
 identifies a target without a cache tag. A nested `target` is independently
 selected: its parent and adjacent evidence/results are never selected with it.
+Checkouts and directories containing `.git` or source markers are excluded even
+when a command points to them or a stray Cargo marker is present. The worker
+rechecks this identity through the held directory before removal. Older worker
+inventory without recognized-output provenance cannot authorize a cleanup card.
 
 The guardian asks owners to reclaim only unused output, preserving evidence.
 Unowned space becomes a cleanup card. Acceptance chooses exact Cargo target
@@ -150,9 +161,8 @@ paths; the worker revalidates markers, canonical paths and existing live-writer
 barriers before bounded no-follow removal. No scan or notice authorizes deletion.
 An ineffective notice escalates after `reclaim_followup_secs` in the worker's
 `resource-guardian.json` (default 300 seconds); a reply does not count as freed
-space. Large generic consumers (at least 64 MiB of observed allocated blocks),
-including temporary test data, receive informational cards even if the sweep
-is unfinished; they are never offered for deletion. If a scan has not yet found
+space. Generic temporary test data is never treated as Cargo output or offered
+for deletion. If a scan has not yet found
 any consumer or is unavailable, a pressure review card with no deletion options
 still makes the warning actionable. INFO logs record pressure, inventory
 progress, owner notices, cards, and why no new card was sent.

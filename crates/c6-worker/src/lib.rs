@@ -179,7 +179,7 @@ impl Worker {
         if let Err(error) = attachments::prune(state_dir, &journal).await {
             tracing::warn!(?error, "could not clean up evicted sessions' attachments");
         }
-        Ok(Arc::new(Self {
+        let worker = Arc::new(Self {
             _role_guard_server: role_guard_server,
             resource_guardian: Mutex::new(resource_guardian::Guardian::open(state_dir)),
             machine_sampler: Arc::new(Mutex::new(machines::sampler())),
@@ -202,7 +202,19 @@ impl Worker {
             update: Default::default(),
             overrides: Default::default(),
             _lock: lock,
-        }))
+        });
+        // Optional attribution must never replay an old journal on the
+        // startup path. Each historical transaction covers at most 128
+        // events, releasing the writer between pages for live work.
+        let journal = Arc::downgrade(&worker.journal);
+        tokio::spawn(async move {
+            if let Some(journal) = journal.upgrade()
+                && let Err(error) = journal.backfill_target_index().await
+            {
+                tracing::warn!(%error, "resource target index backfill deferred until next startup");
+            }
+        });
+        Ok(worker)
     }
 
     /// Adds an extension (before connecting, so its capabilities are in the

@@ -100,7 +100,8 @@ async function serve() {
   const server = http.createServer((req, res) => {
     const pathname = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname);
     if (pathname.startsWith('/api/')) { res.writeHead(500); res.end('Unmocked API'); return; }
-    const file = path.resolve(ROOT, pathname === '/' || pathname.startsWith('/r/') ? 'index.html' : `.${pathname}`);
+    const application = pathname === '/' || pathname.startsWith('/r/') || pathname.startsWith('/admin/');
+    const file = path.resolve(ROOT, application ? 'index.html' : `.${pathname}`);
     if (!file.startsWith(ROOT + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
       res.writeHead(404); res.end('Not found'); return;
     }

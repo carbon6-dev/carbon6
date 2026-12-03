@@ -327,11 +327,24 @@ pub(crate) fn discover_with(
                 candidates.push((parent.to_owned(), false, true));
             }
             for (path, incremental, recognized) in candidates {
+                if !recognized {
+                    continue;
+                }
+                // A marker or command hint accidentally placed in a checkout
+                // must never turn source into a reclaim candidate.
+                if references.iter().any(|r| r.scope && r.path == path)
+                    || fs
+                        .children(&path, 4096)
+                        .map_or(true, |(children, truncated)| truncated || children.iter().any(|p| p.file_name().is_some_and(source_name)))
+                {
+                    continue;
+                }
                 if let Some(folder) = folders.get_mut(&path) {
                     // A profile found after visiting its parent confirms that
                     // this is build output rather than source named `target`.
                     if recognized {
                         folder.partial = false;
+                        folder.cargo_target = !incremental;
                     }
                     continue;
                 }
@@ -359,6 +372,7 @@ pub(crate) fn discover_with(
                             session_ids: session_ids.into_iter().collect(),
                             repositories: repositories.into_iter().collect(),
                             incremental,
+                            cargo_target: recognized && !incremental,
                             partial: !recognized || refs.iter().any(|r| r.scope && r.path == path),
                             ..Default::default()
                         },
@@ -516,6 +530,9 @@ fn remove_local_with(path: &Path, require_cargo: bool) -> io::Result<()> {
     }
     let name = c_name(path.file_name().ok_or_else(|| io::Error::other("build folder has no name"))?.as_bytes())?;
     let root = open_directory(parent.as_raw_fd(), &name)?;
+    if contains_source(&root)? {
+        return Err(io::Error::other("refusing to remove a checkout or source directory"));
+    }
     if require_cargo && !super::resource_usage::cargo_target_at(&root) {
         return Err(io::Error::other("selected directory no longer has Cargo output markers"));
     }
@@ -577,6 +594,49 @@ impl Drop for DirectoryStream {
     fn drop(&mut self) {
         unsafe { nix::libc::closedir(self.0) };
     }
+}
+
+pub(crate) fn source_name(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".git" | "src" | "include" | "Cargo.toml" | "CMakeLists.txt" | "package.json" | "pyproject.toml" | "go.mod")
+    ) || matches!(
+        Path::new(name).extension().and_then(|s| s.to_str()),
+        Some("rs" | "c" | "cc" | "cpp" | "h" | "hpp" | "py" | "js" | "ts" | "tsx" | "jsx" | "go")
+    )
+}
+
+/// Revalidate through the held directory, not a pathname that can be swapped.
+/// Unreadable or excessively wide roots are unknown, never removal authority.
+pub(crate) fn contains_source(directory: &std::fs::File) -> io::Result<bool> {
+    use nix::libc;
+    use std::ffi::CStr;
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let reader = open_directory(directory.as_raw_fd(), c".")?;
+    let stream = unsafe { libc::fdopendir(reader.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = reader.into_raw_fd();
+    let stream = DirectoryStream(stream);
+    for _ in 0..4096 {
+        #[cfg(target_vendor = "apple")]
+        let errno = unsafe { libc::__error() };
+        #[cfg(not(target_vendor = "apple"))]
+        let errno = unsafe { libc::__errno_location() };
+        unsafe { *errno = 0 };
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = unsafe { *errno };
+            return if error == 0 { Ok(false) } else { Err(io::Error::from_raw_os_error(error)) };
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if source_name(std::ffi::OsStr::from_bytes(name.to_bytes())) {
+            return Ok(true);
+        }
+    }
+    Err(io::Error::other("source identity scan incomplete"))
 }
 
 fn remove_contents(directory: &std::fs::File, device: u64, depth: usize, remaining: &mut usize, started: &Instant) -> io::Result<()> {
@@ -833,8 +893,7 @@ mod tests {
         scope.path = "/owned".into();
         scope.scope = true;
         let scan = discover_with(&fs, &[], &[scope], &[], Limits::default(), || Duration::ZERO);
-        assert_eq!(scan.folders.len(), 1);
-        assert!(scan.folders[0].partial, "a source folder named target lacks Rust output markers");
+        assert!(scan.folders.is_empty(), "a folder name without Rust output markers is not a reclaim candidate");
         assert!(plan(&scan.folders, &CleanupRequest::DiskPressure { bytes_to_free: u64::MAX }, i64::MAX, Duration::ZERO).is_empty());
         let mut idle = folder("/owned/target", 1);
         idle.archived_at_ms = None;
@@ -856,6 +915,7 @@ mod tests {
     fn sizes_and_shared_attribution_include_descendants_and_latest_use() {
         let mut fs = FakeFs::default();
         fs.add("/owned/target", true, 0, 1);
+        fs.add("/owned/target/.rustc_info.json", false, 0, 1);
         fs.add("/owned/target/debug", true, 0, 2);
         fs.add("/owned/target/debug/incremental", true, 0, 3);
         fs.add("/owned/target/debug/incremental/a", false, 40, 60);
@@ -876,6 +936,24 @@ mod tests {
         let incremental = scan.folders.iter().find(|f| f.incremental).unwrap();
         assert_eq!(incremental.bytes, 40);
         assert!(incremental.active);
+    }
+
+    #[test]
+    fn command_hints_and_stray_markers_never_offer_a_checkout_or_source_root() {
+        for source in [".git", "Cargo.toml", "src", "main.rs"] {
+            let mut fs = FakeFs::default();
+            fs.add("/owned", true, 0, 1);
+            fs.add("/owned/.rustc_info.json", false, 0, 1);
+            fs.add(&format!("/owned/{source}"), false, 10, 1);
+            fs.add("/owned/target", true, 0, 1);
+            fs.add("/owned/target/.rustc_info.json", false, 0, 1);
+            let mut hint = reference("session");
+            hint.path = "/owned".into();
+            hint.scope = false;
+            let scan = discover_with(&fs, &[], &[hint], &[], Limits::default(), || Duration::ZERO);
+            assert!(!scan.folders.iter().any(|folder| folder.path == "/owned"));
+            assert!(scan.folders.iter().any(|folder| folder.path == "/owned/target" && folder.cargo_target));
+        }
     }
 
     #[test]
@@ -928,6 +1006,7 @@ mod tests {
     fn entry_time_depth_folder_and_root_limits_fail_closed_without_sleeping() {
         let mut fs = FakeFs::default();
         fs.add("/owned/target", true, 0, 1);
+        fs.add("/owned/target/.rustc_info.json", false, 0, 1);
         fs.add("/owned/target/debug", true, 0, 2);
         fs.add("/owned/target/debug/a", false, 10, 3);
         for limits in [
@@ -956,6 +1035,7 @@ mod tests {
     fn symlinks_and_duplicate_roots_never_inflate_size_or_traverse_outside() {
         let mut fs = FakeFs::default();
         fs.add("/owned/target", true, 0, 1);
+        fs.add("/owned/target/.rustc_info.json", false, 0, 1);
         fs.add("/owned/target/a", false, 12, 2);
         fs.add("/owned/target/link", true, 0, 3);
         fs.0.get_mut(Path::new("/owned/target/link")).unwrap().symlink = true;

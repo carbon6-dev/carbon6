@@ -613,7 +613,7 @@ fn BuildFolderRow(machine_id: String, folder: MachineBuildFolder, removed: Callb
     let machine_id = StoredValue::new(machine_id);
     let path = StoredValue::new(folder.path.clone());
     let incremental = folder.incremental;
-    let protected = folder.active || folder.partial;
+    let protected = folder.active || folder.partial || (!folder.cargo_target && !folder.incremental);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let alive = StoredValue::new(true);
@@ -673,7 +673,7 @@ fn BuildFolderRow(machine_id: String, folder: MachineBuildFolder, removed: Callb
     let sessions = folder.session_ids.clone();
     view! {
         <div class="space-y-2 rounded border border-zinc-200 p-3 dark:border-zinc-800">
-            <div class="flex flex-wrap justify-between gap-2"><span class="min-w-0 break-all font-mono">{folder.path}</span><span>{bytes(folder.bytes)}</span></div>
+            <div class="flex flex-wrap justify-between gap-2"><span class="min-w-0 break-all font-mono">{folder.path}</span><span>{if folder.partial { format!("at least {} · scan incomplete", bytes(folder.bytes)) } else { bytes(folder.bytes) }}</span></div>
             <p class="text-muted">{format!("{} · {}{}{}", if folder.carbon6_owned { "carbon6-owned" } else { "external — never automatically cleaned" },
                 if folder.active { "active — protected" } else if folder.archived_at_ms.is_some() { "archived" } else { "inactive" },
                 if folder.incremental { " · incremental" } else { "" }, if folder.partial { " · partial scan — protected" } else { "" })}</p>
@@ -730,7 +730,7 @@ fn DiskScan(machine_id: String) -> impl IntoView {
             {move || notice.get().map(|n| view! { <p role="status" class="text-xs text-muted">{n}</p> })}
             {move || result.get().map(|r| view! { <div class="space-y-2 text-xs">
                 <p class="text-muted">{format!("{} entries checked · {}", r.entries, if r.partial { "partial results" } else { "complete" })}</p>
-                <div class="max-h-72 space-y-2 overflow-auto">{r.folders.into_iter().map(|f| view! { <div class="flex flex-wrap justify-between gap-x-4"><span class="min-w-0 break-all font-mono">{f.path}</span><span>{bytes(f.bytes)}" · "{f.modified_ms.map(|ms| format!("modified {}", crate::when::ago(now_ms() - ms))).unwrap_or_else(|| "modified unknown".into())}</span></div> }).collect_view()}</div>
+                <div class="max-h-72 space-y-2 overflow-auto">{r.folders.into_iter().map(|f| view! { <div class="flex flex-wrap justify-between gap-x-4"><span class="min-w-0 break-all font-mono">{f.path}</span><span>{if r.partial { format!("at least {} · scan incomplete", bytes(f.bytes)) } else { bytes(f.bytes) }}" · "{f.modified_ms.map(|ms| format!("modified {}", crate::when::ago(now_ms() - ms))).unwrap_or_else(|| "modified unknown".into())}</span></div> }).collect_view()}</div>
                 {(machine_id.get_value() != "head").then(|| view! {
                     <h3 class="pt-3 text-sm font-semibold">"Build folders"</h3>
                     <p class="text-muted">"Sizes include descendants; target and incremental rows may overlap. Removal is permanent and requires a rebuild. External folders are never automatically cleaned."</p>

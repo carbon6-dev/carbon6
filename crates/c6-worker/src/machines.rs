@@ -936,6 +936,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn high_load_telemetry_never_requests_reclaim_or_a_cleanup_card() {
+        use c6_proto::{WorkerMsg, worker_msg};
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().canonicalize().unwrap();
+        let identity = crate::Identity {
+            meta: crate::identity::IdentityMeta {
+                worker_id: c6_core::WorkerId::new(),
+                worker_name: "synthetic-load".into(),
+                head_url: "https://localhost:1".into(),
+                tls_domain: None,
+            },
+            key_pem: String::new(),
+            cert_pem: String::new(),
+            ca_pem: String::new(),
+        };
+        let worker = Worker::open_with_resource_sampler(&state, identity, crate::ResourceMeasurement::default).await.unwrap();
+        let home = state.join("synthetic-home");
+        let temp = state.join("synthetic-temp");
+        let cwd = state.join("workspace");
+        for path in [&home, &temp, &cwd] {
+            std::fs::create_dir(path).unwrap();
+        }
+        {
+            let mut overrides = worker.overrides.lock().unwrap();
+            overrides.guardian_home = Some(home);
+            overrides.guardian_temp = Some(temp);
+            overrides.machine_every = Some(Duration::from_secs(86_400));
+        }
+        worker
+            .journal
+            .create_session(
+                "synthetic-session",
+                &c6_proto::CreateSession::default(),
+                &c6_proto::SessionEvent {
+                    seq: 1,
+                    kind: Some(c6_proto::session_event::Kind::Started(c6_proto::SessionStarted {
+                        cwd: cwd.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        worker.set_machine_sampler(|| MachineSample {
+            at_ms: 1,
+            load: [1000.0; 3],
+            cpu_percent: 100.0,
+            cpu_count: 8,
+            memory_total: 100 * GIB,
+            memory_available: 83 * GIB,
+            disks: vec![c6_api::machines::MachineDisk {
+                mount: "/".into(),
+                total: 7300 * GIB,
+                available: 1900 * GIB,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (tx, mut rx) = crate::link::WorkerTx::new();
+        worker.link.connected(tx.clone());
+        let stop = CancellationToken::new();
+        let sampling = tokio::spawn(run(worker.clone(), tx, stop.clone()));
+        let mut sampled = false;
+        c6_testkit::within("healthy high-load telemetry reaching maintenance", async {
+            loop {
+                match rx.recv().await.unwrap().msg {
+                    Some(worker_msg::Msg::MachineSample(_)) => sampled = true,
+                    Some(worker_msg::Msg::HeadCall(call)) => {
+                        let params: serde_json::Value = serde_json::from_slice(&call.params_json).unwrap();
+                        let result = match call.method.as_str() {
+                            "resource_guardian.pressure" => {
+                                assert_eq!(params, serde_json::json!({"critical": false}), "only clearing a retained report is permitted");
+                                b"null".to_vec()
+                            }
+                            "build_folders.context" => {
+                                // This request follows the forecast branch: it
+                                // proves the sample was processed, not merely queued.
+                                worker.link.on_call_reply(c6_proto::HeadCallReply {
+                                    id: call.id,
+                                    result_json: b"{\"sessions\":[]}".to_vec(),
+                                    ..Default::default()
+                                });
+                                break;
+                            }
+                            _ => panic!("healthy high load must not request reclamation"),
+                        };
+                        worker.link.on_call_reply(c6_proto::HeadCallReply { id: call.id, result_json: result, ..Default::default() });
+                    }
+                    _ => panic!("unexpected telemetry message"),
+                }
+            }
+        })
+        .await;
+        stop.cancel();
+        c6_testkit::within("high-load telemetry stopping", sampling).await.unwrap();
+        while let Ok(WorkerMsg { msg, .. }) = rx.try_recv() {
+            assert!(matches!(msg, Some(worker_msg::Msg::MachineSample(_))), "no reclaim requests may remain queued");
+            sampled = true;
+        }
+        assert!(sampled);
+        assert!(!worker.resource_guardian.lock().unwrap().sample(&MachineSample::default()).warning);
+    }
+
+    #[tokio::test]
     async fn critical_guardian_sample_requests_cleanup_without_holding_admission() {
         guardian_sample_requests_review(1_000, 1, true, true).await;
     }

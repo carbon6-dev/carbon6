@@ -938,7 +938,6 @@ impl Journal {
             appended: Notify::new(),
             acknowledged: Notify::new(),
         };
-        journal.backfill_target_index().await.context("backfilling resource target index")?;
         Ok(journal)
     }
 
