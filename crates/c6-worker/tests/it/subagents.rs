@@ -1118,7 +1118,7 @@ async fn the_parent_steers_a_running_subagent() {
     })
     .await;
     steering.notify_one();
-    eventually("parent queued steering and is waiting", async || {
+    eventually("parent returned Sent and is waiting", async || {
         let ev = env.events(&id).await;
         (ev.iter().any(|e| {
             matches!(
@@ -1130,14 +1130,53 @@ async fn the_parent_steers_a_running_subagent() {
         .then_some(())
     })
     .await;
-    // Pending steering is journaled at the next model-request boundary, not
-    // while the reply is gated. Completing the tool call lets it join this turn.
-    child_reply.notify_one();
-    let ev = eventually("parent told", async || {
-        let ev = env.events(&id).await;
-        user_messages(&ev).iter().any(|(t, c, _)| c == "task-notification" && t.contains("shed is empty")).then_some(ev)
-    })
+    // Sent acknowledges the background continuation, not delivery to the
+    // child. Its local-wait receipt names the exact input; keep the child
+    // gated until its actor holds that input, or it can finish first.
+    let child_id = eventually_or(
+        "child holds the steering input",
+        async || {
+            let events = worker.journal.events_after(&id, 0, u32::MAX).await.unwrap();
+            events.iter().find_map(|event| {
+                let Some(c6_proto::session_event::Kind::SubagentReported(report)) = &event.kind else { return None };
+                if report.call_id != "call_0_send_message" || report.status != "waiting" {
+                    return None;
+                }
+                let command_id = report.command_id.strip_prefix("subagent:local-wait:")?;
+                worker.sessions.inbox_holds(&report.child_session_id, command_id).then(|| report.child_session_id.clone())
+            })
+        },
+        || env.mock.log(),
+    )
     .await;
+    // The input is journaled when the tool call completes and the agent
+    // drains its inbox for the next model request, not while the reply is gated.
+    child_reply.notify_one();
+    let last_poll = RefCell::default();
+    let diagnostics = || format!("parent/children transcripts: {:#?}\nmodel exchanges:\n{}", last_poll.borrow(), env.mock.log());
+    let ev = eventually_or(
+        "parent told",
+        async || {
+            let ev = env.events(&id).await;
+            let mut children = Vec::new();
+            for child in env.children(&id).await {
+                children.push((child.id.clone(), env.events(&child.id).await));
+            }
+            let told = user_messages(&ev).iter().any(|(t, c, _)| c == "task-notification" && t.contains("shed is empty"));
+            let failed = children.iter().any(|(_, events)| turn_end(events) == Some(TurnEndReason::Error));
+            *last_poll.borrow_mut() = (ev.clone(), children);
+            if told {
+                Some(Ok(ev))
+            } else if failed {
+                Some(Err("child failed before reporting"))
+            } else {
+                None
+            }
+        },
+        &diagnostics,
+    )
+    .await
+    .unwrap_or_else(|why| panic!("{why}\n{}", diagnostics()));
     let sent = ev
         .iter()
         .find_map(|e| match &e.kind {
@@ -1146,7 +1185,6 @@ async fn the_parent_steers_a_running_subagent() {
         })
         .unwrap();
     assert!(sent.starts_with("Sent:"), "{sent}");
-    let child_id = env.children(&id).await[0].id.clone();
     let msgs = user_messages(&env.events(&child_id).await);
     assert_eq!(msgs.len(), 2, "{msgs:?}");
     assert_eq!(msgs[1].0, "Also check the shed.");
