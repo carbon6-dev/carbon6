@@ -398,7 +398,9 @@ fn guardian_folders(params: &Value) -> anyhow::Result<Vec<MachineBuildFolder>> {
 async fn resource_guardian_pressure(st: &HeadState, from: WorkerId, params: &Value) -> anyhow::Result<Value> {
     let worker = require_build_folder_worker(st, from).await?;
     let critical = params["critical"].as_bool().ok_or_else(|| bad_request("critical must be a boolean"))?;
-    if !critical {
+    let warning =
+        params.get("warning").map(|v| v.as_bool().ok_or_else(|| bad_request("warning must be a boolean"))).transpose()?.unwrap_or(false);
+    if !critical && !warning {
         if st.machines.clear_guardian_pressure(from) {
             st.registry.bump();
         }
@@ -412,11 +414,11 @@ async fn resource_guardian_pressure(st: &HeadState, from: WorkerId, params: &Val
         .filter(|m| !m.is_empty() && m.len() <= 4096)
         .ok_or_else(|| bad_request("pressure message is required"))?;
     let folders = guardian_folders(params)?;
-    let onset = st.machines.report_guardian_pressure(from, message.to_owned(), folders);
+    let onset = st.machines.report_guardian_pressure(from, critical, message.to_owned(), folders);
     if onset {
         st.registry.bump();
     }
-    if onset && notify {
+    if onset && notify && critical {
         st.notifier.send(crate::notify::Note {
             event: "failed",
             title: format!("Critical disk pressure on {}", worker.name),
@@ -474,11 +476,13 @@ fn cleanup_selection<'a>(folders: &'a [MachineBuildFolder], numbers: &str) -> an
 async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Value) -> anyhow::Result<Value> {
     let worker = require_build_folder_worker(st, from).await?;
     let folders = guardian_folders(params)?;
-    if folders.is_empty() {
+    if folders.is_empty() && params["pressure"].as_bool() != Some(true) {
         return Err(bad_request("invalid cleanup inventory"));
     }
     let actionable = folders.iter().any(offered_for_cleanup);
-    let instructions = if actionable {
+    let instructions = if folders.is_empty() {
+        "Resource pressure was observed, but the read-only inventory has not identified a consumer yet. Review Machines and local storage; incomplete or unavailable attribution does not mean storage has recovered."
+    } else if actionable {
         "To permanently remove specific Cargo build output, enter the numbers marked **removable** and choose **Remove selected folders**. The worker checks the paths and whether they are in use again before removing them."
     } else {
         "No folders in this report qualify for removal from this card."
@@ -745,6 +749,44 @@ mod tests {
         .await;
         assert!(answered.unwrap().note.contains("cargo-b: removed"));
         assert!(rx.try_recv().is_err(), "unselected folders must not receive RPCs");
+    }
+
+    #[tokio::test]
+    async fn warning_pressure_without_attribution_is_visible_and_has_a_non_deleting_card() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = guardian_worker(st).await;
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        let _live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
+        let report = json!({"critical": false, "warning": true, "notify": false,
+            "message": "Synthetic warning; attribution unavailable", "folders": []});
+        handle(st, worker, "resource_guardian.pressure", report.clone()).await.unwrap();
+        assert!(st.machines.guardian_warning(worker).is_some(), "a warning report is not a recovery report");
+        let populated = json!({"folders": [synthetic_folder("/synthetic/output", 100, false, false)]});
+        let original = handle(st, worker, "build_folders.cleanup_card", populated.clone()).await.unwrap();
+        let card = handle(
+            st,
+            worker,
+            "build_folders.cleanup_card",
+            json!({
+                "folders": [], "pressure": true, "group": "review:inventory-unavailable"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_ne!(card["id"], original["id"], "an empty scan must not overwrite actionable inventory");
+        let decision = crate::decisions::get(st, card["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        assert!(!decision.options.iter().any(|option| option.label == CLEANUP_REMOVE));
+        assert!(decision.form.is_empty());
+        assert!(decision.document.contains("has not identified a consumer"));
+        let restored = handle(st, worker, "build_folders.cleanup_card", populated).await.unwrap();
+        assert_eq!(restored["id"], original["id"]);
+        let original = crate::decisions::get(st, original["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        assert!(original.options.iter().any(|option| option.label == CLEANUP_REMOVE));
+        handle(st, worker, "resource_guardian.pressure", report).await.unwrap();
+        assert!(st.machines.guardian_warning(worker).is_some());
+        handle(st, worker, "resource_guardian.pressure", json!({"critical": false})).await.unwrap();
+        assert!(st.machines.guardian_warning(worker).is_none());
     }
 
     #[tokio::test]

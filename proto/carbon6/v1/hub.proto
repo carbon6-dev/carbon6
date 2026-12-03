@@ -225,6 +225,8 @@ message Welcome {
   uint64 config_rev = 12;
   // Data plane: bytes the worker may have in flight before credit arrives.
   uint64 data_window = 13;
+  // Absolute free-space warning threshold; zero disables this threshold.
+  optional uint64 machine_disk_warn_bytes = 14;
 }
 
 message Ping {

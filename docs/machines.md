@@ -98,12 +98,27 @@ absent managed worktree top may be ignored only when its reference is idle.
 
 ## Resource pressure and external targets
 
+Machines and the worker guardian share the head's `disk_warn_percent` and
+`disk_warn_bytes` policy, sent on worker attach: by default, free space below
+15% **or** 30 GiB warns. Either setting can be disabled independently with
+zero. Worker-local legacy warning thresholds are superseded on attach; other
+guardian settings, including the forecast horizon and follow-up delay, remain
+local. A warning is advisory, never an admission hold. Projected pressure uses
+the same thresholds and is reported on Machines even before measured space
+crosses them.
+
 Automatic pressure investigation includes targets referenced by worker-local
 session settings/environment and recent journaled shell commands, not just
 managed worktrees. `CARGO_TARGET_DIR` and `--target-dir` references provide
 ownership; subagent output is addressed to its root lead. An idle owner can be
 woken for reclamation. Archived/ended owners are not woken; an available root
 lead is used instead, otherwise the output is unowned.
+Journal attribution is deliberately bounded (eight recent events per session,
+256 in total, with a 16 KiB event limit) and parses only literal shell syntax.
+It does not execute scripts or source environment files such as `.envrc`.
+For example, `./run-checks` or `direnv exec . cargo test` can hide a target's
+owner. Missing ownership is not evidence of recovery: independently discovered
+output is still eligible for an unowned-consumer review card.
 
 A read-only, incremental sweep searches direct home directories and temporary
 storage for Cargo markers. Each sample spends at most 20,000 traversal steps
@@ -122,7 +137,20 @@ paths; the worker revalidates markers, canonical paths and existing live-writer
 barriers before bounded no-follow removal. No scan or notice authorizes deletion.
 An ineffective notice escalates after `reclaim_followup_secs` in the worker's
 `resource-guardian.json` (default 300 seconds); a reply does not count as freed
-space. Notices reset after pressure ends. Critical pressure, including zero
+space. Large generic consumers (at least 64 MiB of observed allocated blocks),
+including temporary test data, receive informational cards even if the sweep
+is unfinished; they are never offered for deletion. If a scan has not yet found
+any consumer or is unavailable, a pressure review card with no deletion options
+still makes the warning actionable. INFO logs record pressure, inventory
+progress, owner notices, cards, and why no new card was sent.
+
+Notices and consumer reviews are deduplicated within a pressure episode, not
+by changing sizes or scan completeness. An episode ends only with observed
+recovery above every enabled disk threshold plus two percentage points and
+two GiB respectively; memory recovery has a 10% reserve margin. Missing
+telemetry, a flat forecast or a small boundary bounce cannot re-arm notices.
+Episode suppression is worker-local and in memory; a worker process restart
+starts fresh, while a link reconnect retains it. Critical pressure, including zero
 free bytes, raises urgent attention and session warnings and names consumers
 on Machines. Cleanup is never build admission, queueing, or a lease.
 

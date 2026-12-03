@@ -553,6 +553,21 @@ mod tests {
         assert!(script_paths("cargo check --target-dir $HOME/target", cwd, None).0.is_empty());
     }
 
+    #[test]
+    fn opaque_environment_and_wrapper_commands_require_unowned_discovery() {
+        // Attribution never executes user scripts or trusts a path scraped
+        // from shell syntax it cannot interpret. Pressure advice must still
+        // review independently discovered output without an owner.
+        for script in [
+            "source .envrc; cargo test",
+            "direnv exec . cargo test",
+            "bash ./run-checks",
+            "CARGO_TARGET_DIR=/fixture/output cargo test | head -n 20",
+        ] {
+            assert!(script_paths(script, Some(Path::new("/fixture/workspace")), Some(Path::new("/fixture/home"))).0.is_empty());
+        }
+    }
+
     fn event(seq: u64, ts_ms: i64, kind: session_event::Kind) -> SessionEvent {
         SessionEvent { seq, ts_ms, kind: Some(kind) }
     }

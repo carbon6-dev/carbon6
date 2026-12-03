@@ -352,7 +352,11 @@ pub(crate) enum ActorMsg {
     /// The agent sent you a notification.
     Notice(c6_tools::Notice),
     CapabilityObservation(c6_proto::CapabilityObservation),
-    MachineReclaim(String),
+    MachineReclaim {
+        folders: String,
+        command_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     /// A tool call held for approval, or what became of it.
     Approval(crate::policy::ApprovalEvent),
     /// Your answer for a held tool call.
@@ -1248,10 +1252,19 @@ impl SessionManager {
         anyhow::bail!("cleanup notice has no retained local session")
     }
 
-    pub(crate) async fn machine_reclaim_notice(&self, session: &str, folders: &str) -> anyhow::Result<()> {
+    /// Wait for the actor to acknowledge the durable notice, not just the mailbox send.
+    /// Retry with the same command ID if the outcome is unknown.
+    pub(crate) async fn machine_reclaim_notice(&self, session: &str, folders: &str, command_id: &str) -> anyhow::Result<()> {
         let actor = self.actor(session).await?.ok_or_else(|| anyhow::anyhow!("session unavailable for reclaim notice"))?;
-        actor.send(ActorMsg::MachineReclaim(folders.into())).map_err(|_| anyhow::anyhow!("session stopped before reclaim notice"))?;
-        Ok(())
+        let (reply, ack) = tokio::sync::oneshot::channel();
+        actor
+            .send(ActorMsg::MachineReclaim { folders: folders.into(), command_id: command_id.into(), reply })
+            .map_err(|_| anyhow::anyhow!("session stopped before reclaim notice"))?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for reclaim notice acknowledgement"))?
+            .map_err(|_| anyhow::anyhow!("session stopped before acknowledging reclaim notice"))?
+            .map_err(anyhow::Error::msg)
     }
 
     /// The session's actor, started from the journal if needed (boxed: an
@@ -5557,15 +5570,17 @@ impl Actor {
                             return;
                         }
                     }
-                    Some(ActorMsg::MachineReclaim(folders)) => {
+                    Some(ActorMsg::MachineReclaim { folders, command_id, reply }) => {
                         let prompt = spec_prompt(&self.spec, "machine.reclaim", c6_api::prompts::MACHINE_RECLAIM).replace("{{folders}}", &folders);
                         let input = PendingInput {
-                            command_id: format!("machine-reclaim:{}", c6_core::now_ms()),
+                            command_id,
                             text: prompt, command: "machine-reclaim".into(), ..Default::default()
                         };
-                        if let Err(error) = self.notice(input, turn_running, true).await {
+                        let result = self.notice(input, turn_running, true).await;
+                        if let Err(error) = &result {
                             error!(%error, "delivering resource reclamation notice");
                         }
+                        let _ = reply.send(result.map_err(|error| format!("{error:#}")));
                     }
                     Some(ActorMsg::Published(p)) => {
                         let output = c6_proto::Output { name: p.name, title: p.title, mime: p.mime, data: p.data };
@@ -12567,11 +12582,24 @@ mod notice_tests {
     async fn reclaim_notice_wakes_an_idle_owner_without_a_new_protocol() {
         let (_dir, manager, mock) = idle_session().await;
         mock.push(c6_testkit::Reply::Text("Reviewed the synthetic Cargo output.".into()));
-        manager.machine_reclaim_notice("held", "synthetic Cargo output; preserve adjacent results").await.unwrap();
+        let command_id = "machine-reclaim:synthetic-episode";
+        let folders = "synthetic Cargo output; preserve adjacent results";
+        manager.machine_reclaim_notice("held", folders, command_id).await.unwrap();
+        let queued = manager.journal.events_after("held", 0, u32::MAX).await.unwrap();
+        assert!(queued.iter().any(|e| matches!(&e.kind,
+            Some(session_event::Kind::NoticeQueued(n)) if n.command_id == command_id && n.command == "machine-reclaim" && n.wake)));
+        manager.machine_reclaim_notice("held", folders, command_id).await.unwrap();
         let (events, request) = completed_batch_in_real_time_after(&manager, &mock, 0).await;
-        assert!(events.iter().any(|e| matches!(&e.kind,
-            Some(session_event::Kind::NoticeQueued(n)) if n.command == "machine-reclaim" && n.wake)));
-        assert!(request.contains("synthetic Cargo output; preserve adjacent results"));
+        // Scheduling can append snapshots, but a retry must not write another initial receipt.
+        let receipts = events
+            .iter()
+            .filter(|e| {
+                matches!(&e.kind, Some(session_event::Kind::NoticeQueued(n))
+                if n.command == "machine-reclaim" && n.reason == "collecting reports for delivery" && n.deliver_at_ms == 0)
+            })
+            .count();
+        assert_eq!(receipts, 1);
+        assert!(request.contains(folders));
     }
 
     async fn idle_session() -> (tempfile::TempDir, SessionManager, c6_testkit::MockLlm) {

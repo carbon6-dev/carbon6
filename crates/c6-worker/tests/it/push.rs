@@ -84,7 +84,12 @@ async fn web_push_to_a_device() {
         auth: false,
         // The test counts its own pushes: a nearly full CI runner must not
         // add a machine-attention push of its own.
-        machines: c6_head::machines::MachineConfig { disk_warn_percent: 0.0, memory_warn_percent: 0.0, ..Default::default() },
+        machines: c6_head::machines::MachineConfig {
+            disk_warn_percent: 0.0,
+            disk_warn_bytes: 0,
+            memory_warn_percent: 0.0,
+            ..Default::default()
+        },
         ..Default::default()
     })
     .await

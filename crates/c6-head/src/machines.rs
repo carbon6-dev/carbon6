@@ -17,9 +17,10 @@ pub(crate) const MAX_SAMPLE_BYTES: usize = 128 * 1024;
 const MAX_QUERY_ROWS: usize = 16_384;
 const MAX_QUERY_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_QUERY_CHUNK: usize = 500;
-const GUARDIAN_PRESSURE_WARNING: &str = "This worker reported critical disk pressure. Session work may be affected.";
+const GUARDIAN_PRESSURE_WARNING: &str = "This worker reported disk pressure. Session work may be affected.";
 
 struct GuardianReport {
+    critical: bool,
     message: String,
     folders: Vec<MachineBuildFolder>,
 }
@@ -32,6 +33,7 @@ pub struct MachineConfig {
     pub five_minute_retention_secs: u64,
     pub hourly_retention_secs: u64,
     pub disk_warn_percent: f64,
+    pub disk_warn_bytes: u64,
     pub disk_hold_percent: f64,
     pub memory_warn_percent: f64,
     pub memory_warn_samples: usize,
@@ -45,12 +47,19 @@ impl Default for MachineConfig {
             raw_retention_secs: 24 * 3600,
             five_minute_retention_secs: 7 * 24 * 3600,
             hourly_retention_secs: 90 * 24 * 3600,
-            disk_warn_percent: 10.0,
+            disk_warn_percent: DiskWarningThresholds::DEFAULT_PERCENT,
+            disk_warn_bytes: DiskWarningThresholds::DEFAULT_BYTES,
             disk_hold_percent: 5.0,
             memory_warn_percent: 5.0,
             memory_warn_samples: 3,
             maintenance_rows: 256,
         }
+    }
+}
+
+impl MachineConfig {
+    pub(crate) fn disk_warning_thresholds(&self) -> DiskWarningThresholds {
+        DiskWarningThresholds { percent: self.disk_warn_percent, bytes: self.disk_warn_bytes }
     }
 }
 
@@ -144,16 +153,18 @@ impl Machines {
         })
     }
 
-    /// Returns whether this is the first report of an observed episode.
+    /// Returns whether pressure is newly reported or has escalated to critical.
     pub(crate) fn report_guardian_pressure(
         &self,
         worker: c6_core::WorkerId,
+        critical: bool,
         message: String,
         mut folders: Vec<MachineBuildFolder>,
     ) -> bool {
         folders.sort_by_key(|folder| std::cmp::Reverse(folder.bytes));
         folders.truncate(10);
-        self.guardian.lock().unwrap().insert(worker, GuardianReport { message, folders }).is_none()
+        let prior = self.guardian.lock().unwrap().insert(worker, GuardianReport { critical, message, folders });
+        prior.is_none_or(|prior| critical && !prior.critical)
     }
 
     pub(crate) fn clear_guardian_pressure(&self, worker: c6_core::WorkerId) -> bool {
@@ -227,9 +238,21 @@ impl Machines {
             state.low_memory = 0;
         }
         let mut warnings = Vec::new();
-        for disk in &sample.disks {
-            if disk.total > 0 && (disk.available as f64 / disk.total as f64) * 100.0 < self.config.disk_warn_percent {
-                warnings.push(format!("Low disk space on {}", disk.mount));
+        let thresholds = self.config.disk_warning_thresholds();
+        for disk in sample.disks.iter().filter(|disk| disk.total > 0) {
+            let warning = format!("Low disk space on {}", disk.mount);
+            if thresholds.warning(disk.total, disk.available)
+                || (state.active.contains(&warning) && !thresholds.recovered(disk.total, disk.available))
+            {
+                warnings.push(warning);
+            }
+        }
+        for warning in &state.active {
+            if let Some(mount) = warning.strip_prefix("Low disk space on ")
+                && !sample.disks.iter().any(|disk| disk.mount == mount && disk.total > 0)
+            {
+                // An absent/unknown mount is not positive recovery evidence.
+                warnings.push(warning.clone());
             }
         }
         if sample.memory_total > 0
@@ -991,6 +1014,8 @@ mod tests {
         }
     }
 
+    const GIB: u64 = 1024 * 1024 * 1024;
+
     fn sample(at_ms: i64, cpu: f64, free: u64) -> MachineSample {
         MachineSample {
             at_ms,
@@ -1002,11 +1027,19 @@ mod tests {
             disks: vec![MachineDisk {
                 mount: "/".into(),
                 filesystem: "apfs".into(),
-                total: 1000,
-                available: free,
-                used: 1000 - free,
+                total: 1000 * GIB,
+                available: free * GIB,
+                used: (1000 - free) * GIB,
                 inodes_used: None,
             }],
+            ..Default::default()
+        }
+    }
+
+    fn disk_sample(at_ms: i64, total: u64, available: u64) -> MachineSample {
+        MachineSample {
+            at_ms,
+            disks: vec![MachineDisk { mount: "/fixture".into(), total, available, used: total - available, ..Default::default() }],
             ..Default::default()
         }
     }
@@ -1044,12 +1077,79 @@ mod tests {
         let points = store.samples("worker", q.clone(), now).await.unwrap();
         assert_eq!(points.len(), 3);
         assert_eq!((points[0].cpu_percent, points[0].memory_available), (75.0, 10));
-        assert_eq!((points[1].cpu_percent, points[1].disks[0].available), (90.0, 20));
+        assert_eq!((points[1].cpu_percent, points[1].disks[0].available), (90.0, 20 * GIB));
         store.compact(now).await.unwrap();
         assert_eq!(store.samples("worker", q, now).await.unwrap(), points);
         store.pool.close().await;
         let reopened = Machines::open(&temp.path().join("machines.sqlite"), Default::default()).await.unwrap();
         assert_eq!(reopened.latest.lock().unwrap()["worker"].sample.as_ref().unwrap().at_ms, now - 15_000);
+    }
+
+    #[tokio::test]
+    async fn disk_warning_uses_percent_or_bytes_and_recovers_with_hysteresis() {
+        let (_temp, store) = store().await;
+        let large = 2048 * GIB;
+        let small = 100 * GIB;
+        let warning = vec!["Low disk space on /fixture"];
+
+        // 11% of 2 TiB is well over 30 GiB, but falls below 15%.
+        assert_eq!(store.observe("percent", &disk_sample(1, large, large * 11 / 100)), warning);
+        // 29 GiB of 100 GiB is well over 15%, but falls below 30 GiB.
+        assert_eq!(store.observe("bytes", &disk_sample(1, small, 29 * GIB)), warning);
+
+        assert!(store.observe("percent", &disk_sample(2, large, large * 16 / 100)).is_empty());
+        assert!(store.observe("bytes", &disk_sample(2, small, 31 * GIB)).is_empty());
+        assert_eq!(store.latest.lock().unwrap()["percent"].warnings, warning);
+        assert_eq!(store.latest.lock().unwrap()["bytes"].warnings, warning);
+
+        assert!(store.observe("percent", &disk_sample(3, large, large * 18 / 100)).is_empty());
+        assert!(store.observe("bytes", &disk_sample(3, small, 32 * GIB)).is_empty());
+        assert!(store.latest.lock().unwrap()["percent"].warnings.is_empty());
+        assert!(store.latest.lock().unwrap()["bytes"].warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_or_unknown_mounts_do_not_rearm_disk_warning_episodes() {
+        let (_temp, store) = store().await;
+        let total = 2000 * GIB;
+        assert_eq!(store.observe("worker", &disk_sample(1, total, 220 * GIB)), ["Low disk space on /fixture"]);
+        assert!(store.observe("worker", &MachineSample { at_ms: 2, ..Default::default() }).is_empty());
+        assert_eq!(store.latest.lock().unwrap()["worker"].warnings, ["Low disk space on /fixture"]);
+        assert!(store.observe("worker", &disk_sample(3, 0, 0)).is_empty());
+        assert!(store.observe("worker", &disk_sample(4, total, 220 * GIB)).is_empty());
+        assert!(store.observe("worker", &disk_sample(5, total, 400 * GIB)).is_empty());
+        assert!(store.latest.lock().unwrap()["worker"].warnings.is_empty());
+        assert_eq!(store.observe("worker", &disk_sample(6, total, 220 * GIB)), ["Low disk space on /fixture"]);
+    }
+
+    #[tokio::test]
+    async fn disk_warning_thresholds_can_be_disabled_independently() {
+        let large = 2048 * GIB;
+        let small = 100 * GIB;
+        for (percent, bytes, percent_warns, bytes_warns) in [(0.0, 30 * GIB, false, true), (15.0, 0, true, false), (0.0, 0, false, false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let config = MachineConfig { disk_warn_percent: percent, disk_warn_bytes: bytes, ..Default::default() };
+            let store = Machines::open(&temp.path().join("machines.sqlite"), config).await.unwrap();
+            assert_eq!(!store.observe("percent", &disk_sample(1, large, large * 11 / 100)).is_empty(), percent_warns);
+            assert_eq!(!store.observe("bytes", &disk_sample(1, small, 29 * GIB)).is_empty(), bytes_warns);
+            if percent == 0.0 && bytes == 0 {
+                assert!(store.observe("empty", &disk_sample(1, small, 0)).is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guardian_pressure_reports_detect_escalation() {
+        let (_temp, store) = store().await;
+        let worker = c6_core::WorkerId(uuid::Uuid::nil());
+        let report = |critical| store.report_guardian_pressure(worker, critical, "Synthetic disk pressure".into(), Vec::new());
+
+        assert!(report(false), "first warning is an onset");
+        assert!(!report(false), "repeated warning is not an onset");
+        assert!(report(true), "a warning must not suppress the first critical notification");
+        assert!(!report(true), "repeated critical pressure is not an onset");
+        assert!(store.clear_guardian_pressure(worker));
+        assert!(report(true), "critical pressure can start a fresh episode");
     }
 
     #[tokio::test]

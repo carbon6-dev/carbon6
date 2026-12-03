@@ -3,6 +3,44 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Free-space thresholds shared by head Machines and the worker guardian.
+/// Zero disables the corresponding threshold independently.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiskWarningThresholds {
+    pub percent: f64,
+    pub bytes: u64,
+}
+
+impl Default for DiskWarningThresholds {
+    fn default() -> Self {
+        Self { percent: Self::DEFAULT_PERCENT, bytes: Self::DEFAULT_BYTES }
+    }
+}
+
+impl DiskWarningThresholds {
+    pub const DEFAULT_PERCENT: f64 = 15.0;
+    pub const DEFAULT_BYTES: u64 = 30 * GIB;
+
+    /// A measured or projected free-space value below either enabled threshold.
+    pub fn warning(self, total: u64, available: u64) -> bool {
+        total > 0 && (available < self.bytes || (self.percent > 0.0 && free_percent(total, available) < self.percent))
+    }
+
+    /// An active warning clears only once every enabled threshold has its
+    /// recovery margin: two percentage points and two GiB, respectively.
+    pub fn recovered(self, total: u64, available: u64) -> bool {
+        total > 0
+            && (self.percent == 0.0 || free_percent(total, available) >= self.percent + 2.0)
+            && (self.bytes == 0 || self.bytes.checked_add(2 * GIB).is_some_and(|minimum| available >= minimum))
+    }
+}
+
+fn free_percent(total: u64, available: u64) -> f64 {
+    available as f64 / total as f64 * 100.0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MachineSample {

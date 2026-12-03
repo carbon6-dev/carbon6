@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use c6_api::machines::DiskWarningThresholds;
 use c6_proto::{
     CommandRejected, HeadMsg, Hello, Ping, RpcResponse, SessionEvent, SessionEventBatch, WorkerMsg, head_msg, session_command,
     worker_hub_client::WorkerHubClient, worker_msg,
@@ -193,8 +194,14 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
         Ok(Ok(Some(HeadMsg { msg: Some(head_msg::Msg::Welcome(w)) }))) => {
             info!(worker = %w.worker_id, name = %w.worker_name, head = %w.head_version, "attached to head");
             worker.machine_sample_secs.store(w.machine_sample_secs.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-            let warning = w.machine_disk_warn_percent.filter(|n| n.is_finite() && (0.0..=100.0).contains(n)).unwrap_or(10.0);
-            worker.machine_disk_warn_percent.store(warning.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            // The head owns runtime warning thresholds. Older heads may omit either field.
+            let defaults = DiskWarningThresholds::default();
+            let warning = DiskWarningThresholds {
+                percent: w.machine_disk_warn_percent.filter(|n| (0.0..=100.0).contains(n)).unwrap_or(defaults.percent),
+                bytes: w.machine_disk_warn_bytes.unwrap_or(defaults.bytes),
+            };
+            worker.machine_disk_warn_percent.store(warning.percent.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            worker.resource_guardian.lock().unwrap().configure_disk_warning(warning);
             worker.sessions.launch_pressure.configure_disk(w.machine_disk_hold_percent);
             if !w.session_spec_refresh {
                 worker.sessions.specs_ready_for(spec_generation);

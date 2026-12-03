@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use c6_api::machines::{MachineBuildFolder, MachineDisk, MachineSample};
+use c6_api::machines::{DiskWarningThresholds, MachineBuildFolder, MachineDisk, MachineSample};
 use serde::Deserialize;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -25,8 +25,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             memory_reserve: 2 * GIB,
-            warning_percent: 15.0,
-            warning_bytes: 30 * GIB,
+            warning_percent: DiskWarningThresholds::DEFAULT_PERCENT,
+            warning_bytes: DiskWarningThresholds::DEFAULT_BYTES,
             critical_percent: 5.0,
             forecast_secs: 120,
             reclaim_followup_secs: 300,
@@ -81,9 +81,15 @@ pub(crate) struct Guardian {
     previous: Option<MachineSample>,
     previous_folders: Option<(i64, u64)>,
     noticed: BTreeSet<String>,
-    followups: BTreeMap<String, (i64, u64)>,
+    followups: BTreeMap<String, (i64, Option<u64>)>,
     cards: BTreeSet<String>,
     critical_notified: bool,
+    episode_active: bool,
+    folder_pressure: bool,
+    folder_episode: bool,
+    episode_disks: BTreeSet<String>,
+    memory_pressure: bool,
+    notice_ids: BTreeMap<String, String>,
 }
 
 #[derive(Default, Debug)]
@@ -91,6 +97,7 @@ pub(crate) struct Forecast {
     pub warning: bool,
     pub critical: bool,
     pub disk_critical: bool,
+    pub recovered: bool,
 }
 
 fn projected(available: u64, prior: u64, elapsed_ms: i64, horizon_secs: u64) -> u64 {
@@ -110,9 +117,22 @@ impl Guardian {
         Self { config, ..Self::default() }
     }
 
+    /// The head's machine policy is authoritative for both UI and worker advice.
+    pub(crate) fn configure_disk_warning(&mut self, thresholds: DiskWarningThresholds) {
+        self.config.warning_percent = thresholds.percent;
+        self.config.warning_bytes = thresholds.bytes;
+    }
+
+    #[cfg(test)]
     pub(crate) fn sample(&mut self, sample: &MachineSample) -> Forecast {
+        self.sample_with_recovery(sample, sample)
+    }
+
+    pub(crate) fn sample_with_recovery(&mut self, sample: &MachineSample, observed: &MachineSample) -> Forecast {
         let config = &self.config;
         let mut forecast = Forecast::default();
+        let thresholds = DiskWarningThresholds { percent: config.warning_percent, bytes: config.warning_bytes };
+        let mut recovered = observed.disks.iter().any(|disk| disk.total > 0) || sample.memory_total > 0;
         for disk in sample.disks.iter().filter(|d| d.total > 0) {
             let predicted = self
                 .previous
@@ -124,10 +144,21 @@ impl Guardian {
                         .map(|d| projected(disk.available, d.available, sample.at_ms.saturating_sub(old.at_ms), config.forecast_secs))
                 })
                 .unwrap_or(disk.available);
-            forecast.warning |= predicted < config.warning_bytes || (predicted as f64) < disk.total as f64 * config.warning_percent / 100.0;
+            let warning = thresholds.warning(disk.total, predicted);
+            let critical = disk.available == 0 || (disk.available as f64) < disk.total as f64 * config.critical_percent / 100.0;
+            forecast.warning |= warning;
+            if warning || critical {
+                self.episode_disks.insert(disk.mount.clone());
+            }
+            recovered &= thresholds.recovered(disk.total, disk.available);
             // Distinguish measured critical pressure from a projected warning.
-            forecast.disk_critical |= disk.available == 0 || (disk.available as f64) < disk.total as f64 * config.critical_percent / 100.0;
+            forecast.disk_critical |= critical;
         }
+        recovered &= self
+            .episode_disks
+            .iter()
+            .all(|mount| observed.disks.iter().any(|disk| &disk.mount == mount && thresholds.recovered(disk.total, disk.available)));
+        recovered &= !self.folder_episode || observed.disks.iter().any(|disk| disk.total > 0);
         let predicted_memory = self
             .previous
             .as_ref()
@@ -138,16 +169,40 @@ impl Guardian {
         if sample.memory_total > 0 {
             forecast.warning |= predicted_memory < config.memory_reserve;
             forecast.critical |= sample.memory_available < config.memory_reserve;
+            self.memory_pressure |= predicted_memory < config.memory_reserve;
+            recovered &= sample.memory_available >= config.memory_reserve.saturating_add(config.memory_reserve / 10);
         }
+        recovered &= !self.memory_pressure || sample.memory_total > 0;
         forecast.critical |= forecast.disk_critical;
         self.previous = Some(sample.clone());
-        if !forecast.warning && !forecast.critical {
+        if forecast.warning || forecast.critical || self.folder_pressure {
+            self.episode_active = true;
+        } else if self.episode_active && recovered {
+            tracing::info!("resource guardian pressure episode recovered above warning thresholds and hysteresis");
+            self.episode_active = false;
             self.noticed.clear();
             self.followups.clear();
             self.cards.clear();
             self.critical_notified = false;
+            self.episode_disks.clear();
+            self.memory_pressure = false;
+            self.folder_episode = false;
+            self.notice_ids.clear();
         }
+        // A flat slope or one sample just above the boundary is not recovery.
+        forecast.warning |= self.episode_active;
+        // A restarted worker cannot know whether a retained head report was
+        // disk-related. Healthy memory alone must not clear that report.
+        forecast.recovered = recovered
+            && !forecast.warning
+            && !forecast.critical
+            && !self.folder_pressure
+            && observed.disks.iter().any(|disk| disk.total > 0);
         forecast
+    }
+
+    pub(crate) fn notice_id(&mut self, session: &str, now_ms: i64) -> String {
+        self.notice_ids.entry(session.into()).or_insert_with(|| format!("machine-reclaim:{now_ms}:{session}")).clone()
     }
 
     pub(crate) fn needs_notice(&self, session: &str) -> bool {
@@ -158,16 +213,16 @@ impl Guardian {
         self.noticed.insert(session.into());
     }
 
-    pub(crate) fn begin_followup(&mut self, session: &str, now_ms: i64, available: u64) {
+    pub(crate) fn begin_followup(&mut self, session: &str, now_ms: i64, available: Option<u64>) {
         self.noticed(session);
         self.followups.insert(session.into(), (now_ms, available));
     }
 
     /// Injected observation time, not sleeps or a model's reply, determines escalation.
-    pub(crate) fn followup_due(&self, session: &str, now_ms: i64, available: u64) -> bool {
+    pub(crate) fn followup_due(&self, session: &str, now_ms: i64, available: Option<u64>) -> bool {
         self.followups.get(session).is_some_and(|&(sent, before)| {
             now_ms.saturating_sub(sent) >= self.config.reclaim_followup_secs.saturating_mul(1000).min(i64::MAX as u64) as i64
-                && available <= before
+                && available.zip(before).is_some_and(|(available, before)| available <= before)
                 && !self.cards.contains(session)
         })
     }
@@ -190,6 +245,7 @@ impl Guardian {
     pub(crate) fn folders(&mut self, now: i64, folders: &[MachineBuildFolder], available: Option<u64>) -> bool {
         let config = &self.config;
         let bytes = folders.iter().fold(0u64, |sum, folder| sum.saturating_add(folder.bytes));
+        let comparable = self.previous_folders.is_some();
         let warning = available.is_some_and(|available| {
             self.previous_folders.is_some_and(|(then, prior)| {
                 let growth = bytes.saturating_sub(prior);
@@ -198,6 +254,15 @@ impl Guardian {
             })
         });
         self.previous_folders = available.map(|_| (now, bytes));
+        if available.is_some() {
+            // The first baseline after missing telemetry cannot establish
+            // that a previously observed growth episode has stopped.
+            if comparable {
+                self.folder_pressure = warning;
+            }
+            self.episode_active |= warning;
+            self.folder_episode |= warning;
+        }
         warning
     }
 }
@@ -257,13 +322,14 @@ mod tests {
     fn followup_uses_injected_time_and_actual_space_not_session_replies() {
         let mut guardian = Guardian::default();
         guardian.config.reclaim_followup_secs = 10;
-        guardian.begin_followup("owner", 1_000, 100);
+        guardian.begin_followup("owner", 1_000, Some(100));
         assert!(!guardian.needs_notice("owner"));
-        assert!(!guardian.followup_due("owner", 10_999, 100));
-        assert!(guardian.followup_due("owner", 11_000, 100));
-        assert!(!guardian.followup_due("owner", 11_000, 101));
+        assert!(!guardian.followup_due("owner", 10_999, Some(100)));
+        assert!(guardian.followup_due("owner", 11_000, Some(100)));
+        assert!(!guardian.followup_due("owner", 11_000, Some(101)));
+        assert!(!guardian.followup_due("owner", 11_000, None), "missing headroom is not evidence that reclamation failed");
         guardian.card_sent("owner");
-        assert!(!guardian.followup_due("owner", 12_000, 100));
+        assert!(!guardian.followup_due("owner", 12_000, Some(100)));
     }
 
     #[test]
@@ -392,12 +458,119 @@ mod tests {
     fn reclaim_notices_are_once_per_session_per_pressure_episode() {
         let config = Config { warning_bytes: 0, memory_reserve: 0, ..Default::default() };
         let mut guardian = Guardian { config, ..Default::default() };
+        let sample = |at_ms, available| MachineSample {
+            at_ms,
+            disks: vec![MachineDisk { mount: "/fixture".into(), total: 1000, available, ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(guardian.sample(&sample(1, 100)).warning);
+        let notice_id = guardian.notice_id("one", 1);
+        assert_eq!(guardian.notice_id("one", 2), notice_id, "a retry reuses the durable notice identity");
         assert!(guardian.needs_notice("one"));
         guardian.noticed("one");
         assert!(!guardian.needs_notice("one"));
         assert!(guardian.needs_notice("two"));
+        // Missing telemetry cannot prove recovery or re-arm notices.
         guardian.sample(&MachineSample::default());
+        assert!(!guardian.needs_notice("one"));
+        guardian.sample(&sample(2, 200));
         assert!(guardian.needs_notice("one"));
+        assert_ne!(guardian.notice_id("one", 3), notice_id);
+    }
+
+    #[test]
+    fn warning_boundary_oscillation_is_one_episode_until_hysteretic_recovery() {
+        let mut guardian = Guardian {
+            config: Config { warning_bytes: 0, memory_reserve: 0, forecast_secs: 0, ..Default::default() },
+            ..Default::default()
+        };
+        let sample = |at_ms, available| MachineSample {
+            at_ms,
+            disks: vec![MachineDisk { mount: "/fixture".into(), total: 10_000, available, ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(guardian.sample(&sample(1, 1490)).warning);
+        guardian.begin_followup("owner", 1, Some(1490));
+        guardian.card_sent("review:/fixture/output");
+        guardian.critical_notified();
+        // A flat forecast and brief bounces above 15% used to clear every
+        // suppression set, producing one notice on each subsequent dip.
+        for at_ms in 2..42 {
+            assert!(guardian.sample(&sample(at_ms, if at_ms % 2 == 0 { 1510 } else { 1490 })).warning);
+            assert!(!guardian.needs_notice("owner"));
+            assert!(!guardian.needs_card("review:/fixture/output"));
+            assert!(!guardian.needs_critical_notice());
+        }
+        assert!(!guardian.sample(&sample(42, 1700)).warning);
+        assert!(guardian.needs_notice("owner"));
+        assert!(guardian.needs_card("review:/fixture/output"));
+        assert!(guardian.needs_critical_notice());
+        assert!(guardian.sample(&sample(43, 1490)).warning);
+    }
+
+    #[test]
+    fn unknown_or_missing_pressured_mount_cannot_prove_recovery() {
+        let mut guardian = Guardian::default();
+        let mut sample = MachineSample {
+            disks: vec![MachineDisk { mount: "/fixture".into(), total: 2000 * GIB, available: 220 * GIB, ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(!Guardian::default().sample(&MachineSample::default()).recovered);
+        assert!(
+            !Guardian::default()
+                .sample(&MachineSample { memory_total: 100 * GIB, memory_available: 90 * GIB, ..Default::default() })
+                .recovered,
+            "memory-only telemetry cannot clear an unclassified head report after restart"
+        );
+        assert!(guardian.sample(&sample).warning);
+        guardian.noticed("owner");
+        sample.disks[0].total = 0;
+        assert!(guardian.sample(&sample).warning);
+        sample.disks.clear();
+        sample.memory_total = 100 * GIB;
+        sample.memory_available = 90 * GIB;
+        assert!(guardian.sample(&sample).warning, "healthy memory cannot recover an unobserved disk");
+        assert!(!guardian.needs_notice("owner"));
+        sample.disks.push(MachineDisk { mount: "/fixture".into(), total: 2000 * GIB, available: 400 * GIB, ..Default::default() });
+        let mut scoped = sample.clone();
+        scoped.disks.clear();
+        assert!(
+            guardian.sample_with_recovery(&scoped, &sample).recovered,
+            "a mount leaving active session scope can still recover through raw telemetry"
+        );
+        assert!(guardian.needs_notice("owner"));
+    }
+
+    #[test]
+    fn memory_and_folder_forecasts_do_not_rearm_on_the_next_flat_sample() {
+        let mut guardian = Guardian {
+            config: Config { memory_reserve: 100, warning_bytes: 0, forecast_secs: 0, ..Default::default() },
+            ..Default::default()
+        };
+        let memory = |at_ms, available| MachineSample { at_ms, memory_total: 1000, memory_available: available, ..Default::default() };
+        assert!(guardian.sample(&memory(1, 99)).warning);
+        guardian.noticed("owner");
+        assert!(guardian.sample(&memory(2, 101)).warning);
+        assert!(!guardian.needs_notice("owner"));
+        assert!(!guardian.sample(&memory(3, 110)).warning);
+        assert!(guardian.needs_notice("owner"));
+
+        guardian.config.warning_bytes = 100;
+        guardian.config.forecast_secs = 10;
+        let folders = |bytes| [MachineBuildFolder { bytes, ..Default::default() }];
+        assert!(!guardian.folders(1000, &folders(0), Some(1000)));
+        assert!(guardian.folders(2000, &folders(1000), Some(1000)));
+        guardian.noticed("owner");
+        assert!(guardian.sample(&memory(2001, 500)).warning);
+        assert!(!guardian.needs_notice("owner"));
+        assert!(!guardian.folders(3000, &folders(1000), None));
+        assert!(!guardian.folders(4000, &folders(1000), Some(1000)));
+        assert!(guardian.sample(&memory(4001, 500)).warning, "a fresh baseline alone cannot end folder pressure");
+        assert!(!guardian.needs_notice("owner"));
+        assert!(!guardian.folders(5000, &folders(1000), Some(1000)));
+        let mut recovered = memory(5001, 500);
+        recovered.disks.push(MachineDisk { mount: "/fixture".into(), total: 10 * GIB, available: 5 * GIB, ..Default::default() });
+        assert!(guardian.sample(&recovered).recovered);
     }
 
     #[test]

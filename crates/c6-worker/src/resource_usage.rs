@@ -72,6 +72,10 @@ pub(crate) fn cargo_target_at(directory: &std::fs::File) -> bool {
 }
 
 impl Inventory {
+    pub(crate) fn incomplete(&self) -> bool {
+        !self.stack.is_empty() || !self.pending.is_empty()
+    }
+
     pub(crate) fn advance(&mut self, home: Option<&Path>, temp: &Path, references: &[Reference], now_ms: i64) -> Vec<MachineBuildFolder> {
         self.advance_with(home, temp, references, now_ms, 20_000, Duration::from_millis(150))
     }
@@ -258,6 +262,28 @@ impl Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unowned_temporary_test_data_remains_informational_without_cargo_markers() {
+        let tree = tempfile::tempdir().unwrap();
+        let temp = tree.path().canonicalize().unwrap().join("temporary");
+        let data = temp.join("test-data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("result"), vec![1; 8192]).unwrap();
+        let mut scan = Inventory::default();
+        // Advance deterministically one traversal step at a time, including
+        // incomplete snapshots, without consulting machine pressure or time.
+        let mut rows = Vec::new();
+        for _ in 0..20 {
+            rows = scan.advance_with(None, &temp, &[], 1, 1, Duration::from_secs(60));
+        }
+        let consumer = rows.iter().find(|row| Path::new(&row.path) == temp).unwrap();
+        assert!(consumer.partial, "generic data is never proven removable Cargo output");
+        assert!(consumer.session_ids.is_empty());
+        assert!(consumer.bytes >= 8192);
+        assert_eq!(crate::resource_guardian::plan(&rows).foreign.len(), rows.len());
+        assert!(data.join("result").exists());
+    }
 
     #[test]
     fn empty_sweeps_are_cached_and_filesystem_root_is_not_a_scan_root() {

@@ -185,7 +185,9 @@ impl Worker {
             machine_sampler: Arc::new(Mutex::new(machines::sampler())),
             machine_sampling: Arc::new(tokio::sync::Semaphore::new(1)),
             machine_sample_secs: std::sync::atomic::AtomicU64::new(0),
-            machine_disk_warn_percent: std::sync::atomic::AtomicU64::new(10.0_f64.to_bits()),
+            machine_disk_warn_percent: std::sync::atomic::AtomicU64::new(
+                c6_api::machines::DiskWarningThresholds::DEFAULT_PERCENT.to_bits(),
+            ),
             disk_scan: Arc::new(tokio::sync::Semaphore::new(1)),
             kit_cancels: Mutex::default(),
             identity,

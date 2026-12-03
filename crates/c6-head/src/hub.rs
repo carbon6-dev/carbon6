@@ -244,6 +244,7 @@ impl WorkerHub for HubSvc {
         let (tx, rx) = crate::registry::HeadTx::new();
         let control = hello.capabilities.iter().any(|c| c == c6_proto::CONTROL_PLANE_CAPABILITY);
         let control_token = if control { uuid::Uuid::new_v4().to_string() } else { String::new() };
+        let disk_warning = st.machines.config.disk_warning_thresholds();
         let welcome = Welcome {
             protocol_version: c6_core::PROTOCOL_VERSION,
             head_version: c6_core::build().into(),
@@ -252,7 +253,8 @@ impl WorkerHub for HubSvc {
             acks,
             machine_sample_secs: Some(st.machines.config.sample_secs.max(1)),
             machine_disk_hold_percent: Some(st.machines.config.disk_hold_percent),
-            machine_disk_warn_percent: Some(st.machines.config.disk_warn_percent),
+            machine_disk_warn_percent: Some(disk_warning.percent),
+            machine_disk_warn_bytes: Some(disk_warning.bytes),
             session_spec_refresh: hello.capabilities.iter().any(|c| c == c6_proto::SESSION_SPEC_REFRESH_CAPABILITY),
             control_token: control_token.clone(),
             capabilities: LINK_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
