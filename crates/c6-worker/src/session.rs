@@ -16728,9 +16728,10 @@ mod writer_tests {
         let sink = TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence: None, contract: None };
         // Real SQLITE_FULL returned by SQLite, without exhausting the host.
         journal.inject_append_error("synthetic unwritable journal input", 13).await;
-        let error = c6_testkit::within("an immediate journal failure, not a pressure wait", sink.start_turn(1, &[input.clone()]))
-            .await
-            .unwrap_err();
+        let error =
+            c6_testkit::within("an immediate journal failure, not a pressure wait", sink.start_turn(1, std::slice::from_ref(&input)))
+                .await
+                .unwrap_err();
         assert!(format!("{error:#}").contains("worker journal could not record the turn; agent work was not sent"));
         assert!(writer.resource_failure.load(Ordering::Acquire));
         assert_eq!(journal.events_after("s", 0, u32::MAX).await.unwrap(), [started]);

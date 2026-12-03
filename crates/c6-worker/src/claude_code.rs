@@ -5955,7 +5955,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{}}
 
     /// Direct test launches can remember who they started independently of
     /// metadata that the test may later replace to simulate recovery faults.
-    struct SpawnedHeldFixtures(std::cell::RefCell<Vec<(PathBuf, PathBuf, Pid, Pid, String)>>);
+    struct SpawnedHeldFixtures(std::cell::RefCell<Vec<SpawnedHeldFixture>>);
+
+    type SpawnedHeldFixture = (PathBuf, PathBuf, Pid, Pid, String);
 
     impl SpawnedHeldFixtures {
         fn new() -> Self {
