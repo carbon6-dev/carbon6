@@ -257,7 +257,7 @@ async fn kits_build_and_run_sandboxed() {
                   touch /etc/x 2>/dev/null && echo root-writable || echo root-read-only; echo made > \"$1\"; echo \"tmp: $(touch /tmp/t && echo ok)\"\n";
     ok(send(M::POST, "packages", json!({"manifest": {"package": probe, "version": "1.0.0", "requires": {&base: "^1"},
         "kit": {"build": {"files": ["probe.sh"]}, "tools": [{"name": "probe", "description": "Looks around.", "command": ["sh", "/opt/probe.sh", "{out}"], "args": {"out": "path"}}]}},
-        "files": {"Dockerfile": b64(&format!("FROM kit:{base}\nCOPY probe.sh /opt/probe.sh\n")), "probe.sh": b64(script)}})).await).await;
+        "files": {"Dockerfile": b64(&format!("FROM kit:{base}\nCOPY --chmod=0644 probe.sh /opt/probe.sh\n")), "probe.sh": b64(script)}})).await).await;
     ok(send(
         M::POST,
         "packages",
