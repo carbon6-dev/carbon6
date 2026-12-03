@@ -3925,12 +3925,69 @@ fn journal_topology(spec: &CreateSession) -> anyhow::Result<api::topology::Topol
     Ok(serde_json::from_str(spec.topology_json.as_deref().unwrap_or_default())?)
 }
 
+/// A local role inherits its topology owner's pin unless it has an explicit
+/// choice of its own. An empty value is an explicit follow-latest override.
+async fn pinned_topology(st: &HeadState, session: &SessionRow, owner: &str) -> anyhow::Result<Option<api::topology::Topology>> {
+    let mut row = session.clone();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        anyhow::ensure!(seen.insert(row.id.clone()), "cycle in session topology ancestry");
+        let pin: Option<String> = sqlx::query_scalar("SELECT topology_json FROM session_topology_pins WHERE session_id=?")
+            .bind(&row.id)
+            .fetch_optional(&st.store.pool)
+            .await?;
+        if let Some(pin) = pin {
+            return if pin.is_empty() { Ok(None) } else { Ok(Some(serde_json::from_str(&pin)?)) };
+        }
+        if row.id == owner {
+            return Ok(None);
+        }
+        let Some(parent) = row.parent_id.as_deref() else { return Ok(None) };
+        row = st.store.session(parent).await?.ok_or_else(|| not_found("no topology parent"))?;
+    }
+}
+
+pub async fn topology_pin(st: &HeadState, session_id: &str) -> anyhow::Result<bool> {
+    let row = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
+    let Some((owner, _)) = original_topology(st, &row).await? else { return Ok(false) };
+    Ok(pinned_topology(st, &row, &owner).await?.is_some())
+}
+
+/// Freeze the acknowledged assignment, never a newer catalog revision that
+/// has merely been offered to a busy worker. The worker's monotonic revision
+/// guard also prevents an in-flight acknowledgement from being rolled back.
+pub async fn set_topology_pin(st: &HeadState, session_id: &str, pinned: bool) -> anyhow::Result<bool> {
+    let row = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
+    if original_topology(st, &row).await?.is_none() {
+        return Err(bad_request("this session has no topology"));
+    }
+    let json = if pinned {
+        let events = st.store.events_after(session_id, 0, i64::MAX).await?;
+        let mut applied = CreateSession::default();
+        restore_topology(st, &row, &events, &mut applied).await?;
+        applied.topology_json.ok_or_else(|| bad_request("no acknowledged topology"))?
+    } else {
+        String::new()
+    };
+    sqlx::query("INSERT INTO session_topology_pins(session_id,topology_json) VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET topology_json=excluded.topology_json")
+        .bind(session_id)
+        .bind(json)
+        .execute(&st.store.pool)
+        .await?;
+    refresh_specs(st, None).await?;
+    st.registry.bump();
+    Ok(pinned)
+}
+
 /// The journal's topology still determines membership if a role was removed
 /// and we leave the worker's last applied role unchanged.
 async fn refresh_topology(st: &HeadState, row: &SessionRow, spec: &mut CreateSession) -> anyhow::Result<Option<String>> {
     let Some((owner, original)) = original_topology(st, row).await? else { return Ok(None) };
     let original = journal_topology(&original)?;
-    let topology = crate::topologies::get(st, &row.realm, &original.id).await?;
+    let topology = match pinned_topology(st, row, &owner).await? {
+        Some(topology) if topology.id == original.id => topology,
+        _ => crate::topologies::get(st, &row.realm, &original.id).await?,
+    };
     let (role, prompt) = if owner == row.id {
         // A removed lead retains its last applied policy, not unrestricted access.
         if original.role("lead").is_some() && topology.role("lead").is_none() {
@@ -3983,10 +4040,15 @@ async fn original_topology(st: &HeadState, session: &SessionRow) -> anyhow::Resu
 async fn topology_for_role_models(st: &HeadState, row: &SessionRow) -> anyhow::Result<Option<api::topology::Topology>> {
     let Some((owner, spec)) = original_topology(st, row).await? else { return Ok(None) };
     let original: api::topology::Topology = serde_json::from_str(spec.topology_json.as_deref().unwrap_or_default())?;
-    let latest = match crate::topologies::get(st, &row.realm, &original.id).await {
-        Ok(latest) => latest,
-        Err(error) if matches!(error.downcast_ref::<crate::UserError>(), Some(crate::UserError::NotFound(_))) => return Ok(Some(original)),
-        Err(error) => return Err(error),
+    let latest = match pinned_topology(st, row, &owner).await? {
+        Some(topology) if topology.id == original.id => topology,
+        _ => match crate::topologies::get(st, &row.realm, &original.id).await {
+            Ok(latest) => latest,
+            Err(error) if matches!(error.downcast_ref::<crate::UserError>(), Some(crate::UserError::NotFound(_))) => {
+                return Ok(Some(original));
+            }
+            Err(error) => return Err(error),
+        },
     };
     // Fall back to the saved definition when refresh would remove this
     // session's own role rather than publish the newer topology to it.
@@ -4949,6 +5011,24 @@ mod input_compatibility_tests {
         assert!(role.capabilities.may_build && !role.capabilities.read_only);
         let prompt = refreshed_child.topology_prompt.as_deref().unwrap();
         assert!(prompt.contains("Edited reviewer prompt") && prompt.contains("Edited playbook"));
+        // Pin the acknowledged revision 1, not revision 2 which has only
+        // been offered above. Local roles inherit it at their own boundary.
+        assert!(!topology_pin(st, &default.id).await.unwrap());
+        assert!(set_topology_pin(st, &default.id, true).await.unwrap());
+        assert!(topology_pin(st, &child.id).await.unwrap());
+        let mut pinned = CreateSession::default();
+        refresh_topology(st, &st.store.session(&default.id).await.unwrap().unwrap(), &mut pinned).await.unwrap();
+        assert_eq!(journal_topology(&pinned).unwrap(), first);
+        let mut pinned_child = CreateSession::default();
+        refresh_topology(st, &child, &mut pinned_child).await.unwrap();
+        assert_eq!(journal_topology(&pinned_child).unwrap(), first);
+        assert!(serde_json::from_str::<Role>(pinned_child.topology_role_json.as_deref().unwrap()).unwrap().capabilities.read_only);
+        assert!(!set_topology_pin(st, &child.id, false).await.unwrap());
+        refresh_topology(st, &child, &mut pinned_child).await.unwrap();
+        assert_eq!(journal_topology(&pinned_child).unwrap(), edited);
+        assert!(!set_topology_pin(st, &default.id, false).await.unwrap());
+        refresh_topology(st, &st.store.session(&default.id).await.unwrap().unwrap(), &mut pinned).await.unwrap();
+        assert_eq!(journal_topology(&pinned).unwrap(), edited);
         let mut newest = edited.clone();
         newest.playbook = "Saved but not applied".into();
         let newest = crate::topologies::save(st, realm, Some(&first.id), &newest, &caller).await.unwrap();
@@ -4967,6 +5047,12 @@ mod input_compatibility_tests {
         let mut restored = CreateSession::default();
         restore_topology(st, &child, &acknowledged, &mut restored).await.unwrap();
         assert_eq!(restored.topology_assignment(), refreshed_child.topology_assignment());
+        crate::store::tests::insert_events(&st.store, &child.id, &acknowledged[1..]).await;
+        assert!(set_topology_pin(st, &child.id, true).await.unwrap());
+        let mut pinned_after_ack = CreateSession::default();
+        refresh_topology(st, &child, &mut pinned_after_ack).await.unwrap();
+        assert_eq!(journal_topology(&pinned_after_ack).unwrap(), edited, "pin freezes the acknowledgement, not the newer saved revision");
+        assert!(!set_topology_pin(st, &child.id, false).await.unwrap());
         let mut removed = newest;
         removed.roles.retain(|role| role.name != "reviewer");
         crate::topologies::save(st, realm, Some(&first.id), &removed, &caller).await.unwrap();

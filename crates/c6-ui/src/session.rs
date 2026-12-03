@@ -1876,6 +1876,7 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
         });
     };
     let flag = move |f: fn(&c6_api::SessionViewSettings) -> bool| Signal::derive(move || view_settings.with(|v| v.as_ref().is_some_and(f)));
+    let has_topology = move || detail.get().and_then(Result::ok).is_some_and(|d| d.has_topology || !d.topology_roles.is_empty());
     // Your own sessions are renamed; subagents and observed ones aren't.
     let renamable = move || session().is_some_and(|s| s.parent_id.is_none() && !s.observed);
     let seeds = move || session().is_some_and(|s| !s.observed && s.instance.is_empty());
@@ -1924,6 +1925,10 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
                         on_change=move |on| set_view(|v, on| v.fold = on, on) />
                 })}
             </Show>
+            <Show when=has_topology>
+                <div class=MENU_RULE></div>
+                <TopologyPin id />
+            </Show>
             <Show when=move || session().is_some_and(|s| s.is_user_session())>
                 <div class=MENU_RULE></div>
                 {move || archive_error.get().map(|message| view! { <ErrorBox message /> })}
@@ -1947,6 +1952,48 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
                 }>{move || if session().is_some_and(|s| s.archived) { "Unarchive" } else { "Archive" }}</button>
             </Show>
         </div>
+    }
+}
+
+/// Re-read when the menu opens: a parent session's pin can change independently.
+#[component]
+fn TopologyPin(id: StoredValue<String>) -> impl IntoView {
+    let pinned = RwSignal::new(None::<bool>);
+    let saving = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let read = api::topology_pin(id.get_value());
+    spawn_local(async move {
+        match read.await {
+            Ok(value) => { let _ = pinned.try_set(Some(value)); }
+            Err(message) => { let _ = error.try_set(Some(message)); }
+        }
+    });
+    view! {
+        <label class="flex min-h-8 items-center justify-between gap-3 rounded px-1 text-sm pointer-coarse:min-h-11"
+            title="Keep the current topology revision, or uncheck to follow updates even if the parent is pinned">
+            <span>"Pin topology revision"</span>
+            <input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || pinned.get().unwrap_or(false)
+                prop:disabled=move || saving.get() || pinned.with(Option::is_none)
+                on:change=move |ev| {
+                    let Some(previous) = pinned.get_untracked() else { return };
+                    let value = event_target_checked(&ev);
+                    pinned.set(Some(value));
+                    saving.set(true);
+                    error.set(None);
+                    let session = id.get_value();
+                    spawn_local(async move {
+                        match api::set_topology_pin(session, value).await {
+                            Ok(saved) => { let _ = pinned.try_set(Some(saved)); }
+                            Err(message) => {
+                                let _ = pinned.try_set(Some(previous));
+                                let _ = error.try_set(Some(message));
+                            }
+                        }
+                        let _ = saving.try_set(false);
+                    });
+                } />
+        </label>
+        {move || error.get().map(|message| view! { <ErrorBox message /> })}
     }
 }
 

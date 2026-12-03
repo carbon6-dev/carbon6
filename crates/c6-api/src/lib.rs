@@ -2881,6 +2881,9 @@ pub struct SessionDetail {
     pub worker_name: String,
     pub worker_online: bool,
     pub queued: Vec<QueuedInput>,
+    /// This session has a topology, even if it only has a lead role.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_topology: bool,
     /// Non-lead Task roles, including those without a saved model override.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topology_roles: Vec<String>,

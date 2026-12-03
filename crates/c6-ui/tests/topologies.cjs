@@ -75,7 +75,8 @@ async function check(browser, origin, width, platform) {
         return route.fulfill({ status: 201, json: saved });
       });
       await context.route(`**/api/v1/sessions/${savedId}`, route => route.fulfill({ json: {
-        session: saved, worker_name: 'Motion fixture', worker_online: true, queued: [], topology_roles: ['integrator', 'reviewer'],
+        session: saved, worker_name: 'Motion fixture', worker_online: true, queued: [],
+        has_topology: true, topology_roles: ['integrator', 'reviewer'],
       } }));
       await context.route(`**/api/v1/sessions/${savedId}/view`, route => route.fulfill({ json: { catchup: false, fold: false } }));
       await context.route(`**/api/v1/sessions/${savedId}/catchup`, route => route.fulfill({ status: 204 }));

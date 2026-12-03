@@ -60,6 +60,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/ca.mobileconfig", get(ui_ca_profile))
         .route("/api/v1/sessions", get(list_sessions).post(create_session).layer(axum::extract::DefaultBodyLimit::max(ATTACHED_BODY)))
         .route("/api/v1/sessions/{id}", get(get_session).patch(update_session))
+        .route("/api/v1/sessions/{id}/topology-pin", get(get_topology_pin).put(put_topology_pin))
         .route("/api/v1/sessions/{id}/events", get(session_events))
         .route("/api/v1/sessions/{id}/children", get(session_children))
         .route("/api/v1/sessions/{id}/side-chats", post(create_side_chat))
@@ -1791,13 +1792,38 @@ async fn get_session(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -
     let queued = st.store.queued_inputs(&id).await?.iter().map(crate::convert::queued).collect();
     let mut session = crate::convert::session_with_activity(&row, working.get(&row.id), st.assistant.head_id());
     project_session_health(&st, std::slice::from_mut(&mut session)).await?;
+    let topology_roles = crate::sessions::topology_roles(&st, &row).await?;
+    let has_topology = !topology_roles.is_empty() || crate::sessions::session_requires_topology(&st, &id).await?;
     Ok(Json(api::SessionDetail {
         session,
         worker_name: worker.map(|w| w.name).unwrap_or_else(|| "(removed)".into()),
         worker_online: worker_id.is_some_and(|w| st.registry.get(w).is_some()),
         queued,
-        topology_roles: crate::sessions::topology_roles(&st, &row).await?,
+        has_topology,
+        topology_roles,
     }))
+}
+
+async fn get_topology_pin(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<bool>> {
+    let session = visible_session(&st, &caller, &id).await?;
+    Ok(Json(crate::sessions::topology_pin(&st, &session.id).await?))
+}
+
+async fn put_topology_pin(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(pinned): Json<bool>,
+) -> ApiResult<Json<bool>> {
+    let session = visible_session(&st, &caller, &id).await?;
+    if !caller.human_origin(st.auth.required) {
+        return Err(crate::forbidden("Only the user can pin or unpin a topology revision").into());
+    }
+    Ok(Json(crate::sessions::set_topology_pin(&st, &session.id, pinned).await?))
 }
 
 /// The longest name a session can be given.
@@ -5770,6 +5796,45 @@ async fn decision_discussion_session(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn topology_pin_route_uses_json_booleans_and_only_accepts_human_writes() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let app = router(head.state.clone());
+        let request = |method, body| {
+            Request::builder()
+                .method(method)
+                .uri("/api/v1/sessions/session/topology-pin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-c6-realm", "home")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        let read = app.clone().oneshot(request("GET", "")).await.unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        assert_eq!(to_bytes(read.into_body(), 10).await.unwrap().as_ref(), b"false");
+
+        let wrong_shape = app.clone().oneshot(request("PUT", r#"{"pinned":true}"#)).await.unwrap();
+        assert_eq!(wrong_shape.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let plain = app.clone().oneshot(request("PUT", "true")).await.unwrap();
+        assert_eq!(plain.status(), StatusCode::BAD_REQUEST, "a plain session has no revision to pin");
+
+        let mut agent = request("PUT", "true");
+        agent.extensions_mut().insert(crate::assistant::InternalCall { caller: Caller { console: true, ..Caller::in_realm("home") } });
+        let denied = app.clone().oneshot(agent).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let mut other_realm = request("GET", "");
+        other_realm.extensions_mut().insert(crate::assistant::InternalCall { caller: Caller::in_realm("other") });
+        let hidden = app.oneshot(other_realm).await.unwrap();
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    }
 
     #[tokio::test]
     async fn conversation_list_and_running_count_exclude_children_without_hiding_the_threads() {

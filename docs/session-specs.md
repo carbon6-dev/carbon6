@@ -68,14 +68,19 @@ and saved routing constraints. **Mixed** has explicit provenance.
 | 51 | `claude_code_trim_enabled` | Derived: native context maintenance. |
 | 52 | `claude_code_trim_at` | Derived: native context maintenance threshold. |
 | 53 | `subagent_target_explicit` | State: provenance of an explicit session choice; old choice events reconstruct it. Clearing the choice follows current defaults. |
-| 61 | `topology_json` | Derived: the latest accepted definition and revision of the session's chosen topology. The choice itself is session state. |
+| 61 | `topology_json` | Derived: the eligible definition and revision of the session's chosen topology, accounting for pins. The topology choice and per-session pin are state. |
 | 62 | `topology_role_json` | Derived: instructions and permissions for the assigned role. A refresh cannot change the assigned role or remove its restrictions by omitting it. |
 | 63 | `topology_prompt` | Derived: rendered lead or role instructions and playbook for either runtime. |
 | 64 | `running_capabilities` | Derived from durable capability-run ancestry: names excluded from this session's effective capabilities, tools and guards. Not caller-supplied labels. |
 
-Topology changes use the normal quiet-boundary refresh. The worker journals
-`SpecRefreshed` with the revision before installing the new permissions. Native
-Claude Code restarts its idle process to apply the new prompt and tool guards.
+Sessions automatically follow newer revisions of the same topology at their
+own quiet boundaries. Only the user can edit a topology, but no user acceptance
+is needed for a saved revision to propagate. **Pin topology revision** lets a
+session stay on its last acknowledged revision. Descendants inherit the owner's
+pin unless they explicitly pin their own revision or choose to follow latest.
+The worker journals `SpecRefreshed` with the applied
+revision before installing the new permissions. Native Claude Code restarts
+its idle process to apply the new prompt and tool guards.
 If an assigned role is removed, that session keeps its last applied policy
 and does not acknowledge the newer topology revision. Edits to `own_worktree`
 apply to new Tasks; they do not relocate existing sessions.
@@ -125,9 +130,11 @@ The head also refreshes before durable input, delegation completion and notice
 release, and refreshes pending create/restore specs inline. Successful relevant
 HTTP mutations broadcast new snapshots: settings, prompts, secrets, connection
 availability, memories, app lifecycle, realms/grants, labels and backing
-configuration/memory collections, as well as topology creates and edits. The builder runs in each session's own realm,
-not the mutation request's realm. A failed delivery does not undo a committed
-settings mutation; subsequent attach/input recomputes it.
+configuration/memory collections, as well as topology creates and edits. An
+actual starter seed insert or upgrade also triggers refresh after commit. The
+builder runs in each session's own realm, not the mutation request's realm. A
+failed delivery does not undo a committed settings mutation; subsequent
+attach/input recomputes it.
 
 Direct programmatic database writes which bypass these HTTP hooks are observed
 on the next attach or durable input, not through a storage changefeed. Head

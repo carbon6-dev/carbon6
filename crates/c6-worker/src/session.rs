@@ -4773,7 +4773,9 @@ impl Actor {
             // Do not replace tools/hooks under an active loop, maintenance
             // slot or Claude's native background work. Reading the final
             // native-task notification will bring us back to this boundary.
-            if running.is_none() && pending_spec.is_some() && self.claude.as_ref().is_none_or(|p| p.trim_quiet()) {
+            // A lazy pull below still runs while a newer revision is unchecked.
+            let spec_checked = !self.manager.lazy.load(Ordering::SeqCst) || !self.link.is_connected() || self.spec_ready();
+            if running.is_none() && pending_spec.is_some() && spec_checked && self.claude.as_ref().is_none_or(|p| p.trim_quiet()) {
                 if let Err(e) = self.refresh_spec(&pending_spec.take().expect("checked")).await {
                     error!(session = %self.writer.session_id, "refreshing session configuration: {e:#}");
                     return;
@@ -4927,6 +4929,9 @@ impl Actor {
                 && !rewind_blocked
                 && !adoption_blocked
                 && pending_spec.is_none()
+                // A live child finishing its turn can retire only after an
+                // announced change has been checked and applied (if needed).
+                && spec_checked
                 && pending_resumes.is_empty()
                 && self.rewinds.is_empty()
                 && self.waiting.is_empty()
@@ -5254,15 +5259,25 @@ impl Actor {
                         );
                     }
                     Some(ActorMsg::RefreshSpec(spec)) => {
-                        let candidate = self.refreshed_spec(&spec);
+                        let mut candidate = self.refreshed_spec(&spec);
+                        if let Some(pending) = pending_spec.as_ref()
+                            && newer_topology(&spec, pending).is_some()
+                            && topology_refresh_allowed(&self.spec, &spec)
+                        {
+                            // An older valid topology may arrive with newer
+                            // settings. A missing or invalid assignment is
+                            // different: it could mean this role was removed.
+                            candidate.set_topology_assignment(pending.topology_assignment().expect("newer topology"));
+                        }
                         // These are launch choices, not the running turn's
                         // model or tool policy. Publish to its next Task now.
                         *self.subagent_catalog.lock().unwrap() = subagent_catalog(&candidate);
                         // Input delivery sends snapshots too. An equivalent
                         // snapshot must not gate a live native task's next
-                        // input, and the latest snapshot can cancel an older
-                        // pending change without restarting anything.
-                        pending_spec = (self.needs_config_rebuild || candidate.derived() != self.spec.derived()).then_some(spec);
+                        // input, and an equivalent snapshot can cancel older
+                        // pending non-topology settings without a restart.
+                        let derived = candidate.derived();
+                        pending_spec = (self.needs_config_rebuild || derived != self.spec.derived()).then(|| Box::new(derived));
                     }
                     Some(ActorMsg::SpecsReady(generation)) => {
                         self.config_ready = true;
@@ -7668,10 +7683,9 @@ impl Actor {
         } else {
             "This session's configuration was updated".into()
         };
-        let (title, message) = match contract_only_refresh_notice(&self.spec, &spec) {
-            Some(title) => (title, String::new()),
-            None => ("Session configuration refreshed".into(), message),
-        };
+        let (title, message) = topology_refresh_notice(&self.spec, &spec)
+            .or_else(|| contract_only_refresh_notice(&self.spec, &spec))
+            .map_or(("Session configuration refreshed".into(), message), |title| (title, String::new()));
         let topology_changed = self.spec.topology_assignment() != spec.topology_assignment();
         if topology_changed && let Some(mut process) = self.claude.take() {
             // Native prompt and restrictions are process launch settings.
@@ -10090,10 +10104,39 @@ fn configure_batch_topology(tools: &SessionTools, spec: &CreateSession) {
     tools.set_batch_topology(topology.map(|topology| (topology.id, topology.revision)));
 }
 
-fn topology_refresh_allowed(current: &CreateSession, fresh: &CreateSession) -> bool {
-    fn topology(spec: &CreateSession) -> Option<c6_api::topology::Topology> {
-        serde_json::from_str(spec.topology_json.as_deref()?).ok()
+fn topology(spec: &CreateSession) -> Option<c6_api::topology::Topology> {
+    serde_json::from_str(spec.topology_json.as_deref()?).ok()
+}
+
+fn newer_topology(current: &CreateSession, fresh: &CreateSession) -> Option<(c6_api::topology::Topology, c6_api::topology::Topology)> {
+    let (old, new) = (topology(current)?, topology(fresh)?);
+    (old.id == new.id && new.revision > old.revision).then_some((old, new))
+}
+
+fn topology_refresh_notice(current: &CreateSession, fresh: &CreateSession) -> Option<String> {
+    let (old, new) = newer_topology(current, fresh)?;
+    let mut changes = Vec::new();
+    if old.playbook != new.playbook {
+        changes.push("playbook changed");
     }
+    if old.roles.len() != new.roles.len()
+        || old.roles.iter().zip(&new.roles).any(|(a, b)| a.name != b.name || a.count != b.count || a.prompt != b.prompt)
+    {
+        changes.push("role definitions changed");
+    }
+    if new.roles.iter().any(|role| old.role(&role.name).is_some_and(|before| before.capabilities != role.capabilities)) {
+        changes.push("role capabilities changed");
+    }
+    if old.name != new.name || old.kind != new.kind {
+        changes.push("topology metadata changed");
+    }
+    if changes.is_empty() {
+        changes.push("no changes to playbook, roles or capabilities");
+    }
+    Some(format!("topology updated to revision {}: {}", new.revision, changes.join("; ")))
+}
+
+fn topology_refresh_allowed(current: &CreateSession, fresh: &CreateSession) -> bool {
     let (Some(old), Some(new)) = (topology(current), topology(fresh)) else { return false };
     if old.id != new.id || old.revision > new.revision {
         return false;
@@ -10542,8 +10585,9 @@ mod route_tool_tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
         let manager = SessionManager::new(journal.clone(), Arc::new(HeadLink::default()), dir.path().join("worktrees"));
-        let assignment = |revision, may_build, read_only| {
-            let role = serde_json::json!({"name":"reviewer", "count":1, "prompt":"Review widgets", "capabilities":{"may_build":may_build,"read_only":read_only}});
+        let assignment = |revision, may_build, may_push, read_only| {
+            let role = serde_json::json!({"name":"reviewer", "count":1, "prompt":"Review widgets",
+                "capabilities":{"may_build":may_build,"may_push":may_push,"read_only":read_only}});
             c6_proto::TopologyAssignment {
                 topology_json: serde_json::json!({"id":"widget","revision":revision,"name":"Widget","kind":"review","playbook":format!("Playbook {revision}"),"roles":[&role]}).to_string(),
                 role_json: Some(role.to_string()),
@@ -10557,7 +10601,7 @@ mod route_tool_tests {
             tools: vec!["Read".into(), "Write".into(), "Bash".into()],
             ..Default::default()
         };
-        spec.set_topology_assignment(assignment(1u64, true, false));
+        spec.set_topology_assignment(assignment(1u64, true, false, false));
         let started = SessionStarted {
             cwd,
             model: spec.model.clone(),
@@ -10565,6 +10609,7 @@ mod route_tool_tests {
             tools: spec.tools.clone(),
             ..Default::default()
         };
+        let original = spec.clone();
         journal
             .create_session(
                 "reviewer",
@@ -10576,7 +10621,8 @@ mod route_tool_tests {
         manager.actor("reviewer").await.unwrap().unwrap();
         let guard = manager.role_guard.guard("reviewer");
         assert!(guard.refusal("cargo check", dir.path()).is_none());
-        spec.set_topology_assignment(assignment(2u64, false, true));
+        assert!(guard.refusal("git push --dry-run", dir.path()).is_some());
+        spec.set_topology_assignment(assignment(2u64, false, false, true));
         manager
             .handle(SessionCommand {
                 session_id: "reviewer".into(),
@@ -10585,18 +10631,53 @@ mod route_tool_tests {
             })
             .await
             .unwrap();
-        c6_testkit::eventually("role guard installed", async || guard.refusal("cargo check", dir.path()).map(|_| ())).await;
-        let (_, events) = journal.load_session("reviewer").await.unwrap().unwrap();
-        let applied = events
+        let title = "topology updated to revision 2: playbook changed; role capabilities changed";
+        let events = c6_testkit::eventually("role guard and topology notice installed", async || {
+            let (_, events) = journal.load_session("reviewer").await.ok()??;
+            (guard.refusal("cargo check", dir.path()).is_some()
+                && events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::Notice(note)) if note.title == title)))
+            .then_some(events)
+        })
+        .await;
+        let (seq, applied) = events
             .iter()
             .find_map(|event| match &event.kind {
-                Some(session_event::Kind::SpecRefreshed(applied)) => Some(applied),
+                Some(session_event::Kind::SpecRefreshed(applied)) => Some((event.seq, applied)),
                 _ => None,
             })
             .unwrap();
         assert_eq!(applied.spec.as_ref().unwrap().topology_assignment(), spec.topology_assignment());
         assert!(applied.system_prompt.contains("Playbook 2"));
         assert!(!applied.tools.iter().any(|name| name == "Write"));
+        assert!(events.iter().any(|e| {
+            e.seq > seq && matches!(&e.kind, Some(session_event::Kind::Notice(note)) if note.title == title && note.quiet && note.message.is_empty())
+        }));
+        assert!(topology_refresh_notice(&spec, &spec).is_none(), "rerendering the current revision is not a topology update");
+        assert!(topology_refresh_notice(&spec, &original).is_none(), "an older revision is never announced");
+        let mut other = topology(&spec).unwrap();
+        other.id = "another-topology".into();
+        other.revision += 1;
+        let other = CreateSession { topology_json: Some(serde_json::to_string(&other).unwrap()), ..spec.clone() };
+        assert!(!topology_refresh_allowed(&spec, &other));
+        assert!(topology_refresh_notice(&spec, &other).is_none(), "a different topology is never announced");
+
+        assert!(guard.refusal("git push --dry-run", dir.path()).is_some());
+        spec.set_topology_assignment(assignment(3u64, false, true, false));
+        manager
+            .handle(SessionCommand {
+                session_id: "reviewer".into(),
+                kind: Some(session_command::Kind::RefreshSpec(spec.derived())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        c6_testkit::eventually("the existing role guard to permit push after revision 3", async || {
+            let (saved, _) = journal.load_session("reviewer").await.ok()??;
+            (saved.topology_assignment() == spec.topology_assignment() && guard.refusal("git push --dry-run", dir.path()).is_none())
+                .then_some(())
+        })
+        .await;
+        assert!(guard.refusal("cargo check", dir.path()).is_some(), "granting push does not also grant builds");
     }
 
     #[tokio::test]

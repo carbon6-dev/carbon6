@@ -657,6 +657,14 @@ pub fn session(id: String) -> LocalBoxFuture<'static, Result<SessionDetail, Stri
     get_json(format!("/api/v1/sessions/{id}"))
 }
 
+pub fn topology_pin(id: String) -> LocalBoxFuture<'static, Result<bool, String>> {
+    get_json(format!("/api/v1/sessions/{id}/topology-pin"))
+}
+
+pub async fn set_topology_pin(id: String, pinned: bool) -> Result<bool, String> {
+    send_json(Request::put(&format!("/api/v1/sessions/{id}/topology-pin")), &pinned).await
+}
+
 #[derive(Clone, Debug, serde::Deserialize)]
 pub(crate) struct Placement {
     pub seq: u64,

@@ -72,7 +72,9 @@ schedules work automatically.
 The resulting ordinary decision card includes evidence, an exact playbook/role
 diff and the expected effect. Use Discuss to question its reasoning. Only a
 human browser acceptance applies the edit through the normal topology history
-and stale-revision checks. Running sessions receive it through spec refresh.
+and stale-revision checks. Running sessions receive the saved revision
+automatically through spec refresh, subject to their pins; there is no separate
+acceptance for propagation.
 Agents and notification action links cannot accept topology edits.
 
 After the accepted revision completes the configured number of batches, a
@@ -175,15 +177,20 @@ evidence is suppressed for 30 days; new board/cycle evidence can reopen it.
 on first use. Seeding is idempotent and never replaces an edited record.
 An original, unedited revision-1 system seed first receives the revision-2
 lead-push permission update. An exact, unedited revision-2 system seed then
-receives the revision-3 parallelism playbook. Edited copies are left untouched,
-including copies whose text was later restored. A fresh record starts at
-revision 1 with the current playbook; existing session snapshots retain their
-applied revision until refreshed.
+receives the revision-3 parallelism playbook. The exact, unedited third starter
+then receives the revision-4 guidance on continuing independent work and
+running independent validation concurrently. Edited copies are left untouched,
+including copies whose text was later restored. Starter playbook versions and
+record revisions are distinct: a fresh record starts at revision 1 with the
+current playbook, and each upgrade adds the next revision to the existing history.
 
 - **lead** is this session: start or assign all independent work and fixes
   simultaneously within the subagent limits. Review every implementer diff for
   architecture and duplication, request changes from the producer, and keep
   the integrator supplied with accepted work for fewer, fuller cycles.
+  While background work runs, plan and start the next batches, review submitted
+  work and prepare for likely outcomes. End the turn only when no independent
+  work is left, and say exactly what you are waiting for.
   With explicit user approval, the lead may push the integrated branch itself
   (for example, to start CI early), rather than asking a busy integrator to do it;
 - **implementer (default: 3)**: own worktree, never build, submit complete
@@ -197,10 +204,10 @@ applied revision until refreshed.
   fails, mechanically repair the combination or drop the blocking batch and
   rebuild the remaining combination, never one batch at a time. For green,
   apply the production commits, rerun the same tests together and run all
-  contract gates. Run independent tests and benchmarks concurrently when the
-  contract permits and the worker has capacity. Report builds per cycle. Fix
-  integration-only problems by root cause and push only as the contract's
-  approvals allow.
+  contract gates. When the contract permits and the machine has spare cores,
+  run independent validation or measurement concurrently. Report builds per
+  cycle. Fix integration-only problems by root cause and push only as the
+  contract's approvals allow.
 
 The playbook describes batching, pipelining and routing failures back to the
 producer. Every word is editable data. Project validation commands and approval
@@ -220,15 +227,27 @@ The new-session form offers the project default preselected, any topology in
 the realm, or **plain session**. The creation API's `topology` field is a chosen
 id: omission follows the project default, and an empty string explicitly
 chooses plain. The head captures the selected topology data in the durable
-session spec. Edits to that topology can refresh existing sessions at the
-normal quiet configuration boundary; changing a project default does not
-switch the topology of a running session.
+session spec. Changing a project default does not switch the topology of a
+running session.
 
-The existing spec refresh delivers the edited playbook, role prompts and
-capabilities to the lead and its running roles at each session's next quiet
-boundary. `SpecRefreshed` records the applied snapshot and revision as its
-acknowledgement; sessions need not reach that boundary simultaneously. Native
-Claude Code replaces its idle process to apply the new instructions and guards.
+By default, the lead and its running roles follow newer revisions of their
+already selected topology automatically, without user acceptance for each
+session. Only the user can edit topology records. Use **Pin topology revision**
+to keep a session on its last acknowledged revision. Descendants inherit the
+owner's pin unless they explicitly choose to follow latest or pin their own
+revision. Unpinning resumes updates at the next quiet boundary; an already
+applied revision is never rolled back.
+
+`GET /api/v1/sessions/{id}/topology-pin` returns the effective pin as a JSON
+boolean. A human-only `PUT` to the same path accepts a JSON boolean: `true`
+freezes the last acknowledged topology and `false` explicitly follows latest,
+even when the parent is pinned. Pins are session state, not topology edits.
+
+Each session receives the eligible playbook, role prompts and capabilities at
+its own next quiet boundary. `SpecRefreshed` records the applied snapshot and
+revision as its acknowledgement; sessions need not reach that boundary
+simultaneously. Native Claude Code replaces its idle process to apply the new
+instructions and guards.
 If an assigned role disappears, the session retains its last applied policy
 rather than becoming unrestricted. `own_worktree` controls creation of new
 Tasks; an edit does not relocate a running session.
