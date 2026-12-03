@@ -41,7 +41,14 @@ async fn task_runs_and_survives_head_outage() {
     let enrollment = c6_head::api::new_enrollment(&head.state, Some("w1")).await.unwrap();
     let identity = enroll::enroll(&enrollment.token).await.unwrap();
     identity.save(worker_dir.path()).unwrap();
-    let worker = Worker::open(worker_dir.path(), Identity::load(worker_dir.path()).unwrap()).await.unwrap();
+    // This fixture asserts the exact task/replay log, not host-pressure advice.
+    let worker = Worker::open_with_resource_sampler(
+        worker_dir.path(),
+        Identity::load(worker_dir.path()).unwrap(),
+        c6_worker::ResourceMeasurement::default,
+    )
+    .await
+    .unwrap();
     let worker_id = worker.identity.meta.worker_id;
     let (state_tx, mut state_rx) = watch::channel(ConnState::Connecting);
     let stop = CancellationToken::new();

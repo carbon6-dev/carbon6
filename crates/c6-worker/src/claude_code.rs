@@ -6642,7 +6642,10 @@ EOF
             dir.path(),
             "claude",
             r#"#!/bin/sh
-read -r prompt
+while IFS= read -r prompt; do
+    case "$prompt" in *'"type":"user"'*) break;; esac
+done
+printf '%s' "$prompt" > hook-input.json
 printf '%s' "$C6_CAPABILITY_HOOK_STATE" > hook-state.txt
 while [ $# -gt 0 ]; do [ "$1" = "--settings" ] && printf '%s' "$2" > hook-settings.txt; shift; done
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"},"parent_tool_use_id":null}'
@@ -6663,6 +6666,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{"i
         let sink: Arc<dyn EventSink> = Arc::new(VecSink::default());
         let mut process = Process::spawn(&bin, launch, false, dir.path(), "widget-model", Arc::default(), None, None).unwrap();
         assert_eq!(run(&mut process, 1, &[input("widget-input", "widget status")], &sink).await.reason, Some(TurnEndReason::Completed));
+        let prompt: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("hook-input.json")).unwrap()).unwrap();
+        assert_eq!(prompt["type"], "user", "a model-switch control request is not task input");
+        assert!(prompt.to_string().contains("widget status"));
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("hook-settings.txt")).unwrap()).unwrap();
         let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 4, "native allowlist, custom entry, capability entry, polling feedback");
