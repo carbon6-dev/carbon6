@@ -60,9 +60,7 @@ pub async fn seed(st: &HeadState, realm: &str) -> anyhow::Result<()> {
                 update_seed(&mut tx, &id, &second).await?;
                 update_seed(&mut tx, &id, &starter(THIRD_STARTER, 3)?).await?;
                 Some(3)
-            } else if (revision == 1 && current == starter(SECOND_STARTER, 1)?)
-                || (revision == 2 && current == second)
-            {
+            } else if (revision == 1 && current == starter(SECOND_STARTER, 1)?) || (revision == 2 && current == second) {
                 update_seed(&mut tx, &id, &starter(THIRD_STARTER, revision + 1)?).await?;
                 Some(revision + 1)
             } else if current == starter(THIRD_STARTER, revision)? {

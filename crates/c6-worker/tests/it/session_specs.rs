@@ -482,7 +482,8 @@ async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries()
                     .iter()
                     .any(|event| match &event.kind {
                         Some(session_event::Kind::Notice(note)) if note.title == "Notice settings refreshed" => {
-                            serde_json::from_str::<Value>(&note.message).is_ok_and(|v| v["max_running_subagents"].as_u64() == Some(max_running))
+                            serde_json::from_str::<Value>(&note.message)
+                                .is_ok_and(|v| v["max_running_subagents"].as_u64() == Some(max_running))
                         }
                         _ => false,
                     })
@@ -512,7 +513,11 @@ async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries()
                 _ => None,
             })?;
             assert!(note.quiet && note.message.is_empty());
-            assert_eq!(refreshes(&events).iter().filter(|event| event.seq > end).count(), 1, "the intermediate revision must not be installed");
+            assert_eq!(
+                refreshes(&events).iter().filter(|event| event.seq > end).count(),
+                1,
+                "the intermediate revision must not be installed"
+            );
             events.into_iter().find_map(|event| match event.kind {
                 Some(session_event::Kind::SpecRefreshed(ack)) if event.seq > end => {
                     assert!(note_seq > event.seq, "the topology notice follows installation");
@@ -538,7 +543,10 @@ async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries()
             assert!(tools(&continuation).contains(&"write"));
             let (_, events) = journal(&running, &lead.id).await;
             let start = events.iter().find(|event| matches!(&event.kind, Some(session_event::Kind::TurnStarted(_)))).unwrap().seq;
-            assert!(refreshes(&events).iter().all(|event| event.seq < start), "finishing the reviewer must not refresh the still-running lead");
+            assert!(
+                refreshes(&events).iter().all(|event| event.seq < start),
+                "finishing the reviewer must not refresh the still-running lead"
+            );
             lead_gate.notify_one();
         }
     }
@@ -546,7 +554,8 @@ async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries()
 
     let lead_next = "WIDGET-NEXT-LEAD";
     let lead_scope = user_prompt_scope(lead_next);
-    env.mock.push_about(&lead_scope, Reply::ToolCalls(vec![("bash".into(), json!({"command":"touch widget-should-not-exist"}).to_string())]));
+    env.mock
+        .push_about(&lead_scope, Reply::ToolCalls(vec![("bash".into(), json!({"command":"touch widget-should-not-exist"}).to_string())]));
     env.mock.push_about_all(&[&lead_scope, r#""tool_call_id":"call_0_bash""#], Reply::Text("Mutation refused.".into()));
     env.say(&lead.id, lead_next).await;
     let lead_events = env.ended(&lead.id, 2).await;

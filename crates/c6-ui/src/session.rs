@@ -1964,8 +1964,12 @@ fn TopologyPin(id: StoredValue<String>) -> impl IntoView {
     let read = api::topology_pin(id.get_value());
     spawn_local(async move {
         match read.await {
-            Ok(value) => { let _ = pinned.try_set(Some(value)); }
-            Err(message) => { let _ = error.try_set(Some(message)); }
+            Ok(value) => {
+                let _ = pinned.try_set(Some(value));
+            }
+            Err(message) => {
+                let _ = error.try_set(Some(message));
+            }
         }
     });
     view! {
