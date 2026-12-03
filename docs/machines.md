@@ -167,15 +167,23 @@ any consumer or is unavailable, a pressure review card with no deletion options
 still makes the warning actionable. INFO logs record pressure, inventory
 progress, owner notices, cards, and why no new card was sent.
 
-Notices and consumer reviews are deduplicated within a pressure episode, not
-by changing sizes or scan completeness. An episode ends only with observed
-recovery above every enabled disk threshold plus two percentage points and
-two GiB respectively; memory recovery has a 10% reserve margin. Missing
-telemetry, a flat forecast or a small boundary bounce cannot re-arm notices.
-Episode suppression is worker-local and in memory; a worker process restart
-starts fresh, while a link reconnect retains it. Critical pressure, including zero
-free bytes, raises urgent attention and session warnings and names consumers
-on Machines. Cleanup is never build admission, queueing, or a lease.
+Notices and consumer reviews are deduplicated within a worker-and-mount pressure
+episode, not by changing sizes or scan completeness. An episode ends only after
+consecutive real samples show recovery above every enabled disk threshold plus
+two percentage points and two GiB respectively. `recovery_samples` in
+`resource-guardian.json` defaults to two and cannot reduce that minimum. Missing
+telemetry resets the recovery streak, not the episode. A flat forecast, scope
+change, inventory refresh or small boundary bounce cannot re-arm notices.
+Episode identity, owner notices, follow-ups and card suppression live in the
+worker journal and survive process restarts and link reconnects. Each owner is
+asked once per episode; no repeated reminders are sent while cleanup is pending.
+
+Session views have no worker-wide pressure banner. Only owners receive the
+agent cleanup request and a quiet transcript summary. Unowned space, ineffective
+owner cleanup after the follow-up, and critical pressure raise a structured
+**Review worker storage** card with the handling sessions and links to Machines.
+Machines shows each mount's episode start, current available space, owners asked
+and review card. Cleanup is never build admission, queueing, or a lease.
 
 ## Shared compile cache
 

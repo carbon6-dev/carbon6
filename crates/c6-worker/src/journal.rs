@@ -54,6 +54,22 @@ pub struct Journal {
     acknowledged: Notify,
 }
 
+impl Journal {
+    pub(crate) async fn guardian_episodes(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar("SELECT state FROM guardian_episodes WHERE singleton = 1").fetch_optional(&self.pool).await?)
+    }
+
+    pub(crate) async fn save_guardian_episodes(&self, state: &[u8]) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO guardian_episodes (singleton, state) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET state = excluded.state",
+        )
+        .bind(state)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
 /// The last request after account-specific replay preparation. Contains no
 /// credential grant: pings must obtain a fresh grant for this exact target.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

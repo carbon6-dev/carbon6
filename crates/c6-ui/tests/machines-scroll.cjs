@@ -14,6 +14,20 @@ const layout = { tiles: [{ key: 2, columns: [{ key: 3, view: { view: 'workers' }
   cursor: 0, active: 3, used: 3, back: [], forward: [], stack: 0, minimized: false }],
 focus: 0, next: 4, full: false };
 
+const guardianCard = {
+  id: 491, realm: 'root', kind: 'follow_up', title: 'Review worker storage: Worker 1',
+  document: 'Synthetic worker inventory', context: {}, source: 'resource guardian', priority: 'normal',
+  state: 'open', count: 1, created_at: 1700000000000, updated_at: 1700000000000,
+  options: [{ label: 'Keep folders', does: 'Leave all reported folders untouched.' }],
+  presentation: {
+    question: 'How should we handle storage pressure on Worker 1?',
+    situation: 'Check [Machines](/admin/machines) and the [Owner session 1](/r/home/sessions/parent).',
+    impact: 'The worker may run out of space for builds.',
+    options: [{ label: 'Keep folders', does: 'Leave all reported folders untouched.' }],
+    recommendation: { option: 'Keep folders', why: 'The inventory is incomplete.', confidence: 'high' },
+  },
+};
+
 function polling() {
   const interval = window.setInterval.bind(window), clear = window.clearInterval.bind(window);
   const now = Date.now.bind(Date);
@@ -44,16 +58,17 @@ function sample(at, generation) {
       inodes_used: 50 }], sessions: [] };
 }
 
-async function check(browser, origin, engine, viewport) {
+async function check(browser, origin, engine, viewport, desktop = false) {
   const calls = [], pending = [], arrivals = [];
   let generation = 0, hold = false;
   const waitHeld = history => pending.some(call => call.history === history)
     ? Promise.resolve() : new Promise(resolve => arrivals.push({ history, resolve }));
   const f = await fixture(browser, origin, viewport, 'light',
-    { choice: 'off', effective: 'off', os: 'no-preference' }, () => {}, {}, {
+    { choice: 'off', effective: 'off', os: 'no-preference' }, () => {}, desktop ? { isMobile: false, hasTouch: false } : {}, {
       path: '/machines', ready: '[data-machine-card="head"]', layout, instrumentation: false,
       setup: async ({ page, context }) => {
         await page.addInitScript(polling);
+        await context.route('**/api/v1/decisions/491', route => route.fulfill({ json: guardianCard }));
         await context.route('**/api/v1/machines**', async route => {
           const url = new URL(route.request().url());
           if (url.pathname === '/api/v1/machines/head/disk_scan') return route.fulfill({ json: {
@@ -72,6 +87,10 @@ async function check(browser, origin, engine, viewport) {
               hostname: `machine-${i}.fixture`, version: `fixture-v${generation + 1}`,
               online: true, sample_secs: 15, last_sample: sample(at, generation),
               warnings: i ? [] : ['Disk space warning', 'Top disk consumer: /tmp/fixture-target (at least 4096 bytes, scan incomplete)'],
+              guardian: i === 1 && url.searchParams.get('realm') !== 'home' ? [
+                { id: 'fixture-episode', since_ms: 1700000000000, mount: '/synthetic', available: 4096,
+                  asked: ['parent'], owner_links: { parent: '/r/home/sessions/parent' }, card_id: 491 },
+              ] : [],
               update: i ? null : { machine: 'head', name: 'Head fixture', running: 'fixture', version: 'next',
                 state: 'failed', method: 'tarball', detail: 'fixture: insufficient disk space', updated_at: at },
               worker: null, head: null }));
@@ -85,7 +104,7 @@ async function check(browser, origin, engine, viewport) {
       },
     });
   const { page } = f;
-  const label = `${engine}-${viewport.width}x${viewport.height}`;
+  const label = `${engine}-${desktop ? 'desktop' : ''}${viewport.width}x${viewport.height}`;
   const phases = [];
   const snapshot = () => page.evaluate(() => {
     const s = window.__machineSnapshot;
@@ -236,9 +255,22 @@ async function check(browser, origin, engine, viewport) {
     // Investigation is a console-only action. Keep the realm's read-only
     // geometry assertions above, then navigate through the real console UI.
     await page.goto(`${origin}/admin/machines`, { waitUntil: 'domcontentloaded' });
+    const episode = page.locator('[data-machine-guardian-episode="fixture-episode"]');
+    await episode.getByText('Pressure since:', { exact: true }).waitFor();
+    await episode.getByText('4.0 KiB', { exact: true }).waitFor();
+    assert.equal(await episode.getByRole('link', { name: 'parent', exact: true }).getAttribute('href'), '/r/home/sessions/parent');
+    assert.equal(await episode.getByRole('link', { name: /Review worker storage/ }).getAttribute('href'), '/admin/decisions/491');
     await panel.getByRole('button', { name: "What's using the disk?", exact: true }).click();
     await panel.getByText('/synthetic/partial-output', { exact: true }).waitFor();
     await panel.getByText(/at least .*scan incomplete/).last().waitFor();
+    await episode.getByRole('link', { name: /Review worker storage/ }).click();
+    await page.getByRole('heading', { name: guardianCard.presentation.question, exact: true }).waitFor();
+    const card = page.locator('[data-decision-presentation]');
+    await card.getByRole('heading', { name: 'Impact' }).waitFor();
+    await card.getByRole('heading', { name: 'Options' }).waitFor();
+    await card.getByRole('heading', { name: 'Recommendation' }).waitFor();
+    assert.equal(await card.getByRole('link', { name: 'Machines' }).getAttribute('href'), '/admin/machines');
+    assert.equal(await card.getByRole('link', { name: 'Owner session 1' }).getAttribute('href'), '/r/home/sessions/parent');
     assert.deepEqual(f.errors, []);
     await evidence(true, null, final);
     console.log(`PASS ${engine} ${viewport.width}x${viewport.height}: held polling, scroll geometry, retained DOM, live metadata and chart paths`);
@@ -256,38 +288,27 @@ async function check(browser, origin, engine, viewport) {
   }
 }
 
-async function pressureBanner(browser, origin, engine, width) {
+async function quietOwnerNotice(browser, origin, engine, width) {
   const f = await fixture(browser, origin, { width, height: 700 }, 'light',
-    { choice: 'off', effective: 'off', os: 'no-preference' }, () => {}, {}, { instrumentation: false });
+    { choice: 'off', effective: 'off', os: 'no-preference' }, () => {}, { isMobile: false, hasTouch: false }, { instrumentation: false });
   try {
     const owner = session();
     const worker = { id: owner.worker_id, name: 'Warning fixture', hostname: 'fixture', os: 'linux',
       arch: 'x86_64', version: 'fixture', status: 'online', enrolled_at: 1, last_seen: 1 };
     const warning = 'Disk space warning on this worker. Review disk usage; no consumer has been identified.';
-    const banner = f.page.locator('[data-resource-guardian-warning]');
     f.setWorkers([{ ...worker, guardian_warning: warning }]);
-    await banner.waitFor();
-    assert.equal(await banner.textContent(), warning);
-    assert.equal(await banner.count(), 1, 'standalone session has exactly one pinned warning');
-    const box = await banner.boundingBox();
-    assert(box && box.x >= 0 && box.x + box.width <= width + 1, 'warning fits the viewport');
-    await banner.evaluate(el => {
-      const transcript = el.parentElement.querySelector('.overflow-y-auto');
-      if (!transcript || transcript.contains(el)) throw new Error('warning must be outside the transcript scroller');
-      transcript.scrollTop = transcript.scrollHeight;
-    });
-    assert(await banner.isVisible(), 'warning stays outside transcript scrolling');
-    f.setWorkers([worker]);
-    await banner.waitFor({ state: 'detached' });
-    f.setWorkers([{ ...worker, guardian_warning: warning }]);
-    await banner.waitFor();
-    await f.setState('idle', { on_head: true });
-    await banner.waitFor({ state: 'detached' });
-    await f.setState('idle', { on_head: false });
-    await banner.waitFor();
+    const summary = 'cleanup requested: about 3 GB of your build output on Warning fixture';
+    const instruction = 'Fixture instruction: inspect the build output and verify free space.';
+    const seq = f.send({ type: 'user', command_id: 'fixture-cleanup', command: 'machine-reclaim', text: `${summary}\n\n${instruction}` });
+    const row = f.page.locator(`#parent-e${seq}.c6-transcript-row`);
+    await row.getByText(summary, { exact: true }).waitFor();
+    assert(await row.getByRole('button', { name: 'Copy notice' }).count(), 'cleanup request uses quiet notice chrome');
+    assert.equal(await f.page.getByText(instruction, { exact: false }).count(), 0);
+    assert.equal(await f.page.getByText(warning, { exact: true }).count(), 0, 'legacy worker-wide warnings are not pinned');
+    assert.equal(await f.page.locator('[data-resource-guardian-warning]').count(), 0);
     assert.deepEqual(f.errors, []);
-    if (EVIDENCE) await f.page.screenshot({ path: path.join(EVIDENCE, `${engine}-${width}-guardian-warning.png`) });
-    console.log(`PASS ${engine} ${width}: pinned guardian warning, recovery and head exclusion`);
+    if (EVIDENCE) await f.page.screenshot({ path: path.join(EVIDENCE, `${engine}-${width}-guardian-owner-notice.png`) });
+    console.log(`PASS ${engine} ${width}: owner-only quiet guardian notice without agent prompt or pinned warning`);
   } finally { await f.context.close(); }
 }
 
@@ -301,8 +322,10 @@ if (require.main === module) (async () => {
       try {
         for (const width of [1280, 390]) {
           await within(`${engine} machines ${width}`, () => check(browser, origin, engine, { width, height: 700 }));
-          await within(`${engine} guardian warning ${width}`, () => pressureBanner(browser, origin, engine, width));
+          await within(`${engine} guardian notice ${width}`, () => quietOwnerNotice(browser, origin, engine, width));
         }
+        // A narrow real desktop browser is not the phone-emulation case above.
+        await within(`${engine} machines desktop390`, () => check(browser, origin, engine, { width: 390, height: 700 }, true));
       } finally { await browser.close(); }
     }
   } finally { server.close(); }

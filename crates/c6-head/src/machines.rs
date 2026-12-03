@@ -17,12 +17,14 @@ pub(crate) const MAX_SAMPLE_BYTES: usize = 128 * 1024;
 const MAX_QUERY_ROWS: usize = 16_384;
 const MAX_QUERY_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_QUERY_CHUNK: usize = 500;
-const GUARDIAN_PRESSURE_WARNING: &str = "This worker reported disk pressure. Session work may be affected.";
+const GUARDIAN_PRESSURE_WARNING: &str = "This worker reported resource pressure.";
 
+#[derive(PartialEq)]
 struct GuardianReport {
     critical: bool,
     message: String,
     folders: Vec<MachineBuildFolder>,
+    episode: MachineGuardian,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,7 +91,7 @@ pub struct Machines {
     tx: mpsc::Sender<(String, MachineSample)>,
     rx: Mutex<Option<mpsc::Receiver<(String, MachineSample)>>>,
     latest: Mutex<HashMap<String, Latest>>,
-    guardian: Mutex<HashMap<c6_core::WorkerId, GuardianReport>>,
+    guardian: Mutex<HashMap<c6_core::WorkerId, BTreeMap<String, GuardianReport>>>,
     maintenance_cursor: AtomicUsize,
     pub(crate) config: MachineConfig,
     started: Instant,
@@ -153,33 +155,66 @@ impl Machines {
         })
     }
 
-    /// Returns whether pressure is newly reported or has escalated to critical.
+    /// Returns whether the machine's observed guardian state changed.
     pub(crate) fn report_guardian_pressure(
         &self,
         worker: c6_core::WorkerId,
         critical: bool,
         message: String,
         mut folders: Vec<MachineBuildFolder>,
+        episode: Option<MachineGuardian>,
     ) -> bool {
         folders.sort_by_key(|folder| std::cmp::Reverse(folder.bytes));
         folders.truncate(10);
-        let prior = self.guardian.lock().unwrap().insert(worker, GuardianReport { critical, message, folders });
-        prior.is_none_or(|prior| critical && !prior.critical)
+        let mut guardian = self.guardian.lock().unwrap();
+        let reports = guardian.entry(worker).or_default();
+        let episode = episode.unwrap_or_else(|| MachineGuardian {
+            since_ms: reports.get("").map_or_else(c6_core::now_ms, |prior| prior.episode.since_ms),
+            ..Default::default()
+        });
+        // The empty key is reserved for pre-episode workers. Never let an old
+        // unscoped warning survive the first report from an upgraded worker.
+        if !episode.id.is_empty() {
+            reports.retain(|id, report| id == &episode.id || (!id.is_empty() && report.episode.mount != episode.mount));
+        }
+        let id = episode.id.clone();
+        let report = GuardianReport { critical, message, folders, episode };
+        if reports.get(&id) == Some(&report) {
+            return false;
+        }
+        reports.insert(id, report);
+        true
     }
 
-    pub(crate) fn clear_guardian_pressure(&self, worker: c6_core::WorkerId) -> bool {
-        self.guardian.lock().unwrap().remove(&worker).is_some()
+    pub(crate) fn clear_guardian_pressure(&self, worker: c6_core::WorkerId, episode_id: Option<&str>, mount: Option<&str>) -> bool {
+        let mut guardian = self.guardian.lock().unwrap();
+        if episode_id.is_none() && mount.is_none() {
+            return guardian.remove(&worker).is_some();
+        }
+        let Some(reports) = guardian.get_mut(&worker) else { return false };
+        let before = reports.len();
+        reports.retain(|id, report| !episode_id.is_none_or(|want| id == want) || !mount.is_none_or(|want| report.episode.mount == want));
+        let removed = reports.len() != before;
+        if reports.is_empty() {
+            guardian.remove(&worker);
+        }
+        removed
     }
 
     pub(crate) fn guardian_warning(&self, worker: c6_core::WorkerId) -> Option<String> {
         self.guardian.lock().unwrap().contains_key(&worker).then(|| GUARDIAN_PRESSURE_WARNING.to_owned())
     }
 
-    fn guardian_machine_warnings(&self, worker: c6_core::WorkerId, console: bool) -> Vec<String> {
+    fn guardian_machine_info(&self, worker: c6_core::WorkerId, console: bool) -> (Vec<String>, Vec<MachineGuardian>) {
         let reports = self.guardian.lock().unwrap();
-        let Some(report) = reports.get(&worker) else { return Vec::new() };
+        let Some(reports) = reports.get(&worker) else { return Default::default() };
         let mut warnings = vec![GUARDIAN_PRESSURE_WARNING.to_owned()];
-        if console {
+        let mut episodes = Vec::new();
+        if !console {
+            return (warnings, episodes);
+        }
+        for report in reports.values() {
+            episodes.push(report.episode.clone());
             warnings.push(report.message.clone());
             warnings.extend(report.folders.iter().map(|folder| {
                 format!(
@@ -191,7 +226,8 @@ impl Machines {
                 )
             }));
         }
-        warnings
+        episodes.sort_by(|a, b| (a.since_ms, &a.id).cmp(&(b.since_ms, &b.id)));
+        (warnings, episodes)
     }
 
     /// Never await telemetry on the worker-link ingest/acknowledgement path.
@@ -679,6 +715,7 @@ pub async fn inventory(st: &HeadState, caller: &crate::realms::Caller) -> anyhow
         last_sample,
         warnings,
         worker: None,
+        guardian: Vec::new(),
         update: by_machine.remove("head"),
         head: caller.realm.is_none().then(|| HeadMachineInfo {
             uptime_secs: st.machines.started.elapsed().as_secs(),
@@ -692,11 +729,15 @@ pub async fn inventory(st: &HeadState, caller: &crate::realms::Caller) -> anyhow
     for worker in visible {
         let id = worker.id.to_string();
         let (last_sample, mut warnings) = observation(&id);
-        if worker.status != c6_api::WorkerStatus::Revoked {
-            warnings.extend(st.machines.guardian_machine_warnings(c6_core::WorkerId(worker.id), caller.realm.is_none()));
-        }
+        let (guardian_warnings, guardian) = if worker.status != c6_api::WorkerStatus::Revoked {
+            st.machines.guardian_machine_info(c6_core::WorkerId(worker.id), caller.realm.is_none())
+        } else {
+            Default::default()
+        };
+        warnings.extend(guardian_warnings);
         result.push(Machine {
             update: by_machine.remove(&id),
+            guardian,
             id,
             name: worker.name.clone(),
             hostname: worker.hostname.clone(),
@@ -1140,17 +1181,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guardian_pressure_reports_detect_escalation() {
+    async fn guardian_pressure_reports_detect_episode_changes() {
         let (_temp, store) = store().await;
         let worker = c6_core::WorkerId(uuid::Uuid::nil());
-        let report = |critical| store.report_guardian_pressure(worker, critical, "Synthetic disk pressure".into(), Vec::new());
+        let report = |critical| store.report_guardian_pressure(worker, critical, "Synthetic disk pressure".into(), Vec::new(), None);
 
         assert!(report(false), "first warning is an onset");
         assert!(!report(false), "repeated warning is not an onset");
-        assert!(report(true), "a warning must not suppress the first critical notification");
+        assert!(report(true), "escalation is a change");
         assert!(!report(true), "repeated critical pressure is not an onset");
-        assert!(store.clear_guardian_pressure(worker));
+        assert!(store.clear_guardian_pressure(worker, None, None));
         assert!(report(true), "critical pressure can start a fresh episode");
+        let mut metadata = MachineGuardian { id: "fixture-episode".into(), since_ms: 42, mount: "/synthetic".into(), ..Default::default() };
+        let report = |episode| store.report_guardian_pressure(worker, true, "Synthetic disk pressure".into(), Vec::new(), Some(episode));
+        assert!(report(metadata.clone()));
+        assert!(!report(metadata.clone()));
+        metadata.asked.push("fixture-owner".into());
+        metadata.card_id = Some(491);
+        metadata.available = Some(200);
+        assert!(report(metadata.clone()), "handled-state metadata is a change even at the same severity");
+        assert!(!report(metadata));
     }
 
     #[tokio::test]

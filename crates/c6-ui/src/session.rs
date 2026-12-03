@@ -1278,7 +1278,6 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         <Show when=own_strip>
             <SessionStrip chrome />
         </Show>
-        <GuardianPressureBanner session=Signal::derive(move || own_session.get()) />
         <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <div class="relative flex min-h-0 flex-1 flex-col">
         // This overlay is outside ScrollBox: refreshing history cannot change
@@ -3368,7 +3367,6 @@ fn Transcript(
     let Feed { events, usage, spawns, streaming, queued, recovery, secrets, from, to, .. } = feed;
     let id = StoredValue::new(session.id.clone());
     let live = api::live();
-    let inline_session = chrome.is_none().then(|| StoredValue::new(session.clone()));
     let initially_lost = session.liveness_loss.is_some();
     let notice_blocked = Signal::derive(move || {
         !feed.synced.get()
@@ -3650,9 +3648,6 @@ fn Transcript(
     view! {
         // A long unbroken string (a path, a URL) wraps instead of widening it.
         <div class="flex flex-col gap-4 [overflow-wrap:anywhere]">
-            {inline_session.map(|initial| view! {
-                <GuardianPressureBanner session=Signal::derive(move || live.session(&id.get_value()).or_else(|| Some(initial.get_value()))) />
-            })}
             // Events are append-only: keyed by seq, each renders once, so
             // expanded cards stay open while the turn continues (a folded
             // turn's row too, as it opens and folds).
@@ -4389,21 +4384,6 @@ fn waiting_notices(evs: &[Event], now: i64) -> Vec<WaitingNotice> {
             })
         })
         .collect()
-}
-
-#[component]
-fn GuardianPressureBanner(session: Signal<Option<Session>>) -> impl IntoView {
-    let live = api::live();
-    let warning = Memo::new(move |_| {
-        let s = session.get().filter(|s| !s.on_head)?;
-        live.workers.with(|workers| workers.iter().find(|w| w.id == s.worker_id).and_then(|w| w.guardian_warning.clone()))
-    });
-    view! {
-        {move || warning.get().map(|message| view! {
-            <p class="shrink-0 border-b border-red-300 bg-red-50 px-4 py-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200"
-                role="alert" data-resource-guardian-warning="true">{message}</p>
-        })}
-    }
 }
 
 #[component]
@@ -5626,7 +5606,7 @@ pub(crate) fn too_large(held: &[c6_api::AttachmentUpload], adding: &[c6_api::Att
 /// Task-card attribution deliberately retains Unknown's action eligibility.
 fn own_message(kind: &EventKind) -> bool {
     matches!(kind, EventKind::User { command, from_session_id, delegated_by, origin, .. }
-        if command != "task-notification" && command != "stop-hook"
+        if command != "task-notification" && command != "stop-hook" && command != "machine-reclaim"
             && from_session_id.is_empty() && delegated_by.is_empty()
             && matches!(origin.as_deref(), None | Some(c6_api::MessageOrigin::Human | c6_api::MessageOrigin::Unknown
                 | c6_api::MessageOrigin::TaskCard | c6_api::MessageOrigin::TaskCardAnswer)))
@@ -5867,7 +5847,11 @@ fn memory_line(op: &str, id: &str, scope: &str, text: &str) -> AnyView {
 }
 
 fn can_anchor(kind: &EventKind) -> bool {
-    matches!(kind, EventKind::Assistant { .. } | EventKind::User { .. })
+    matches!(kind, EventKind::Assistant { .. }) || matches!(kind, EventKind::User { command, .. } if command != "machine-reclaim")
+}
+
+fn machine_reclaim_line(text: &str) -> AnyView {
+    notice_line(text.lines().next().unwrap_or_default(), "", "low")
 }
 
 /// Bounded plain text for the picker, never another markdown render of a message.
@@ -6151,6 +6135,7 @@ fn render_event(
         .into_any(),
         // From another session's agent (docs/background.md §6).
         EventKind::User { .. } if !person_bubble(&e.kind) => sender_message(session, e),
+        EventKind::User { command, text, .. } if command == "machine-reclaim" => machine_reclaim_line(text),
         EventKind::User { .. } => user_message(session, e),
         EventKind::Assistant { blocks, stop_reason, .. } => {
             let interrupted = stop_reason == "interrupted";
@@ -9524,6 +9509,18 @@ mod tests {
             assert!(error.contains("Build failed") && error.contains("text-red-700"), "{error}");
             assert!(error.contains("Output was truncated for the model."), "{error}");
             assert!(error.contains("<img") && error.contains("/image.png"), "keep the model's images: {error}");
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn machine_reclaim_notice_only_renders_the_summary() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let html = machine_reclaim_line("cleanup requested: about 3 GB on fixture\n\nInternal cleanup prompt").to_html();
+            assert!(html.contains("cleanup requested: about 3 GB on fixture"));
+            assert!(html.contains("Copy notice"));
+            assert!(!html.contains("Internal cleanup prompt"), "the prompt must not appear even in the copy control");
         });
     }
 

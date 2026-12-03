@@ -41,13 +41,16 @@ fn interval(worker: &Worker) -> Duration {
         .max(Duration::from_millis(10))
 }
 
+async fn persist_guardian(worker: &Worker) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(&*worker.resource_guardian.lock().unwrap())?;
+    worker.journal.save_guardian_episodes(&bytes).await
+}
+
 pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: CancellationToken) {
     let mut tick = tokio::time::interval(interval(&worker));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_cleanup = None;
     let usage = Arc::new(std::sync::Mutex::new(resource_usage::Inventory::default()));
-    // Clear a previous connection's report on the first healthy observation.
-    let mut critical_reported = true;
     loop {
         tokio::select! {
             biased;
@@ -92,52 +95,54 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
             }
             paths.push(std::env::temp_dir());
             let scoped = crate::resource_guardian::scoped_sample(&sample, &paths);
-            let forecast = worker.resource_guardian.lock().unwrap().sample_with_recovery(&scoped, &sample);
+            let forecasts = worker.resource_guardian.lock().unwrap().sample(&scoped, &sample);
+            // Persist identity/recovery before external effects when possible.
+            // A full journal must not hide critical pressure: owner delivery
+            // still requires its durable id, while review can proceed safely.
+            if let Err(error) = persist_guardian(&worker).await {
+                tracing::warn!(%error, "resource guardian episode checkpoint deferred");
+            }
             if let Some(advice) = worker.sessions.launch_pressure.machine_advice(&scoped) {
                 sample.pressure.insert(crate::resource_pressure::MACHINE_ADVISORY_KEY.into(), advice);
             }
             send_sample(&tx, &sample);
-            if forecast.recovered
-                && critical_reported
-                && worker.link.call("resource_guardian.pressure", serde_json::json!({"critical": false})).await.is_ok()
-            {
-                critical_reported = false;
-            }
-            if forecast.warning || forecast.critical {
-                let available = scoped.disks.iter().filter(|disk| disk.total > 0).map(|d| d.available).min();
-                tracing::info!(
-                    warning = forecast.warning,
-                    critical = forecast.critical,
-                    disk_critical = forecast.disk_critical,
-                    ?available,
-                    "resource guardian pressure observed; advancing consumer inventory"
-                );
+            for (mount, forecast) in forecasts {
+                let available = sample.disks.iter().find(|disk| disk.mount == mount && disk.total > 0).map(|disk| disk.available);
+                let episode = worker.resource_guardian.lock().unwrap().mount(&mount).episode(&mount, available);
+                if forecast.recovered
+                    && worker.link.call("resource_guardian.pressure", serde_json::json!({"critical": false, "mount": mount})).await.is_ok()
+                {
+                    worker.resource_guardian.lock().unwrap().mount(&mount).recovery_reported();
+                    let _ = persist_guardian(&worker).await;
+                }
+                if !(forecast.warning || forecast.critical) {
+                    continue;
+                }
                 let inventory = tokio::select! {
                     biased;
                     _ = stop.cancelled() => return,
-                    result = pressure_inventory(&worker, usage.clone(), sample.at_ms, available, forecast.disk_critical) => result,
+                    result = pressure_inventory(&worker, usage.clone(), sample.at_ms, available, forecast.disk_critical, &mount, &sample) => result,
                 };
                 if let Err(error) = inventory {
                     tracing::warn!(%error, "resource pressure inventory deferred");
-                    let notify = forecast.disk_critical && worker.resource_guardian.lock().unwrap().needs_critical_notice();
+                    let notify = forecast.disk_critical && worker.resource_guardian.lock().unwrap().mount(&mount).needs_critical_notice();
                     if worker.link.call("resource_guardian.pressure", serde_json::json!({"critical": forecast.disk_critical,
-                        "warning": true, "notify": notify,
+                        "warning": true, "notify": notify, "episode": episode,
                         "message": format!("Resource pressure: available bytes {available:?}; consumer inventory is unavailable"), "folders": []})).await.is_ok() && notify {
-                        worker.resource_guardian.lock().unwrap().critical_notified();
+                        worker.resource_guardian.lock().unwrap().mount(&mount).critical_notified();
+                        let _ = persist_guardian(&worker).await;
                     }
-                    if let Err(error) = pressure_review_unavailable(&worker).await {
+                    if let Err(error) = pressure_review_unavailable(&worker, &mount, available, forecast.disk_critical).await {
                         tracing::warn!(%error, "resource guardian could not request review of unavailable inventory");
                     }
                 }
-                critical_reported = true;
             }
             if last_cleanup.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(300)) {
                 last_cleanup = Some(tokio::time::Instant::now());
-                let available = crate::resource_guardian::disk_for(&scoped, &worker.state_dir).map(|disk| disk.available);
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return,
-                    result = maintain_build_folders(&worker, usage.clone(), available, forecast.warning || forecast.critical) => {
+                    result = maintain_build_folders(&worker) => {
                         if let Err(error) = result { tracing::debug!(%error, "build folder maintenance skipped"); }
                     }
                 }
@@ -154,6 +159,8 @@ async fn pressure_inventory(
     now_ms: i64,
     available: Option<u64>,
     critical: bool,
+    mount: &str,
+    sample: &MachineSample,
 ) -> anyhow::Result<()> {
     let worker_id = worker.identity.meta.worker_id.to_string();
     // A full filesystem may reject archive projection writes or backfill.
@@ -229,7 +236,14 @@ async fn pressure_inventory(
     .await?;
     // Generic small directories do not warrant a cleanup card. Marker-proven
     // output is retained even when small; incomplete sizes remain lower bounds.
-    let folders = pressure_folders(folders)?;
+    let folders = pressure_folders(
+        folders
+            .into_iter()
+            .filter(|folder| {
+                crate::resource_guardian::disk_for(sample, std::path::Path::new(&folder.path)).is_some_and(|disk| disk.mount == mount)
+            })
+            .collect(),
+    )?;
     let plan = crate::resource_guardian::plan(&folders);
     tracing::info!(
         consumers = folders.len(),
@@ -239,24 +253,26 @@ async fn pressure_inventory(
         "resource guardian consumer inventory advanced (partial sizes are lower bounds)"
     );
     {
-        let notify = critical && worker.resource_guardian.lock().unwrap().needs_critical_notice();
+        let notify = critical && worker.resource_guardian.lock().unwrap().mount(mount).needs_critical_notice();
         let message = format!(
             "{} disk/resource pressure: available bytes {available:?}. Top consumers (incomplete sizes are lower bounds):\n{}",
             if critical { "Critical" } else { "Warning" },
             crate::resource_guardian::listing(&folders)
         );
         let message: String = message.chars().take(1024).collect();
+        let episode = worker.resource_guardian.lock().unwrap().mount(mount).episode(mount, available);
         match worker
             .link
             .call(
                 "resource_guardian.pressure",
-                serde_json::json!({"critical": critical, "warning": true, "notify": notify, "message": message, "folders": folders}),
+                serde_json::json!({"critical": critical, "warning": true, "notify": notify, "message": message, "folders": folders, "episode": episode}),
             )
             .await
         {
             Ok(_) => {
                 if notify {
-                    worker.resource_guardian.lock().unwrap().critical_notified();
+                    worker.resource_guardian.lock().unwrap().mount(mount).critical_notified();
+                    persist_guardian(worker).await?;
                 }
             }
             Err(error) => tracing::warn!(%error, "resource guardian could not report pressure to Machines"),
@@ -264,7 +280,7 @@ async fn pressure_inventory(
     }
     if folders.is_empty() {
         tracing::info!("resource guardian no consumers identified yet; requesting pressure review without deletion options");
-        pressure_review_unavailable(worker).await?;
+        pressure_review_unavailable(worker, mount, available, critical).await?;
     }
     let mut review = plan.foreign;
     // Automatic maintenance may be busy or unable to write archive context.
@@ -272,11 +288,22 @@ async fn pressure_inventory(
     review.extend(plan.orphans);
     let mut escalated = Vec::new();
     for (session, owned) in &plan.sessions {
-        if worker.resource_guardian.lock().unwrap().needs_notice(session) {
-            let notice_id = worker.resource_guardian.lock().unwrap().notice_id(session, now_ms);
-            match worker.sessions.machine_reclaim_notice(session, &crate::resource_guardian::listing(owned), &notice_id).await {
+        if worker.resource_guardian.lock().unwrap().mount(mount).needs_notice(session) {
+            let notice_id = worker.resource_guardian.lock().unwrap().mount(mount).notice_id(session, now_ms);
+            // The command id is durable before delivery; a crash after actor
+            // acceptance retries that same id, which the actor deduplicates.
+            persist_guardian(worker).await?;
+            let bytes = owned.iter().fold(0u64, |sum, folder| sum.saturating_add(folder.bytes));
+            let summary = format!(
+                "cleanup requested: about {:.1} GB of your build output on {}",
+                bytes as f64 / 1_000_000_000.0,
+                worker.identity.meta.worker_name
+            );
+            let listing = format!("{summary}\n\n{}", crate::resource_guardian::listing(owned));
+            match worker.sessions.machine_reclaim_notice(session, &listing, &notice_id).await {
                 Ok(()) => {
-                    worker.resource_guardian.lock().unwrap().begin_followup(session, now_ms, available);
+                    worker.resource_guardian.lock().unwrap().mount(mount).begin_followup(session, now_ms, available);
+                    persist_guardian(worker).await?;
                     tracing::info!(%session, consumers = owned.len(), "resource guardian notified owner");
                 }
                 Err(error) => {
@@ -286,10 +313,12 @@ async fn pressure_inventory(
                 }
             }
         }
-        let followup_due = worker.resource_guardian.lock().unwrap().followup_due(session, now_ms, available);
+        let followup_due = worker.resource_guardian.lock().unwrap().mount(mount).followup_due(session, now_ms, available);
         if followup_due {
             review.extend(owned.iter().cloned());
             escalated.push(session.clone());
+        } else if critical {
+            review.extend(owned.iter().cloned());
         }
     }
     // One worker card includes all unowned and escalated owned consumers;
@@ -300,18 +329,29 @@ async fn pressure_inventory(
     // Sizes and completeness change throughout an incremental scan. Neither is
     // a new consumer or a new episode, so neither may re-arm a review card.
     let keys = reclaim_card_keys(&review);
-    let needs_unowned_card = keys.iter().any(|key| worker.resource_guardian.lock().unwrap().needs_card(key));
-    if !review.is_empty()
-        && needs_unowned_card
-        && worker.link.call("build_folders.cleanup_card", serde_json::json!({"folders": review})).await.is_ok()
-    {
-        let mut guardian = worker.resource_guardian.lock().unwrap();
-        for key in keys {
-            guardian.card_sent(&key);
+    let needs_unowned_card = keys.iter().any(|key| worker.resource_guardian.lock().unwrap().mount(mount).needs_card(key));
+    let critical_review = critical && worker.resource_guardian.lock().unwrap().mount(mount).needs_critical_review();
+    if !review.is_empty() && (needs_unowned_card || critical_review) {
+        let episode = worker.resource_guardian.lock().unwrap().mount(mount).episode(mount, available);
+        let card = worker
+            .link
+            .call(
+                "build_folders.cleanup_card",
+                serde_json::json!({"folders": review, "group": episode["id"], "episode": episode, "escalated": escalated, "critical": critical}),
+            )
+            .await?;
+        {
+            let mut guardians = worker.resource_guardian.lock().unwrap();
+            let guardian = guardians.mount(mount);
+            guardian.review_card(card["id"].as_i64(), critical);
+            for key in keys {
+                guardian.card_sent(&key);
+            }
+            for session in escalated {
+                guardian.card_sent(&session);
+            }
         }
-        for session in escalated {
-            guardian.card_sent(&session);
-        }
+        persist_guardian(worker).await?;
         tracing::info!(consumers = review.len(), "resource guardian requested cleanup review card");
     } else {
         tracing::info!(
@@ -320,16 +360,45 @@ async fn pressure_inventory(
             "resource guardian no new cleanup card (empty, already reviewed, or request failed)"
         );
     }
+    // Publish the completed handling state, rather than waiting another
+    // sampler interval before Machines can show owners and the review link.
+    let episode = worker.resource_guardian.lock().unwrap().mount(mount).episode(mount, available);
+    worker
+        .link
+        .call(
+            "resource_guardian.pressure",
+            serde_json::json!({
+                "critical": critical, "warning": true, "notify": false,
+                "message": "Storage is low. Owner sessions are handling their output; review the linked card if help is needed.",
+                "folders": folders, "episode": episode,
+            }),
+        )
+        .await?;
     Ok(())
 }
 
 /// A bounded or unavailable scan must never make observed pressure silent.
 /// This card offers no deletion, because no consumer has been identified.
-async fn pressure_review_unavailable(worker: &Worker) -> anyhow::Result<()> {
+async fn pressure_review_unavailable(worker: &Worker, mount: &str, available: Option<u64>, critical: bool) -> anyhow::Result<()> {
     const KEY: &str = "review:inventory-unavailable";
-    if worker.resource_guardian.lock().unwrap().needs_card(KEY) {
-        worker.link.call("build_folders.cleanup_card", serde_json::json!({"folders": [], "pressure": true, "group": KEY})).await?;
-        worker.resource_guardian.lock().unwrap().card_sent(KEY);
+    if worker.resource_guardian.lock().unwrap().mount(mount).needs_card(KEY)
+        || (critical && worker.resource_guardian.lock().unwrap().mount(mount).needs_critical_review())
+    {
+        let episode = worker.resource_guardian.lock().unwrap().mount(mount).episode(mount, available);
+        let card = worker
+            .link
+            .call(
+                "build_folders.cleanup_card",
+                serde_json::json!({"folders": [], "pressure": true, "group": episode["id"], "episode": episode, "critical": critical}),
+            )
+            .await?;
+        {
+            let mut guardians = worker.resource_guardian.lock().unwrap();
+            let guardian = guardians.mount(mount);
+            guardian.card_sent(KEY);
+            guardian.review_card(card["id"].as_i64(), critical);
+        }
+        persist_guardian(worker).await?;
         tracing::info!("resource guardian requested pressure review without identified consumers");
     }
     Ok(())
@@ -524,12 +593,7 @@ pub(crate) async fn remove_build_folders(worker: &Worker, params: serde_json::Va
     Ok(serde_json::to_value(result)?)
 }
 
-async fn maintain_build_folders(
-    worker: &Worker,
-    usage: Arc<std::sync::Mutex<resource_usage::Inventory>>,
-    available: Option<u64>,
-    pressure_warning: bool,
-) -> anyhow::Result<()> {
+async fn maintain_build_folders(worker: &Worker) -> anyhow::Result<()> {
     // Archive state belongs to the head, not the worker event stream. Refresh
     // before lifecycle exclusion so a slow head cannot block session starts.
     // A disconnected worker must not trust an old archive after an unarchive.
@@ -575,10 +639,6 @@ async fn maintain_build_folders(
         Ok::<_, anyhow::Error>((result, notice_sessions, scan.folders))
     })
     .await??;
-    let growth_warning = worker.resource_guardian.lock().unwrap().folders(c6_core::now_ms(), &result.2, available);
-    if growth_warning && !pressure_warning {
-        pressure_inventory(worker, usage, c6_core::now_ms(), available, false).await?;
-    }
     if let Some(notice) = result.0.notice {
         tracing::warn!(%notice, "automatic build folder cleanup");
         if worker.link.call("build_folders.cleaned", serde_json::json!({"message": notice})).await.is_err() {
@@ -1038,7 +1098,15 @@ mod tests {
             sampled = true;
         }
         assert!(sampled);
-        assert!(!worker.resource_guardian.lock().unwrap().sample(&MachineSample::default()).warning);
+        assert!(
+            worker
+                .resource_guardian
+                .lock()
+                .unwrap()
+                .sample(&MachineSample::default(), &MachineSample::default())
+                .iter()
+                .all(|(_, forecast)| !forecast.warning)
+        );
     }
 
     #[tokio::test]
@@ -1114,6 +1182,7 @@ mod tests {
                 .unwrap();
         }
         worker.set_machine_sampler(move || MachineSample {
+            at_ms: 1,
             disks: vec![c6_api::machines::MachineDisk { mount: "/".into(), total, available, ..Default::default() }],
             ..Default::default()
         });
@@ -1182,7 +1251,10 @@ mod tests {
             assert!(target.exists(), "advisory cards never delete external output");
         } else {
             assert_eq!(pressure_params["folders"], serde_json::json!([]));
-            assert_eq!(params, serde_json::json!({"folders": [], "pressure": true, "group": "review:inventory-unavailable"}));
+            assert_eq!(params["folders"], serde_json::json!([]));
+            assert_eq!(params["pressure"], true);
+            assert_eq!(params["group"], params["episode"]["id"]);
+            assert_eq!(params["episode"]["mount"], "/");
         }
         assert!(worker.sessions.role_guard.guard("ordinary").refusal("cargo build", &repository).is_none());
         worker.link.on_call_reply(c6_proto::HeadCallReply { id: card.id, result_json: b"null".to_vec(), ..Default::default() });

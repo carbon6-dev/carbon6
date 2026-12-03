@@ -157,9 +157,25 @@ pub struct Machine {
     pub warnings: Vec<String>,
     pub worker: Option<crate::Worker>,
     pub head: Option<HeadMachineInfo>,
+    /// Active guardian episodes, console-only (mounts and links are private).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guardian: Vec<MachineGuardian>,
     /// Latest self-update activity, console-only (detail can contain local paths).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<crate::MachineUpdate>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct MachineGuardian {
+    pub id: String,
+    pub since_ms: crate::UnixMs,
+    pub mount: String,
+    pub available: Option<u64>,
+    pub asked: Vec<String>,
+    pub owner_links: BTreeMap<String, String>,
+    pub card_id: Option<i64>,
 }
 
 fn default_sample_secs() -> u64 {

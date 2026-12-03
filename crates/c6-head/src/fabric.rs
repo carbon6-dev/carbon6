@@ -395,39 +395,72 @@ fn guardian_folders(params: &Value) -> anyhow::Result<Vec<MachineBuildFolder>> {
     Ok(folders)
 }
 
+fn guardian_episode_id(id: &Value) -> anyhow::Result<&str> {
+    id.as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+        .ok_or_else(|| bad_request("invalid guardian episode id"))
+}
+
+fn guardian_episode(params: &Value) -> anyhow::Result<Option<c6_api::machines::MachineGuardian>> {
+    let Some(value) = params.get("episode").filter(|v| !v.is_null()) else { return Ok(None) };
+    guardian_episode_id(&value["id"])?;
+    let episode: c6_api::machines::MachineGuardian =
+        serde_json::from_value(value.clone()).map_err(|_| bad_request("invalid guardian episode"))?;
+    if episode.since_ms <= 0
+        || episode.mount.is_empty()
+        || episode.mount.len() > 4096
+        || episode.card_id.is_some_and(|id| id <= 0)
+        || episode.asked.len() > 256
+        || episode.asked.iter().any(|id| !safe_session_id(id))
+    {
+        return Err(bad_request("invalid guardian episode metadata"));
+    }
+    Ok(Some(episode))
+}
+
+fn safe_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 async fn resource_guardian_pressure(st: &HeadState, from: WorkerId, params: &Value) -> anyhow::Result<Value> {
-    let worker = require_build_folder_worker(st, from).await?;
+    require_build_folder_worker(st, from).await?;
     let critical = params["critical"].as_bool().ok_or_else(|| bad_request("critical must be a boolean"))?;
     let warning =
         params.get("warning").map(|v| v.as_bool().ok_or_else(|| bad_request("warning must be a boolean"))).transpose()?.unwrap_or(false);
     if !critical && !warning {
-        if st.machines.clear_guardian_pressure(from) {
+        let id = params
+            .get("episode_id")
+            .or_else(|| params.get("episode").and_then(|episode| episode.get("id")))
+            .map(guardian_episode_id)
+            .transpose()?;
+        let mount = params
+            .get("mount")
+            .map(|value| value.as_str().filter(|s| !s.is_empty() && s.len() <= 4096).ok_or_else(|| bad_request("invalid guardian mount")))
+            .transpose()?;
+        if st.machines.clear_guardian_pressure(from, id, mount) {
             st.registry.bump();
         }
         return Ok(Value::Null);
     }
-    let notify =
-        params.get("notify").map(|v| v.as_bool().ok_or_else(|| bad_request("notify must be a boolean"))).transpose()?.unwrap_or(true);
     let message = params["message"]
         .as_str()
         .map(str::trim)
         .filter(|m| !m.is_empty() && m.len() <= 4096)
         .ok_or_else(|| bad_request("pressure message is required"))?;
     let folders = guardian_folders(params)?;
-    let onset = st.machines.report_guardian_pressure(from, critical, message.to_owned(), folders);
-    if onset {
-        st.registry.bump();
+    let mut episode = guardian_episode(params)?;
+    if let Some(episode) = &mut episode {
+        // Links are head-authored, never accepted from telemetry.
+        episode.owner_links.clear();
+        for id in &episode.asked {
+            if let Some(session) = st.store.session(id).await?.filter(|session| session.worker_id == from.to_string()) {
+                let place = if session.realm == crate::realms::ROOT { "/admin".into() } else { format!("/r/{}", session.realm) };
+                episode.owner_links.insert(id.clone(), format!("{place}/sessions/{id}"));
+            }
+        }
     }
-    if onset && notify && critical {
-        st.notifier.send(crate::notify::Note {
-            event: "failed",
-            title: format!("Critical disk pressure on {}", worker.name),
-            message: message.to_owned(),
-            priority: "high",
-            labels: serde_json::from_str(&worker.labels).unwrap_or_default(),
-            path: Some("/machines".into()),
-            ..Default::default()
-        });
+    if st.machines.report_guardian_pressure(from, critical, message.to_owned(), folders, episode) {
+        st.registry.bump();
     }
     Ok(Value::Null)
 }
@@ -477,6 +510,7 @@ fn cleanup_selection<'a>(folders: &'a [MachineBuildFolder], numbers: &str) -> an
 async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Value) -> anyhow::Result<Value> {
     let worker = require_build_folder_worker(st, from).await?;
     let folders = guardian_folders(params)?;
+    let episode = guardian_episode(params)?;
     if folders.is_empty() && params["pressure"].as_bool() != Some(true) {
         return Err(bad_request("invalid cleanup inventory"));
     }
@@ -486,7 +520,7 @@ async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Valu
     } else if actionable {
         "To permanently remove specific Cargo build output, enter the numbers marked **removable** and choose **Remove selected folders**. The worker checks the paths and whether they are in use again before removing them."
     } else {
-        "No folders in this report qualify for removal from this card."
+        "No folders in this report qualify for removal from this card. Use Machines to investigate before removing anything yourself."
     };
     let document = format!(
         "Worker storage needs review. Nothing listed here was automatically deleted. {instructions}\n\n{}",
@@ -506,11 +540,20 @@ async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Valu
             .join("\n")
     );
     let mut options = Vec::new();
+    let mut presented = Vec::new();
     let mut form = Vec::new();
     if actionable {
         options.push(c6_api::DecisionOption {
             label: CLEANUP_REMOVE.into(),
             does: "Permanently remove only the selected Cargo output after the worker rechecks each path.".into(),
+        });
+        presented.push(c6_api::DecisionPresentationOption {
+            label: CLEANUP_REMOVE.into(),
+            does: "Enter the numbers marked **removable** in Details. The worker rechecks each selected folder before removal.".into(),
+            pros: vec!["Can free space without touching the other reported folders.".into()],
+            cons: vec!["Removed build output may need to be rebuilt.".into()],
+            reversible: Some(c6_api::DecisionReversibility::No),
+            ..Default::default()
         });
         form.push(c6_api::FormField {
             // An already rendered card must never select a different folder
@@ -522,6 +565,65 @@ async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Valu
         });
     }
     options.push(c6_api::DecisionOption { label: CLEANUP_KEEP.into(), does: "Leave every folder untouched.".into() });
+    presented.push(c6_api::DecisionPresentationOption {
+        label: CLEANUP_KEEP.into(),
+        does: "Leave every reported folder untouched and close this card.".into(),
+        pros: vec!["Nothing is deleted by this decision.".into()],
+        cons: vec!["Does not free space; investigation or manual cleanup may still be needed.".into()],
+        ..Default::default()
+    });
+    let mut situation = "The worker reported storage pressure. Check [Machines](/admin/machines) for current readings.".to_owned();
+    if params["critical"].as_bool() == Some(true) {
+        situation.push_str(" Space is critically low; writes may fail now.");
+    }
+    if params["escalated"].as_array().is_some_and(|owners| !owners.is_empty()) {
+        situation
+            .push_str(" Owner sessions were asked to clean up, but free space did not increase by the follow-up. Your review is needed.");
+    } else if episode.as_ref().is_none_or(|episode| episode.asked.is_empty()) {
+        situation.push_str(" No owner session is handling the reported space; your review is needed.");
+    }
+    if let Some(available) = episode.as_ref().and_then(|e| e.available) {
+        situation.push_str(&format!(" The affected filesystem had {available} bytes available at the last reading."));
+    }
+    if let Some(episode) = &episode {
+        let mut owners = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let worker_id = from.to_string();
+        for id in &episode.asked {
+            if seen.insert(id)
+                && let Some(session) = st.store.session(id).await?.filter(|s| s.worker_id == worker_id)
+            {
+                let place = if session.realm == crate::realms::ROOT { "/admin".into() } else { format!("/r/{}", session.realm) };
+                owners.push(format!("{place}/sessions/{id}"));
+            }
+        }
+        if !owners.is_empty() {
+            situation.push_str("\n\nAsked to free space: ");
+            situation.push_str(
+                &owners.iter().enumerate().map(|(i, url)| format!("[Owner session {}]({url})", i + 1)).collect::<Vec<_>>().join(", "),
+            );
+            situation.push('.');
+        }
+    }
+    let presentation = c6_api::DecisionPresentation {
+        question: format!("How should we handle storage pressure on {}?", worker.name),
+        situation,
+        impact: "The worker may run out of space for builds and other writes. No folders were removed by this card.".into(),
+        options: presented,
+        recommendation: Some(c6_api::DecisionRecommendation {
+            option: Some(if actionable { CLEANUP_REMOVE } else { CLEANUP_KEEP }.into()),
+            why: if actionable {
+                "Remove only output you recognize and can afford to rebuild. If unsure, leave it untouched and inspect Machines first."
+            } else {
+                "The inventory does not support safe removal from this card. Check Machines for current readings and investigate locally."
+            }
+            .into(),
+            confidence: if actionable { c6_api::DecisionConfidence::Medium } else { c6_api::DecisionConfidence::High },
+        }),
+        default_if_unanswered: "This card will not remove anything without your approval.".into(),
+        details: document.clone(),
+        ..Default::default()
+    };
     // A worker can report separate subsets (e.g. one owner's inventory and
     // unattributed output); refreshing one must not overwrite another.
     let reference = match params.get("group") {
@@ -536,9 +638,12 @@ async fn build_folder_cleanup_card(st: &HeadState, from: WorkerId, params: &Valu
         kind: "follow_up".into(),
         title: format!("Review worker storage: {}", worker.name),
         document,
+        presentation: Some(presentation),
         source: "resource guardian".into(),
+        priority: if params["critical"].as_bool() == Some(true) { "high" } else { "normal" }.into(),
         group: reference.clone(),
-        context: json!({"worker_id": from.to_string(), "folders": folders}),
+        context: json!({"worker_id": from.to_string(), "folders": folders,
+            "worker_labels": serde_json::from_str::<Vec<String>>(&worker.labels).unwrap_or_default()}),
         options,
         form,
         ..Default::default()
@@ -816,7 +921,9 @@ mod tests {
         let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
         let st = &head.state;
         let worker = guardian_worker(st).await;
-        let mut report = json!({"critical": true, "message": "Synthetic threshold", "folders": [
+        let mut report = json!({"critical": true, "message": "Synthetic threshold", "episode": {
+            "id": "synthetic-episode-1", "since_ms": 1000, "mount": "/synthetic", "available": 20, "asked": ["synthetic-owner"]
+        }, "folders": [
             synthetic_folder("/synthetic/first", 5, false, false), synthetic_folder("/synthetic/largest", 20, true, false)
         ]});
         assert!(handle(st, worker, "resource_guardian.pressure", report.clone()).await.is_err());
@@ -836,40 +943,77 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async { axum::serve(listener, hook).await.unwrap() });
+        st.store.set_setting(crate::notify::PUBLIC_URL, "https://console.example.test").await.unwrap();
         st.store
             .set_setting(
                 crate::notify::CHANNELS,
-                &json!([{"name":"synthetic-guardian", "kind":"webhook", "url":url, "events":["failed"]}]).to_string(),
+                &json!([{"name":"synthetic-guardian", "kind":"webhook", "url":url, "events":["failed", "decision"]}]).to_string(),
             )
             .await
             .unwrap();
         handle(st, worker, "resource_guardian.pressure", report.clone()).await.unwrap();
-        let onset = c6_testkit::within("critical guardian notification", received.recv()).await.unwrap();
-        assert_eq!(onset["title"], "Critical disk pressure on synthetic-worker");
-        assert_eq!(onset["priority"], "high");
         let console = crate::realms::Caller::root();
-        let warnings = async |caller: &crate::realms::Caller| {
-            crate::machines::inventory(st, caller).await.unwrap().into_iter().find(|m| m.id == worker.to_string()).unwrap().warnings
+        let machine = async |caller: &crate::realms::Caller| {
+            crate::machines::inventory(st, caller).await.unwrap().into_iter().find(|m| m.id == worker.to_string()).unwrap()
         };
-        let displayed = warnings(&console).await;
-        assert!(displayed[2].contains("/synthetic/largest"));
-        let scoped = warnings(&crate::realms::Caller::in_realm(crate::realms::HOME)).await;
-        assert_eq!(scoped.len(), 1);
-        assert!(!scoped[0].contains("Synthetic threshold"));
-        assert!(crate::api::workers_snapshot(st).await.unwrap().iter().any(|w| w.id == worker.0 && w.guardian_warning.is_some()));
+        let displayed = machine(&console).await;
+        assert!(displayed.warnings[2].contains("/synthetic/largest"));
+        assert_eq!(displayed.guardian[0].since_ms, 1000);
+        assert_eq!(displayed.guardian[0].asked, ["synthetic-owner"]);
+        let scoped = machine(&crate::realms::Caller::in_realm(crate::realms::HOME)).await;
+        assert_eq!(scoped.warnings.len(), 1);
+        assert!(!scoped.warnings[0].contains("Synthetic threshold"));
+        assert!(scoped.guardian.is_empty());
+
+        sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at) VALUES ('synthetic-owner', ?, 'Owner fixture', '', 'cc', 'test', 'idle', 1, 1)")
+            .bind(worker.to_string()).execute(st.store.pool()).await.unwrap();
+        let request = json!({"folders": report["folders"], "episode": report["episode"], "group": "synthetic-episode-1"});
+        let card = handle(st, worker, "build_folders.cleanup_card", request.clone()).await.unwrap();
+        let card_id = card["id"].as_i64().unwrap();
+        let card_link = format!("https://console.example.test/admin/decisions/{card_id}");
+        let decision = crate::decisions::get(st, card_id).await.unwrap().unwrap();
+        let case = decision.presentation.unwrap();
+        assert!(case.question.contains("synthetic-worker"));
+        assert!(case.situation.contains("[Machines](/admin/machines)"));
+        assert!(case.situation.contains("[Owner session 1](/r/home/sessions/synthetic-owner)"));
+        assert!(case.situation.contains("20 bytes available"));
+        assert!(!case.impact.is_empty());
+        assert_eq!(case.options.len(), 2);
+        assert_eq!(case.recommendation.unwrap().option.as_deref(), Some(CLEANUP_REMOVE));
+        let note = c6_testkit::within("guardian decision notification", received.recv()).await.unwrap();
+        assert_eq!(note["title"], "Decision needed: Review worker storage: synthetic-worker");
+        assert_eq!(note["session_url"].as_str(), Some(card_link.as_str()));
+        assert!(note["approve_url"].is_null());
+        assert_eq!(handle(st, worker, "build_folders.cleanup_card", request.clone()).await.unwrap()["id"], card["id"]);
+        let mut critical_review = request;
+        critical_review["critical"] = json!(true);
+        assert_eq!(handle(st, worker, "build_folders.cleanup_card", critical_review.clone()).await.unwrap()["id"], card["id"]);
+        let urgent = c6_testkit::within("guardian critical escalation", received.recv()).await.unwrap();
+        assert_eq!(urgent["priority"], "high");
+        assert!(urgent["message"].as_str().unwrap().contains("critically low"));
+        assert_eq!(handle(st, worker, "build_folders.cleanup_card", critical_review).await.unwrap()["id"], card["id"]);
+
         handle(st, worker, "resource_guardian.pressure", report.clone()).await.unwrap();
         report["message"] = json!("Refreshed synthetic inventory");
-        report["notify"] = json!(false);
+        report["episode"]["card_id"] = json!(card_id);
         handle(st, worker, "resource_guardian.pressure", report.clone()).await.unwrap();
-        assert!(warnings(&console).await.iter().any(|w| w == "Refreshed synthetic inventory"));
-        handle(st, worker, "resource_guardian.pressure", json!({"critical": false})).await.unwrap();
-        assert!(warnings(&console).await.is_empty());
-        assert!(st.machines.guardian_warning(worker).is_none());
-        report["message"] = json!("Second synthetic episode");
-        report["notify"] = json!(true);
+        let refreshed = machine(&console).await;
+        assert!(refreshed.warnings.iter().any(|w| w == "Refreshed synthetic inventory"));
+        assert_eq!(refreshed.guardian[0].card_id, Some(card_id));
+        report["episode"] = json!({"id": "synthetic-episode-2", "since_ms": 2000, "mount": "/another", "available": 0});
         handle(st, worker, "resource_guardian.pressure", report).await.unwrap();
-        let next = c6_testkit::within("guardian notification after recovery", received.recv()).await.unwrap();
-        assert_eq!(next["message"], "Second synthetic episode", "neither duplicate nor silent refresh produced a notification");
+        assert_eq!(machine(&console).await.guardian.len(), 2);
+        handle(st, worker, "resource_guardian.pressure", json!({"critical": false, "mount": "/synthetic"})).await.unwrap();
+        let remaining = machine(&console).await;
+        assert_eq!(remaining.guardian.len(), 1);
+        assert_eq!(remaining.guardian[0].available, Some(0));
+        assert_eq!(remaining.guardian[0].mount, "/another");
+        handle(st, worker, "resource_guardian.pressure", json!({"critical": false, "mount": "/another"})).await.unwrap();
+        assert!(machine(&console).await.warnings.is_empty());
+        assert!(st.machines.guardian_warning(worker).is_none());
+        st.notifier.send(crate::notify::Note { event: "decision", title: "guardian barrier".into(), ..Default::default() });
+        let next = c6_testkit::within("guardian notification barrier", received.recv()).await.unwrap();
+        assert_eq!(next["title"], "guardian barrier", "card refresh and ordinary telemetry must not notify");
         server.abort();
     }
 

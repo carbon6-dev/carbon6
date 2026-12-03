@@ -233,10 +233,12 @@ async fn open_replacing(
     if let Some(id) = same {
         let _guard = crate::card_chat::lock(st, id).await;
         if reference.starts_with(crate::fabric::CLEANUP_REFERENCE) {
+            let prior_priority = get(st, id).await?.map(|decision| decision.priority);
             // Keep the display, inventory, and selection revision together.
             // An answer uses the same lock while it spends the selection.
             let updated = sqlx::query(
-                "UPDATE decisions SET count = count + 1, updated_at = MAX(?, updated_at + 1), document = ?, context = ?, options = ?, form = ? \
+                "UPDATE decisions SET count = count + 1, updated_at = MAX(?, updated_at + 1), document = ?, context = ?, options = ?, form = ?, \
+                 priority = CASE WHEN priority = 'high' THEN priority ELSE ? END \
                  WHERE id = ? AND state IN ('open', 'snoozed')",
             )
             .bind(now)
@@ -244,13 +246,18 @@ async fn open_replacing(
             .bind(&context)
             .bind(serde_json::to_string(&d.options)?)
             .bind(serde_json::to_string(&d.form)?)
+            .bind(priority)
             .bind(id)
             .execute(&st.store.pool)
             .await?;
             if updated.rows_affected() > 0 {
                 st.registry.bump();
                 st.attention.changed();
-                return get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"));
+                let updated = get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"))?;
+                if priority == "high" && prior_priority.as_deref() != Some("high") {
+                    announce(st, &updated, reference).await;
+                }
+                return Ok(updated);
             }
             // This card was answered while the refresh waited; open a new one.
         } else {
@@ -338,7 +345,15 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
         event: "decision",
         title: format!("Decision needed: {}", d.title),
         message: if cleanup {
-            "Review the storage inventory in Decisions in your console.".into()
+            d.presentation
+                .as_ref()
+                .map(|p| {
+                    format!(
+                        "{}\n\n{}\n\nOpen the review card to choose output to remove, or keep it and investigate Machines.",
+                        p.situation, p.impact
+                    )
+                })
+                .unwrap_or_else(|| "Storage is low. Review the storage inventory in Decisions and Machines in your console.".into())
         } else {
             d.document.chars().take(600).collect()
         },
@@ -347,8 +362,10 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
         // an actionable notification bearer link.
         session_id: actionable.then(|| "dc:".to_owned()),
         call_id: actionable.then(|| d.id.to_string()),
-        labels: Vec::new(),
-        path: None,
+        labels: if cleanup { serde_json::from_value(d.context["worker_labels"].clone()).unwrap_or_default() } else { Vec::new() },
+        // Cleanup requires the console's authenticated origin. Link to the
+        // actual card without minting an approval bearer for file deletion.
+        path: cleanup.then(|| format!("/admin/decisions/{}", d.id)),
     });
 }
 

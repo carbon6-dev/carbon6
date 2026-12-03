@@ -5586,7 +5586,9 @@ impl Actor {
                         }
                     }
                     Some(ActorMsg::MachineReclaim { folders, command_id, reply }) => {
+                        let summary = folders.lines().next().filter(|line| line.starts_with("cleanup requested:"));
                         let prompt = spec_prompt(&self.spec, "machine.reclaim", c6_api::prompts::MACHINE_RECLAIM).replace("{{folders}}", &folders);
+                        let prompt = summary.map_or_else(|| prompt.clone(), |summary| format!("{summary}\n\n{prompt}"));
                         let input = PendingInput {
                             command_id,
                             text: prompt, command: "machine-reclaim".into(), ..Default::default()
@@ -12664,7 +12666,8 @@ mod notice_tests {
         let (_dir, manager, mock) = idle_session().await;
         mock.push(c6_testkit::Reply::Text("Reviewed the synthetic Cargo output.".into()));
         let command_id = "machine-reclaim:synthetic-episode";
-        let folders = "synthetic Cargo output; preserve adjacent results";
+        let folders =
+            "cleanup requested: about 1.0 GB of your build output on synthetic-worker\n\nsynthetic Cargo output; preserve adjacent results";
         manager.machine_reclaim_notice("held", folders, command_id).await.unwrap();
         let queued = manager.journal.events_after("held", 0, u32::MAX).await.unwrap();
         assert!(queued.iter().any(|e| matches!(&e.kind,
@@ -12680,6 +12683,15 @@ mod notice_tests {
             })
             .count();
         assert_eq!(receipts, 1);
+        let users: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                Some(session_event::Kind::User(user)) if user.command_id == command_id => Some(user),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users.len(), 1, "one owner-visible transcript entry per episode");
+        assert!(users[0].text.starts_with("cleanup requested: about 1.0 GB"));
         assert!(request.contains(folders));
     }
 

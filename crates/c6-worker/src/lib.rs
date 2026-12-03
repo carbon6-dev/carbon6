@@ -97,7 +97,7 @@ pub struct Overrides {
 /// Everything a running worker shares between its connection and sessions.
 pub struct Worker {
     _role_guard_server: role_guard_bridge::Server,
-    resource_guardian: Mutex<resource_guardian::Guardian>,
+    resource_guardian: Mutex<resource_guardian::Guardians>,
     machine_sampler: Arc<Mutex<machines::SampleFn>>,
     machine_sampling: Arc<tokio::sync::Semaphore>,
     machine_sample_secs: std::sync::atomic::AtomicU64,
@@ -179,9 +179,11 @@ impl Worker {
         if let Err(error) = attachments::prune(state_dir, &journal).await {
             tracing::warn!(?error, "could not clean up evicted sessions' attachments");
         }
+        let guardian_state = journal.guardian_episodes().await?;
+        let resource_guardian = resource_guardian::Guardians::open(state_dir, guardian_state.as_deref())?;
         let worker = Arc::new(Self {
             _role_guard_server: role_guard_server,
-            resource_guardian: Mutex::new(resource_guardian::Guardian::open(state_dir)),
+            resource_guardian: Mutex::new(resource_guardian),
             machine_sampler: Arc::new(Mutex::new(machines::sampler())),
             machine_sampling: Arc::new(tokio::sync::Semaphore::new(1)),
             machine_sample_secs: std::sync::atomic::AtomicU64::new(0),

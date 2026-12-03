@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use c6_api::machines::{Machine, MachineBuildFolder, MachineDiskScan, MachineSample};
+use c6_api::machines::{Machine, MachineBuildFolder, MachineDiskScan, MachineGuardian, MachineSample};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::Value;
@@ -299,7 +299,8 @@ fn MachineCard(machine: Signal<Machine>, selected: RwSignal<String>) -> impl Int
         end.set(until);
     });
     view! {
-        <button class="min-w-0 space-y-3 rounded-lg border border-zinc-200 bg-white p-4 text-left hover:border-sky-500 aria-pressed:border-sky-500 aria-pressed:bg-sky-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-sky-500 dark:aria-pressed:bg-sky-950"
+        <div class="flex min-w-0 flex-col gap-2">
+        <button class="min-w-0 grow space-y-3 rounded-lg border border-zinc-200 bg-white p-4 text-left hover:border-sky-500 aria-pressed:border-sky-500 aria-pressed:bg-sky-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-sky-500 dark:aria-pressed:bg-sky-950"
             data-machine-card=id.get_value()
             aria-pressed=move || selected.get() == id.get_value()
             on:click=move |_| selected.set(id.get_value())>
@@ -326,6 +327,29 @@ fn MachineCard(machine: Signal<Machine>, selected: RwSignal<String>) -> impl Int
             <p class=move || if stale() { "text-xs text-amber-700 dark:text-amber-400" } else { "text-xs text-muted" }>{sampled}{move || stale().then_some(" · stale / offline")}</p>
             {move || machine.with(|m| m.warnings.iter().map(|w| view! { <p class="text-xs text-amber-700 dark:text-amber-400">{w.clone()}</p> }).collect_view())}
         </button>
+        {move || machine.with(|m| m.guardian.iter().cloned().map(guardian_episode).collect_view())}
+        </div>
+    }
+}
+
+fn guardian_episode(episode: MachineGuardian) -> impl IntoView {
+    view! {
+        <dl data-machine-guardian-episode=episode.id class="space-y-1 rounded-md border border-amber-200 p-2 text-xs dark:border-amber-900">
+            {(!episode.mount.is_empty()).then(|| view! { <div class="break-all"><dt class="inline font-medium">"Filesystem: "</dt><dd class="inline">{episode.mount}</dd></div> })}
+            <div><dt class="inline font-medium">"Pressure since: "</dt><dd class="inline">{crate::when::full(episode.since_ms)}</dd></div>
+            <div><dt class="inline font-medium">"Free space: "</dt><dd class="inline">{episode.available.map(bytes).unwrap_or_else(|| "Unknown".into())}</dd></div>
+            <div><dt class="inline font-medium">"Asked to free space: "</dt><dd class="inline-flex flex-wrap gap-x-2">
+                {episode.asked.is_empty().then_some("No session reported")}
+                {episode.asked.iter().map(|id| match episode.owner_links.get(id) {
+                    Some(url) => view! { <a href=url.clone() class="underline break-all">{id.clone()}</a> }.into_any(),
+                    None => view! { <span>{id.clone()}</span> }.into_any(),
+                }).collect_view()}
+            </dd></div>
+            <div><dt class="inline font-medium">"Decision card: "</dt><dd class="inline">
+                {episode.card_id.map(|id| view! { <Go to={View::Decision { id }} class="underline">{format!("Review worker storage (#{id})")}</Go> })}
+                {episode.card_id.is_none().then_some("None reported")}
+            </dd></div>
+        </dl>
     }
 }
 
