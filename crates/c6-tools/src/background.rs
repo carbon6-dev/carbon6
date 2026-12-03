@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -149,8 +149,10 @@ pub struct BackgroundProc {
     finished_elapsed: Mutex<Option<Duration>>,
     /// Set by kill: by whom.
     stopped: Mutex<Option<TaskState>>,
-    /// Number of shell output pipes that reached their end.
+    /// Readers whose drain finished (EOF, or explicitly incomplete output).
     eof: AtomicUsize,
+    eof_changed: tokio::sync::Notify,
+    output_incomplete: AtomicBool,
     /// On an SSH target: where it recorded its process group there.
     remote: Option<(Arc<crate::remote::SshHost>, String)>,
     progress: Mutex<Option<(String, Arc<crate::subscriptions::Subscriptions>)>>,
@@ -201,6 +203,8 @@ impl BackgroundProc {
             finished_elapsed: Mutex::new(None),
             stopped: Mutex::new(None),
             eof: AtomicUsize::new(0),
+            eof_changed: tokio::sync::Notify::new(),
+            output_incomplete: AtomicBool::new(false),
             remote: None,
             progress: Mutex::default(),
         }
@@ -217,6 +221,28 @@ impl BackgroundProc {
         drop(out);
         if let Some((id, events)) = self.progress.lock().unwrap().as_ref() {
             events.output(id, &String::from_utf8_lossy(bytes));
+        }
+    }
+
+    fn reader_finished(&self) {
+        self.eof.fetch_add(1, Ordering::Release);
+        self.eof_changed.notify_one();
+    }
+
+    async fn wait_for_readers(&self) {
+        while self.eof.load(Ordering::Acquire) != 2 {
+            self.eof_changed.notified().await;
+        }
+    }
+
+    /// File-backed held tasks have no pipe HUP to observe. Preserve the
+    /// historical exit-file boundary, but label surviving writers honestly.
+    fn stop_held_descendants(&self) {
+        if let Some(pg) = self.pgid
+            && killpg(pg, None).is_ok()
+        {
+            let _ = killpg(pg, Signal::SIGKILL);
+            self.output_incomplete.store(true, Ordering::Release);
         }
     }
 
@@ -266,35 +292,108 @@ struct HeldMeta {
     pgid: i32,
 }
 
+/// New wrappers rename a complete marker into place. The newline check also
+/// avoids accepting an empty/partial marker from a pre-upgrade wrapper.
+fn held_exit(code: &std::path::Path) -> Option<i32> {
+    let text = std::fs::read_to_string(code).ok()?;
+    text.strip_suffix('\n')?.trim().parse().ok()
+}
+
 /// Follows a held command's output file as it grows, until its exit code is
-/// written (or its process group is gone), then reads what is left.
+/// written (or its process group is gone), then reads that final file snapshot.
+/// Unlike pipe EOF, a regular file cannot prove all inherited writers closed.
 fn follow(path: std::path::PathBuf, code: std::path::PathBuf, pgid: Option<Pid>, proc: Arc<BackgroundProc>, is_stderr: bool) {
     std::thread::spawn(move || {
         let Ok(mut f) = std::fs::File::open(&path) else {
-            proc.eof.fetch_add(1, Ordering::Release);
+            proc.output_incomplete.store(true, Ordering::Release);
+            proc.reader_finished();
             return;
         };
         let mut buf = [0u8; 16 * 1024];
+        let mut read = 0u64;
+        let mut end = None;
         loop {
-            match f.read(&mut buf) {
-                Ok(n) if n > 0 => proc.push_output(&buf[..n], is_stderr),
-                _ => {
-                    let gone = pgid.is_some_and(|g| nix::sys::signal::kill(g, None).is_err());
-                    if code.exists() || gone {
-                        while let Ok(n) = f.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            proc.push_output(&buf[..n], is_stderr);
-                        }
+            if end.is_none() && (held_exit(&code).is_some() || pgid.is_some_and(|g| killpg(g, None).is_err())) {
+                match f.metadata() {
+                    Ok(meta) => end = Some(meta.len()),
+                    Err(_) => {
+                        proc.output_incomplete.store(true, Ordering::Release);
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            let len = end.map_or(buf.len(), |end| end.saturating_sub(read).min(buf.len() as u64) as usize);
+            if len == 0 {
+                break;
+            }
+            match f.read(&mut buf[..len]) {
+                Ok(0) if end.is_some() => break,
+                Ok(0) => std::thread::sleep(Duration::from_millis(50)),
+                Ok(n) => {
+                    proc.push_output(&buf[..n], is_stderr);
+                    read += n as u64;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    proc.output_incomplete.store(true, Ordering::Release);
+                    break;
                 }
             }
         }
-        proc.eof.fetch_add(1, Ordering::Release);
+        proc.reader_finished();
     });
+}
+
+/// Stream while the command runs, then use the same EOF drain as foreground
+/// Bash and SSH. Completion is acknowledged only after output is stored.
+async fn capture_pipe(
+    mut reader: tokio::io::unix::AsyncFd<std::io::PipeReader>,
+    proc: Arc<BackgroundProc>,
+    is_stderr: bool,
+    exited: CancellationToken,
+) {
+    let capture = async {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            tokio::select! {
+                biased;
+                _ = exited.cancelled() => break,
+                result = crate::bash::read_pipe(&mut reader, &mut buf) => match result? {
+                    0 => return Ok(true),
+                    n => proc.push_output(&buf[..n], is_stderr),
+                },
+            }
+        }
+        crate::bash::drain_pipe(&mut reader, |chunk| proc.push_output(chunk, is_stderr)).await
+    };
+    match capture.await {
+        Ok(true) => {}
+        Ok(false) => proc.output_incomplete.store(true, Ordering::Release),
+        Err(error) => {
+            proc.push_output(format!("\n[pipe read failed: {error}]\n").as_bytes(), true);
+            proc.output_incomplete.store(true, Ordering::Release);
+        }
+    }
+    proc.reader_finished();
+}
+
+async fn finish_shell(
+    proc: &BackgroundProc,
+    code: i32,
+    sink: &Arc<crate::subscriptions::Subscriptions>,
+    secrets: &crate::Secrets,
+    id: &str,
+) {
+    proc.wait_for_readers().await;
+    if proc.output_incomplete.load(Ordering::Acquire) {
+        // Put the warning last, after *both* readers, so it survives tail
+        // clipping and is also visible to read_new and inspection clients.
+        proc.push_output(crate::bash::INCOMPLETE_OUTPUT.as_bytes(), true);
+    }
+    *proc.finished_elapsed.lock().unwrap() = Some(proc.started.elapsed());
+    *proc.status.lock().unwrap() = Some(code);
+    let state = proc.stopped.lock().unwrap().unwrap_or(TaskState::Finished);
+    emit(sink, secrets, id, proc, state);
 }
 
 #[derive(Default)]
@@ -409,23 +508,17 @@ impl Background {
         tokio::spawn(async move {
             // Not our child: its end shows as its exit code, or as its
             // process group gone without one (stopped).
-            loop {
-                if code.exists() || pgid.is_none_or(|g| nix::sys::signal::kill(g, None).is_err()) {
-                    break;
+            let exit = loop {
+                if let Some(exit) = held_exit(&code) {
+                    break exit;
+                }
+                if pgid.is_none_or(|g| killpg(g, None).is_err()) {
+                    break held_exit(&code).unwrap_or(-1);
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            for _ in 0..40 {
-                if proc.eof.load(Ordering::Acquire) == 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            let exit = std::fs::read_to_string(&code).ok().and_then(|c| c.trim().parse::<i32>().ok()).unwrap_or(-1);
-            *proc.finished_elapsed.lock().unwrap() = Some(proc.started.elapsed());
-            *proc.status.lock().unwrap() = Some(exit);
-            let state = proc.stopped.lock().unwrap().unwrap_or(TaskState::Finished);
-            emit(&sink, &secrets, &task_id, &proc, state);
+            };
+            proc.stop_held_descendants();
+            finish_shell(&proc, exit, &sink, &secrets, &task_id).await;
             let _ = std::fs::remove_dir_all(dir);
         });
         true
@@ -892,6 +985,8 @@ impl Background {
         }
         let (stdout, stdout_writer) = std::io::pipe()?;
         let (stderr, stderr_writer) = std::io::pipe()?;
+        let stdout = crate::bash::async_pipe(stdout)?;
+        let stderr = crate::bash::async_pipe(stderr)?;
         let id = self.new_id();
         let owner = self.shell_owner.lock().unwrap().clone();
         let reservation = match &owner {
@@ -964,35 +1059,23 @@ impl Background {
         let proc = Arc::new(proc);
         // Keep the combined incremental view in pipe-read order, while also
         // retaining each stream independently for non-destructive inspection.
-        for (mut reader, is_stderr) in [(stdout, false), (stderr, true)] {
-            let p = proc.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 16 * 1024];
-                while let Ok(n) = reader.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    p.push_output(&buf[..n], is_stderr);
-                }
-                p.eof.fetch_add(1, Ordering::Release);
-            });
+        let exited = CancellationToken::new();
+        for (reader, is_stderr) in [(stdout, false), (stderr, true)] {
+            tokio::spawn(capture_pipe(reader, proc.clone(), is_stderr, exited.clone()));
         }
         self.procs.lock().unwrap().insert(id.clone(), proc.clone());
         emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
         let (sink, secrets, task_id) = (self.sink.clone(), self.secrets.clone(), id.clone());
         tokio::spawn(async move {
             let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
-            // Let the last output arrive (unless a child keeps the pipe open).
-            for _ in 0..20 {
-                if proc.eof.load(Ordering::Acquire) == 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+            // Reaping the shell does not close descendants' pipe writers.
+            // Stop the remaining group; escaped writers get an explicitly
+            // incomplete result from the shared drain, never a silent cutoff.
+            if let Some(pg) = proc.pgid {
+                let _ = killpg(pg, Signal::SIGKILL);
             }
-            *proc.finished_elapsed.lock().unwrap() = Some(proc.started.elapsed());
-            *proc.status.lock().unwrap() = Some(code);
-            let state = proc.stopped.lock().unwrap().unwrap_or(TaskState::Finished);
-            emit(&sink, &secrets, &task_id, &proc, state);
+            exited.cancel();
+            finish_shell(&proc, code, &sink, &secrets, &task_id).await;
         });
         Ok(id)
     }
@@ -1027,10 +1110,11 @@ impl Background {
             }
             return Err(std::io::Error::other("Shell launch canceled"));
         }
-        // The command in its own shell; this one writes its exit code.
+        // Publish a complete exit marker atomically: adoption must not kill
+        // this wrapper between creating an empty marker and writing its code.
         let spawned = crate::process::session_command("/bin/sh")
             .arg("-c")
-            .arg(r#""$0" -c "$1"; echo $? > "$2""#)
+            .arg(r#""$0" -c "$1"; result=$?; printf '%s\n' "$result" > "$2.tmp" && /bin/mv -f "$2.tmp" "$2""#)
             .arg(shell)
             .arg(command)
             .arg(&code)
@@ -1071,17 +1155,9 @@ impl Background {
         tokio::spawn(async move {
             // Its exit code is in the file; none: it was stopped.
             let _ = child.wait().await;
-            for _ in 0..40 {
-                if proc.eof.load(Ordering::Acquire) == 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            let exit = std::fs::read_to_string(&code).ok().and_then(|c| c.trim().parse::<i32>().ok()).unwrap_or(-1);
-            *proc.finished_elapsed.lock().unwrap() = Some(proc.started.elapsed());
-            *proc.status.lock().unwrap() = Some(exit);
-            let state = proc.stopped.lock().unwrap().unwrap_or(TaskState::Finished);
-            emit(&sink, &secrets, &task_id, &proc, state);
+            proc.stop_held_descendants();
+            let exit = held_exit(&code).unwrap_or(-1);
+            finish_shell(&proc, exit, &sink, &secrets, &task_id).await;
             let _ = std::fs::remove_dir_all(dir);
         });
         Ok(id)
@@ -1382,6 +1458,149 @@ impl Tool for KillShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_exit_requires_a_complete_published_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = dir.path().join("code");
+        std::fs::write(&code, "").unwrap();
+        assert_eq!(held_exit(&code), None);
+        std::fs::write(&code, "12").unwrap();
+        assert_eq!(held_exit(&code), None, "do not parse a partially written legacy status");
+        let pending = dir.path().join("code.tmp");
+        std::fs::write(&pending, "127\n").unwrap();
+        assert_eq!(held_exit(&code), None, "a staged marker is not published");
+        std::fs::rename(pending, &code).unwrap();
+        assert_eq!(held_exit(&code), Some(127));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_event_waits_for_both_gated_readers_without_a_grace_period() {
+        let bg = Arc::new(Background::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        bg.set_sink(Some(tx));
+        let (stdout, stdout_writer) = std::io::pipe().unwrap();
+        let (stderr, stderr_writer) = std::io::pipe().unwrap();
+        let status = crate::process::session_command("/bin/sh")
+            .args(["-c", "printf 'last stdout\\nno newline'; printf 'last stderr' >&2"])
+            .stdout(Stdio::from(stdout_writer))
+            .stderr(Stdio::from(stderr_writer))
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let proc = Arc::new(BackgroundProc::new("synthetic gated output", TaskKind::Shell, true, None, None));
+        bg.procs.lock().unwrap().insert("gated".into(), proc.clone());
+        let exited = CancellationToken::new();
+        exited.cancel();
+        let stdout_gate = CancellationToken::new();
+        let stderr_gate = CancellationToken::new();
+        let mut readers = Vec::new();
+        for (reader, is_stderr, gate) in [(stdout, false, stdout_gate.clone()), (stderr, true, stderr_gate.clone())] {
+            let reader = crate::bash::async_pipe(reader).unwrap();
+            let (proc, exited) = (proc.clone(), exited.clone());
+            readers.push(tokio::spawn(async move {
+                gate.cancelled().await;
+                capture_pipe(reader, proc, is_stderr, exited).await;
+            }));
+        }
+        let (finishing, p) = (bg.clone(), proc.clone());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let ready = entered.clone();
+        let done = tokio::spawn(async move {
+            ready.notify_one();
+            finish_shell(&p, 0, &finishing.sink, &finishing.secrets, "gated").await;
+        });
+        entered.notified().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(rx.try_recv().is_err(), "exit alone must not publish final output");
+        assert!(bg.snapshot("gated").unwrap().running);
+        stdout_gate.cancel();
+        // Observe the first reader's acknowledgement, not a timed guess.
+        readers.remove(0).await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(rx.try_recv().is_err(), "stderr must also reach EOF");
+        stderr_gate.cancel();
+        done.await.unwrap();
+        readers.remove(0).await.unwrap();
+        let event = rx.recv().await.unwrap();
+        assert_eq!((event.state, event.exit_code), (TaskState::Finished, Some(0)));
+        assert!(event.output.contains("last stdout\nno newline"));
+        assert!(event.output.contains("last stderr"));
+        assert!(!event.output.contains("incomplete"));
+        let snapshot = bg.snapshot("gated").unwrap();
+        assert!(!snapshot.running);
+        assert_eq!(snapshot.stdout.text, "last stdout\nno newline");
+        assert_eq!(snapshot.stderr.text, "last stderr");
+    }
+
+    #[tokio::test]
+    async fn exited_parent_does_not_leave_a_grandchild_holding_stdout() {
+        struct Cleanup(Pid);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = killpg(self.0, Signal::SIGKILL);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // A FIFO handshake makes the grandchild hold stdout before the parent
+        // exits. It then blocks indefinitely without any sleep or polling.
+        for name in ["ready", "gate"] {
+            let path = std::ffi::CString::new(dir.path().join(name).as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: path is a valid NUL-terminated fixture path.
+            assert_eq!(unsafe { nix::libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        let bg = Background::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        bg.set_sink(Some(tx));
+        let id = bg
+            .spawn(
+                "(printf grandchild; printf 'ready\\n' > ready; read line < gate) & read line < ready; printf parent",
+                dir.path(),
+                true,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let _cleanup = Cleanup(bg.get(&id).unwrap().pgid.unwrap());
+        assert_eq!(rx.recv().await.unwrap().state, TaskState::Started);
+        let event = c6_testkit::within("terminate the leftover group and drain EOF", rx.recv()).await.unwrap();
+        assert_eq!(event.state, TaskState::Finished);
+        assert_eq!(event.exit_code, Some(0));
+        assert_eq!(event.output, "grandchildparent");
+        assert_eq!(bg.snapshot(&id).unwrap().stdout.text, "grandchildparent");
+        assert!(!event.output.contains("incomplete"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detached_writer_warning_is_in_the_terminal_event_and_retained_output() {
+        use std::io::Write as _;
+        let bg = Background::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        bg.set_sink(Some(tx));
+        let proc = Arc::new(BackgroundProc::new("synthetic detached writer", TaskKind::Shell, true, None, None));
+        bg.procs.lock().unwrap().insert("detached".into(), proc.clone());
+        let exited = CancellationToken::new();
+        exited.cancel();
+        let (stdout, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"final unterminated output").unwrap();
+        let (stderr, err_writer) = std::io::pipe().unwrap();
+        drop(err_writer);
+        for (reader, is_stderr) in [(stdout, false), (stderr, true)] {
+            tokio::spawn(capture_pipe(crate::bash::async_pipe(reader).unwrap(), proc.clone(), is_stderr, exited.clone()));
+        }
+        // The retained writer represents a child that escaped the task group.
+        finish_shell(&proc, 0, &bg.sink, &bg.secrets, "detached").await;
+        let event = rx.recv().await.unwrap();
+        assert!(event.output.contains("final unterminated output"));
+        assert!(event.output.contains("output may be incomplete"));
+        assert!(event.output.contains("output may continue from a detached child"));
+        let (text, code, _) = bg.read_new("detached").unwrap();
+        assert_eq!(code, Some(0));
+        assert!(text.contains("output may be incomplete"));
+        assert!(bg.snapshot("detached").unwrap().stderr.text.contains("output may be incomplete"));
+        drop(writer);
+    }
 
     #[test]
     fn native_runs_have_real_lifecycle_and_no_fake_io_or_exit_code() {

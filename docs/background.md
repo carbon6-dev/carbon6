@@ -11,6 +11,32 @@ one-shot outcome uses the same notice scheduler; keep-warm treats the
 subscription as a background wait. See [Subscriptions](subscriptions.md) for
 settings, native hooks, observer recovery and the generic capability adapter.
 
+### Shell completion and final output
+
+Pipe-backed background shells publish their terminal event only after both
+stdout and stderr readers have stored their final bytes. Foreground Bash and
+SSH shells use the same EOF drain. A command exiting is not itself proof that
+its pipes are empty: a descendant may still own a writer. On exit, carbon6
+kills remaining members of the command's local process group, then drains the
+pipes. Commands intended to outlive their shell should instead be launched as
+explicit background tasks, not as unattended grandchildren.
+
+There is no scheduling grace period for normal output. Pipe hangup proves all
+writers are closed even when unread bytes remain; draining those bytes has no
+deadline. If a child escaped the process group and keeps a writer open, the
+drain has a one-second detached-writer deadline (including continuously writing
+children). That exceptional terminal result explicitly says **output may be
+incomplete: output may continue from a detached child**, in the event, retained
+output and inspection view. Capture-size limits still apply independently.
+
+Restartable held shells use regular output files rather than pipes. Their exit
+file is atomically published and defines a final file-size snapshot; carbon6
+waits for both file followers to consume it before publishing, without a reader
+scheduling deadline. A
+surviving process group is killed and the result marked possibly incomplete.
+Regular-file snapshots cannot establish pipe EOF or capture subsequent writes
+by descendants that escaped the group.
+
 ## 1. Where things stand
 
 - **Claude Code ran one process per turn** (before step 1). carbon6 started `claude -p`, wrote the prompt to stdin and closed it. The CLI does not exit at its first `result`. It waits for its background tasks, takes each `task_notification` and starts a turn of its own on it. It exits when none are left, or when `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` runs out (default 10 minutes), killing the tasks still running. carbon6 read until the process exited, so one carbon6 turn stayed running for as long as any background task did. As a result:

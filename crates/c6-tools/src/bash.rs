@@ -165,9 +165,15 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
         let _ = killpg(pgid, Signal::SIGKILL);
         let _ = child.wait().await;
     }
-    // It ended by itself: what it started in the background is its own.
+    // A surviving descendant must not keep a completed tool's pipes open.
+    if let Some(pgid) = pgid {
+        let _ = killpg(pgid, Signal::SIGKILL);
+    }
     group.0 = None;
-    drain_pipe(&mut reader, |chunk| on_chunk(chunk, &mut captured))?;
+    let complete = drain_pipe(&mut reader, |chunk| on_chunk(chunk, &mut captured)).await?;
+    if !complete {
+        (ctx.output)(INCOMPLETE_OUTPUT);
+    }
 
     if let Ok(dir) = std::fs::read_to_string(&cwd_file) {
         let dir = PathBuf::from(dir.trim());
@@ -180,6 +186,9 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
     let mut text = ctx.session.secrets().redact(&String::from_utf8_lossy(&captured));
     if captured.len() >= MAX_CAPTURE {
         text.push_str("\n[output capture limit reached]");
+    }
+    if !complete {
+        text.push_str(INCOMPLETE_OUTPUT);
     }
     let exit_code = match &end {
         End::Exited(s) => s.code(),
@@ -268,7 +277,13 @@ async fn run_remote(ctx: &ToolCtx, host: &crate::remote::SshHost, command: &str,
         }
         let _ = child.wait().await;
     }
-    drain_pipe(&mut reader, |chunk| on_chunk(chunk, &mut captured))?;
+    if let Some(pgid) = pgid {
+        let _ = killpg(pgid, Signal::SIGKILL);
+    }
+    let complete = drain_pipe(&mut reader, |chunk| on_chunk(chunk, &mut captured)).await?;
+    if !complete {
+        (ctx.output)(INCOMPLETE_OUTPUT);
+    }
 
     let raw = String::from_utf8_lossy(&captured).into_owned();
     let mut text = String::new();
@@ -285,6 +300,9 @@ async fn run_remote(ctx: &ToolCtx, host: &crate::remote::SshHost, command: &str,
     let mut text = ctx.session.secrets().redact(&text);
     if captured.len() >= MAX_CAPTURE {
         text.push_str("\n[output capture limit reached]");
+    }
+    if !complete {
+        text.push_str(INCOMPLETE_OUTPUT);
     }
     let exit_code = match &end {
         End::Exited(s) => s.code().filter(|code| *code != 255),
@@ -315,7 +333,7 @@ async fn run_remote(ctx: &ToolCtx, host: &crate::remote::SshHost, command: &str,
     Ok(output)
 }
 
-fn async_pipe(reader: std::io::PipeReader) -> std::io::Result<AsyncFd<std::io::PipeReader>> {
+pub(crate) fn async_pipe(reader: std::io::PipeReader) -> std::io::Result<AsyncFd<std::io::PipeReader>> {
     let fd = reader.as_raw_fd();
     // SAFETY: reader owns this live descriptor. Only its read end becomes
     // nonblocking; the child's stdout/stderr writers retain blocking writes.
@@ -326,7 +344,7 @@ fn async_pipe(reader: std::io::PipeReader) -> std::io::Result<AsyncFd<std::io::P
     AsyncFd::new(reader)
 }
 
-async fn read_pipe(reader: &mut AsyncFd<std::io::PipeReader>, buf: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) async fn read_pipe(reader: &mut AsyncFd<std::io::PipeReader>, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
         let mut ready = reader.readable_mut().await?;
         if let Ok(result) = ready.try_io(|reader| reader.get_mut().read(buf)) {
@@ -338,32 +356,63 @@ async fn read_pipe(reader: &mut AsyncFd<std::io::PipeReader>, buf: &mut [u8]) ->
     }
 }
 
-/// Once the child is reaped, capture everything already in its pipe without
-/// relying on another reader task getting scheduled. A fixed snapshot also
-/// bounds the drain when descendants retain or keep writing the shared pipe.
-/// Later descendant output belongs in an explicit background task instead.
-fn drain_pipe(reader: &mut AsyncFd<std::io::PipeReader>, mut on_chunk: impl FnMut(&[u8])) -> std::io::Result<()> {
-    let mut queued: nix::libc::c_int = 0;
-    // SAFETY: reader owns a live pipe and FIONREAD writes one c_int to queued
-    // on both Darwin and Linux. It observes the byte count without reading.
-    if unsafe { nix::libc::ioctl(reader.get_ref().as_raw_fd(), nix::libc::FIONREAD, &mut queued) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut remaining = queued as usize;
-    let mut buf = [0u8; 16 * 1024];
-    while remaining > 0 {
-        let len = remaining.min(buf.len());
-        match reader.get_mut().read(&mut buf[..len]) {
-            Ok(0) => break,
-            Ok(n) => {
-                on_chunk(&buf[..n]);
-                remaining -= n;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+pub(crate) const INCOMPLETE_OUTPUT: &str = "\n[output may be incomplete: output may continue from a detached child]\n";
+
+fn pipe_closed(reader: &AsyncFd<std::io::PipeReader>) -> std::io::Result<bool> {
+    loop {
+        let mut fd = nix::libc::pollfd { fd: reader.get_ref().as_raw_fd(), events: nix::libc::POLLIN, revents: 0 };
+        // SAFETY: fd describes the owned pipe; poll only inspects it.
+        if unsafe { nix::libc::poll(&mut fd, 1, 0) } >= 0 {
+            return Ok(fd.revents & nix::libc::POLLHUP != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
-    Ok(())
+}
+
+/// Call after reaping the command and killing its remaining process group.
+/// EOF, not a scheduling grace period or queued-byte snapshot, proves output
+/// complete. POLLHUP means all writers closed even with unread bytes: once
+/// observed, there is no deadline on draining those bytes. Only a surviving
+/// writer (e.g. a descendant that escaped the group) may hit the deadline;
+/// callers must then label their terminal output as possibly incomplete.
+pub(crate) async fn drain_pipe(reader: &mut AsyncFd<std::io::PipeReader>, mut on_chunk: impl FnMut(&[u8])) -> std::io::Result<bool> {
+    let deadline = tokio::time::sleep(Duration::from_secs(1));
+    tokio::pin!(deadline);
+    let mut closed = false;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        closed |= pipe_closed(reader)?;
+        if !closed && tokio::time::Instant::now() >= deadline.deadline() {
+            // The reader may have been descheduled between poll and the
+            // deadline check. Never cut off using that stale writer state.
+            if pipe_closed(reader)? {
+                closed = true;
+            } else {
+                return Ok(false);
+            }
+        }
+        match reader.get_mut().read(&mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => on_chunk(&buf[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::select! {
+                    result = read_pipe(reader, &mut buf) => match result? {
+                        0 => return Ok(true),
+                        n => on_chunk(&buf[..n]),
+                    },
+                    _ = &mut deadline, if !closed => continue,
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        // A detached writer can produce continuously. Yield so it cannot
+        // starve the timer (or the other stream) on a current-thread runtime.
+        tokio::task::yield_now().await;
+    }
 }
 
 fn unique() -> u64 {
@@ -413,30 +462,48 @@ mod tests {
             .unwrap();
         assert!(status.success());
         // Register only after exit, and don't yield to the reactor or poll a
-        // streaming read. The retained writer deliberately prevents EOF.
+        // streaming read. EOF must include the bytes without a final newline.
+        drop(writer);
         let mut reader = async_pipe(reader).unwrap();
         let mut captured = Vec::new();
-        drain_pipe(&mut reader, |chunk| captured.extend_from_slice(chunk)).unwrap();
+        assert!(drain_pipe(&mut reader, |chunk| captured.extend_from_slice(chunk)).await.unwrap());
         assert_eq!(captured, b"retrydiagnostic");
-        drop(writer);
     }
 
-    #[tokio::test]
-    async fn terminal_drain_is_bounded_while_a_descendant_keeps_writing() {
+    #[tokio::test(start_paused = true)]
+    async fn detached_writer_gets_an_explicit_incomplete_result() {
         use std::io::Write as _;
         let (reader, mut writer) = std::io::pipe().unwrap();
         writer.write_all(b"retry").unwrap();
         let mut reader = async_pipe(reader).unwrap();
         let mut captured = Vec::new();
-        drain_pipe(&mut reader, |chunk| {
-            captured.extend_from_slice(chunk);
-            writer.write_all(b"later").unwrap();
-        })
-        .unwrap();
+        // A retained writer models a descendant outside the killed group.
+        // Tokio advances its virtual clock; there is no wall-clock sleep.
+        assert!(!drain_pipe(&mut reader, |chunk| captured.extend_from_slice(chunk)).await.unwrap());
         assert_eq!(captured, b"retry");
-        let mut later = [0u8; 5];
-        reader.get_mut().read_exact(&mut later).unwrap();
-        assert_eq!(&later, b"later");
+        drop(writer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_continuously_writing_detached_child_cannot_starve_the_drain_deadline() {
+        use std::io::Write as _;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"chunk").unwrap();
+        let mut reader = async_pipe(reader).unwrap();
+        let first_chunk = Arc::new(tokio::sync::Notify::new());
+        let ready = first_chunk.clone();
+        let drain = tokio::spawn(async move {
+            drain_pipe(&mut reader, |chunk| {
+                assert_eq!(chunk, b"chunk");
+                writer.write_all(b"chunk").unwrap();
+                ready.notify_one();
+            })
+            .await
+            .unwrap()
+        });
+        first_chunk.notified().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!drain.await.unwrap());
     }
 
     #[tokio::test]
