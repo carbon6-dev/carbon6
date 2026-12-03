@@ -999,12 +999,22 @@ mod tests {
 
     #[tokio::test]
     async fn telemetry_never_waits_on_capacity_and_keeps_sample_timestamp() {
+        use prost::Message as _;
+
         let (tx, mut rx) = crate::link::WorkerTx::with_flow_limit(1);
-        let sample = MachineSample { at_ms: 1234, cpu_percent: 42.0, ..Default::default() };
+        let sample = MachineSample {
+            at_ms: 1234,
+            cpu_percent: 42.0,
+            pressure: [(crate::resource_pressure::MACHINE_ADVISORY_KEY.into(), "CPU utilization is high".into())].into(),
+            ..Default::default()
+        };
         send_sample(&tx, &sample);
         // Saturation drops telemetry, not durable events or acks.
         send_sample(&tx, &MachineSample { at_ms: 9999, ..Default::default() });
         let message = rx.recv().await.unwrap();
+        // Advisory text uses the existing opaque JSON map inside the same
+        // MachineSample wire message; no new required field or protocol tag.
+        let message = WorkerMsg::decode(message.encode_to_vec().as_slice()).unwrap();
         let Some(worker_msg::Msg::MachineSample(wire)) = message.msg else { panic!("expected machine sample") };
         assert_eq!(serde_json::from_slice::<MachineSample>(&wire.sample_json).unwrap(), sample);
         assert!(rx.try_recv().is_err());

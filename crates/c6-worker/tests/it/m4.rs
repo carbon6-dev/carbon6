@@ -131,7 +131,11 @@ async fn subagents_mcp_skills_and_otlp() {
         let events: Vec<Event> = http.get(format!("{api}/sessions/{}/events", sess.id)).send().await.unwrap().json().await.unwrap();
         // Idle heartbeats can overtake event ingestion. Require the terminal
         // event, not an arbitrary sequence count, before inspecting results.
-        events.last().is_some_and(|e| matches!(e.kind, EventKind::TurnEnded { .. })).then_some(events)
+        let finished = events
+            .iter()
+            .rposition(|e| matches!(e.kind, EventKind::User { .. } | EventKind::TurnStarted { .. }))
+            .is_some_and(|start| events[start + 1..].iter().any(|e| matches!(e.kind, EventKind::TurnEnded { .. })));
+        finished.then_some(events)
     })
     .await;
 

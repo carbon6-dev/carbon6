@@ -38,7 +38,8 @@ function sample(at, generation) {
     load: generation ? [2, 1, 1] : [1, 1, 1], memory_used: generation ? 700 : 300,
     memory_available: generation ? 300 : 700, memory_total: 1000,
     swap_used: generation ? 200 : 100, swap_total: 1000, oom_kills: 0,
-    pressure: {}, disks: [{ mount: '/', filesystem: 'fixturefs', total: 1000,
+    pressure: { worker_advisory: 'CPU utilization is high', cpu: 'some avg10=0.50' },
+    disks: [{ mount: '/', filesystem: 'fixturefs', total: 1000,
       used: generation ? 650 : 250, available: generation ? 350 : 750,
       inodes_used: 50 }], sessions: [] };
 }
@@ -124,6 +125,14 @@ async function check(browser, origin, engine, viewport) {
         .every(path => path.getAttribute('d')));
     await settle(page);
     await page.locator('[data-machine-panel]').getByRole('heading', { name: 'Current partitions', exact: true }).waitFor();
+    const panel = page.locator('[data-machine-panel]');
+    await panel.getByText('Worker resource pressure (advisory): CPU utilization is high. This does not hold agent turns or kit jobs.', { exact: true }).waitFor();
+    await panel.getByText('Linux resource pressure', { exact: true }).click();
+    const pressure = panel.locator('details').filter({ has: page.getByText('Linux resource pressure', { exact: true }) });
+    assert.match(await pressure.innerText(), /cpu: some avg10=0\.50/);
+    assert.doesNotMatch(await pressure.innerText(), /worker_advisory|CPU utilization is high/,
+      'worker advice is rendered once, not mislabeled as Linux PSI');
+    await pressure.locator('summary').click();
     for (const surface of ['[data-machine-card="head"]', '[data-machine-panel]']) {
       await page.locator(surface).getByText('Top disk consumer: /tmp/fixture-target (4096 bytes)', { exact: true }).waitFor();
       await page.locator(surface).getByText(/failed · next · fixture: insufficient disk space/).waitFor();

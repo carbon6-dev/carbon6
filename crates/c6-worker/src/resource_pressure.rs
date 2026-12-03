@@ -672,30 +672,31 @@ mod tests {
         };
         for child in ["root-session", "remote-child", "local-child"] {
             let local = child == "local-child";
-            manager
-                .handle(command(
-                    child,
-                    format!("create-{child}"),
-                    session_command::Kind::Create(CreateSession {
-                        cwd: dir.path().display().to_string(),
-                        depth: if child == "remote-child" { 1 } else { 0 },
-                        delegation: local.then(|| c6_proto::Delegation {
-                            parent_session_id: "parent".into(),
-                            root_session_id: "parent".into(),
-                            depth: 1,
-                            ..Default::default()
-                        }),
-                        model: Some(c6_proto::ModelSpec {
-                            connection_id: "test".into(),
-                            connection_kind: "openai_compat".into(),
-                            model: "test".into(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                ))
-                .await
-                .unwrap();
+            let spec = CreateSession {
+                cwd: dir.path().display().to_string(),
+                depth: if child == "remote-child" { 1 } else { 0 },
+                delegation: local.then(|| c6_proto::Delegation {
+                    parent_session_id: "root-session".into(),
+                    root_session_id: "root-session".into(),
+                    depth: 1,
+                    ..Default::default()
+                }),
+                model: Some(c6_proto::ModelSpec {
+                    connection_id: "test".into(),
+                    connection_kind: "openai_compat".into(),
+                    model: "test".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            if local {
+                // Local Tasks install durable report tracking when they start;
+                // a head Create command is not the local subagent protocol.
+                let started = c6_proto::SessionStarted { cwd: spec.cwd.clone(), ..Default::default() };
+                manager.start_subagent(child, spec, started, Vec::new()).await.unwrap();
+            } else {
+                manager.handle(command(child, format!("create-{child}"), session_command::Kind::Create(spec))).await.unwrap();
+            }
             for turn in 1..=2 {
                 let text = format!("Task {turn} for {child}.");
                 let report = format!("Finished task {turn} for {child}.");
