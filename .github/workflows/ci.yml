@@ -81,11 +81,42 @@ jobs:
     # require that aggregate result, not an unconditional load-job dependency.
     uses: ./.github/workflows/test.yml
 
+  ui:
+    name: Web UI (once)
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      UI_CARGO_PROFILE: ${{ needs.meta.outputs.release == 'true' && 'ui-release' || 'ui-edge' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust
+        with:
+          trunk: "true"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ui-${{ env.UI_CARGO_PROFILE }}
+      - name: Build and seal the shared UI
+        run: |
+          python3 scripts/test-ui-artifact.py
+          rm -rf crates/c6-ui/dist
+          make ui
+          scripts/ui-size.sh
+          python3 scripts/ui-artifact.py seal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          include-hidden-files: true # the manifest covers every dist entry
+          path: |
+            crates/c6-ui/dist
+            crates/c6-ui/ui-manifest.json
+          if-no-files-found: error
+
   linux:
     # On Ubuntu 22.04 itself (its glibc is the packages' minimum), with the
     # cargo cache, instead of from scratch in Docker.
     name: .debs (${{ matrix.runner }})
-    needs: meta
+    needs: [meta, ui]
     strategy:
       matrix:
         runner: [ubuntu-22.04, ubuntu-22.04-arm]
@@ -94,13 +125,18 @@ jobs:
     env:
       RELEASE: ${{ needs.meta.outputs.release == 'true' && '1' || '' }}
       UI_CARGO_PROFILE: ${{ needs.meta.outputs.release == 'true' && 'ui-release' || 'ui-edge' }}
+      C6_UI_PREBUILT: '1'
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0 # the history, for between-release package versions
       - uses: ./.github/actions/rust
+      - uses: actions/download-artifact@v4
         with:
-          trunk: "true"
+          name: ui-dist
+          path: crates/c6-ui
+      - name: Verify the shared UI
+        run: python3 scripts/ui-artifact.py verify
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
@@ -118,19 +154,24 @@ jobs:
   macos:
     # Apple Silicon only (Intel Macs are not built).
     name: Bottles (macos-15)
-    needs: meta
+    needs: [meta, ui]
     runs-on: macos-15
     timeout-minutes: 60
     env:
       RELEASE: ${{ needs.meta.outputs.release == 'true' && '1' || '' }}
       UI_CARGO_PROFILE: ${{ needs.meta.outputs.release == 'true' && 'ui-release' || 'ui-edge' }}
+      C6_UI_PREBUILT: '1'
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - uses: ./.github/actions/rust
+      - uses: actions/download-artifact@v4
         with:
-          trunk: "true"
+          name: ui-dist
+          path: crates/c6-ui
+      - name: Verify the shared UI
+        run: python3 scripts/ui-artifact.py verify
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
@@ -157,8 +198,13 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
+          pattern: linux-*
           path: dist/release
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: dist/release
       - name: Tag the release commit
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -195,8 +241,13 @@ jobs:
           fetch-depth: 0 # the last release, for its notes and version
       - uses: actions/download-artifact@v4
         with:
+          pattern: linux-*
           path: dist/edge
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: dist/edge
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

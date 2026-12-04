@@ -34,8 +34,15 @@ release and test-profile caches just because they use the same runner. The
 cache intentionally omits workspace crates; retaining all workspace test and
 release outputs would substantially increase the repository's cache footprint.
 
-Package jobs use `ui-edge` for non-release builds and the existing `ui-release`
-for full releases. Local builds default to `ui-release`. Only the edge browser
+The shared Ubuntu `ui` job uses `ui-edge` for non-release builds and the existing
+`ui-release` for full releases. It runs the UI size ratchet against the built
+output and uploads `dist` plus its commit/profile/SHA-256 manifest. All package
+jobs consume that output with `C6_UI_PREBUILT=1`; neither packaging nor the head
+build script can silently fall back to rebuilding a missing/mismatched artifact
+(docs/releases.md §2). `python3 scripts/test-ui-artifact.py` tests the guard
+without compiling anything and also runs in the UI job. The Test workflow is
+unchanged: wasm clippy is source analysis, not the Trunk packaging build, and
+still runs. Local builds default to `ui-release`. Only the edge browser
 wasm trades maximum size optimisation for faster compilation; native release
 binaries keep Cargo's existing release settings. Both package smoke tests and
 the normal suites remain in place. Edge uses thin LTO and 16 codegen units;
@@ -59,8 +66,8 @@ are evicted; it is primarily a capacity improvement, not a promised compile win.
 | Baseline | Where time went | Expected change (not measured yet) |
 | --- | --- | --- |
 | macOS tests: 43m39s | Cargo 30m05s; nextest 756s | Removing passive timeout waits saves up to 120s of suite wall time, not 240s: the two tests overlap. Scheduling may hide some or all of that saving. Workspace compilation remains substantial. |
-| Bottles: 44m22s | UI Cargo 23m53s; native Cargo 17m34s; remaining setup/wasm tools/packaging | Thin-LTO edge UI should reduce the 23m53s component; an initial planning range is 3–12 minutes, with low confidence until CI measures linking and wasm-opt separately. Full releases intentionally get no profile speedup. |
-| Linux packages: 24m19s ARM / 26m53s x64 | UI 11m38s / 11m19s; native 9m30s / 11m32s | Edge UI may save roughly 1–5 minutes; cold profile dependencies can offset the first run. |
+| Bottles: 44m22s | UI Cargo 23m53s; complete Trunk step 25m21s; native Cargo 17m34s | Shared UI removes about 25m21s from this job (less artifact transfer/verification), plus Trunk setup. It now waits for the one Ubuntu UI build. |
+| Linux packages: 24m19s ARM / 26m53s x64 | UI Cargo 11m38s / 11m19s; complete Trunk step 12m41s / 12m43s; native 9m30s / 11m32s | Shared UI removes about 12m41s ARM / 12m43s x64 from each job (less transfer/verification), plus Trunk setup. Both now wait for the UI job. |
 | Linux tests: 21m26s | Lints about 3m33s; test compile 7m37s; nextest 522s | Same timeout removal; no speculative native profile change. |
 | Under load: 27m20s | Compile 7m09s; loaded nextest 1122s | Avoid the entire job on unrelated pushes, while retaining nightly/manual and affected-path coverage. This saves runner time, but the baseline's slower bottles/macOS tests mean no direct 27-minute edge speedup. |
 
@@ -68,7 +75,14 @@ The macOS jobs also started about ten minutes later than Linux in this run.
 Runner queue time is separate from compilation and is not fixed by these
 changes. Edge cannot publish before the slowest remaining required job passes;
 the table's savings must not be added together. CI must measure actual wall
-time and edge wasm size/runtime impact after integration.
+time and edge wasm size/runtime impact after integration. The shared build still
+costs one Ubuntu UI build (roughly 12–13 minutes in this full-profile baseline,
+not an observed timing of the new job). Against these logs, replacing three UI
+builds with one saves roughly 38–39 runner-minutes in total before transfer/setup
+differences, **not** 38–39 minutes of publication latency. Thin-LTO edge builds
+may reduce the shared job further; no speedup is assumed until CI measures it.
+Full releases use the existing full profile and share identical UI asset bytes
+across all three package jobs too.
 
 The two delegated-input failure fixtures now stop their intentionally absent
 head's credential transport instead of spending the production 120-second

@@ -168,7 +168,9 @@ release-notes: ## Print the CHANGELOG.md section the next release would add
 # default HTML intact for direct Trunk builds; edge uses a sibling copy
 # so that all relative asset paths still resolve.
 ui: ## Build the web UI into crates/c6-ui/dist (embedded into c6h)
-	cd crates/c6-ui && case "$(UI_CARGO_PROFILE)" in \
+	@if [ "$${C6_UI_PREBUILT:-}" = 1 ]; then \
+	    python3 scripts/ui-artifact.py verify; \
+	else cd crates/c6-ui && case "$(UI_CARGO_PROFILE)" in \
 	    ''|ui-release) trunk build --release ;; \
 	    ui-edge) \
 	        index=$$(mktemp .ui-index.XXXXXX) || exit; \
@@ -180,7 +182,7 @@ ui: ## Build the web UI into crates/c6-ui/dist (embedded into c6h)
 	        fi; \
 	        trunk build "$$index" --release --cargo-profile ui-edge ;; \
 	    *) echo 'UI_CARGO_PROFILE must be ui-release or ui-edge' >&2; exit 1 ;; \
-	esac
+	esac; fi
 
 ui-browser-install: ## Install locked browser-test dependencies, matching Chromium/WebKit and OS libraries (Linux needs sudo)
 	npm ci --prefix crates/c6-ui/tests

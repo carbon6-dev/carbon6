@@ -1,5 +1,6 @@
 target/
 crates/c6-ui/dist/
+crates/c6-ui/ui-manifest.json
 .DS_Store
 dist/
 __pycache__/
