@@ -42,37 +42,58 @@ The conservative path rules include:
 
 - Any `macos`, `apple` or `darwin` path component (also hyphen/dot/underscore
   delimited names), `packaging/brew/**` and Homebrew/launchd `.plist` files.
-- Any `Cargo.toml`/`Cargo.lock`, Rust toolchain file, `.cargo/**`, Rust setup
-  action, CI/Test workflows, `scripts/test-*`, the selector itself, nextest
-  configuration and Makefile.
-- Rust **diff bodies**, including removed lines and surrounding context, with
-  `cfg`/`cfg!` macOS, Apple-vendor or Unix conditions, including multiline
-  `any`/`all`/`not` conditions. New platform branches therefore do not need to
-  be in the static list to select coverage.
+- Rust toolchain files, `.cargo/**`, the Rust setup action, CI/Test workflows,
+  `scripts/test-*`, the selector itself and nextest configuration.
+- Makefile hunks touching Brew/macOS/Darwin targets or their variables; changes
+  to unrelated targets do not select macOS.
+- Dependency changes described below; manifests/lockfiles are not blanket
+  triggers.
 
-Edits deep inside existing platform branches may not include their cfg line in
-the diff. The static `MACOS_FILES` list therefore also selects every edit to:
+For shared Rust files, the selector compares **changed lines on both sides of
+each hunk** against macOS/Apple `cfg`, `cfg!` and `cfg_attr` regions. A lexical
+brace scan masks comments, normal/raw strings and character literals, and finds
+the attributed item and the enclosing function. A change anywhere in a function
+with a macOS-specific branch selects coverage, even when the cfg line is far
+outside the diff. A cfg on an entire module covers that module, not its siblings.
+A platform-dependent constant covers its declaration and functions referencing
+it (including qualified/compound branches), not the file. Const-generic type expressions are skipped when
+finding function bodies; cfgs on struct fields do not cover unrelated functions.
+A shared `cfg(unix)` alone does not select: Unix-but-not-Linux branches and
+non-Linux fallbacks used on macOS do. Multiline
+`any`/`all`/`not` conditions and deleted regions are included. Uncertain scope or
+unreadable syntax selects coverage rather than guessing. No new Rust parser or
+build is needed.
+
+Thus unrelated edits in `session.rs`, `journal.rs`, `rpc.rs`, `bash.rs`, machines,
+file operations and updater callers no longer select the entire macOS job.
+Whole-file `MACOS_FILES` selection is limited to:
 
 ```text
-bins/c6/src/main.rs
-crates/c6-core/src/{lib,machines,update}.rs
-crates/c6-head/src/{card_chat,config,machines,session_moves,updates}.rs
+crates/c6-core/src/update.rs
 crates/c6-memex/tests/it/main.rs
-crates/c6-testkit/src/lib.rs
-crates/c6-tools/src/{background,bash,kits,remote}.rs
 crates/c6-tools/src/background/introspection.rs
-crates/c6-worker/src/{attachments,build_folders,checkpoint_process,claude_code}.rs
-crates/c6-worker/src/{claude_trim,codex_limits,compile_cache,disk,journal}.rs
-crates/c6-worker/src/{move_files,place_files,resource_pressure,rpc,session,update}.rs
-crates/c6-worker/src/codex_limits/discovery.rs
 ```
 
-This includes libproc introspection, macOS CPU/memory/disk sampling, Unix
-process groups/signals/filesystem behavior and the self-update Homebrew install
-method. Unix-only paths are included conservatively even when the source is
-shared with Linux. There is no native keychain integration or Rust test calling
-Playwright WebKit; browser-only WebKit fixtures are not part of this Rust job.
-Keep this list and the script together when adding platform-specific modules.
+These exceptions retain the Homebrew install-method updater, macOS fixture and
+libproc introspection backend. Brew packaging and plists remain whole-file path
+triggers. Other libproc/macOS sampling code embedded in shared files uses the
+hunk/function scan. There is no native keychain integration or Rust test calling
+Playwright WebKit; browser-only WebKit fixtures are outside this Rust job.
+
+For `Cargo.toml`, only changed macOS/Apple target dependency sections or known
+native/macOS dependency entries select coverage (including shared Unix tables
+and workspace-inherited aliases) or native dependency overrides; a normal pure-Rust dependency version change
+does not. For `Cargo.lock`, the selector compares package records
+and dependency edges. It selects changes to Apple crates/frameworks, dependencies
+named in macOS target sections in either revision, and the curated `NATIVE_DEPS`
+inventory (for example libc, nix, sysinfo, mio, tokio, native TLS, PTYs and native
+filesystem helpers). External packages depending on Apple frameworks are also
+included. It does **not** transitively mark every libc consumer, and a workspace
+version bump with unchanged native dependency edges does not select coverage.
+Version-qualified references to a bumped pure-Rust dependency are normalized,
+so merely updating that reference in a native parent does not select macOS.
+Lockfiles do not encode target cfgs, so keep `NATIVE_DEPS` current when adding
+another cross-platform library with a Darwin backend. Invalid TOML fails safe.
 
 The selected OS matrix retains the existing `cargo test (macos-15)` job name.
 On an unrelated change the macOS matrix entry is absent, so the reusable Test
@@ -85,9 +106,16 @@ because edge still needs macOS binaries. Nightly macOS failures fail the workflo
 and emit an error annotation and summary link. They do not force subsequent
 pushes; use dispatch or `[macos]` to verify a fix outside the selected paths.
 
-`python3 scripts/test-macos-test-coverage.py` exercises real temporary git
-histories (cfg additions/removals, Linux-only diffs, dependencies, missing bases,
-tags, PRs and forcing). The Linux test job runs it before the workspace tests.
+`python3 scripts/test-macos-test-coverage.py` (Python 3.11+) exercises real
+temporary git histories, including shared session hunks inside/outside platform
+regions, platform-containing functions, pure-Rust lockfile bumps, platform
+dependencies, Makefile targets, missing bases, tags, PRs and forcing. The Linux
+test job runs it before the workspace tests. To replay current rules without
+checking out an old revision or building anything, run:
+
+```sh
+python3 scripts/macos-test-coverage.py --dry-run <base-commit> <head-commit>
+```
 
 The normal and under-load Linux jobs share `rust-cache`'s `test` key. OS,
 architecture, toolchain and dependency hashes still separate incompatible
