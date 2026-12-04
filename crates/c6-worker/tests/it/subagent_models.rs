@@ -296,7 +296,7 @@ async fn an_unknown_connection_is_refused() {
     stop.cancel();
 }
 
-/// A running child keeps its current model when its parent's role changes.
+/// An optional role starts only on Task; a running child keeps its current model.
 #[tokio::test]
 async fn changing_a_topology_role_only_changes_future_task_launches() {
     let env = Env::new().await;
@@ -307,7 +307,7 @@ async fn changing_a_topology_role_only_changes_future_task_launches() {
     let caller = c6_head::realms::Caller { browser: true, authenticated_browser: true, ..c6_head::realms::Caller::in_realm(realm) };
     let topology = serde_json::from_value(json!({
         "id": "", "name": "Widget test", "kind": "review", "playbook": "Inspect widgets.",
-        "roles": [{"name": "reader", "prompt": "Inspect a widget.", "count": 1, "capabilities": {"read_only": true}}]
+        "roles": [{"name": "reader", "prompt": "Inspect a widget.", "count": 0, "capabilities": {"read_only": true}}]
     }))
     .unwrap();
     let topology = c6_head::topologies::save(&env.head.state, realm, None, &topology, &caller).await.unwrap();
@@ -331,6 +331,7 @@ async fn changing_a_topology_role_only_changes_future_task_launches() {
         .unwrap();
     let id = &session.id;
     env.after_turns(id, 1).await;
+    assert!(env.children(id).await.is_empty(), "optional roles must not start without an explicit Task");
 
     let task =
         |prompt| Reply::ToolCalls(vec![("task".into(), json!({"description":"Check", "role":"reader", "prompt":prompt}).to_string())]);

@@ -2016,6 +2016,28 @@ mod tests {
     }
 
     #[test]
+    fn task_optional_evidence_reviewer_installs_read_only_capabilities() {
+        let topology: c6_api::topology::Topology =
+            serde_json::from_str(include_str!("../../c6-head/src/topologies/supervised.json")).unwrap();
+        topology.validate().unwrap();
+        let parent = CreateSession {
+            topology_json: Some(serde_json::to_string(&topology).unwrap()),
+            topology_role_json: Some(serde_json::to_string(topology.role("lead").unwrap()).unwrap()),
+            ..Default::default()
+        };
+        let role = task_role(&parent, "evidence_reviewer").unwrap().unwrap();
+        assert_eq!(role.count, 0);
+        let mut child = parent.clone();
+        install_task_role(&mut child, "evidence_reviewer", Some(&role)).unwrap();
+        let installed = saved_role(&child).unwrap();
+        assert_eq!(installed, role);
+        assert!(installed.capabilities.read_only);
+        assert!(!installed.capabilities.may_build && !installed.capabilities.may_push);
+        assert!(!role_allows_tool(Some(&installed), "apply_patch"));
+        assert!(role_allows_tool(Some(&installed), "Read"));
+    }
+
+    #[test]
     fn task_role_uses_applied_topology_and_cannot_widen_a_nonlead_parent() {
         let topology: c6_api::topology::Topology = serde_json::from_value(serde_json::json!({
             "id": "widget", "name": "Widget", "kind": "development", "playbook": "Review every change.",

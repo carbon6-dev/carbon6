@@ -32,7 +32,8 @@ pub struct Role {
     /// Unique name; Task's role argument refers to this name.
     pub name: String,
     /// Default number of instances for the lead to plan around, not a cap.
-    /// Each Task launches one child, subject to the existing subagent limits.
+    /// Zero means optional, on demand: do not plan a standing instance.
+    /// Each explicit Task launches one child, subject to the existing subagent limits.
     pub count: u32,
     /// Editable instructions given to this role.
     pub prompt: String,
@@ -61,8 +62,8 @@ impl Topology {
         }
         let mut names = std::collections::BTreeSet::new();
         for role in &self.roles {
-            if role.name.trim().is_empty() || !names.insert(role.name.trim()) || role.count == 0 || role.prompt.trim().is_empty() {
-                return Err("roles need unique nonempty names, positive counts and prompts".into());
+            if role.name.trim().is_empty() || !names.insert(role.name.trim()) || role.prompt.trim().is_empty() {
+                return Err("roles need unique nonempty names and prompts".into());
             }
             if role.name != role.name.trim() || (role.name == "lead" && role.count != 1) {
                 return Err("role names have no surrounding whitespace; the lead has count one".into());
@@ -410,6 +411,25 @@ mod tests {
         let mut value = serde_json::to_value(t).unwrap();
         value["routing"] = serde_json::json!({});
         assert!(serde_json::from_value::<Topology>(value).is_err());
+    }
+
+    #[test]
+    fn optional_roles_validate_and_older_topologies_still_parse() {
+        let mut topology = sample();
+        topology.roles.push(Role {
+            name: "evidence_reviewer".into(),
+            count: 0,
+            prompt: "Review the evidence on demand.".into(),
+            capabilities: RoleCapabilities { read_only: true, ..Default::default() },
+        });
+        topology.validate().unwrap();
+        assert_eq!(topology.role("evidence_reviewer").unwrap().count, 0);
+        let old: Topology = serde_json::from_str(
+            r#"{"id":"widget","name":"Widget","kind":"development","playbook":"Review changes.","roles":[{"name":"lead","count":1,"prompt":"Plan.","capabilities":{}}]}"#,
+        )
+        .unwrap();
+        old.validate().unwrap();
+        assert_eq!(old.roles.len(), 1);
     }
 
     #[test]

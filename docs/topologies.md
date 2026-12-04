@@ -9,10 +9,13 @@ or advance batches automatically.
 ## Data and editing
 
 `c6-api::topology::Topology` has an id, name, free-text kind, playbook text and
-roles. A `Role` has a unique name, positive default count, prompt text and
+roles. A `Role` has a unique name, nonnegative default count, prompt text and
 `RoleCapabilities`: `may_build`, `may_push`, `read_only`, `own_worktree`.
 The role named `lead`, when present, is the session itself and has count one.
-Unknown fields, duplicate role names and zero counts are rejected.
+Count zero means an optional, on-demand assignment, not a standing instance.
+Unknown fields and duplicate role names are rejected. Older topologies with
+positive counts still parse unchanged. No count starts agents automatically;
+the lead explicitly appoints each child with Task, including optional roles.
 
 ### Models for a session's roles
 
@@ -179,7 +182,9 @@ An original, unedited revision-1 system seed first receives the revision-2
 lead-push permission update. An exact, unedited revision-2 system seed then
 receives the revision-3 parallelism playbook. The exact, unedited third starter
 then receives the revision-4 guidance on continuing independent work and
-running independent validation concurrently. Edited copies are left untouched,
+running independent validation concurrently. An exact, unedited revision-4
+system seed receives the revision-5 optional Evidence Reviewer assignment.
+Edited copies are left untouched,
 including copies whose text was later restored. Starter playbook versions and
 record revisions are distinct: a fresh record starts at revision 1 with the
 current playbook, and each upgrade adds the next revision to the existing history.
@@ -215,6 +220,44 @@ rules remain in the project contract, not duplicated as topology settings.
 Pending subscriptions wake early when messages or user decision answers arrive,
 without stopping the observed task. Read the message and decide whether to act
 or subscribe again; do not poll a busy integrator for a push.
+
+### Optional Evidence Reviewer
+
+The starter includes **evidence_reviewer (count: 0)**, a reusable, on-demand,
+read-only assignment the lead may appoint with Task's
+`role: "evidence_reviewer"`. It is not a required stage, standing agent or
+approval gate. Existing sessions receive it through the usual live topology
+updates, subject to pins, but nothing changes until the lead appoints it.
+Its generic prompt is editable like every other role prompt.
+
+Invoke it when a consequential decision could rest on misleading evidence:
+a disputed causal diagnosis, a performance or scale claim, a concurrency or
+resource-progress guarantee, a simulator-based conclusion, or a test migration
+that may lose coverage. Skip routine fixes with a direct reproduction and a
+clear assertion.
+
+**Before execution**, the reviewer states:
+
+- the exact claim;
+- the smallest comparison that can distinguish the explanations;
+- the witness proving the intended condition actually occurred;
+- a falsifier or negative control.
+
+**After execution**, it returns one brief verdict per claim:
+**supported in scope**, **contradicted**, **invalid setup** or **unscored**.
+Use the format `Claim — verdict; tested revision; guard or case id (where
+applicable); decisive observation`. Missing evidence is unscored, not support.
+
+The integrator owns builds and execution; the lead owns release decisions.
+The reviewer has `read_only: true`, `may_build: false`, `may_push: false`.
+It reviews in parallel, never holds or reorders runs, never requires a separate
+build, and never blocks unrelated verified work on an unscored claim. Tests
+stay narrow, with compatible checks batched on the same build.
+
+When an Evidence Reviewer has stated a plan for a claim, include its witness
+and control checks in the same build or run where compatible; report results
+to it; never hold other work for it. This is integrator guidance, not a new
+execution stage or approval mechanism.
 
 ## Project defaults and session start
 

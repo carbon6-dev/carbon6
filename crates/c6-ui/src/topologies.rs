@@ -261,7 +261,7 @@ fn TopologyEditor(
             <label class="block">"Roles JSON"
                 <textarea class=format!("{INPUT} font-mono") rows="8" spellcheck="false" prop:value=move || roles.get() on:input=move |ev| roles.set(event_target_value(&ev))></textarea>
             </label>
-            <p class="text-muted">"Each role has a name, count, prompt text, and capabilities. Role prompts are instructions, not registry keys."</p>
+            <p class="text-muted">"Each role has a name, count, prompt text, and capabilities. Count 0 means optional, on demand; the lead has count 1. Roles are never started automatically. Role prompts are instructions, not registry keys."</p>
             <button class=BUTTON on:click=save>{if creating { "Create topology" } else { "Save topology" }}</button>
             {move || result.get().map(|r| match r {
                 Ok(s) => view! { <p role="status">{s}</p> }.into_any(),

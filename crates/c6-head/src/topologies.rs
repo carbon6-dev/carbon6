@@ -23,6 +23,7 @@ const STARTER: &str = include_str!("topologies/supervised.json");
 const ORIGINAL_STARTER: &str = include_str!("topologies/supervised-v1.json");
 const SECOND_STARTER: &str = include_str!("topologies/supervised-v2.json");
 const THIRD_STARTER: &str = include_str!("topologies/supervised-v3.json");
+const FOURTH_STARTER: &str = include_str!("topologies/supervised-v4.json");
 
 fn starter(source: &str, revision: u64) -> anyhow::Result<Topology> {
     let mut topology: Topology = serde_json::from_str(source)?;
@@ -49,7 +50,7 @@ pub async fn seed(st: &HeadState, realm: &str) -> anyhow::Result<()> {
     .await?;
     let mut changed = false;
     if let Some((id, fields, version, created_by, updated_by)) = current {
-        if matches!(version, 1..=3) && created_by == "system" && updated_by == "system" {
+        if matches!(version, 1..=4) && created_by == "system" && updated_by == "system" {
             // User edits, even ones that restored the original text, must
             // remain untouched. Compare the entire record to its frozen seed.
             let current: Topology = serde_json::from_str(&fields)?;
@@ -70,8 +71,16 @@ pub async fn seed(st: &HeadState, realm: &str) -> anyhow::Result<()> {
             } else {
                 None
             };
-            if let Some(third_revision) = third_revision {
-                update_seed(&mut tx, &id, &starter(STARTER, third_revision + 1)?).await?;
+            let fourth_revision = if let Some(third_revision) = third_revision {
+                update_seed(&mut tx, &id, &starter(FOURTH_STARTER, third_revision + 1)?).await?;
+                Some(third_revision + 1)
+            } else if current == starter(FOURTH_STARTER, revision)? {
+                Some(revision)
+            } else {
+                None
+            };
+            if let Some(fourth_revision) = fourth_revision {
+                update_seed(&mut tx, &id, &starter(STARTER, fourth_revision + 1)?).await?;
                 changed = true;
             }
         }
@@ -254,7 +263,10 @@ pub async fn render_lead(st: &HeadState, realm: &str, topology: &Topology) -> St
     let roles = topology
         .roles
         .iter()
-        .map(|role| format!("- {} × {}: {}\n  Permissions: {}", role.name, role.count, role.prompt, permissions(role)))
+        .map(|role| {
+            let count = if role.count == 0 { "optional, on demand; no default instance".into() } else { format!("× {}", role.count) };
+            format!("- {} {count}: {}\n  Permissions: {}", role.name, role.prompt, permissions(role))
+        })
         .collect::<Vec<_>>()
         .join("\n");
     crate::prompts::get(st, "topology.lead", realm)
@@ -354,7 +366,8 @@ mod tests {
         let original = starter(ORIGINAL_STARTER, 1).unwrap();
         let second = starter(SECOND_STARTER, 2).unwrap();
         let third = starter(THIRD_STARTER, 3).unwrap();
-        let fourth = starter(STARTER, 4).unwrap();
+        let fourth = starter(FOURTH_STARTER, 4).unwrap();
+        let fifth = starter(STARTER, 5).unwrap();
         assert!(!original.role("lead").unwrap().capabilities.may_push);
         assert!(second.role("lead").unwrap().capabilities.may_push);
         assert_ne!(third.playbook, second.playbook);
@@ -374,15 +387,15 @@ mod tests {
             tx.commit().await.unwrap();
             seed(st, HOME).await.unwrap();
             seed(st, HOME).await.unwrap();
-            assert_eq!(get(st, HOME, &original.id).await.unwrap(), fourth);
+            assert_eq!(get(st, HOME, &original.id).await.unwrap(), fifth);
             let history: Vec<(i64, String, String)> =
                 sqlx::query_as("SELECT version, changed_by, fields FROM record_history WHERE record_id=? ORDER BY version")
                     .bind(record)
                     .fetch_all(&st.store.pool)
                     .await
                     .unwrap();
-            assert_eq!(history.len(), 4);
-            for ((version, by, fields), expected) in history.into_iter().zip([&original, &second, &third, &fourth]) {
+            assert_eq!(history.len(), 5);
+            for ((version, by, fields), expected) in history.into_iter().zip([&original, &second, &third, &fourth, &fifth]) {
                 assert_eq!(version, expected.revision as i64);
                 assert_eq!(by, "system");
                 assert_eq!(&serde_json::from_str::<Topology>(&fields).unwrap(), expected);
@@ -399,7 +412,8 @@ mod tests {
         insert(&mut tx, HOME, &second, "system").await.unwrap();
         tx.commit().await.unwrap();
         let third = starter(THIRD_STARTER, 2).unwrap();
-        let current = starter(STARTER, 3).unwrap();
+        let fourth = starter(FOURTH_STARTER, 3).unwrap();
+        let current = starter(STARTER, 4).unwrap();
         assert_eq!(get(st, HOME, &second.id).await.unwrap(), current);
         assert_eq!(get(st, HOME, &second.id).await.unwrap(), current);
         let history: Vec<String> = sqlx::query_scalar(
@@ -409,10 +423,11 @@ mod tests {
         .fetch_all(&st.store.pool)
         .await
         .unwrap();
-        assert_eq!(history.len(), 3);
+        assert_eq!(history.len(), 4);
         assert_eq!(serde_json::from_str::<Topology>(&history[0]).unwrap(), second);
         assert_eq!(serde_json::from_str::<Topology>(&history[1]).unwrap(), third);
-        assert_eq!(serde_json::from_str::<Topology>(&history[2]).unwrap(), current);
+        assert_eq!(serde_json::from_str::<Topology>(&history[2]).unwrap(), fourth);
+        assert_eq!(serde_json::from_str::<Topology>(&history[3]).unwrap(), current);
     }
 
     #[tokio::test]
@@ -434,11 +449,13 @@ mod tests {
             tx.commit().await.unwrap();
 
             let third = expected.last().unwrap();
-            let fourth = starter(STARTER, third.revision + 1).unwrap();
+            let fourth = starter(FOURTH_STARTER, third.revision + 1).unwrap();
+            let fifth = starter(STARTER, fourth.revision + 1).unwrap();
             assert_eq!(third.role("implementer"), fourth.role("implementer"));
-            assert_eq!(get(st, HOME, &third.id).await.unwrap(), fourth);
-            assert_eq!(get(st, HOME, &third.id).await.unwrap(), fourth);
+            assert_eq!(get(st, HOME, &third.id).await.unwrap(), fifth);
+            assert_eq!(get(st, HOME, &third.id).await.unwrap(), fifth);
             expected.push(fourth);
+            expected.push(fifth);
             let rows: Vec<String> = sqlx::query_scalar("SELECT fields FROM record_history WHERE record_id=? ORDER BY version")
                 .bind(record)
                 .fetch_all(&st.store.pool)
@@ -446,6 +463,60 @@ mod tests {
                 .unwrap();
             let actual: Vec<Topology> = rows.iter().map(|fields| serde_json::from_str(fields).unwrap()).collect();
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn frozen_fourth_starter_upgrades_once_and_leaves_edits_untouched() {
+        for revision in 1..=4 {
+            for (edited_text, edited_by_user) in [(false, false), (true, false), (false, true)] {
+                let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+                let st = &head.state;
+                let mut fourth = starter(FOURTH_STARTER, revision).unwrap();
+                if edited_text {
+                    fourth.playbook.push_str(" Inspect the widget.");
+                }
+                let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+                let mut historical = fourth.clone();
+                historical.revision = 1;
+                insert(&mut tx, HOME, &historical, "system").await.unwrap();
+                let record: String = sqlx::query_scalar("SELECT id FROM records WHERE realm=? AND collection='topologies'")
+                    .bind(HOME)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                for version in 2..=revision {
+                    historical.revision = version;
+                    update_seed(&mut tx, &record, &historical).await.unwrap();
+                }
+                if edited_by_user {
+                    sqlx::query("UPDATE records SET updated_by='you' WHERE realm=? AND collection='topologies'")
+                        .bind(HOME)
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                }
+                tx.commit().await.unwrap();
+                let expected = if edited_text || edited_by_user { fourth } else { starter(STARTER, revision + 1).unwrap() };
+                assert_eq!(get(st, HOME, &expected.id).await.unwrap(), expected);
+                assert_eq!(get(st, HOME, &expected.id).await.unwrap(), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lead_playbook_lists_optional_evidence_reviewer_without_a_default_instance() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let topology = starter(STARTER, 1).unwrap();
+        let reviewer = topology.role("evidence_reviewer").unwrap();
+        assert_eq!(reviewer.count, 0);
+        assert!(reviewer.capabilities.read_only);
+        assert!(!reviewer.capabilities.may_build && !reviewer.capabilities.may_push);
+        let lead = render_lead(&head.state, HOME, &topology).await;
+        assert!(lead.contains("evidence_reviewer optional, on demand; no default instance"));
+        assert!(lead.contains("Skip it for routine fixes"));
+        for verdict in ["supported in scope", "contradicted", "invalid setup", "unscored"] {
+            assert!(reviewer.prompt.contains(verdict));
         }
     }
 

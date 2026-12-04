@@ -111,6 +111,20 @@ mod tests {
     }
 
     #[test]
+    fn optional_evidence_reviewer_cannot_build_push_or_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Manager::open(dir.path());
+        let topology: c6_api::topology::Topology =
+            serde_json::from_str(include_str!("../../c6-head/src/topologies/supervised.json")).unwrap();
+        manager.register_role("reviewer", topology.role("evidence_reviewer").unwrap().clone());
+        let guard = manager.guard("reviewer");
+        assert!(guard.refusal("cargo test", dir.path()).unwrap().contains("classified build"));
+        assert!(guard.refusal("git push origin widget", dir.path()).unwrap().contains("may not push"));
+        assert!(guard.refusal("touch widget", dir.path()).unwrap().contains("read-only"));
+        assert!(guard.refusal("git status", dir.path()).is_none());
+    }
+
+    #[test]
     fn existing_guard_observes_role_changes_and_preserves_push_and_read_only_rules() {
         let dir = tempfile::tempdir().unwrap();
         let manager = Manager::open(dir.path());
