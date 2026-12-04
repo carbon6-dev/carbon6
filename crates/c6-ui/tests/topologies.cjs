@@ -10,7 +10,8 @@ const definitions = [
   { id: 'sample-review', name: 'Finding review', kind: 'research', playbook: 'Review synthetic findings.',
     roles: [{ name: 'lead', count: 1, prompt: 'Check the evidence.', capabilities: {} },
       { name: 'integrator', count: 1, prompt: 'Summarize the evidence.', capabilities: {} },
-      { name: 'reviewer', count: 1, prompt: 'Review the summary.', capabilities: {} }] },
+      { name: 'reviewer', count: 1, prompt: 'Review the summary.', capabilities: {} },
+      { name: 'evidence_reviewer', count: 0, prompt: 'Review the synthetic evidence on demand.', capabilities: { read_only: true } }] },
   { id: 'sample-writing', name: 'Draft review', kind: 'writing', playbook: 'Review synthetic drafts.',
     roles: [{ name: 'lead', count: 1, prompt: 'Mark unsupported claims.', capabilities: {} }] },
 ];
@@ -79,7 +80,7 @@ async function check(browser, origin, width, platform) {
       });
       await context.route(`**/api/v1/sessions/${savedId}`, route => route.fulfill({ json: {
         session: saved, worker_name: 'Motion fixture', worker_online: true, queued: [],
-        has_topology: true, topology_roles: ['integrator', 'reviewer'],
+        has_topology: true, topology_roles: ['integrator', 'reviewer', 'evidence_reviewer'],
       } }));
       await context.route(`**/api/v1/sessions/${savedId}/view`, route => route.fulfill({ json: { catchup: false, fold: false } }));
       await context.route(`**/api/v1/sessions/${savedId}/catchup`, route => route.fulfill({ status: 204 }));
@@ -179,6 +180,8 @@ async function check(browser, origin, width, platform) {
     assert.equal(await savedControls.effort.inputValue(), choices[1].effort);
     const inheritedRole = page.locator('[data-session-role-model="reviewer"]:visible');
     assert.equal(await controls(inheritedRole).connection.inputValue(), '', 'roles without overrides remain editable after starting');
+    const optionalRole = page.locator('[data-session-role-model="evidence_reviewer"]:visible');
+    assert.equal(await controls(optionalRole).connection.inputValue(), '', 'optional roles remain available for explicit assignments');
 
     await page.keyboard.press('Escape');
     const sessionTile = page.locator('[data-tile-motion]').filter({

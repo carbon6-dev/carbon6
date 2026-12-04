@@ -460,13 +460,17 @@ async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries()
 
     assert_eq!(topology.revision, 1);
     let edit_path = format!("topologies/{}?realm=home", topology.id);
-    for (suffix, max_running) in [("INTERMEDIATE", 4), ("AFTER", 5)] {
+    for (suffix, max_running) in [("INTERMEDIATE-2", 4), ("INTERMEDIATE-3", 5), ("INTERMEDIATE-4", 6), ("AFTER", 7)] {
         topology.playbook = format!("WIDGET-PLAYBOOK-{suffix}");
         topology.roles[0].prompt = format!("WIDGET-LEAD-{suffix}");
         topology.roles[0].capabilities.may_push = false;
         topology.roles[0].capabilities.read_only = true;
         topology.roles[1].prompt = format!("WIDGET-ROLE-{suffix}");
         topology.roles[1].capabilities.read_only = false;
+        if suffix == "AFTER" {
+            let starter: Topology = serde_json::from_str(include_str!("../../../c6-head/src/topologies/supervised.json")).unwrap();
+            topology.roles.push(starter.role("evidence_reviewer").unwrap().clone());
+        }
         env.put(&edit_path, json!(topology)).await;
         topology.revision += 1;
 
@@ -499,6 +503,7 @@ async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries()
         }
     }
     let rev = topology.revision;
+    assert_eq!(rev, 5, "the latest refresh includes the optional Evidence Reviewer");
     child_gate.notify_one();
 
     for (id, role_name, role_prompt, read_only) in
@@ -529,6 +534,11 @@ async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries()
         })
         .await;
         let role: Role = serde_json::from_str(ack.spec.as_ref().unwrap().topology_role_json.as_deref().unwrap()).unwrap();
+        let updated: Topology = serde_json::from_str(ack.spec.as_ref().unwrap().topology_json.as_deref().unwrap()).unwrap();
+        assert_eq!(updated.role("evidence_reviewer").unwrap().count, 0);
+        if role_name == "lead" {
+            assert!(ack.system_prompt.contains("evidence_reviewer optional, on demand; no default instance"));
+        }
         assert_eq!(role.name, role_name);
         assert_eq!(role.capabilities.read_only, read_only);
         assert!(ack.system_prompt.contains(role_prompt) && ack.system_prompt.contains("WIDGET-PLAYBOOK-AFTER"));
@@ -571,6 +581,15 @@ async fn topology_edits_refresh_a_live_lead_and_role_at_their_quiet_boundaries()
     assert!(
         child_events.iter().any(|event| matches!(&event.kind, EventKind::ToolResult { output, .. } if output.contains("may not push")))
     );
+    let (_, lead_events) = journal(&running, &lead.id).await;
+    let children: Vec<_> = lead_events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            Some(session_event::Kind::SubagentSpawned(spawned)) => Some(spawned.child_session_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(children, [child.as_str()], "refreshing an optional role must not launch it");
     running.stop().await;
     env.head.shutdown().await.unwrap();
 }
