@@ -52,7 +52,7 @@ DEB_ARGS      = --build-arg UBUNTU=$(UBUNTU) --build-arg DEB_VERSION=$(DEB_VERSI
 
 .PHONY: help docker-build docker-build-all docker-test docker-lint-image docker-check docker-fmt docker-images docker-head docker-head-stop docker-token docker-login-link \
         docker-deb docker-deb-all docker-deb-test deb deb-test deb-smoke brew-dist brew brew-install brew-test release release-notes \
-        ui ui-browser-install ui-browser-test ui-browser-quick ui-browser-perf build print-version test test-under-load check dev-head dev-token dev-login-link dev-worker clean \
+        ui ui-browser-install ui-browser-test ui-browser-quick ui-browser-perf build-before-ui build print-version test test-under-load check dev-head dev-token dev-login-link dev-worker clean \
         site site-serve site-check site-publish hooks
 
 help: ## Show this help
@@ -185,6 +185,13 @@ ui-browser-quick: ## Everyday browser smoke: workspace, motion, lists, Markdown 
 
 ui-browser-perf: ## Exclusive Chromium ring profiling, animation frames, paint traces and CPU-throttled measurements
 	BROWSER_TIER=perf bash scripts/ui-browser-tests.sh
+
+# CI overlaps this with the shared UI job. Keep profile, target and version
+# identical to build, including the head's native workspace feature union.
+# c6-head (and c6h) must not run until the sealed UI is verified. Head-only
+# third-party dependencies not reached here still build in the final build.
+build-before-ui: ## Prebuild c6, c6w and the head's native workspace dependencies without embedding UI
+	C6_BUILD_VERSION=$(DEB_VERSION) cargo build --release --locked -p c6 -p c6w -p c6-memex -p c6-mcp --features c6-core/upgrade,c6-api/schema
 
 build: ui ## Build release binaries (c6h, c6w, c6) into target/release, knowing their exact version (C6_BUILD_VERSION: the release, or <release>+git<commit time>.<commit> between releases)
 	C6_BUILD_VERSION=$(DEB_VERSION) cargo build --release --locked -p c6h -p c6w -p c6

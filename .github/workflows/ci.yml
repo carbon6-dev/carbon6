@@ -99,6 +99,7 @@ jobs:
       - name: Build and seal the shared UI
         run: |
           python3 scripts/test-ui-artifact.py
+          python3 scripts/test-wait-ui-artifact.py
           rm -rf crates/c6-ui/dist
           make ui
           scripts/ui-size.sh
@@ -116,12 +117,15 @@ jobs:
     # On Ubuntu 22.04 itself (its glibc is the packages' minimum), with the
     # cargo cache, instead of from scratch in Docker.
     name: .debs (${{ matrix.runner }})
-    needs: [meta, ui]
+    needs: meta
     strategy:
       matrix:
         runner: [ubuntu-22.04, ubuntu-22.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90 # includes a bounded 45-minute UI wait
+    permissions:
+      contents: read
+      actions: read # poll this run's jobs/artifacts and download the sealed UI
     env:
       RELEASE: ${{ needs.meta.outputs.release == 'true' && '1' || '' }}
       UI_CARGO_PROFILE: ui-release
@@ -131,16 +135,27 @@ jobs:
         with:
           fetch-depth: 0 # the history, for between-release package versions
       - uses: ./.github/actions/rust
-      - uses: actions/download-artifact@v4
-        with:
-          name: ui-dist
-          path: crates/c6-ui
-      - name: Verify the shared UI
-        run: python3 scripts/ui-artifact.py verify
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
       - run: sudo apt-get install -y --no-install-recommends dpkg-dev
+      # Same release profile/target as make build; don't touch c6-head's embed.
+      # Include the head-only native workspace roots and its feature union.
+      - name: Build native binaries and shared head dependencies before the UI
+        run: make build-before-ui
+      - name: Wait for the shared UI upload
+        id: ui
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/wait-ui-artifact.py
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.ui.outputs.artifact-id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: crates/c6-ui
+      - name: Verify the shared UI
+        run: python3 scripts/ui-artifact.py verify
       - name: Build the .debs and the Linux tarball, and try them under systemd
         run: make deb-test
       - uses: actions/upload-artifact@v4
@@ -154,9 +169,12 @@ jobs:
   macos:
     # Apple Silicon only (Intel Macs are not built).
     name: Bottles (macos-15)
-    needs: [meta, ui]
+    needs: meta
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90 # includes a bounded 45-minute UI wait
+    permissions:
+      contents: read
+      actions: read
     env:
       RELEASE: ${{ needs.meta.outputs.release == 'true' && '1' || '' }}
       UI_CARGO_PROFILE: ui-release
@@ -166,15 +184,24 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/rust
-      - uses: actions/download-artifact@v4
-        with:
-          name: ui-dist
-          path: crates/c6-ui
-      - name: Verify the shared UI
-        run: python3 scripts/ui-artifact.py verify
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
+      - name: Build native binaries and shared head dependencies before the UI
+        run: make build-before-ui
+      - name: Wait for the shared UI upload
+        id: ui
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/wait-ui-artifact.py
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.ui.outputs.artifact-id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: crates/c6-ui
+      - name: Verify the shared UI
+        run: python3 scripts/ui-artifact.py verify
       - name: Build the bottles, and try them with brew services
         run: make brew-test
       - uses: actions/upload-artifact@v4
@@ -189,8 +216,8 @@ jobs:
     if: >-
       !cancelled() && needs.meta.outputs.release == 'true' &&
       (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.meta.outputs.tested == 'true')) &&
-      needs.linux.result == 'success' && needs.macos.result == 'success'
-    needs: [meta, test, linux, macos]
+      needs.ui.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success'
+    needs: [meta, test, ui, linux, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -227,8 +254,8 @@ jobs:
     name: Publish edge
     if: >-
       !cancelled() && github.event_name == 'push' && needs.meta.outputs.release != 'true' &&
-      needs.test.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success'
-    needs: [meta, test, linux, macos]
+      needs.test.result == 'success' && needs.ui.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success'
+    needs: [meta, test, ui, linux, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

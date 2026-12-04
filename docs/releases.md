@@ -121,9 +121,35 @@ Pushing it is the release. **CI** runs for it as for any push to `main`:
 | publish | ubuntu-24.04, only for a release commit, after all the others | tags `v<version>` on that commit, then `packaging/release/publish.sh` (§6) on the packages the other jobs built |
 | edge | ubuntu-24.04, for any other green push to main | `packaging/release/edge.sh`: the rolling `edge` pre-release, replaced with this commit's packages and a signed `release.json`, for machines on the edge channel (docs/updates.md §3a) |
 
-The UI builds in parallel with the tests; native package builds start once the
-shared UI is ready. Publication waits for both tests and package smoke tests.
-Intel Macs are not built (since 0.3.10).
+The UI, tests and native package jobs start in parallel after `meta`. Native
+jobs restore their release cache, then `make build-before-ui` builds `c6`,
+`c6w`, and the head's native workspace dependencies (`c6-memex`, `c6-mcp`,
+including `c6-core/upgrade` and `c6-api/schema`). It uses the same release
+profile and `C6_BUILD_VERSION` as the final build so these outputs can be reused.
+Neither `c6-head` nor `c6h` is built in this phase: only the head embeds the UI.
+Head-only third-party dependencies not reached by this split remain in the final
+build; there is no dummy UI or unverified head build to invalidate later.
+
+Each native job then polls this run's jobs and artifacts every 20 seconds, for
+at most 45 minutes (`scripts/wait-ui-artifact.py`, with `actions: read` only).
+A failed/cancelled/skipped UI job fails the wait immediately. API errors,
+ambiguous/expired artifacts, or timeout also fail closed. Pagination is handled.
+`upload-artifact@v4` makes its immutable upload available through the REST API
+as soon as upload finishes, without waiting for job/workflow completion (see
+the action's README, “Improvements”, item 2). The download uses the exact
+artifact ID returned by the poll, from this repository and run, not a previous
+run or a moving name. A rerun may reuse this run's existing sealed artifact;
+its commit/profile/file set/hashes must still verify.
+
+After download, `ui-artifact.py verify` checks the commit, full `ui-release`
+profile, complete file set and SHA-256 hashes. `C6_UI_PREBUILT=1` stays set:
+the existing `make deb-test` / `make brew-test` and `c6-head` build script verify
+again, with no UI rebuild fallback. These finish `c6-head`/`c6h` and run the
+same package smoke tests as before. Native jobs have a 90-minute overall limit
+to accommodate the bounded wait plus compilation. `publish` and `edge`
+explicitly require the UI job, tests and both native jobs to succeed, so even
+a UI post-upload failure blocks publication. Intel Macs are not built (since
+0.3.10).
 
 **No second test run for a release.** A release commit normally changes only the version (in `Cargo.toml` and `Cargo.lock`) and `CHANGELOG.md`. When that's all it changes, and CI already passed on the commit before it (the same code), `meta` says so and the tests are skipped. The packages are still built, since the version is compiled into them. Anything else in the diff, or no green run on the commit before (a release cut before the previous push finished CI), and the tests run as for any commit.
 
