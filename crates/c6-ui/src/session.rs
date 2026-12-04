@@ -4195,7 +4195,7 @@ fn PhoneStatusDetails(chrome: SessionChrome, open: RwSignal<bool>, failure: Memo
                     <Show when=move || chrome.running.get() && chrome.waiting.with(Vec::is_empty)>
                         <p class="text-muted">"The agent is working on this turn."</p>
                     </Show>
-                    <BackgroundWork chrome on_done=Callback::new(move |_| open.set(false)) />
+                    <BackgroundWork chrome visible=Signal::derive(move || open.get()) on_done=Callback::new(move |_| open.set(false)) />
                 </div>
             </div>
         </leptos::portal::Portal>

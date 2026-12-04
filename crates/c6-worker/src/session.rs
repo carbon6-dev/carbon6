@@ -1077,8 +1077,8 @@ impl SessionManager {
         &self,
         session_id: &str,
         task_id: &str,
-        options: &c6_tools::background::InspectOptions,
-    ) -> std::io::Result<Option<c6_tools::background::TaskSnapshot>> {
+        options: &c6_tools::InspectOptions,
+    ) -> std::io::Result<Option<c6_tools::TaskSnapshot>> {
         let tools = self.actors.lock().unwrap().get(session_id).map(|actor| actor.tools.clone());
         match tools {
             Some(tools) => tools.background.snapshot_with_options(task_id, options),

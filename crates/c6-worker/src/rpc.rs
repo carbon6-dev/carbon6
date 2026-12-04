@@ -205,7 +205,7 @@ pub async fn handle(worker: &Arc<Worker>, method: &str, params: Value) -> anyhow
             // An RPC transport failure permits metadata fallback; errors from
             // handling a received inspection request do not.
             let inspection_error = |code: &str, message: String| json!({"inspection_error": {"code": code, "message": message}});
-            let options: c6_tools::background::InspectOptions = match serde_json::from_value(options.clone()) {
+            let options: c6_tools::InspectOptions = match serde_json::from_value(options.clone()) {
                 Ok(options) => options,
                 Err(error) => return Ok(inspection_error("invalid", error.to_string())),
             };

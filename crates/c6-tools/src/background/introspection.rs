@@ -229,7 +229,7 @@ fn inspect_with(
             if matched.is_some() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "ambiguous discovered path"));
             }
-            matched = Some((path, candidate.id, display.clone()));
+            matched = Some((path, candidate.id, display.clone(), candidate.open_now));
         }
         if options.files {
             result.files.push(TaskFile {
@@ -240,10 +240,22 @@ fn inspect_with(
             });
         }
     }
+    let mut live_tail = false;
     if let Some(request) = &options.tail {
-        let (path, id, display) =
+        let (path, id, display, open_now) =
             matched.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tail path is not a discovered regular file"))?;
+        live_tail = open_now;
         result.tail = Some(read_tail(&path, id, display, request.lines, secrets)?);
+    }
+    // File traversal and tail reads can outlive the earlier ownership check.
+    // Never return live-discovered data after losing the launch identity.
+    // Static command hints remain available without a running group.
+    if owner.is_some() && !owner_matches(backend, owner.as_ref()) {
+        result.processes.clear();
+        result.files.retain(|file| file.source != "open_now");
+        if live_tail {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "task launch identity changed during inspection"));
+        }
     }
     Ok(result)
 }
@@ -907,6 +919,7 @@ mod tests {
         fd_reads: Cell<usize>,
         owner_reads: Cell<usize>,
         replace_owner: bool,
+        replace_owner_after: Option<usize>,
     }
 
     impl Backend for Fake {
@@ -917,7 +930,7 @@ mod tests {
                 return None;
             }
             let mut leader = self.members.iter().find(|p| p.pid == group && p.group == group)?.clone();
-            if self.replace_owner && reads > 0 {
+            if (self.replace_owner && reads > 0) || self.replace_owner_after.is_some_and(|after| reads >= after) {
                 leader.started += 1;
             }
             Some(leader)
@@ -1049,6 +1062,76 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn native_backend_inspects_only_the_marked_fixture_group() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = physical_path(dir.path()).unwrap().join("native.log");
+        fs::write(&path, "fixture output\n").unwrap();
+        let marker = format!("fixture-{}-{}", std::process::id(), path.display());
+        let command = format!("# {MARKER_PREFIX}{marker}\nexec /bin/cat >> native.log");
+        let child = Command::new("/bin/sh")
+            .args(["-c", &command])
+            .current_dir(dir.path())
+            .env("C6_TASK_INSPECTION", &marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut fixture = Fixture(child);
+        let pgid = fixture.0.id() as i32;
+        let options = InspectOptions { processes: true, files: true, tail: None };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(fixture.0.try_wait().unwrap().is_none(), "fixture exited before inspection");
+            let result = inspect(Some(pgid), "", None, &crate::Secrets::default(), &options, Some(&marker)).unwrap();
+            if result.files.iter().any(|file| file.source == "open_now" && file.path == labeled(&path)) {
+                assert!(result.processes.iter().any(|process| process.pid == pgid));
+                break;
+            }
+            assert!(Instant::now() < deadline, "marked fixture's writable file was not discovered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = inspect(Some(pgid), "", None, &crate::Secrets::default(), &options, Some("different-launch")).unwrap();
+        assert!(result.processes.is_empty());
+        assert!(result.files.is_empty());
+    }
+
+    #[test]
+    fn loses_live_files_and_tail_if_owner_changes_after_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = physical_path(dir.path()).unwrap().join("output.log");
+        fs::write(&path, "fixture output\n").unwrap();
+        let id = identity(&fs::metadata(&path).unwrap());
+        let fake = Fake {
+            members: vec![process(10, 1, 10)],
+            fds: BTreeMap::from([(10, vec![(path.clone(), id)])]),
+            replace_owner_after: Some(2),
+            ..Fake::default()
+        };
+        let options = InspectOptions { processes: true, files: true, tail: None };
+        let result = inspect_with(&fake, Some(10), "", None, &crate::Secrets::default(), &options, Some("owned")).unwrap();
+        assert!(result.processes.is_empty());
+        assert!(result.files.is_empty());
+        fake.owner_reads.set(0);
+        let options = InspectOptions { tail: Some(TailRequest { path: labeled(&path), lines: None }), ..options };
+        let error = inspect_with(&fake, Some(10), "", None, &crate::Secrets::default(), &options, Some("owned")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
     fn static_files_are_literal_bounded_and_do_not_run_scripts() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("wrapper"), "#!/bin/sh\nprintf x > script.log\nsh child\n").unwrap();
@@ -1168,6 +1251,17 @@ mod platform {
         file: ProcFileInfo,
         vnode: libc::vnode_info_path,
     }
+
+    // Match sys/proc_info.h on the supported 64-bit Darwin ABIs. Keep the
+    // handwritten prefix and libc's nested layout checked at compile time.
+    const _: () = {
+        assert!(size_of::<ProcFileInfo>() == 24);
+        assert!(std::mem::offset_of!(ProcFileInfo, offset) == 8);
+        assert!(std::mem::offset_of!(VnodeFdInfoWithPath, vnode) == 24);
+        assert!(std::mem::offset_of!(libc::vnode_info_path, vip_path) == 152);
+        assert!(size_of::<VnodeFdInfoWithPath>() == 1200);
+        assert!(size_of::<libc::proc_fdinfo>() == 8);
+    };
 
     fn snapshot(pid: i32) -> Option<Process> {
         let mut data = MaybeUninit::<libc::proc_taskallinfo>::uninit();
