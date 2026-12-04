@@ -1,9 +1,8 @@
 //! M3: files, git, terminals and worktrees through the head.
 
 use std::path::Path;
-use std::time::Duration;
 
-use c6_api::{Event, EventKind, SessionDetail, SessionStatus};
+use c6_api::{Event, EventKind, SessionDetail, SessionStatus, TurnEndReason};
 use c6_head::HeadConfig;
 use c6_testkit::{MockLlm, Reply};
 use c6_worker::{ConnState, Identity, Worker, conn, enroll};
@@ -176,16 +175,32 @@ async fn session_in_a_worktree() {
         .await
         .unwrap();
     let id = sess["id"].as_str().unwrap();
-    let deadline = tokio::time::Instant::now() + c6_testkit::wait::deadline();
-    loop {
-        let d: SessionDetail = s.http.get(format!("{}/sessions/{id}", s.api)).send().await.unwrap().json().await.unwrap();
-        if d.session.status == SessionStatus::Idle && d.queued.is_empty() && d.session.last_seq > 3 {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "session did not finish");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let events: Vec<Event> = s.http.get(format!("{}/sessions/{id}/events", s.api)).send().await.unwrap().json().await.unwrap();
+    // Initial session/status/context events can make last_seq > 3 while the
+    // first input is still on its way to the worker. Idle alone does not prove
+    // that the scripted shell command ran: wait for its actual turn outcome.
+    let events = c6_testkit::eventually_or(
+        "the worktree command's completed turn",
+        async || {
+            let d: SessionDetail = s.http.get(format!("{}/sessions/{id}", s.api)).send().await.unwrap().json().await.unwrap();
+            let events: Vec<Event> = s.http.get(format!("{}/sessions/{id}/events", s.api)).send().await.unwrap().json().await.unwrap();
+            let ended = events.iter().find_map(|event| match &event.kind {
+                EventKind::TurnEnded { reason, .. } => Some(*reason),
+                _ => None,
+            });
+            if let Some(reason) = ended {
+                assert_eq!(reason, TurnEndReason::Completed, "{events:?}\n{}", mock.log());
+            }
+            (ended.is_some() && d.session.status == SessionStatus::Idle && d.queued.is_empty()).then_some(events)
+        },
+        || mock.log(),
+    )
+    .await;
+    assert!(
+        events.iter().any(|event| matches!(&event.kind,
+            EventKind::ToolResult { tool, is_error: false, .. } if tool == "bash"
+        )),
+        "the shell must succeed before its output is read: {events:?}"
+    );
     let EventKind::Started { cwd, worktree_branch, .. } = &events[0].kind else { panic!() };
     assert!(worktree_branch.starts_with("c6/"), "{worktree_branch}");
     assert!(cwd.ends_with("/sub") && cwd.contains("/worktrees/"), "{cwd}");

@@ -87,7 +87,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      UI_CARGO_PROFILE: ${{ needs.meta.outputs.release == 'true' && 'ui-release' || 'ui-edge' }}
+      UI_CARGO_PROFILE: ui-release
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust
@@ -124,7 +124,7 @@ jobs:
     timeout-minutes: 60
     env:
       RELEASE: ${{ needs.meta.outputs.release == 'true' && '1' || '' }}
-      UI_CARGO_PROFILE: ${{ needs.meta.outputs.release == 'true' && 'ui-release' || 'ui-edge' }}
+      UI_CARGO_PROFILE: ui-release
       C6_UI_PREBUILT: '1'
     steps:
       - uses: actions/checkout@v5
@@ -159,7 +159,7 @@ jobs:
     timeout-minutes: 60
     env:
       RELEASE: ${{ needs.meta.outputs.release == 'true' && '1' || '' }}
-      UI_CARGO_PROFILE: ${{ needs.meta.outputs.release == 'true' && 'ui-release' || 'ui-edge' }}
+      UI_CARGO_PROFILE: ui-release
       C6_UI_PREBUILT: '1'
     steps:
       - uses: actions/checkout@v5

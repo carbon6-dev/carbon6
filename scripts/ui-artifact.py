@@ -36,8 +36,8 @@ def main():
     if len(sys.argv) != 2 or sys.argv[1] not in ("seal", "verify"):
         raise ValueError("usage: ui-artifact.py seal|verify")
     profile = os.environ.get("UI_CARGO_PROFILE", "")
-    if profile not in ("ui-edge", "ui-release"):
-        raise ValueError("UI_CARGO_PROFILE must be ui-edge or ui-release for a prebuilt UI")
+    if profile != "ui-release":
+        raise ValueError("UI_CARGO_PROFILE must be ui-release for a prebuilt UI")
     root = Path(__file__).resolve().parent.parent
     actual = manifest(root, profile)
     path = root / "crates/c6-ui/ui-manifest.json"

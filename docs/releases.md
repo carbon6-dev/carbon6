@@ -33,9 +33,9 @@ used by size checks; an absent dist directory is a no-op. Test with
 `sh scripts/test-precompress-ui.sh`.
 
 **One UI per CI run:** the early `ui` job on Ubuntu 24.04 runs `make ui` once,
-checks `scripts/ui-size.sh`, then uploads `ui-dist`. Edge/dry-run builds select
-`ui-edge`; release commits select the full `ui-release` profile before CI tags
-them. Both Linux architectures and macOS download the very same bytes into
+checks `scripts/ui-size.sh`, then uploads `ui-dist`. Edge, dry-run and release
+builds all select the full `ui-release` profile (fat LTO, one codegen unit).
+Both Linux architectures and macOS download the very same bytes into
 `crates/c6-ui/dist`, including every Brotli sidecar. Native packaging no longer
 installs or runs Trunk. `c6-head`'s rust-embed derives its assets from
 `../c6-ui/dist`; its build script watches that directory but never builds it.
@@ -115,7 +115,7 @@ Pushing it is the release. **CI** runs for it as for any push to `main`:
 |---|---|---|
 | meta | ubuntu-24.04 | the version, whether this is a release commit (`Release <version>`, not tagged yet), and whether its code was already tested (below) |
 | test | Test workflow | Linux and macOS suites, and Linux under load (skipped for a release commit whose code was already tested) |
-| ui | ubuntu-24.04 | build the UI once (`ui-edge`, or full `ui-release` for a release), check its size, and upload the assets plus commit/profile/SHA-256 manifest |
+| ui | ubuntu-24.04 | build the UI once with full `ui-release` optimisation, check its size, and upload the assets plus commit/profile/SHA-256 manifest |
 | linux | ubuntu-22.04, ubuntu-22.04-arm | `make deb-test`: the .debs and `carbon6-<v>-linux-<arch>.tar.gz`, built on Ubuntu 22.04 itself (its glibc is the minimum) with the cargo cache, then installed under systemd in a container, run, upgraded and removed |
 | macos | macos-15 (Apple Silicon) | `make brew-test`: bottles and binary tarballs, with the cargo cache, then installed from a scratch tap, the head started with `brew services`, a worker attached, stopped with SIGTERM |
 | publish | ubuntu-24.04, only for a release commit, after all the others | tags `v<version>` on that commit, then `packaging/release/publish.sh` (§6) on the packages the other jobs built |

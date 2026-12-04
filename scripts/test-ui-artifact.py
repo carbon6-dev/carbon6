@@ -4,6 +4,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -30,7 +31,7 @@ class UiArtifactTest(unittest.TestCase):
             path.write_bytes(b"asset")
             path.with_name(path.name + ".br").write_bytes(b"sidecar")
         contexts.enter_context(patch.object(artifact, "__file__", str(self.root / "scripts/ui-artifact.py")))
-        contexts.enter_context(patch.dict(os.environ, UI_CARGO_PROFILE="ui-edge"))
+        contexts.enter_context(patch.dict(os.environ, UI_CARGO_PROFILE="ui-release"))
         self.git = contexts.enter_context(patch.object(artifact.subprocess, "check_output", return_value="abc123\n"))
         contexts.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.run_guard("seal")
@@ -39,11 +40,8 @@ class UiArtifactTest(unittest.TestCase):
         with patch.object(artifact.sys, "argv", ["ui-artifact.py", mode]):
             artifact.main()
 
-    def test_roundtrip_both_profiles(self):
+    def test_roundtrip_release_profile(self):
         self.run_guard()
-        with patch.dict(os.environ, UI_CARGO_PROFILE="ui-release"):
-            self.run_guard("seal")
-            self.run_guard()
 
     def test_changed_commit(self):
         self.git.return_value = "other\n"
@@ -51,8 +49,16 @@ class UiArtifactTest(unittest.TestCase):
             self.run_guard()
 
     def test_changed_profile(self):
-        with patch.dict(os.environ, UI_CARGO_PROFILE="ui-release"):
-            with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+        path = self.dist.parent / "ui-manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["profile"] = "ui-edge"
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+            self.run_guard()
+
+    def test_rejects_removed_edge_profile(self):
+        with patch.dict(os.environ, UI_CARGO_PROFILE="ui-edge"):
+            with self.assertRaisesRegex(ValueError, "UI_CARGO_PROFILE must be ui-release"):
                 self.run_guard()
 
     def test_missing_profile(self):

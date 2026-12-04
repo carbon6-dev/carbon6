@@ -34,21 +34,19 @@ release and test-profile caches just because they use the same runner. The
 cache intentionally omits workspace crates; retaining all workspace test and
 release outputs would substantially increase the repository's cache footprint.
 
-The shared Ubuntu `ui` job uses `ui-edge` for non-release builds and the existing
-`ui-release` for full releases. It runs the UI size ratchet against the built
+The shared Ubuntu `ui` job uses the fully optimised `ui-release` profile for
+every build, including edge. It runs the UI size ratchet against the built
 output and uploads `dist` plus its commit/profile/SHA-256 manifest. All package
 jobs consume that output with `C6_UI_PREBUILT=1`; neither packaging nor the head
 build script can silently fall back to rebuilding a missing/mismatched artifact
 (docs/releases.md §2). `python3 scripts/test-ui-artifact.py` tests the guard
 without compiling anything and also runs in the UI job. The Test workflow is
 unchanged: wasm clippy is source analysis, not the Trunk packaging build, and
-still runs. Local builds default to `ui-release`. Only the edge browser
-wasm trades maximum size optimisation for faster compilation; native release
-binaries keep Cargo's existing release settings. Both package smoke tests and
-the normal suites remain in place. Edge uses thin LTO and 16 codegen units;
-`opt-level = "z"`, panic abort and Trunk's `wasm-opt -Oz` are unchanged. Trunk's
-HTML profile attribute overrides its CLI flag, so Make uses a temporary sibling
-HTML input for edge rather than changing the tracked input or default builds.
+still runs. Local builds also use `ui-release`: fat LTO, one codegen unit,
+`opt-level = "z"`, panic abort and Trunk's `wasm-opt -Oz`. There is no edge-only
+profile or temporary HTML override. Native release binaries keep Cargo's
+existing release settings. Both package smoke tests and the normal suites
+remain in place; the UI size limits are unchanged.
 
 ### Baseline and estimates (run 47242788647, December 4, 2026)
 

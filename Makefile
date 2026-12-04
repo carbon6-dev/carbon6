@@ -164,24 +164,13 @@ release-notes: ## Print the CHANGELOG.md section the next release would add
 
 ##@ Local toolchain
 
-# Trunk gives the HTML profile precedence over --cargo-profile. Keep the
-# default HTML intact for direct Trunk builds; edge uses a sibling copy
-# so that all relative asset paths still resolve.
+# Edge and full releases use the same fully optimised HTML-selected profile.
 ui: ## Build the web UI into crates/c6-ui/dist (embedded into c6h)
 	@if [ "$${C6_UI_PREBUILT:-}" = 1 ]; then \
 	    python3 scripts/ui-artifact.py verify; \
 	else cd crates/c6-ui && case "$(UI_CARGO_PROFILE)" in \
 	    ''|ui-release) trunk build --release ;; \
-	    ui-edge) \
-	        index=$$(mktemp .ui-index.XXXXXX) || exit; \
-	        trap 'rm -f "$$index"' EXIT; \
-	        trap 'exit 1' HUP INT TERM; \
-	        sed 's/ data-cargo-profile-release="ui-release"//' index.html > "$$index" || exit; \
-	        if grep -q 'data-cargo-profile' "$$index"; then \
-	            echo 'Unexpected Cargo profile attribute in UI index' >&2; exit 1; \
-	        fi; \
-	        trunk build "$$index" --release --cargo-profile ui-edge ;; \
-	    *) echo 'UI_CARGO_PROFILE must be ui-release or ui-edge' >&2; exit 1 ;; \
+	    *) echo 'UI_CARGO_PROFILE must be ui-release' >&2; exit 1 ;; \
 	esac; fi
 
 ui-browser-install: ## Install locked browser-test dependencies, matching Chromium/WebKit and OS libraries (Linux needs sudo)
