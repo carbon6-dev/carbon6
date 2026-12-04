@@ -153,6 +153,71 @@ pub struct TaskSnapshot {
     /// Upstream combined output, when separate stdout/stderr are unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combined: Option<TaskStream>,
+    /// Present only on request and when the worker can still inspect the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection: Option<TaskIntrospection>,
+}
+
+/// Optional, on-demand additions to a task snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskInspectOptions {
+    /// Include the process tree, where available.
+    #[serde(default)]
+    pub processes: bool,
+    /// Include files discovered for this task.
+    #[serde(default)]
+    pub files: bool,
+    /// Tail a discovered file. HTTP also accepts `tail_path` and `tail_lines`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<TaskTailRequest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskTailRequest {
+    pub path: String,
+    /// Omit for the worker's default; the worker caps the number of lines and bytes read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskIntrospection {
+    pub processes: Vec<TaskProcess>,
+    pub files: Vec<TaskFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<TaskTail>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskProcess {
+    pub pid: i32,
+    pub ppid: i32,
+    pub command: String,
+    pub elapsed_ms: u64,
+    pub cpu_percent: f64,
+    pub rss_bytes: u64,
+    pub children: Vec<TaskProcess>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskFile {
+    pub path: String,
+    pub size: u64,
+    pub modified_ms: Option<u64>,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskTail {
+    pub path: String,
+    pub text: String,
+    pub truncated: bool,
 }
 
 /// Retained stream contents and the number of older bytes discarded.

@@ -3364,20 +3364,38 @@ pub fn check_policies(policies: &[api::Policy]) -> anyhow::Result<()> {
 /// Lifecycle metadata survives a worker restart; in-memory stream buffers do not.
 pub async fn task_snapshot(st: &HeadState, session_id: &str, task_id: &str) -> anyhow::Result<api::TaskSnapshot> {
     let session = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
-    if let Ok(value) = st
-        .registry
-        .call(
-            session.worker_id.parse()?,
-            "session.task",
-            serde_json::json!({"session_id": session_id, "task_id": task_id}),
-            std::time::Duration::from_secs(5),
-        )
-        .await
+    task_snapshot_with_options(st, &session, task_id, &api::TaskInspectOptions::default()).await
+}
+
+pub(crate) async fn task_snapshot_with_options(
+    st: &HeadState,
+    session: &SessionRow,
+    task_id: &str,
+    options: &api::TaskInspectOptions,
+) -> anyhow::Result<api::TaskSnapshot> {
+    let mut params = json!({"session_id": session.id, "task_id": task_id});
+    if options.processes || options.files || options.tail.is_some() {
+        params["options"] = serde_json::to_value(options)?;
+    }
+    if let Ok(value) = st.registry.call(session.worker_id.parse()?, "session.task", params, Duration::from_secs(5)).await
         && !value.is_null()
     {
-        return Ok(serde_json::from_value(value)?);
+        if let Some(error) = value.get("inspection_error") {
+            let message = error["message"].as_str().unwrap_or("task inspection failed");
+            return Err(match error["code"].as_str() {
+                Some("forbidden") => crate::forbidden(message),
+                Some("invalid") => bad_request(message),
+                Some("not_found") => not_found(message),
+                _ => anyhow::anyhow!("worker task inspection failed: {message}"),
+            });
+        }
+        let snapshot: api::TaskSnapshot = serde_json::from_value(value)?;
+        if options.tail.is_some() && snapshot.introspection.as_ref().and_then(|i| i.tail.as_ref()).is_none() {
+            return Err(conflict("file tail is unavailable from this worker"));
+        }
+        return Ok(snapshot);
     }
-    let events = st.store.events_after(session_id, 0, i64::MAX).await?;
+    let events = st.store.events_after(&session.id, 0, i64::MAX).await?;
     let (event, task) = events
         .iter()
         .rev()
@@ -3386,6 +3404,9 @@ pub async fn task_snapshot(st: &HeadState, session_id: &str, task_id: &str) -> a
             _ => None,
         })
         .ok_or_else(|| not_found("no such task"))?;
+    if options.tail.is_some() {
+        return Err(conflict("file tail is unavailable without the live task on its worker"));
+    }
     let running = task.state == "started";
     let unavailable = api::TaskStream {
         note: "Stream unavailable: task output is held in worker memory, which is not reachable or was cleared by a restart.".into(),
@@ -3402,6 +3423,7 @@ pub async fn task_snapshot(st: &HeadState, session_id: &str, task_id: &str) -> a
         stdout: unavailable.clone(),
         stderr: unavailable.clone(),
         combined: (task.kind == "claude_code").then_some(unavailable),
+        introspection: None,
     })
 }
 

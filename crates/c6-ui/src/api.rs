@@ -1484,9 +1484,18 @@ pub async fn stop_task(id: String, task: String) -> Result<(), String> {
     empty(Request::post(&format!("/api/v1/sessions/{id}/tasks/{task}/stop")).send().await).await
 }
 
-/// A read-only snapshot of a task's streams, independent of the model's read cursor.
-pub fn task_snapshot(session: String, task: String) -> LocalBoxFuture<'static, Result<c6_api::TaskSnapshot, String>> {
-    get_json(format!("/api/v1/sessions/{}/tasks/{}", enc(&session), enc(&task)))
+/// Read-only inspection, independent of the model's read cursor.
+pub async fn task_snapshot(
+    session: &str,
+    task: &str,
+    tail_path: Option<&str>,
+    cancel: &web_sys::AbortSignal,
+) -> Result<c6_api::TaskSnapshot, String> {
+    let mut url = format!("/api/v1/sessions/{}/tasks/{}?processes=true&files=true", enc(session), enc(task));
+    if let Some(path) = tail_path {
+        url.push_str(&format!("&tail_path={}&tail_lines=100", enc(path)));
+    }
+    json(Request::get(&url).abort_signal(Some(cancel)).send().await).await
 }
 
 /// The realm you look at's secrets (its own and root's), or every realm's.

@@ -2793,8 +2793,48 @@ async fn session_move_status(
     Ok(Json(status))
 }
 
-async fn task_snapshot(State(st): State<Arc<HeadState>>, Path((id, task)): Path<(String, String)>) -> ApiResult<Json<api::TaskSnapshot>> {
-    Ok(Json(crate::sessions::task_snapshot(&st, &id, &task).await?))
+#[derive(serde::Deserialize)]
+struct TaskSnapshotQuery {
+    #[serde(default)]
+    processes: bool,
+    #[serde(default)]
+    files: bool,
+    tail: Option<String>,
+    #[serde(alias = "tail[path]", alias = "tail.path")]
+    tail_path: Option<String>,
+    #[serde(alias = "tail[lines]", alias = "tail.lines")]
+    tail_lines: Option<usize>,
+}
+
+impl TaskSnapshotQuery {
+    fn options(self) -> ApiResult<api::TaskInspectOptions> {
+        let tail = match (self.tail, self.tail_path, self.tail_lines) {
+            (Some(tail), None, None) => Some(
+                serde_json::from_str::<api::TaskTailRequest>(&tail)
+                    .map_err(|_| ApiErr(StatusCode::BAD_REQUEST, "tail must be an object with path and optional lines".into()))?,
+            ),
+            (None, Some(path), lines) => Some(api::TaskTailRequest { path, lines }),
+            (None, None, None) => None,
+            (None, None, Some(_)) => return Err(ApiErr(StatusCode::BAD_REQUEST, "tail_lines requires tail_path".into())),
+            _ => return Err(ApiErr(StatusCode::BAD_REQUEST, "specify tail only once".into())),
+        };
+        if tail.as_ref().is_some_and(|tail| tail.path.is_empty()) {
+            return Err(ApiErr(StatusCode::BAD_REQUEST, "tail path must not be empty".into()));
+        }
+        Ok(api::TaskInspectOptions { processes: self.processes, files: self.files, tail })
+    }
+}
+
+async fn task_snapshot(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path((id, task)): Path<(String, String)>,
+    query: Result<Query<TaskSnapshotQuery>, axum::extract::rejection::QueryRejection>,
+) -> ApiResult<Json<api::TaskSnapshot>> {
+    let session = visible_session(&st, &caller, &id).await?;
+    let Query(query) = query.map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.body_text()))?;
+    let options = query.options()?;
+    Ok(Json(crate::sessions::task_snapshot_with_options(&st, &session, &task, &options).await?))
 }
 
 async fn deliver_notices(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {

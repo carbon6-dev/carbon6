@@ -24,6 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Concurrency, Tool, ToolCtx, ToolOutput};
 
+pub mod introspection;
+pub use introspection::{InspectOptions, TaskIntrospection};
+
 /// Output kept per stream (and combined model buffer); older bytes are dropped.
 const KEEP_BYTES: usize = 1024 * 1024;
 /// How much of the end of a task's output goes into its notice.
@@ -128,6 +131,8 @@ pub struct TaskSnapshot {
     /// CLI-owned tasks expose a combined file, never separate pipes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combined: Option<TaskStream>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection: Option<TaskIntrospection>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -143,6 +148,10 @@ pub struct BackgroundProc {
     pub notify: bool,
     started: Instant,
     pgid: Option<Pid>,
+    cwd: Option<std::path::PathBuf>,
+    /// Inherited launch evidence, checked only when inspection is requested.
+    /// A numeric process group alone is unsafe after PID reuse or adoption.
+    inspection_marker: Option<String>,
     cancel: Option<CancellationToken>,
     out: Mutex<Output>,
     status: Mutex<Option<i32>>,
@@ -197,6 +206,8 @@ impl BackgroundProc {
             notify,
             started: Instant::now(),
             pgid,
+            cwd: None,
+            inspection_marker: None,
             cancel,
             out: Mutex::default(),
             status: Mutex::new(None),
@@ -290,6 +301,10 @@ struct HeldMeta {
     command: String,
     notify: bool,
     pgid: i32,
+    #[serde(default)]
+    cwd: Option<std::path::PathBuf>,
+    #[serde(default)]
+    inspection_marker: Option<String>,
 }
 
 /// New wrappers rename a complete marker into place. The newline check also
@@ -497,7 +512,10 @@ impl Background {
             return false;
         };
         let pgid = (meta.pgid > 0).then(|| Pid::from_raw(meta.pgid));
-        let proc = Arc::new(BackgroundProc::new(&meta.command, TaskKind::Shell, meta.notify, pgid, None));
+        let mut proc = BackgroundProc::new(&meta.command, TaskKind::Shell, meta.notify, pgid, None);
+        proc.cwd = meta.cwd;
+        proc.inspection_marker = meta.inspection_marker;
+        let proc = Arc::new(proc);
         *proc.progress.lock().unwrap() = Some((id.to_owned(), self.sink.clone()));
         self.sink.restore(proc_event(&self.secrets, id, &proc, TaskState::Started));
         let code = dir.join("code");
@@ -966,11 +984,18 @@ impl Background {
             combined: Some(task.combined.clone().unwrap_or_else(|| {
                 task.summary.snapshot(&self.secrets, "Task summary metadata only; combined CLI output file unavailable.")
             })),
+            introspection: None,
         })
     }
 
     fn new_id(&self) -> String {
         format!("bg{}", self.next.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    fn inspection_marker(&self, id: &str) -> String {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        format!("{}-{now}-{}-{id}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Starts a shell command in the background; `notify`: tell the agent
@@ -988,6 +1013,7 @@ impl Background {
         let stdout = crate::bash::async_pipe(stdout)?;
         let stderr = crate::bash::async_pipe(stderr)?;
         let id = self.new_id();
+        let inspection_marker = self.inspection_marker(&id);
         let owner = self.shell_owner.lock().unwrap().clone();
         let reservation = match &owner {
             Some(owner) => Some(owner.reserve(&id).await?),
@@ -1017,12 +1043,16 @@ impl Background {
                 let shell = if std::path::Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
                 crate::process::session_command(shell)
                     .arg("-c")
-                    .arg(command)
+                    // Darwin can hide a restricted shell's environment in
+                    // KERN_PROCARGS2. A non-executing comment also carries
+                    // launch evidence there; inspection strips it for display.
+                    .arg(format!("# C6_TASK_INSPECTION={inspection_marker}\n{command}"))
                     .current_dir(cwd)
                     .env("PAGER", "cat")
                     .env("GIT_PAGER", "cat")
                     .env("NO_COLOR", "1")
                     .envs(self.command_env())
+                    .env("C6_TASK_INSPECTION", &inspection_marker)
                     .stdin(Stdio::null())
                     .stdout(Stdio::from(stdout_writer))
                     .stderr(Stdio::from(stderr_writer))
@@ -1055,6 +1085,8 @@ impl Background {
             (host, pidfile)
         });
         let mut proc = BackgroundProc::new(command, TaskKind::Shell, notify, child.id().map(|p| Pid::from_raw(p as i32)), None);
+        proc.cwd = Some(cwd.to_owned());
+        proc.inspection_marker = Some(inspection_marker);
         proc.remote = remote_pidfile;
         let proc = Arc::new(proc);
         // Keep the combined incremental view in pipe-read order, while also
@@ -1093,6 +1125,7 @@ impl Background {
     ) -> std::io::Result<String> {
         let id = self.new_id();
         let dir = held.join(&id);
+        let inspection_marker = self.inspection_marker(&id);
         std::fs::create_dir_all(&dir)?;
         let (out, err, code) = (dir.join("out"), dir.join("err"), dir.join("code"));
         // Finish fallible file setup before reserving. After the reservation,
@@ -1114,7 +1147,10 @@ impl Background {
         // this wrapper between creating an empty marker and writing its code.
         let spawned = crate::process::session_command("/bin/sh")
             .arg("-c")
-            .arg(r#""$0" -c "$1"; result=$?; printf '%s\n' "$result" > "$2.tmp" && /bin/mv -f "$2.tmp" "$2""#)
+            .arg(format!(
+                "# C6_TASK_INSPECTION={inspection_marker}\n{}",
+                r#""$0" -c "$1"; result=$?; printf '%s\n' "$result" > "$2.tmp" && /bin/mv -f "$2.tmp" "$2""#
+            ))
             .arg(shell)
             .arg(command)
             .arg(&code)
@@ -1123,6 +1159,7 @@ impl Background {
             .env("GIT_PAGER", "cat")
             .env("NO_COLOR", "1")
             .envs(self.command_env())
+            .env("C6_TASK_INSPECTION", &inspection_marker)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
@@ -1144,9 +1181,18 @@ impl Background {
             // a possibly live writer must remain a durable Rewind barrier.
             owner.launched(reservation, pgid.map(|p| p.as_raw())).await?;
         }
-        let meta = HeldMeta { command: command.to_owned(), notify, pgid: pgid.map_or(0, |p| p.as_raw()) };
+        let meta = HeldMeta {
+            command: command.to_owned(),
+            notify,
+            pgid: pgid.map_or(0, |p| p.as_raw()),
+            cwd: Some(cwd.to_owned()),
+            inspection_marker: Some(inspection_marker.clone()),
+        };
         std::fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap_or_default())?;
-        let proc = Arc::new(BackgroundProc::new(command, TaskKind::Shell, notify, pgid, None));
+        let mut proc = BackgroundProc::new(command, TaskKind::Shell, notify, pgid, None);
+        proc.cwd = Some(cwd.to_owned());
+        proc.inspection_marker = Some(inspection_marker);
+        let proc = Arc::new(proc);
         follow(out, code.clone(), pgid, proc.clone(), false);
         follow(err, code.clone(), pgid, proc.clone(), true);
         self.procs.lock().unwrap().insert(id.clone(), proc.clone());
@@ -1248,7 +1294,33 @@ impl Background {
             stdout: out.stdout.snapshot(&self.secrets, stdout_note),
             stderr: out.stderr.snapshot(&self.secrets, stderr_note),
             combined: None,
+            introspection: None,
         })
+    }
+
+    /// Introspection is deliberately separate from ordinary snapshots: no OS
+    /// enumeration, script reads, or file stats occur without an explicit request.
+    pub fn snapshot_with_options(&self, id: &str, options: &InspectOptions) -> std::io::Result<Option<TaskSnapshot>> {
+        let Some(mut snapshot) = self.snapshot(id) else { return Ok(None) };
+        if !options.processes && !options.files && options.tail.is_none() {
+            return Ok(Some(snapshot));
+        }
+        let Some(proc) = self.get(id).filter(|p| p.kind == TaskKind::Shell && p.remote.is_none()) else {
+            if options.tail.is_some() {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file introspection is unavailable for this task"));
+            }
+            snapshot.introspection = Some(TaskIntrospection::default());
+            return Ok(Some(snapshot));
+        };
+        snapshot.introspection = Some(introspection::inspect(
+            snapshot.running.then_some(proc.pgid).flatten().map(|pid| pid.as_raw()),
+            &proc.command,
+            proc.cwd.as_deref(),
+            &self.secrets,
+            options,
+            proc.inspection_marker.as_deref(),
+        )?);
+        Ok(Some(snapshot))
     }
 
     /// Output since the last read, and the exit status if finished.
@@ -1362,10 +1434,13 @@ impl Tool for BashOutput {
             description: if self.carbon6 {
                 "Shows what one of carbon6's background subagents (started by this server's Task or SendMessage with run_in_background) has done so far, and whether it has finished. Its report arrives as a notice when it finishes; do not poll just to wait. Your own background tasks have their own tool."
             } else {
-                "Returns new output from a background task (a command or subagent started with run_in_background), and whether it has finished. Completion is pushed automatically when notify is true (the default); do not poll just to wait."
+                "Returns new output from a background task (a command or subagent started with run_in_background), and whether it has finished. Optional processes/files/tail inspect a local shell task on demand without consuming output. Tail accepts only a discovered file, defaults to 200 lines and is bounded to 64 KiB. Completion is pushed automatically when notify is true (the default); do not poll just to wait."
             }
             .into(),
-            parameters: json!({"type": "object", "properties": {self.id_key: {"type": "string", "description": if self.carbon6 { "The background task id (bg…) or the subagent's id" } else { "The background command's id" }}},
+            parameters: json!({"type": "object", "properties": {self.id_key: {"type": "string", "description": if self.carbon6 { "The background task id (bg…) or the subagent's id" } else { "The background command's id" }},
+                "processes": {"type": "boolean", "description": "Inspect the running local process tree on demand."},
+                "files": {"type": "boolean", "description": "Discover files open for writing or named as log targets."},
+                "tail": {"type": "object", "properties": {"path": {"type": "string"}, "lines": {"type": "integer", "minimum": 1, "default": 200}}, "required": ["path"], "additionalProperties": false}},
                 "required": [self.id_key], "additionalProperties": false}),
         }
     }
@@ -1376,6 +1451,17 @@ impl Tool for BashOutput {
 
     async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
         let id = input[self.id_key].as_str().unwrap_or_default();
+        let options = match serde_json::from_value::<InspectOptions>(input.clone()) {
+            Ok(options) => options,
+            Err(error) => return ToolOutput::err(format!("invalid introspection options: {error}")),
+        };
+        if options.processes || options.files || options.tail.is_some() {
+            return match ctx.session.background.snapshot_with_options(id, &options) {
+                Ok(Some(snapshot)) => ToolOutput::limited(serde_json::to_string(&snapshot).unwrap_or_default(), false),
+                Ok(None) => ToolOutput::err(format!("no background command {id:?}")),
+                Err(error) => ToolOutput::err(format!("task inspection failed: {error}")),
+            };
+        }
         // A subagent (by its task id or session id): what it has done so far.
         if !ctx.session.background.is_command(id)
             && let Some(agents) = ctx.session.subagents()
@@ -1458,6 +1544,77 @@ impl Tool for KillShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_snapshots_never_invoke_introspection() {
+        let bg = Background::default();
+        let proc = Arc::new(BackgroundProc::new("synthetic wrapper > stage.log", TaskKind::Shell, false, None, None));
+        bg.procs.lock().unwrap().insert("bg1".into(), proc);
+        let before = introspection::inspection_calls();
+        assert!(bg.snapshot("bg1").unwrap().introspection.is_none());
+        assert!(bg.snapshot_with_options("bg1", &InspectOptions::default()).unwrap().unwrap().introspection.is_none());
+        assert_eq!(introspection::inspection_calls(), before);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn requested_view_finds_wrapper_child_and_open_writer_without_sampling() {
+        use std::io::Read as _;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["ready", "gate"] {
+            let path = std::ffi::CString::new(dir.path().join(name).as_os_str().as_bytes()).unwrap();
+            // Synthetic readiness and release gates, not elapsed-time guesses.
+            assert_eq!(unsafe { nix::libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        let ready =
+            std::fs::OpenOptions::new().read(true).write(true).custom_flags(nix::libc::O_NONBLOCK).open(dir.path().join("ready")).unwrap();
+        let ready = tokio::io::unix::AsyncFd::new(ready).unwrap();
+        std::fs::write(dir.path().join("wrapper.sh"), "bash child.sh; :\n").unwrap();
+        std::fs::write(
+            dir.path().join("child.sh"),
+            "exec 3>stage.log\nprintf 'synthetic stage\\n' >&3\nprintf ready >ready\nIFS= read -r release <gate\n",
+        )
+        .unwrap();
+        let bg = Background::default();
+        let id = bg.spawn("bash wrapper.sh; :", dir.path(), false, &CancellationToken::new()).await.unwrap();
+        struct Stop<'a>(&'a Background, String);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.kill(&self.1);
+            }
+        }
+        let _stop = Stop(&bg, id.clone());
+        let readiness = async {
+            let mut bytes = [0; 5];
+            let mut filled = 0;
+            while filled < bytes.len() {
+                let mut guard = ready.readable().await?;
+                match guard.try_io(|inner| (&mut inner.get_ref()).read(&mut bytes[filled..])) {
+                    Ok(Ok(0)) => return Err(std::io::Error::other("readiness gate closed")),
+                    Ok(Ok(count)) => filled += count,
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => {}
+                }
+            }
+            Ok::<_, std::io::Error>(bytes)
+        };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(10), readiness).await.unwrap().unwrap(), *b"ready");
+        let snapshot = bg.snapshot_with_options(&id, &InspectOptions { processes: true, files: true, tail: None }).unwrap().unwrap();
+        let view = snapshot.introspection.unwrap();
+        fn commands(nodes: &[introspection::TaskProcess], out: &mut Vec<String>) {
+            for node in nodes {
+                out.push(node.command.clone());
+                commands(&node.children, out);
+            }
+        }
+        let mut processes = Vec::new();
+        commands(&view.processes, &mut processes);
+        assert!(processes.iter().any(|command| command.contains("wrapper.sh")), "{processes:?}");
+        assert!(processes.iter().any(|command| command.contains("child.sh")), "{processes:?}");
+        assert!(view.files.iter().any(|file| file.path.ends_with("stage.log") && file.source == "open_now"), "{:?}", view.files);
+    }
 
     #[test]
     fn held_exit_requires_a_complete_published_marker() {

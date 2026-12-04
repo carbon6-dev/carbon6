@@ -474,7 +474,7 @@ fn build() -> Vec<Op> {
         op!("sessions.ask.mentionables", "sessions", "GET" "/api/v1/assistant/mentionables", Read, Input::Query(schema::<api::MentionQuery>), "What @ offers in an Ask conversation for q: your projects, work and docs by title, and memex items of any kind (mail, chat and calendar included), each as a reference (item:<id>, project:<id>, work:<id>, doc:<id>) whose content the conversation gets when you mention it (docs/ask.md §4)."),
         op!("sessions.labels.set", "sessions", "PUT" "/api/v1/sessions/{id}/labels", Write, Input::Body(schema::<api::SetLabels>), "Sets a session's labels.", choices = &[("id", "sessions.list")]),
         op!("sessions.config", "sessions", "GET" "/api/v1/sessions/{id}/config", Read, Input::None, "What applies to a session: labels, MCP servers, skills, hooks, policies, memory, secrets, model route.", choices = &[("id", "sessions.list")]),
-        op!("sessions.tasks.get", "sessions", "GET" "/api/v1/sessions/{id}/tasks/{task}", Read, Input::None, "Inspects a background task's status and bounded stdin/stdout/stderr (or labelled combined Claude Code output) without waking the model or consuming its output cursor. Streams may be unavailable after a worker restart.", choices = &[("id", "sessions.list")]),
+        op!("sessions.tasks.get", "sessions", "GET" "/api/v1/sessions/{id}/tasks/{task}", Read, Input::Query(schema::<api::TaskInspectOptions>), "Inspects a background task's status and bounded streams without waking the model or consuming its output cursor. Opt in to a process tree, discovered files, or a bounded tail of one discovered file (also accepts tail_path and tail_lines). Streams and introspection may be unavailable after a worker restart.", choices = &[("id", "sessions.list")]),
         op!("sessions.tasks.stop", "sessions", "POST" "/api/v1/sessions/{id}/tasks/{task}/stop", Destructive, Input::None, "Stops a background task: a shell command or subagent, or one of Claude Code's own tasks (its process is asked to stop it).", choices = &[("id", "sessions.list")]),
         op!("sessions.notices.deliver", "sessions", "POST" "/api/v1/sessions/{id}/notices/deliver", Write, Input::None, "Delivers the notices waiting for a session's agent (a background task's end, a subagent's report, a session message) now, in one turn, bypassing automatic delivery holds and applying the latest notice settings.", choices = &[("id", "sessions.list")]),
         op!("sessions.recovery", "sessions", "POST" "/api/v1/sessions/{id}/recovery", Write, Input::Body(schema::<api::SessionRecoveryRequest>), "Acts on the current stuck recovery incident (from the session stream): retry once, or restart the session agent's bounded recovery cycle. Queued messages are preserved.", choices = &[("id", "sessions.list")]),
@@ -1458,8 +1458,13 @@ pub fn openapi(urls: &[String]) -> Value {
                     let q = hoist(f(), &mut defs);
                     let required: Vec<&str> = q["required"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).collect();
                     for (name, schema) in q["properties"].as_object().into_iter().flatten() {
-                        parameters
-                            .push(json!({"name": name, "in": "query", "required": required.contains(&name.as_str()), "schema": schema}));
+                        let mut parameter =
+                            json!({"name": name, "in": "query", "required": required.contains(&name.as_str()), "schema": schema});
+                        if op.name == "sessions.tasks.get" && name == "tail" {
+                            parameter["style"] = json!("deepObject");
+                            parameter["explode"] = json!(true);
+                        }
+                        parameters.push(parameter);
                     }
                 }
                 if !parameters.is_empty() {

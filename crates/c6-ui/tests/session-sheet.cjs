@@ -685,7 +685,7 @@ async function restrictions(browser, origin, engine, variant) {
             : route.fulfill({ json: { session: { ...session(), ...(ssh ? { ssh: 'demo@remote' } : {}) },
               worker_name: worker.name, worker_online: ssh, queued: [] } }));
           await context.route('**/api/v1/sessions/parent/tasks/*/stop', route => { stops.push(route.request().url()); return route.fulfill({ json: {} }); });
-          await context.route('**/api/v1/sessions/parent/tasks/restricted-task', route => route.fulfill({ status: 503,
+          await context.route(url => url.pathname === '/api/v1/sessions/parent/tasks/restricted-task', route => route.fulfill({ status: 503,
             json: { error: 'Fixture snapshot unavailable' } }));
         },
       });

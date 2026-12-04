@@ -1359,7 +1359,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
                 <crate::catchup::CatchupBody session=id_stored.get_value() jump caps=true
                     class="mb-2 border-b border-zinc-200 px-1.5 pb-3 dark:border-zinc-800" />
                 </div>
-                <SessionOverview chrome wide=true on_done=move |()| () />
+                <SessionOverview chrome wide=true visible=Signal::derive(move || wide.get()) on_done=move |()| () />
             </aside>
         </Show>
         </div>
@@ -1423,11 +1423,11 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
             </Show>
         </div>
         <SessionPopover at=glance_at class="w-80" tile=col keep=Signal::derive(move || output_return_popover.with(Option::is_some))>
-            <SessionOverview chrome on_done=move |()| glance_at.set(None) />
+            <SessionOverview chrome visible=Signal::derive(move || glance_at.with(Option::is_some)) on_done=move |()| glance_at.set(None) />
         </SessionPopover>
         <Show when=move || sheet_present.get() || output_return_sheet.get()>
             <leptos::portal::Portal>
-                <BottomSheet open=sheet label="Session" close_icon=false panel=sheet_panel><SessionOverview chrome phone=true on_done=move |()| sheet.set(false) /></BottomSheet>
+                <BottomSheet open=sheet label="Session" close_icon=false panel=sheet_panel><SessionOverview chrome phone=true visible=Signal::derive(move || sheet.get()) on_done=move |()| sheet.set(false) /></BottomSheet>
             </leptos::portal::Portal>
         </Show>
         <SessionPopover at=catch_at class="w-[min(24rem,calc(100vw-1rem))] p-3">
@@ -2781,12 +2781,13 @@ fn PlacementFrame(open: RwSignal<bool>, pop: StoredValue<String>, children: Chil
 #[component]
 fn SessionOverview(
     chrome: SessionChrome,
+    visible: Signal<bool>,
     #[prop(into)] on_done: Callback<()>,
     #[prop(default = false)] wide: bool,
     #[prop(default = false)] phone: bool,
 ) -> impl IntoView {
     view! {
-        <BackgroundWork chrome on_done wide phone />
+        <BackgroundWork chrome on_done wide phone visible />
         <crate::topologies::BatchBoard session=chrome.id.get_value() />
     }
 }
@@ -2877,6 +2878,7 @@ pub(crate) fn ArchivedSession(id: String, #[prop(optional)] show_title: bool) ->
 #[component]
 fn BackgroundWork(
     chrome: SessionChrome,
+    visible: Signal<bool>,
     #[prop(into)] on_done: Callback<()>,
     #[prop(default = false)] wide: bool,
     #[prop(default = false)] phone: bool,
@@ -3021,7 +3023,7 @@ fn BackgroundWork(
                     <crate::tasks::JobRows list navigate stop_unavailable history=true />
                 </div>
             </Show>
-            <Show when=move || matches!(page.get(), Page::Inspect(_) | Page::Actions(_))><crate::tasks::JobDetail chrome list page navigate on_done /></Show>
+            <Show when=move || matches!(page.get(), Page::Inspect(_) | Page::Actions(_))><crate::tasks::JobDetail chrome list page navigate on_done visible /></Show>
         </section>
     }
 }

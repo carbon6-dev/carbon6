@@ -51,7 +51,10 @@ async fn background_tasks_notify_the_agent() {
         .json()
         .await
         .unwrap();
-    let p = project.path();
+    // macOS temporary paths can have a symlinked ancestor; discovered-file
+    // reads require actual directories throughout the path.
+    let project_path = project.path().canonicalize().unwrap();
+    let p = project_path.as_path();
 
     let wid = worker.identity.meta.worker_id.0;
     let requests_with = |n: usize| {
@@ -72,7 +75,8 @@ async fn background_tasks_notify_the_agent() {
     // turn 2 by itself.
     let build_gate = p.join(".build-gate");
     std::fs::create_dir(&build_gate).unwrap();
-    let build = "while [ -d .build-gate ]; do sleep 0.05; done; echo compiled; echo built ok; echo build warning >&2";
+    let build = "while [ -d .build-gate ]; do sleep 0.05; done; printf 'first\\nsecond\\n' > inspect.log; \
+                 echo compiled; echo built ok; echo build warning >&2";
     mock.push(Reply::ToolCalls(vec![("bash".into(), json!({"command": build, "run_in_background": true}).to_string())]));
     mock.push(Reply::Text("Started the build.".into()));
     mock.push(Reply::Text("The build passed.".into()));
@@ -136,6 +140,7 @@ async fn background_tasks_notify_the_agent() {
     assert!(completed.elapsed_ms > 0);
     assert_eq!(completed.stdout.text, "compiled\nbuilt ok\n");
     assert_eq!(completed.stderr.text, "build warning\n");
+    assert!(completed.introspection.is_none(), "inspection is opt-in");
     assert!(completed.stdin.text.is_empty());
     assert!(completed.stdin.note.contains("closed"), "{:?}", completed.stdin);
     for stream in [&completed.stdin, &completed.stdout, &completed.stderr] {
@@ -143,6 +148,73 @@ async fn background_tasks_notify_the_agent() {
         assert!(!stream.note.is_empty());
     }
     assert_eq!(snapshot(&s.id, "bg1").await, completed, "inspection must not consume output");
+
+    let task_url = format!("{api}/sessions/{}/tasks/bg1", s.id);
+    let scoped = reqwest::Client::new();
+    let home_token = head.state.store.create_api_token("home task inspection", Some("home")).await.unwrap().token.unwrap();
+    let other_token = head.state.store.create_api_token("other realm task inspection", Some("commons")).await.unwrap().token.unwrap();
+    let listed = scoped
+        .get(&task_url)
+        .bearer_auth(&home_token)
+        .query(&[("processes", "true"), ("files", "true")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<TaskSnapshot>()
+        .await
+        .unwrap()
+        .introspection
+        .expect("a scoped caller can inspect its own realm's task");
+    let file = listed.files.iter().find(|f| f.path.ends_with("/inspect.log")).expect("named output discovered");
+    for (path_key, lines_key) in [("tail_path", "tail_lines"), ("tail[path]", "tail[lines]")] {
+        let query = [("files", "true"), (path_key, file.path.as_str()), (lines_key, "1")];
+        let inspected: TaskSnapshot = scoped
+            .get(&task_url)
+            .bearer_auth(&home_token)
+            .query(&query)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tail = inspected.introspection.unwrap().tail.unwrap();
+        assert_eq!(tail.path, file.path);
+        assert_eq!(tail.text, "second\n");
+        assert!(tail.truncated);
+
+        let response = scoped.get(&task_url).bearer_auth(&other_token).query(&query).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(response.json::<c6_api::ApiError>().await.unwrap().error, "no such session");
+    }
+    let catalog_tail = http
+        .post(format!("{api}/catalog/call"))
+        .json(&json!({"op": "sessions.tasks.get", "input": {"id": s.id, "task": "bg1", "tail": {"path": file.path, "lines": 1}}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<TaskSnapshot>()
+        .await
+        .unwrap();
+    assert_eq!(catalog_tail.introspection.unwrap().tail.unwrap().text, "second\n");
+    for query in [vec![("processes", "true"), ("files", "true")], vec![("files", "not-a-bool")], vec![]] {
+        let response = scoped.get(&task_url).bearer_auth(&other_token).query(&query).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(response.json::<c6_api::ApiError>().await.unwrap().error, "no such session");
+    }
+    std::fs::write(p.join("not-discovered.log"), "not a task output\n").unwrap();
+    let disallowed = p.join("not-discovered.log");
+    let response = http.get(&task_url).query(&[("tail_path", disallowed.to_str().unwrap())]).send().await.unwrap();
+    assert!(!response.status().is_success(), "a disallowed tail must not fall back to a successful metadata snapshot");
+    assert!(response.json::<c6_api::ApiError>().await.unwrap().error.contains("discovered"));
+    assert_eq!(snapshot(&s.id, "bg1").await, completed, "opt-in reads must not consume retained streams");
+    assert_eq!(mock.requests().len(), 3, "opt-in reads must not wake the model");
     for (session, task) in [(s.id.as_str(), "missing-task"), ("missing-session", "bg1")] {
         let r = http.get(format!("{api}/sessions/{session}/tasks/{task}")).send().await.unwrap();
         assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND, "{session}/{task}");
@@ -224,6 +296,18 @@ async fn background_tasks_notify_the_agent() {
     assert!(last.contains("status=\\\"finished\\\"") && last.contains("Report:\\nREPORT-7"), "{last}");
 
     idle(&s.id).await;
+    let agent_task = eventually("the subagent's background event", async || {
+        events(&s.id).await?.into_iter().find_map(|e| match e.kind {
+            EventKind::BackgroundTask { task_id, kind, .. } if kind == "agent" => Some(task_id),
+            _ => None,
+        })
+    })
+    .await;
+    let denied =
+        http.get(format!("{api}/sessions/{}/tasks/{agent_task}", s.id)).query(&[("tail_path", file.path.as_str())]).send().await.unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN, "an explicit worker denial must survive the RPC");
+    assert_eq!(denied.json::<c6_api::ApiError>().await.unwrap().error, "file introspection is unavailable for this task");
+    assert_eq!(mock.requests().len(), 12, "denied inspection must not wake the model");
     stop.cancel();
     c6_testkit::within("the worker connection to stop", worker_conn).await.unwrap().unwrap();
     eventually("the head to see the worker offline", async || {
@@ -237,6 +321,7 @@ async fn background_tasks_notify_the_agent() {
     assert!(!offline.running);
     assert_eq!(offline.exit_code, Some(0));
     assert!(offline.elapsed_ms > 0);
+    assert!(offline.introspection.is_none());
     assert!(offline.stdin.text.is_empty());
     assert_eq!(offline.stdin.dropped_bytes, 0);
     assert!(offline.stdin.note.contains("not recorded"), "{:?}", offline.stdin);
@@ -245,6 +330,8 @@ async fn background_tasks_notify_the_agent() {
         assert_eq!(stream.dropped_bytes, 0);
         assert!(stream.note.to_lowercase().contains("unavailable"), "an explicit unavailable-stream note: {stream:?}");
     }
+    let response = http.get(&task_url).query(&[("tail_path", file.path.as_str())]).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT, "a tail needs the live task");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(mock.requests().len(), 12, "offline inspection must not wake the model");
     head.shutdown().await.unwrap();

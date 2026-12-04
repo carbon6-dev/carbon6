@@ -1073,6 +1073,19 @@ impl SessionManager {
         serde_json::to_value(snapshot).ok()
     }
 
+    pub(crate) fn task_snapshot_with_options(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        options: &c6_tools::background::InspectOptions,
+    ) -> std::io::Result<Option<c6_tools::background::TaskSnapshot>> {
+        let tools = self.actors.lock().unwrap().get(session_id).map(|actor| actor.tools.clone());
+        match tools {
+            Some(tools) => tools.background.snapshot_with_options(task_id, options),
+            None => Ok(None),
+        }
+    }
+
     /// Whether a session's live actor holds this input in its inbox, not
     /// yet taken: what a cancel needs. Until then a cancel finds it on its
     /// way from the head (`pending`), and tests wait on this, not on time.

@@ -1,6 +1,7 @@
-//! Background task lifecycle history and read-only stream inspection.
+//! Background task lifecycle history and read-only task inspection.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use c6_api::{Event, EventKind, Session, SessionStatus, TurnEndReason};
 use leptos::prelude::*;
@@ -462,6 +463,7 @@ pub(crate) fn JobDetail(
     page: RwSignal<Page>,
     navigate: Callback<(Page, web_sys::MouseEvent)>,
     on_done: Callback<()>,
+    visible: Signal<bool>,
 ) -> impl IntoView {
     let selected = Memo::new(move |_| {
         let (Page::Inspect(id) | Page::Actions(id)) = page.get() else { return None };
@@ -493,13 +495,11 @@ pub(crate) fn JobDetail(
             <button class="flex min-h-11 w-full items-center gap-2 text-left" on:click=move |ev| {
                 if let Some(job) = selected.get_untracked() { navigate.run((Page::Actions(job.id), ev)); }
             }>{crate::icons::ellipsis()}"Actions"{crate::icons::chevron_right()}</button>
-            {move || selected.get().map(|job| {
-                if job.task_ids.is_empty() {
-                    view! { <ChildSnapshot child=job.id /> }.into_any()
-                } else {
-                    view! { <TaskInspector session=chrome.id.get_value() task /> }.into_any()
-                }
-            })}
+            <Show when=move || visible.get() && selected.with(|j| j.as_ref().is_some_and(|j| !j.task_ids.is_empty()))>
+                <TaskInspector session=chrome.id.get_value() task />
+            </Show>
+            {move || visible.get().then(|| selected.with(|j| j.as_ref().filter(|j| j.task_ids.is_empty()).map(|j| j.id.clone()))).flatten()
+                .map(|child| view! { <ChildSnapshot child /> })}
             <details class="text-xs">
                 <summary class="min-h-11 cursor-pointer py-3">"Runs and raw IDs"</summary>
                 <pre class="whitespace-pre-wrap break-all">{move || selected.get().map(|job| {
@@ -573,49 +573,214 @@ fn ChildSnapshot(child: String) -> impl IntoView {
     }
 }
 
-/// Mounted only while open. The resource tracks lifecycle, never the clock or
-/// model output, so ordinary session deltas do not cause snapshot polling.
+/// One bounded poll for streams, process/file metadata and the selected tail.
+/// Ordinary lifecycle/progress deltas must not restart this poll.
 #[component]
 fn TaskInspector(session: String, task: Memo<Option<Task>>) -> impl IntoView {
-    let snapshot = LocalResource::new(move || {
-        let task = task.get();
-        let session = session.clone();
-        async move {
-            let task = task.ok_or_else(|| "This task is no longer in the session history.".to_owned())?;
-            api::task_snapshot(session, task.id).await
+    let id = Memo::new(move |_| task.with(|task| task.as_ref().map(|t| t.id.clone())));
+    let snapshot = RwSignal::new(None::<c6_api::TaskSnapshot>);
+    let error = RwSignal::new(None::<String>);
+    let selected = RwSignal::new(None::<String>);
+    let requested_tail = RwSignal::new(None::<String>);
+    let sampled_at = RwSignal::new(0i64);
+    let in_flight = StoredValue::new_local(None::<(Option<String>, web_sys::AbortController)>);
+    let timer = StoredValue::new_local(None::<leptos::leptos_dom::helpers::IntervalHandle>);
+    let cancel = move || {
+        if let Some(timer) = timer.try_update_value(Option::take).flatten() {
+            timer.clear();
         }
+        if let Some((_, controller)) = in_flight.try_update_value(Option::take).flatten() {
+            controller.abort();
+        }
+    };
+    on_cleanup(cancel);
+    Effect::new(move || {
+        let id = id.get();
+        cancel();
+        selected.set(None);
+        requested_tail.set(None);
+        snapshot.set(None);
+        error.set(None);
+        let Some(id) = id else { return };
+        let session = session.clone();
+        let refresh = move || {
+            if in_flight.with_value(Option::is_some) {
+                return;
+            }
+            let Ok(controller) = web_sys::AbortController::new() else {
+                error.set(Some("This browser cannot open a cancellable task snapshot.".into()));
+                return;
+            };
+            let signal = controller.signal();
+            let tail = selected.get_untracked();
+            in_flight.set_value(Some((tail.clone(), controller)));
+            let (session, id) = (session.clone(), id.clone());
+            spawn_local(async move {
+                let result = api::task_snapshot(&session, &id, tail.as_deref(), &signal).await;
+                if signal.aborted() {
+                    return;
+                }
+                if in_flight.try_update_value(Option::take).is_some() {
+                    match result {
+                        Ok(value) => {
+                            snapshot.try_set(Some(value));
+                            requested_tail.try_set(tail);
+                            sampled_at.try_set(crate::util::now_ms());
+                            error.try_set(None);
+                        }
+                        Err(message) => {
+                            error.try_set(Some(message));
+                        }
+                    }
+                }
+            });
+        };
+        refresh();
+        timer.set_value(set_interval_with_handle(refresh, Duration::from_secs(3)).ok());
     });
+    let select_tail = Callback::new(move |path: Option<String>| {
+        in_flight.update_value(|pending| {
+            // A pending base snapshot is still useful; only cancel an old tail.
+            if pending.as_ref().is_some_and(|(old, _)| old.is_some() && *old != path)
+                && let Some((_, controller)) = pending.take()
+            {
+                controller.abort();
+            }
+        });
+        requested_tail.set(None);
+        selected.set(path);
+    });
+    let available = Memo::new(move |_| snapshot.with(|s| s.as_ref().is_some_and(|s| s.introspection.is_some())));
+    let files = Memo::new(move |_| {
+        snapshot.with(|s| s.as_ref().and_then(|s| s.introspection.as_ref()).map(|s| s.files.clone()).unwrap_or_default())
+    });
+    let file_paths = Memo::new(move |_| files.with(|files| files.iter().map(|f| f.path.clone()).collect::<Vec<_>>()));
+    let processes = Memo::new(move |_| snapshot.with(|s| s.as_ref().and_then(|s| s.introspection.as_ref()).map(|s| s.processes.clone())));
+    let tail = Memo::new(move |_| snapshot.with(|s| s.as_ref().and_then(|s| s.introspection.as_ref()).and_then(|s| s.tail.clone())));
     view! {
-        <div class="space-y-3">
-                <button class=format!("{BUTTON_QUIET} min-h-11") on:click=move |_| snapshot.refetch()>"Refresh"</button>
-                <p class="text-xs text-muted">"Read-only live snapshot. Use Refresh to see new output; there is no automatic polling. Inspecting does not wake the model, consume output or change its read cursor."</p>
-                {move || task.get().map(|t| view! {
-                    <p class="text-xs text-muted">{format!("Session history: {} · {}", t.status(), t.notification())}</p>
-                    <pre class="whitespace-pre-wrap break-all font-mono text-xs">{t.description}</pre>
-                })}
-                <Suspense fallback=|| view! { <p role="status">"Loading task snapshot…"</p> }>
-                    {move || snapshot.get().map(|result| match result {
-                        Err(e) => view! {
-                            <p role="alert" class="break-words text-red-600 dark:text-red-400">{format!("Snapshot unavailable (the worker may be offline): {e}. Task history above is still available. Try Refresh after reconnecting.")}</p>
+        <div class="min-w-0 space-y-3" data-task-inspector>
+            <p class="text-xs text-muted">"Read-only. Refreshes every 3 seconds while visible and cancels pending reads when closed. Inspecting does not wake the model or consume its output."</p>
+            {move || task.get().map(|t| view! {
+                <p class="text-xs text-muted">{format!("Session history: {} · {}", t.status(), t.notification())}</p>
+                <pre class="whitespace-pre-wrap break-all font-mono text-xs">{t.description}</pre>
+            })}
+            <Show when=move || snapshot.with(Option::is_none) && error.with(Option::is_none)>
+                <p role="status">"Loading task snapshot…"</p>
+            </Show>
+            {move || error.get().map(|e| view! {
+                <p role="alert" class="break-words text-red-600 dark:text-red-400">{format!("Snapshot unavailable (the worker may be offline): {e}. Showing the last available information; retrying while open.")}</p>
+            })}
+            <Show when=move || snapshot.with(Option::is_some)>
+                <section class="min-w-0 space-y-1" aria-label="Running processes">
+                    <h3 class="font-medium">"Running"</h3>
+                    {move || match processes.get() {
+                        Some(roots) if !roots.is_empty() => view! {
+                            <ul class="min-w-0 space-y-1">{roots.into_iter().map(|process| process_row(process, 0)).collect_view()}</ul>
                         }.into_any(),
-                        Ok(s) => view! {
-                            <div class="space-y-3">
-                                <p>{format!("{} · elapsed {} · exit {}", if s.running { "running" } else { "not running" }, elapsed(s.elapsed_ms.min(i64::MAX as u64) as i64), s.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "unavailable".into()))}</p>
-                                <div>
-                                    <h3 class="font-medium">"Command"</h3>
-                                    <crate::components::CopyButton text=s.command.clone() label="Copy command" />
-                                    <pre class="whitespace-pre-wrap break-all font-mono text-xs">{s.command}</pre>
-                                </div>
-                                <TaskStream label="stdin (read-only)" stream=s.stdin />
-                                <TaskStream label="stdout" stream=s.stdout />
-                                <TaskStream label="stderr" stream=s.stderr />
-                                {s.combined.map(|stream| view! { <TaskStream label="Combined Claude Code output" stream /> })}
-                            </div>
-                        }.into_any(),
+                        Some(_) => view! { <p class="text-xs text-muted">"No running processes reported."</p> }.into_any(),
+                        None => view! { <p class="text-xs text-muted">"Process inspection unavailable for this task."</p> }.into_any(),
+                    }}
+                </section>
+                <section class="min-w-0 space-y-1" aria-label="Files being written">
+                    <h3 class="font-medium">"Writing"</h3>
+                    {move || if file_paths.with(Vec::is_empty) {
+                        Some(if available.get() { "No files reported." } else { "File inspection unavailable for this task." })
+                    } else { None }}
+                    <ul class="min-w-0 divide-y divide-zinc-200 dark:divide-zinc-700">
+                        <For each=move || file_paths.get() key=|path: &String| path.clone() children=move |path| {
+                            let path = StoredValue::new(path);
+                            let active = move || selected.with(|value| value.as_ref().is_some_and(|value| path.with_value(|p| p == value)));
+                            view! {
+                                <li class="flex min-w-0 items-start gap-2 py-1">
+                                    <div class="min-w-0 flex-1">
+                                        <p class="break-all font-mono text-xs">{path.get_value()}</p>
+                                        <p class="break-words text-xs text-muted">{move || files.with(|rows| {
+                                            let path = path.get_value();
+                                            rows.iter().find(|file| file.path == path).map(|file| {
+                                                let freshness = file.modified_ms.map(|ms| crate::util::ago(sampled_at.get().saturating_sub(ms.min(i64::MAX as u64) as i64)));
+                                                let source = match file.source.as_str() {
+                                                    "open_now" => "open now",
+                                                    "named" => "named by task",
+                                                    other => other,
+                                                };
+                                                format!("{} · {} · {source}", display_bytes(file.size), freshness.map(|age| format!("modified {age}")).unwrap_or_else(|| "modification time unknown".into()))
+                                            })
+                                        })}</p>
+                                    </div>
+                                    <button type="button" class=format!("{BUTTON_QUIET} min-h-11 shrink-0") aria-pressed=move || active().to_string()
+                                        aria-label=move || format!("{} {}", if active() { "Close tail for" } else { "Tail" }, path.get_value())
+                                        on:click=move |_| select_tail.run((!active()).then(|| path.get_value()))>
+                                        {move || if active() { "Close tail" } else { "Tail" }}
+                                    </button>
+                                </li>
+                            }
+                        } />
+                    </ul>
+                    {move || selected.get().map(|path| view! {
+                        <section class="min-w-0 space-y-1" aria-label="Selected file tail">
+                            <h4 class="break-all font-medium">"Tail: "{path.clone()}</h4>
+                            {move || match tail.get().filter(|tail| tail.path == path && requested_tail.with(|r| r.as_ref() == Some(&path))) {
+                                Some(tail) => view! {
+                                    {tail.truncated.then(|| view! { <p class="text-xs text-amber-700 dark:text-amber-400">"Truncated: showing the end of the file only."</p> })}
+                                    <pre class="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded border border-zinc-200 bg-zinc-50 p-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950">{if tail.text.is_empty() { "(file is empty)".into() } else { tail.text }}</pre>
+                                }.into_any(),
+                                None => view! { <p class="text-xs text-muted">{if requested_tail.with(|r| r.as_ref() == Some(&path)) {
+                                    "Tail unavailable for this file."
+                                } else { "Waiting for the next refresh…" }}</p> }.into_any(),
+                            }}
+                        </section>
                     })}
-                </Suspense>
+                </section>
+            </Show>
+            {move || snapshot.get().map(|s| view! {
+                <div class="min-w-0 space-y-3">
+                    <p>{format!("{} · elapsed {} · exit {}", if s.running { "running" } else { "not running" }, elapsed(s.elapsed_ms.min(i64::MAX as u64) as i64), s.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "unavailable".into()))}</p>
+                    <div>
+                        <h3 class="font-medium">"Command"</h3>
+                        <crate::components::CopyButton text=s.command.clone() label="Copy command" />
+                        <pre class="whitespace-pre-wrap break-all font-mono text-xs">{s.command}</pre>
+                    </div>
+                    <TaskStream label="stdin (read-only)" stream=s.stdin />
+                    <TaskStream label="stdout" stream=s.stdout />
+                    <TaskStream label="stderr" stream=s.stderr />
+                    {s.combined.map(|stream| view! { <TaskStream label="Combined Claude Code output" stream /> })}
+                </div>
+            })}
         </div>
     }
+}
+
+fn display_bytes(bytes: u64) -> String {
+    match bytes {
+        0..=1023 => format!("{bytes} B"),
+        1024..=1_048_575 => format!("{:.1} KiB", bytes as f64 / 1024.0),
+        1_048_576..=1_073_741_823 => format!("{:.1} MiB", bytes as f64 / 1024.0_f64.powi(2)),
+        _ => format!("{:.1} GiB", bytes as f64 / 1024.0_f64.powi(3)),
+    }
+}
+
+fn process_row(process: c6_api::TaskProcess, depth: usize) -> AnyView {
+    let stage = process.children.is_empty();
+    let info = format!(
+        "PID {} · {} · {:.1}% avg CPU · {} RSS",
+        process.pid,
+        elapsed(process.elapsed_ms.min(i64::MAX as u64) as i64),
+        process.cpu_percent,
+        display_bytes(process.rss_bytes)
+    );
+    view! {
+        <li class="min-w-0" data-task-pid=process.pid.to_string()>
+            <div class="min-w-0" style:padding-left=format!("{}px", depth.min(6) * 8)>
+                {stage.then(|| view! { <span class="text-xs font-medium text-muted">"Leaf stage"</span> })}
+                <p class="whitespace-pre-wrap break-all font-mono text-xs">{process.command}</p>
+                <p class="break-words text-xs text-muted">{info}</p>
+            </div>
+            {(!stage).then(|| view! {
+                <ul class="min-w-0 space-y-1">{process.children.into_iter().map(|child| process_row(child, depth + 1)).collect_view()}</ul>
+            })}
+        </li>
+    }
+    .into_any()
 }
 
 #[component]

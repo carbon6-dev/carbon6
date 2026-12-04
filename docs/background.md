@@ -119,8 +119,36 @@ doc:01a1b213-b669-724c-aa62-8e56284126f3:
 - **Phone:** the ring opens Changes and Terminal only, then Running now, History and Session details. Files stays in Actions on phone and desktop, omitted over SSH; there is no Files/Outputs button row. Only when outputs exist, the glance/Details shows Newest outputs (up to three) and Show all, even for a single output. Nothing is shown for an empty outputs list; the existing pane routes remain.
 - **Desktop:** wide tiles keep expanded metadata and conditional recent outputs above one merged Running now list, then History and Usage & configuration. Do not repeat that live-work list above the composer. A narrow tile keeps quick access in the ring popover (Running now, compact Session details, History) and retains its existing background-work entry above the composer. See docs/session-header.md §3 for metadata and empty-state rules.
 - **Status route unchanged:** phones retain the conditional whole-row opener above the still-mounted composer for working, waiting, last-turn errors and positive background counts, including subagent waits and held notices. An otherwise idle session has no status row. **1 background task / N background tasks** is positive-only and independent of the main agent's Working state. Foreground-only work is excluded; a linked native mirror never adds another job. Approvals/questions/errors still use their existing status/card routes.
-- **Rows and drill-ins:** the job's title opens Inspect. When the job list itself has at least 20rem of room (not a viewport breakpoint), drawn Inspect and, only for stoppable jobs, Stop icon buttons replace ⋯. Narrower lists keep ⋯. Row controls retain at least 44px touch targets. Stop opens the labelled actions drill-in without sending a request: choose Stop this agent/command there to confirm, or Back to cancel. Inspect also links to Actions, so every action remains reachable even for ended jobs with no row Stop. Inspect is read-only, with full name/state, elapsed, Refresh, known run outcomes/raw IDs and Open thread for linked children. Stop targets only the selected job, reports errors, disappears when it ends, and is disabled both in the row and in Actions when the worker is offline or current session state is unavailable; the row tooltip explains why, and known offline state is labelled stale. Inspect and Actions remain reachable. The observed mirror is not itself stoppable, but its real native task retains Stop. Back returns through the drill-ins and restores landing scroll. A quiet live list says Nothing running now.
+- **Rows and drill-ins:** the job's title opens Inspect. When the job list itself has at least 20rem of room (not a viewport breakpoint), drawn Inspect and, only for stoppable jobs, Stop icon buttons replace ⋯. Narrower lists keep ⋯. Row controls retain at least 44px touch targets. Stop opens the labelled actions drill-in without sending a request: choose Stop this agent/command there to confirm, or Back to cancel. Inspect also links to Actions, so every action remains reachable even for ended jobs with no row Stop. Inspect is read-only, with full name/state, elapsed, visible-only refresh, known run outcomes/raw IDs and Open thread for linked children. Stop targets only the selected job, reports errors, disappears when it ends, and is disabled both in the row and in Actions when the worker is offline or current session state is unavailable; the row tooltip explains why, and known offline state is labelled stale. Inspect and Actions remain reachable. The observed mirror is not itself stoppable, but its real native task retains Stop. Back returns through the drill-ins and restores landing scroll. A quiet live list says Nothing running now.
 - **History:** only ended identities appear there, newest first. Its row adds positive counts of the distinct jobs' **latest** failed/interrupted outcomes, not accumulated attempts; a resumed job's earlier failure remains in Inspect, not its current problem count. All / Failed / Interrupted filters and 30-row Show more increments provide client-side pagination over known history; ended jobs do not expand landing.
+
+**On-demand shell inspection.** `GET /api/v1/sessions/{id}/tasks/{task}`
+checks the caller's session visibility. Without query options it returns the
+same status and retained streams as before. For a local shell task, opt in to
+`processes=true` (a best-effort process tree with elapsed time, lifetime-average
+CPU and RSS) or `files=true` (regular files discovered from writable descriptors or
+literal output names; a name alone does not prove a write). To read a bounded
+tail, use the exact displayed file path with `tail[path]` and optional
+`tail[lines]`, or `tail_path` and `tail_lines`. The catalog takes a
+`tail: {path, lines}` object. Each tail is restricted to files discovered for
+that task at request time, not an arbitrary path or a directory scan. It reads
+at most 64 KiB and returns the requested last lines (default 200); `truncated` says
+whether older content was omitted. An invalid or unavailable tail is an error,
+not a metadata-only success. Nonlocal and nonshell tasks do not expose local
+processes or files this way. After a restart or disconnect the head can still
+return lifecycle metadata, but cannot supply introspection from the event log.
+These reads do not wake the model, consume the output cursor, or add worker-side
+polling, background sampling, durable storage, or events. The Inspect panel
+requests a snapshot when opened, then at most once every three seconds while
+visible, with no overlapping requests. Only an opened file tail is refreshed;
+closing the tail removes it from requests, and closing or hiding Inspect stops
+refreshes and aborts its pending request. This visible-only refresh replaces
+the task inspector's manual Refresh button. Command lines and tails use the
+same session secret redaction as captured task output.
+Live discovery also verifies an inherited launch marker before trusting a
+numeric process group, so a recycled PGID cannot expose an unrelated task.
+Held tasks preserve that launch identity across worker restarts; legacy tasks
+without it can expose only literal named-file hints, not live group members.
 
 **Producer links, not names.** `tasks.rs::jobs` joins a child to its task IDs
 through `SubagentSpawned.background_task_id`, retaining distinct same-title

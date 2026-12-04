@@ -199,7 +199,31 @@ pub async fn handle(worker: &Arc<Worker>, method: &str, params: Value) -> anyhow
         "session.task" => {
             let session = params["session_id"].as_str().context("session_id required")?;
             let task = params["task_id"].as_str().context("task_id required")?;
-            Ok(worker.sessions.task_snapshot(session, task).unwrap_or(Value::Null))
+            let Some(options) = params.get("options") else {
+                return Ok(worker.sessions.task_snapshot(session, task).unwrap_or(Value::Null));
+            };
+            // An RPC transport failure permits metadata fallback; errors from
+            // handling a received inspection request do not.
+            let inspection_error = |code: &str, message: String| json!({"inspection_error": {"code": code, "message": message}});
+            let options: c6_tools::background::InspectOptions = match serde_json::from_value(options.clone()) {
+                Ok(options) => options,
+                Err(error) => return Ok(inspection_error("invalid", error.to_string())),
+            };
+            let (session, task, worker) = (session.to_owned(), task.to_owned(), Arc::clone(worker));
+            let snapshot = tokio::task::spawn_blocking(move || worker.sessions.task_snapshot_with_options(&session, &task, &options)).await;
+            Ok(match snapshot {
+                Ok(Ok(snapshot)) => serde_json::to_value(snapshot).unwrap_or_else(|err| inspection_error("internal", err.to_string())),
+                Ok(Err(err)) => {
+                    let code = match err.kind() {
+                        std::io::ErrorKind::PermissionDenied => "forbidden",
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => "invalid",
+                        std::io::ErrorKind::NotFound => "not_found",
+                        _ => "internal",
+                    };
+                    inspection_error(code, err.to_string())
+                }
+                Err(err) => inspection_error("internal", err.to_string()),
+            })
         }
         "session.recovery_action" => {
             let session = params["session_id"].as_str().context("session_id required")?;
