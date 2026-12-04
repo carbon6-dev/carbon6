@@ -5,9 +5,9 @@ Status: built (2026-10-15); reworked 2026-10-23 so packages are built once per c
 ## 1. Goals
 
 - **One command cuts a release:** `make release BUMP=minor` pushes a release commit. CI does the rest: tests, every package, smoke tests, then the tag, the GitHub release and the Homebrew tap.
-- **Built once, published in minutes.** Every push to `main` builds its packages while its tests run. A release commit is tagged and published from those same packages as soon as all of it is green, with no second test run and no rebuild.
+- **Built once, published in minutes.** Every push to `main` builds its packages while its tests run. A release commit is tagged and published from those same packages as soon as all of it is green, without rebuilding them after tagging.
 - **CI runs what you run.** Each workflow step is a make target or a script under `packaging/`, so any CI failure can be reproduced with the same command on your machine.
-- **Every change is tested** on Linux and macOS, on every push to `main` and every pull request.
+- **Every change is tested** on Linux, on every push to `main` and every pull request. macOS tests run for platform-sensitive changes, nightly, manual runs, releases and version tags (docs/testing.md).
 - **Nothing half-done.** A release that fails before its tag leaves nothing behind. One that fails in CI publishes nothing, and the fix is a new patch release.
 
 **Not goals (for now):** an apt repository (so `apt upgrade` would find new versions), signed packages, Docker images on a registry, Windows.
@@ -17,7 +17,7 @@ Status: built (2026-10-15); reworked 2026-10-23 so packages are built once per c
 | Workflow | Runs on | Does |
 |---|---|---|
 | **CI** (`.github/workflows/ci.yml`) | every push to `main`; or by hand, as a dry run | the tests, the packages, and for a release commit the tag and the publication (§4) |
-| **Test** (`.github/workflows/test.yml`) | pull requests, and from CI | `make check`, then `cargo test --locked` on Ubuntu 24.04 and macOS 15, and the suite again with every core busy (docs/testing.md) |
+| **Test** (`.github/workflows/test.yml`) | pull requests, from CI, version tags, nightly and manual dispatch | Linux checks and workspace tests; macOS workspace tests when selected or forced, and Linux under load when selected (docs/testing.md) |
 
 **Toolchain:** the Rust version is set in one place, `rust-toolchain.toml`: rustup uses it for local builds, CI installs it through `.github/actions/rust`, and the Makefile passes it to the Docker builds (`RUST_VERSION`). Trunk's version comes from `docker/Dockerfile` (`TRUNK_VERSION`). So local, CI and Docker builds match.
 
@@ -122,7 +122,7 @@ Pushing it is the release. **CI** runs for it as for any push to `main`:
 | Job | Runner | Does |
 |---|---|---|
 | meta | ubuntu-24.04 | the version, whether this is a release commit (`Release <version>`, not tagged yet), and whether its code was already tested (below) |
-| test | Test workflow | Linux and macOS suites, and Linux under load (skipped for a release commit whose code was already tested) |
+| test | Test workflow | Linux suite, selected macOS and Linux under-load coverage; releases always run both normal platform suites |
 | ui | ubuntu-24.04 | build the UI once with full `ui-release` optimisation, check its size, and upload the assets plus commit/profile/SHA-256 manifest |
 | linux | ubuntu-22.04, ubuntu-22.04-arm | `make deb-test`: the .debs and `carbon6-<v>-linux-<arch>.tar.gz`, built on Ubuntu 22.04 itself (its glibc is the minimum) with the cargo cache, then installed under systemd in a container, run, upgraded and removed |
 | macos | macos-15 (Apple Silicon) | `make brew-test`: bottles and binary tarballs, with the cargo cache, then installed from a scratch tap, the head started with `brew services`, a worker attached, stopped with SIGTERM |
@@ -176,7 +176,7 @@ explicitly require the UI job, tests and both native jobs to succeed, so even
 a UI post-upload failure blocks publication. Intel Macs are not built (since
 0.3.10).
 
-**No second test run for a release.** A release commit normally changes only the version (in `Cargo.toml` and `Cargo.lock`) and `CHANGELOG.md`. When that's all it changes, and CI already passed on the commit before it (the same code), `meta` says so and the tests are skipped. The packages are still built, since the version is compiled into them. Anything else in the diff, or no green run on the commit before (a release cut before the previous push finished CI), and the tests run as for any commit.
+**Release coverage always runs.** A release commit normally changes only the version (in `Cargo.toml` and `Cargo.lock`) and `CHANGELOG.md`. `meta` still records whether the code already passed CI before that version bump, but this does not skip release tests: Linux and macOS coverage both run, and publication waits for success. The packages are rebuilt too, since the version is compiled into them.
 
 **Dry run:** started by hand (Actions → CI → Run workflow, or `gh workflow run ci.yml`), it tests and builds `main` and keeps the packages on the run. `publish` is skipped.
 
