@@ -91,10 +91,6 @@ pub struct TaskTail {
     pub truncated: bool,
 }
 
-pub type ProcessView = TaskProcess;
-pub type WrittenFile = TaskFile;
-pub type TailResult = TaskTail;
-
 /// Inspect a local shell task. `marker` is trusted launch metadata, not a
 /// caller input; no live process data is returned without a matching leader
 /// before and after inspection. Without the leader, literal file hints still
@@ -276,10 +272,10 @@ fn process_tree(mut remaining: BTreeMap<i32, TaskProcess>) -> Vec<TaskProcess> {
     }
     fn take(pid: i32, depth: usize, remaining: &mut BTreeMap<i32, TaskProcess>, children: &BTreeMap<i32, Vec<i32>>) -> Option<TaskProcess> {
         let mut node = remaining.remove(&pid)?;
-        if depth < MAX_DEPTH {
-            if let Some(pids) = children.get(&pid) {
-                node.children = pids.iter().filter_map(|&p| take(p, depth + 1, remaining, children)).collect();
-            }
+        if depth < MAX_DEPTH
+            && let Some(pids) = children.get(&pid)
+        {
+            node.children = pids.iter().filter_map(|&p| take(p, depth + 1, remaining, children)).collect();
         }
         Some(node)
     }
@@ -360,6 +356,8 @@ fn locate_regular(path: &Path, expected: Option<Identity>) -> io::Result<(File, 
             return Err(io::Error::last_os_error());
         }
         let status = unsafe { status.assume_init() };
+        // Darwin and Linux expose different integer widths for these fields.
+        #[allow(clippy::unnecessary_cast)]
         let before = Identity(status.st_dev as u64, status.st_ino as u64);
         if status.st_mode & libc::S_IFMT != libc::S_IFREG || expected.is_some_and(|id| id != before) {
             return Err(changed());
@@ -655,12 +653,11 @@ fn named_files(command: &str, cwd: Option<&Path>) -> BTreeSet<PathBuf> {
                         }
                     } else if !positional && log_flag(arg) {
                         want_log = true;
-                    } else if !positional {
-                        if let Some((flag, path)) = arg.split_once('=') {
-                            if log_flag(flag) {
-                                self.add(path, cwd);
-                            }
-                        }
+                    } else if !positional
+                        && let Some((flag, path)) = arg.split_once('=')
+                        && log_flag(flag)
+                    {
+                        self.add(path, cwd);
                     }
                 }
                 let shell = shell_program(program);
@@ -679,19 +676,18 @@ fn named_files(command: &str, cwd: Option<&Path>) -> BTreeSet<PathBuf> {
                 } else {
                     None
                 };
-                if let Some(path) = script.and_then(|word| literal_path(word, cwd)) {
-                    if self.scripts.len() < MAX_SCRIPTS && self.scripts.insert(path.clone()) {
-                        if let Ok((file, meta)) = open_regular(&path, None) {
-                            if meta.len() <= MAX_SCRIPT_BYTES as u64 {
-                                let mut text = String::new();
-                                if file.take(MAX_SCRIPT_BYTES as u64 + 1).read_to_string(&mut text).is_ok()
-                                    && text.len() <= MAX_SCRIPT_BYTES
-                                    && (shell || path.extension() == Some(OsStr::new("sh")) || shell_shebang(&text))
-                                {
-                                    self.scan(&text, cwd, depth + 1);
-                                }
-                            }
-                        }
+                if let Some(path) = script.and_then(|word| literal_path(word, cwd))
+                    && self.scripts.len() < MAX_SCRIPTS
+                    && self.scripts.insert(path.clone())
+                    && let Ok((file, meta)) = open_regular(&path, None)
+                    && meta.len() <= MAX_SCRIPT_BYTES as u64
+                {
+                    let mut text = String::new();
+                    if file.take(MAX_SCRIPT_BYTES as u64 + 1).read_to_string(&mut text).is_ok()
+                        && text.len() <= MAX_SCRIPT_BYTES
+                        && (shell || path.extension() == Some(OsStr::new("sh")) || shell_shebang(&text))
+                    {
+                        self.scan(&text, cwd, depth + 1);
                     }
                 }
             }
