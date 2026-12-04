@@ -27,7 +27,12 @@ cd "$(dirname "$0")/.."
 # model choices measure 12,364,606 raw / 3,067,218 Brotli in Linux release.
 # Share the form/menu picker and catalog loader; retain Transition so loading
 # model suggestions does not detach the focused form. Keep the usual 3%.
-accepted_raw=12364606
+# 2026-12-04: the integrated on-demand task process/file/tail inspector adds
+# 51,975 raw bytes to the preceding UI. Its packaged Linux release measures
+# 12,741,064 raw bytes (5,519 over the former allowance), while 3,147,963
+# Brotli bytes still fit the existing compressed allowance. Retain the
+# requested inspection controls and record the measured raw baseline.
+accepted_raw=12741064
 # 2026-11-26: adding worker compile-cache settings/statistics and confirmed
 # build-folder cleanup to keep-warm measures 11,588,494 raw / 2,888,277 Brotli
 # bytes in the Linux release build, within the existing allowance below.
