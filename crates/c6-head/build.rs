@@ -1,6 +1,10 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=C6_UI_PREBUILT");
     println!("cargo:rerun-if-env-changed=UI_CARGO_PROFILE");
+    // Recheck prebuilt provenance across CI/cache and version boundaries,
+    // even when no Rust source or asset bytes changed.
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=C6_BUILD_VERSION");
     if std::env::var("C6_UI_PREBUILT").as_deref() == Ok("1") {
         println!("cargo:rerun-if-changed=../c6-ui/ui-manifest.json");
         println!("cargo:rerun-if-changed=../../scripts/ui-artifact.py");

@@ -105,6 +105,13 @@ class UiArtifactTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlink"):
             self.run_guard()
 
+    def test_symlink_root(self):
+        physical = self.dist.with_name("physical-dist")
+        self.dist.rename(physical)
+        self.dist.symlink_to(physical, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.run_guard()
+
 
 if __name__ == "__main__":
     unittest.main()

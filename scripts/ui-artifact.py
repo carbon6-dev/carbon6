@@ -11,6 +11,8 @@ import sys
 
 def manifest(root, profile):
     dist = root / "crates/c6-ui/dist"
+    if dist.is_symlink():
+        raise ValueError("symlink UI artifact root")
     if not (dist / "index.html").is_file() or len(list(dist.glob("*_bg.wasm"))) != 1:
         raise ValueError("expected index.html and exactly one *_bg.wasm")
     files = {}
