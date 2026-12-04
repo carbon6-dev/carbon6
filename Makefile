@@ -186,15 +186,16 @@ ui-browser-quick: ## Everyday browser smoke: workspace, motion, lists, Markdown 
 ui-browser-perf: ## Exclusive Chromium ring profiling, animation frames, paint traces and CPU-throttled measurements
 	BROWSER_TIER=perf bash scripts/ui-browser-tests.sh
 
-# CI overlaps this with the shared UI job. Keep profile, target and version
-# identical to build, including the head's native workspace feature union.
-# c6-head (and c6h) must not run until the sealed UI is verified. Head-only
-# third-party dependencies not reached here still build in the final build.
-build-before-ui: ## Prebuild c6, c6w and the head's native workspace dependencies without embedding UI
-	C6_BUILD_VERSION=$(DEB_VERSION) cargo build --release --locked -p c6 -p c6w -p c6-memex -p c6-mcp --features c6-core/upgrade,c6-api/schema
+# Both phases MUST use this exact command: even selecting another workspace
+# root changes Cargo's feature unification and invalidates shared dependencies.
+NATIVE_BUILD = C6_BUILD_VERSION=$(DEB_VERSION) cargo build --release --locked -p c6h -p c6w -p c6
+
+build-before-ui: ## Compile the final native package graph with a non-shippable placeholder UI
+	python3 scripts/ui-artifact.py placeholder-create
+	C6_UI_PREBUILT=0 C6_UI_PLACEHOLDER=1 $(NATIVE_BUILD)
 
 build: ui ## Build release binaries (c6h, c6w, c6) into target/release, knowing their exact version (C6_BUILD_VERSION: the release, or <release>+git<commit time>.<commit> between releases)
-	C6_BUILD_VERSION=$(DEB_VERSION) cargo build --release --locked -p c6h -p c6w -p c6
+	$(NATIVE_BUILD)
 
 print-version: ## Print the exact version the packages of HEAD get (what `build` stamps into the binaries)
 	@echo $(DEB_VERSION)

@@ -78,7 +78,7 @@ FROM ubuntu:${UBUNTU} AS deb-toolchain
 ARG RUST_VERSION
 ARG TRUNK_VERSION
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl brotli \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl brotli python3 \
  && rm -rf /var/lib/apt/lists/* \
  && curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
       --default-toolchain "${RUST_VERSION}" --target wasm32-unknown-unknown \

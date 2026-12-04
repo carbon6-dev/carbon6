@@ -48,6 +48,14 @@ manifest, stale extra files or changed bytes fail closed, with no Trunk fallback
 The head build script repeats verification when prebuilt mode is enabled,
 including when invoked directly through Cargo. Without that opt-in, local
 `make ui`, `make build` and packaging keep rebuilding the UI as before.
+Both package builders reject placeholder mode and scan their input binaries
+before packaging. After packaging they inspect **every** `.deb`/`.tar.gz`
+payload (including bottles), rejecting the placeholder sentinel in member names,
+link targets or bytes. In prebuilt mode each packaged `c6h`, after any stripping,
+must contain every sealed identity/Brotli asset's exact bytes. This relies on
+rust-embed's uncompressed `include_bytes!` storage, not runtime decompression.
+The manifest is reverified before these checks; a missing head or empty package
+set also fails. The checks need Python 3 (included in the Docker deb toolchain).
 Publishing downloads only package artifacts, not `ui-dist`. Guard regressions
 run with `python3 scripts/test-ui-artifact.py` (also run in the UI job).
 
@@ -122,13 +130,21 @@ Pushing it is the release. **CI** runs for it as for any push to `main`:
 | edge | ubuntu-24.04, for any other green push to main | `packaging/release/edge.sh`: the rolling `edge` pre-release, replaced with this commit's packages and a signed `release.json`, for machines on the edge channel (docs/updates.md §3a) |
 
 The UI, tests and native package jobs start in parallel after `meta`. Native
-jobs restore their release cache, then `make build-before-ui` builds `c6`,
-`c6w`, and the head's native workspace dependencies (`c6-memex`, `c6-mcp`,
-including `c6-core/upgrade` and `c6-api/schema`). It uses the same release
-profile and `C6_BUILD_VERSION` as the final build so these outputs can be reused.
-Neither `c6-head` nor `c6h` is built in this phase: only the head embeds the UI.
-Head-only third-party dependencies not reached by this split remain in the final
-build; there is no dummy UI or unverified head build to invalidate later.
+jobs restore their release cache, then `make build-before-ui` builds the **entire
+final native package graph**, including `c6-head` and `c6h`. Both phases expand
+the single `NATIVE_BUILD` Makefile variable: identical Cargo command, package
+selection, features, release profile, inherited target/environment and
+`C6_BUILD_VERSION`. Selecting fewer workspace roots in the early phase changes
+Cargo's feature unification, invalidating otherwise reusable dependencies.
+
+The early phase creates a minimal `dist` containing `index.html` and
+`.c6-ui-placeholder`, both bearing a fresh UUID run token. Only this phase sets
+`C6_UI_PLACEHOLDER=1` and overrides `C6_UI_PREBUILT=0`; the head build script
+accepts only the exact placeholder file set/token in that mode. Placeholder and
+prebuilt modes are mutually exclusive. Normal builds reject the sentinel too;
+prebuilt verification rejects it even if someone tries sealing it into a manifest.
+These early binaries are explicitly **not shippable**. Packaging refuses the
+placeholder flag and scans the binaries themselves, even without prebuilt mode.
 
 Each native job then polls this run's jobs and artifacts every 20 seconds, for
 at most 45 minutes (`scripts/wait-ui-artifact.py`, with `actions: read` only).
@@ -141,10 +157,19 @@ artifact ID returned by the poll, from this repository and run, not a previous
 run or a moving name. A rerun may reuse this run's existing sealed artifact;
 its commit/profile/file set/hashes must still verify.
 
+Before download the job removes the entire placeholder dist and old manifest,
+so downloading an artifact cannot merge real files with placeholder leftovers.
 After download, `ui-artifact.py verify` checks the commit, full `ui-release`
 profile, complete file set and SHA-256 hashes. `C6_UI_PREBUILT=1` stays set:
 the existing `make deb-test` / `make brew-test` and `c6-head` build script verify
-again, with no UI rebuild fallback. These finish `c6-head`/`c6h` and run the
+again, with no UI rebuild fallback. The head build script watches the dist
+directory recursively, explicitly watches each entry, and tracks both mode flags;
+replacing the dist and leaving placeholder mode deterministically invalidates the
+embed. Only `c6-head` and its dependent `c6h` should recompile in the second
+phase; CI logs must confirm this (not a guarantee of Cargo's cache behaviour).
+The early head/link work is deliberately discarded; this trades that extra work
+for an unchanged feature graph and moves all other native work before the UI.
+These rebuild `c6-head`/`c6h` with the real UI and run the
 same package smoke tests as before. Native jobs have a 90-minute overall limit
 to accommodate the bounded wait plus compilation. `publish` and `edge`
 explicitly require the UI job, tests and both native jobs to succeed, so even

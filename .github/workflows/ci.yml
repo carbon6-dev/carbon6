@@ -139,15 +139,16 @@ jobs:
         with:
           key: release
       - run: sudo apt-get install -y --no-install-recommends dpkg-dev
-      # Same release profile/target as make build; don't touch c6-head's embed.
-      # Include the head-only native workspace roots and its feature union.
-      - name: Build native binaries and shared head dependencies before the UI
+      # The identical final package graph, with an explicitly non-shippable UI.
+      - name: Build native binaries with the placeholder UI
         run: make build-before-ui
       - name: Wait for the shared UI upload
         id: ui
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/wait-ui-artifact.py
+      - name: Remove the placeholder before downloading the sealed UI
+        run: rm -rf crates/c6-ui/dist crates/c6-ui/ui-manifest.json
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ steps.ui.outputs.artifact-id }}
@@ -187,13 +188,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
-      - name: Build native binaries and shared head dependencies before the UI
+      - name: Build native binaries with the placeholder UI
         run: make build-before-ui
       - name: Wait for the shared UI upload
         id: ui
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/wait-ui-artifact.py
+      - name: Remove the placeholder before downloading the sealed UI
+        run: rm -rf crates/c6-ui/dist crates/c6-ui/ui-manifest.json
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ steps.ui.outputs.artifact-id }}

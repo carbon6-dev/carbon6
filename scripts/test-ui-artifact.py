@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import tarfile
 import unittest
 from unittest.mock import patch
 
@@ -117,6 +118,80 @@ class UiArtifactTest(unittest.TestCase):
         self.dist.symlink_to(physical, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, "symlink"):
             self.run_guard()
+
+    def test_placeholder_is_rejected_in_prebuilt_mode(self):
+        artifact.placeholder(self.root, create=True)
+        artifact.placeholder(self.root)
+        with self.assertRaisesRegex(ValueError, "placeholder UI"):
+            self.run_guard()
+        with self.assertRaisesRegex(ValueError, "placeholder UI"):
+            self.run_guard("seal")
+
+    def test_placeholder_mode_rejects_real_ui(self):
+        with self.assertRaises(FileNotFoundError):
+            artifact.placeholder(self.root)
+
+    def test_placeholder_requires_its_exact_file_set_and_token(self):
+        artifact.placeholder(self.root, create=True)
+        (self.dist / "extra").write_text("unexpected")
+        with self.assertRaisesRegex(ValueError, "exactly"):
+            artifact.placeholder(self.root)
+        (self.dist / "extra").unlink()
+        (self.dist / "index.html").write_text("wrong token")
+        with self.assertRaisesRegex(ValueError, "run token"):
+            artifact.placeholder(self.root)
+
+    def test_placeholder_tokens_are_unique(self):
+        artifact.placeholder(self.root, create=True)
+        first = (self.dist / artifact.PLACEHOLDER).read_text()
+        artifact.placeholder(self.root, create=True)
+        self.assertNotEqual(first, (self.dist / artifact.PLACEHOLDER).read_text())
+
+    def test_packaging_refuses_placeholder_flag_even_with_real_ui(self):
+        with patch.dict(os.environ, C6_UI_PLACEHOLDER="1"):
+            with self.assertRaisesRegex(ValueError, "packaging refuses"):
+                artifact.package_guard(self.root)
+
+    def package(self, name="c6h", data=None):
+        out = self.root / "packages"
+        out.mkdir(exist_ok=True)
+        if data is None:
+            data = b"binary" + b"".join(p.read_bytes() for p in self.dist.rglob("*") if p.is_file())
+        with tarfile.open(out / "c6h-test.tar.gz", "w:gz") as archive:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+        return out
+
+    def test_packaged_ui_matches_manifest(self):
+        with patch.dict(os.environ, C6_UI_PREBUILT="1"):
+            artifact.packages(self.root, self.package())
+
+    def test_packaged_ui_missing_manifest_bytes_is_rejected(self):
+        with patch.dict(os.environ, C6_UI_PREBUILT="1"):
+            with self.assertRaisesRegex(ValueError, "does not embed"):
+                artifact.packages(self.root, self.package(data=b"stale binary"))
+
+    def test_package_containing_sentinel_is_rejected(self):
+        for name, data in ((artifact.PLACEHOLDER, b"token"), ("c6h", artifact.PLACEHOLDER.encode())):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "placeholder UI"):
+                artifact.packages(self.root, self.package(name, data))
+
+    def test_packaging_requires_a_head(self):
+        with self.assertRaisesRegex(ValueError, "no c6h"):
+            artifact.packages(self.root, self.package(name="c6w"))
+
+    def test_identical_native_command_and_ui_replacement(self):
+        repo = Path(__file__).resolve().parent.parent
+        makefile = (repo / "Makefile").read_text()
+        early = makefile.split("\nbuild-before-ui:", 1)[1].split("\n\n", 1)[0]
+        final = makefile.split("\nbuild: ui", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("C6_UI_PREBUILT=0 C6_UI_PLACEHOLDER=1 $(NATIVE_BUILD)", early)
+        self.assertIn("\n\t$(NATIVE_BUILD)", final)
+        self.assertNotIn("cargo ", early + final)
+        self.assertIn("cargo build --release --locked -p c6h -p c6w -p c6\n", makefile)
+        workflow = (repo / ".github/workflows/ci.yml").read_text()
+        self.assertEqual(workflow.count("run: rm -rf crates/c6-ui/dist crates/c6-ui/ui-manifest.json"), 2)
 
 
 if __name__ == "__main__":

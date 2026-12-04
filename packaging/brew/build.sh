@@ -13,6 +13,7 @@ set -euo pipefail
 
 bin=$1 version=$2 out=$3
 here=$(cd "$(dirname "$0")" && pwd)
+python3 "$here/../../scripts/ui-artifact.py" package-input "$bin"
 # shellcheck source=packaging/brew/arch.sh
 . "$here/arch.sh"
 arch=$(uname -m)
@@ -29,4 +30,5 @@ for pkg in c6h c6w c6; do
     install -m 0755 "$bin/$pkg" "$work/$pkg/$version/bin/$pkg"
     tar -czf "$out/$pkg-$version.$tag.bottle.tar.gz" -C "$work" "$pkg"
 done
+python3 "$here/../../scripts/ui-artifact.py" packages "$out"
 ls -l "$out"

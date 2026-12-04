@@ -14,6 +14,7 @@ set -euo pipefail
 
 bin=$1 version=$2 out=$3
 here=$(cd "$(dirname "$0")" && pwd)
+python3 "$here/../../scripts/ui-artifact.py" package-input "$bin"
 arch=$(dpkg --print-architecture)
 maintainer=${MAINTAINER:-carbon6 <carbon6@localhost>}
 work=$(mktemp -d)
@@ -51,4 +52,5 @@ done
 
 # The same four binaries, for Linux without packages.
 tar -czf "$out/carbon6-$version-linux-$arch.tar.gz" -C "$work/plain" c6h c6w c6
+python3 "$here/../../scripts/ui-artifact.py" packages "$out"
 ls -l "$out"
