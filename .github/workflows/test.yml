@@ -1,10 +1,15 @@
-# The test suite on Linux and macOS, for every pull request; CI
-# (.github/workflows/ci.yml) runs it for every push to main.
+# Linux on every PR/push; macOS on platform-sensitive changes and nightly.
 name: Test
 
 on:
   pull_request:
+  push:
+    tags: ['v*']
   workflow_call:
+    inputs:
+      force-macos:
+        type: boolean
+        default: false
   workflow_dispatch:
   schedule:
     - cron: '23 4 * * *'
@@ -17,6 +22,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  macos-coverage:
+    name: Does this change need macOS coverage?
+    runs-on: ubuntu-24.04
+    outputs:
+      os: ${{ steps.paths.outputs.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          FORCE_MACOS: ${{ inputs.force-macos }}
+        shell: bash
+        run: |
+          if ! python3 scripts/macos-test-coverage.py; then
+            echo '::warning::macOS selector failed; running both platforms for safety.'
+            echo 'os=["ubuntu-24.04","macos-15"]' >> "$GITHUB_OUTPUT"
+          fi
+
   load-coverage:
     name: Does this change need load coverage?
     runs-on: ubuntu-24.04
@@ -60,11 +88,11 @@ jobs:
 
   test:
     name: cargo test (${{ matrix.os }})
-    if: github.event_name != 'schedule'
+    needs: macos-coverage
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(needs.macos-coverage.outputs.os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -85,6 +113,9 @@ jobs:
       - name: The code is formatted (cargo fmt), every target passes clippy without warnings (and the web UI for wasm), and the tests' lint
         if: runner.os == 'Linux'
         run: make check
+      - name: macOS selector regressions
+        if: runner.os == 'Linux'
+        run: python3 scripts/test-macos-test-coverage.py
       - name: A git identity, for tests that commit
         run: git config --global user.email test@c6 && git config --global user.name test
       # nextest runs every test at once (each test its own process), where
@@ -95,6 +126,12 @@ jobs:
       # nextest doesn't run doc tests; the workspace has none (`cargo test
       # --doc` would only recompile the libraries for two minutes to find so).
       - run: cargo nextest run --locked --workspace --no-fail-fast
+      - name: Report nightly macOS failure
+        if: failure() && github.event_name == 'schedule' && runner.os == 'macOS'
+        run: |
+          echo '::error title=Nightly macOS coverage failed::Inspect the failed step and nextest results in this run.'
+          echo '## Nightly macOS coverage failed' >> "$GITHUB_STEP_SUMMARY"
+          echo "[Inspect this run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)." >> "$GITHUB_STEP_SUMMARY"
 
   under-load:
     # The same suite with every core kept busy (docs/testing.md): a test

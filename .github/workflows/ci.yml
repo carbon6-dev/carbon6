@@ -3,7 +3,7 @@
 # tagged v<version> and published from those very packages, as soon as all of
 # it is green (docs/releases.md). Nothing is built twice and nobody waits to
 # push a tag. A release commit that changes only the version and the
-# changelog, on a commit CI already passed, isn't tested again: that code was.
+# changelog is still tested: release builds always exercise macOS.
 #
 # Any other green commit on main is published as the rolling `edge`
 # pre-release, for machines on the edge channel (docs/updates.md).
@@ -53,8 +53,8 @@ jobs:
           echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "release=$release" >>"$GITHUB_OUTPUT"
           echo "carbon6 $version, release: $release"
-      # A release commit only bumps the version and adds to the changelog: if
-      # CI passed on the commit before it, its tests have nothing new to say.
+      # Retain already-tested release metadata for the publish gate. Release
+      # coverage below still runs: macOS is mandatory even on version bumps.
       - id: t
         if: steps.v.outputs.release == 'true'
         env:
@@ -67,7 +67,7 @@ jobs:
           passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$(git rev-parse HEAD^)&status=success" --jq '.total_count')
           if [ -z "$other" ] && [ -z "$lines" ] && [ "$passed" -gt 0 ]; then
             tested=true
-            echo "Only the version changed since $(git rev-parse --short HEAD^), which CI passed: not testing again"
+            echo "Only the version changed since $(git rev-parse --short HEAD^), which CI passed; release coverage still runs"
           else
             echo "Testing: other changes (${other:-none}; ${lines:+code lines changed}) or no green CI on the commit before ($passed)"
           fi
@@ -75,11 +75,13 @@ jobs:
 
   test:
     needs: meta
-    if: needs.meta.outputs.tested != 'true'
-    # The reusable workflow succeeds when optional under-load coverage is
-    # skipped, but fails if selected coverage fails. Both publish gates below
-    # require that aggregate result, not an unconditional load-job dependency.
+    if: needs.meta.outputs.tested != 'true' || needs.meta.outputs.release == 'true'
+    # The reusable workflow succeeds when optional macOS/under-load coverage
+    # is omitted, but fails if selected coverage fails. Both publish gates
+    # require that aggregate result; Bottles packaging is always independent.
     uses: ./.github/workflows/test.yml
+    with:
+      force-macos: ${{ needs.meta.outputs.release == 'true' }}
 
   ui:
     name: Web UI (once)

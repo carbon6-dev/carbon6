@@ -2,9 +2,11 @@
 
 ## CI coverage and compile time
 
-The normal nextest workspace suite still runs on Linux and macOS on every PR
-and every push to main (except the existing already-tested version-only release
-shortcut). The full under-load workspace suite runs nightly at **04:23 UTC**,
+The normal nextest workspace suite runs on Linux on every PR and every push to
+main. macOS runs selectively (below), plus nightly at **04:23 UTC**, manual
+dispatch, release builds and version tags. Release builds always run the tests,
+even for an already-tested version-only change. The full under-load workspace
+suite runs nightly at **04:23 UTC**,
 on manual dispatch of either CI or Test, and on pushes/PRs changing:
 
 - `crates/c6-worker/**`, `crates/c6-tools/**`, `crates/c6-link/**`;
@@ -26,6 +28,66 @@ CI's release and edge publish gates require the reusable Test workflow to
 succeed. Skipping optional load coverage does not block publishing; when it is
 selected, its failure (or selector failure) blocks publishing. A nightly run
 publishes nothing and does not retroactively gate a different push.
+
+### Selective macOS workspace tests
+
+`scripts/macos-test-coverage.py` selects the entire macOS workspace suite, not
+individual tests. It inspects the push's before/head range or the PR's base/head
+range. Missing history, unreadable diffs or unknown events select macOS (fail
+safe). Nightly, manual dispatch of CI or Test, version tags, and CI's release
+builds always select it. To force a push/PR run, include **`[macos]`** in any
+commit message in the range, or dispatch the workflow manually.
+
+The conservative path rules include:
+
+- Any `macos`, `apple` or `darwin` path component (also hyphen/dot/underscore
+  delimited names), `packaging/brew/**` and Homebrew/launchd `.plist` files.
+- Any `Cargo.toml`/`Cargo.lock`, Rust toolchain file, `.cargo/**`, Rust setup
+  action, CI/Test workflows, `scripts/test-*`, the selector itself, nextest
+  configuration and Makefile.
+- Rust **diff bodies**, including removed lines and surrounding context, with
+  `cfg`/`cfg!` macOS, Apple-vendor or Unix conditions, including multiline
+  `any`/`all`/`not` conditions. New platform branches therefore do not need to
+  be in the static list to select coverage.
+
+Edits deep inside existing platform branches may not include their cfg line in
+the diff. The static `MACOS_FILES` list therefore also selects every edit to:
+
+```text
+bins/c6/src/main.rs
+crates/c6-core/src/{lib,machines,update}.rs
+crates/c6-head/src/{card_chat,config,machines,session_moves,updates}.rs
+crates/c6-memex/tests/it/main.rs
+crates/c6-testkit/src/lib.rs
+crates/c6-tools/src/{background,bash,kits,remote}.rs
+crates/c6-tools/src/background/introspection.rs
+crates/c6-worker/src/{attachments,build_folders,checkpoint_process,claude_code}.rs
+crates/c6-worker/src/{claude_trim,codex_limits,compile_cache,disk,journal}.rs
+crates/c6-worker/src/{move_files,place_files,resource_pressure,rpc,session,update}.rs
+crates/c6-worker/src/codex_limits/discovery.rs
+```
+
+This includes libproc introspection, macOS CPU/memory/disk sampling, Unix
+process groups/signals/filesystem behavior and the self-update Homebrew install
+method. Unix-only paths are included conservatively even when the source is
+shared with Linux. There is no native keychain integration or Rust test calling
+Playwright WebKit; browser-only WebKit fixtures are not part of this Rust job.
+Keep this list and the script together when adding platform-specific modules.
+
+The selected OS matrix retains the existing `cargo test (macos-15)` job name.
+On an unrelated change the macOS matrix entry is absent, so the reusable Test
+workflow and edge gate do not wait for a macOS test runner. When selected, it
+must pass before publishing. An unexpected selector-script error falls back to
+both platforms; an unrecovered selector-job failure also blocks publishing.
+No runner acquisition, cancellation or publish-result handling is bypassed.
+**Bottles packaging still runs on every push**, independently of test selection,
+because edge still needs macOS binaries. Nightly macOS failures fail the workflow
+and emit an error annotation and summary link. They do not force subsequent
+pushes; use dispatch or `[macos]` to verify a fix outside the selected paths.
+
+`python3 scripts/test-macos-test-coverage.py` exercises real temporary git
+histories (cfg additions/removals, Linux-only diffs, dependencies, missing bases,
+tags, PRs and forcing). The Linux test job runs it before the workspace tests.
 
 The normal and under-load Linux jobs share `rust-cache`'s `test` key. OS,
 architecture, toolchain and dependency hashes still separate incompatible
