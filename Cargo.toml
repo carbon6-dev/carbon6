@@ -70,3 +70,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 opt-level = "z"
+
+# Edge packages keep the browser release settings without whole-program fat LTO.
+[profile.ui-edge]
+inherits = "ui-release"
+lto = "thin"
+codegen-units = 16

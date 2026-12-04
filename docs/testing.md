@@ -1,5 +1,84 @@
 # Tests that fail only when something is wrong
 
+## CI coverage and compile time
+
+The normal nextest workspace suite still runs on Linux and macOS on every PR
+and every push to main (except the existing already-tested version-only release
+shortcut). The full under-load workspace suite runs nightly at **04:23 UTC**,
+on manual dispatch of either CI or Test, and on pushes/PRs changing:
+
+- `crates/c6-worker/**`, `crates/c6-tools/**`, `crates/c6-link/**`;
+- the head's session/subagent/notice handlers (`crates/c6-head/**`), the agent,
+  core, API, protocol, LLM and testkit crates that supply their contracts;
+- UI session sources/tests (`crates/c6-ui/src/session*`,
+  `crates/c6-ui/tests/session*`);
+- workspace manifests/lockfile, the Rust toolchain, `.cargo/**`, nextest config,
+  CI/Test workflows, the Rust setup action, Makefile or the load script itself.
+
+The selector is in `.github/workflows/test.yml`. Unknown/missing base history
+selects full coverage. `scripts/test-under-load.sh` does not filter tests: it
+compiles before starting CPU burners, then runs the **whole** nextest workspace
+with per-test hang limits from `.config/nextest.toml`. Nightly failures fail the
+workflow and emit an error annotation and a run-summary link; inspect the Test
+workflow's scheduled runs. No separate issue-bot permission is needed.
+
+CI's release and edge publish gates require the reusable Test workflow to
+succeed. Skipping optional load coverage does not block publishing; when it is
+selected, its failure (or selector failure) blocks publishing. A nightly run
+publishes nothing and does not retroactively gate a different push.
+
+The normal and under-load Linux jobs share `rust-cache`'s `test` key. OS,
+architecture, toolchain and dependency hashes still separate incompatible
+artifacts; package jobs retain their own release caches. Do not share native
+release and test-profile caches just because they use the same runner. The
+cache intentionally omits workspace crates; retaining all workspace test and
+release outputs would substantially increase the repository's cache footprint.
+
+Package jobs use `ui-edge` for non-release builds and the existing `ui-release`
+for full releases. Local builds default to `ui-release`. Only the edge browser
+wasm trades maximum size optimisation for faster compilation; native release
+binaries keep Cargo's existing release settings. Both package smoke tests and
+the normal suites remain in place. Edge uses thin LTO and 16 codegen units;
+`opt-level = "z"`, panic abort and Trunk's `wasm-opt -Oz` are unchanged. Trunk's
+HTML profile attribute overrides its CLI flag, so Make uses a temporary sibling
+HTML input for edge rather than changing the tracked input or default builds.
+
+### Baseline and estimates (run 47242788647, December 4, 2026)
+
+The run logs show **exact cache hits**, not missed caches: macOS tests restored
+563 MiB with `v0-rust-test-Darwin-arm64-33d7b076-5fc52a1b`, and bottles restored
+578 MiB with `v0-rust-release-macos-Darwin-arm64-33d7b076-5fc52a1b`, each in about
+18 seconds. Compilation lines then contain workspace crates, not a cold rebuild
+of all registry dependencies. Changing keys or adding sccache is not a proven
+fix for this run. The cache API reported 18 entries totalling 10,993,802,604 bytes
+(about 10.24 GiB) during investigation, already around the usual 10 GiB repository
+budget; no macOS-specific cache-size cap was observed. Sharing the load/test key
+avoids another approximately 589 MiB Linux dependency cache once older entries
+are evicted; it is primarily a capacity improvement, not a promised compile win.
+
+| Baseline | Where time went | Expected change (not measured yet) |
+| --- | --- | --- |
+| macOS tests: 43m39s | Cargo 30m05s; nextest 756s | Removing passive timeout waits saves up to 120s of suite wall time, not 240s: the two tests overlap. Scheduling may hide some or all of that saving. Workspace compilation remains substantial. |
+| Bottles: 44m22s | UI Cargo 23m53s; native Cargo 17m34s; remaining setup/wasm tools/packaging | Thin-LTO edge UI should reduce the 23m53s component; an initial planning range is 3–12 minutes, with low confidence until CI measures linking and wasm-opt separately. Full releases intentionally get no profile speedup. |
+| Linux packages: 24m19s ARM / 26m53s x64 | UI 11m38s / 11m19s; native 9m30s / 11m32s | Edge UI may save roughly 1–5 minutes; cold profile dependencies can offset the first run. |
+| Linux tests: 21m26s | Lints about 3m33s; test compile 7m37s; nextest 522s | Same timeout removal; no speculative native profile change. |
+| Under load: 27m20s | Compile 7m09s; loaded nextest 1122s | Avoid the entire job on unrelated pushes, while retaining nightly/manual and affected-path coverage. This saves runner time, but the baseline's slower bottles/macOS tests mean no direct 27-minute edge speedup. |
+
+The macOS jobs also started about ten minutes later than Linux in this run.
+Runner queue time is separate from compilation and is not fixed by these
+changes. Edge cannot publish before the slowest remaining required job passes;
+the table's savings must not be added together. CI must measure actual wall
+time and edge wasm size/runtime impact after integration.
+
+The two delegated-input failure fixtures now stop their intentionally absent
+head's credential transport instead of spending the production 120-second
+reconnect budget. A test-only recovery handshake orders removal of their SQLite
+fault trigger; the production reconnect timeout is unchanged. The slow-list
+Claude trim/rewind tests had no comparable fixed 60-second fixture sleep to
+remove. Rewind's one 100 ms absence sleep now uses the queued-input receipt,
+and the head-upgrade fixture reuses an HTTP client rather than rebuilding one
+per request; neither is assigned an unmeasured wall-clock saving above.
+
 ## Common readiness mistakes
 
 - An HTTP action, model request or idle heartbeat is not an acknowledgement of

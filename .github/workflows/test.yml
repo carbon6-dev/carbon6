@@ -5,6 +5,9 @@ name: Test
 on:
   pull_request:
   workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
 
 permissions:
   contents: read
@@ -14,8 +17,50 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  load-coverage:
+    name: Does this change need load coverage?
+    runs-on: ubuntu-24.04
+    outputs:
+      required: ${{ steps.paths.outputs.required }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: paths
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Manual and nightly runs always exercise the entire load suite.
+          required=true
+          if [ "$EVENT" = push ] || [ "$EVENT" = pull_request ]; then
+            base=$BEFORE
+            head=$GITHUB_SHA
+            if [ "$EVENT" = pull_request ]; then
+              base=$PR_BASE
+              head=$PR_HEAD
+            fi
+            # Missing history/new branches fail open to full coverage.
+            if git cat-file -e "$base^{commit}" 2>/dev/null; then
+              git diff --name-only "$base" "$head" > "$RUNNER_TEMP/load-paths"
+              required=false
+              # Include callers, shared contracts and test infrastructure, not
+              # just the worker implementation. Keep this list in sync with
+              # docs/testing.md; test-under-load.sh itself has no suite filter.
+              if grep -Eq '^(crates/(c6-worker|c6-tools|c6-link|c6-head|c6-agent|c6-core|c6-api|c6-proto|c6-llm|c6-testkit)/|crates/c6-ui/(src/session|tests/session)|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/|\.config/nextest\.toml$|\.github/(workflows/(ci|test)\.yml$|actions/rust/)|scripts/test-under-load\.sh$|Makefile$)' "$RUNNER_TEMP/load-paths"; then
+                required=true
+              fi
+            fi
+          fi
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+          echo "Load coverage required: $required"
+
   test:
     name: cargo test (${{ matrix.os }})
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +71,10 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Reuse the same dependencies in the normal and under-load jobs.
+          # The toolchain/target hash still separates macOS and Linux.
+          shared-key: test
       - name: Document text converters
         if: runner.os == 'Linux'
         # A stalled mirror once held this step for the job's whole hour: give
@@ -51,12 +100,16 @@ jobs:
     # The same suite with every core kept busy (docs/testing.md): a test
     # that waits on time instead of on what it checks fails here.
     name: cargo test under load (ubuntu-24.04)
+    needs: load-coverage
+    if: needs.load-coverage.outputs.required == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
       - name: Document text converters
         # A stalled mirror once held this step for the job's whole hour: give
         # up on a connection quickly and try again, and never wait long.
@@ -70,3 +123,9 @@ jobs:
         with:
           tool: nextest
       - run: make test-under-load
+      - name: Report nightly load failure
+        if: failure() && github.event_name == 'schedule'
+        run: |
+          echo '::error title=Nightly under-load coverage failed::Inspect the failed step and nextest results in this run.'
+          echo '## Nightly under-load coverage failed' >> "$GITHUB_STEP_SUMMARY"
+          echo "[Inspect this run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)." >> "$GITHUB_STEP_SUMMARY"

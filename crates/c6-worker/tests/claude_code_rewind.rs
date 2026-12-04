@@ -3,7 +3,6 @@
 //! its own native history, independently of carbon6's transcript projection.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use c6_api::{Event, EventKind, Session, SessionDetail, SessionStatus};
 use c6_head::HeadConfig;
@@ -570,8 +569,8 @@ async fn claude_rewind_resets_native_history_before_acknowledging_and_fails_clos
     within("the fake's initialization barrier", pending.read_exact(&mut signal)).await.unwrap();
     assert_eq!(&signal, b"initializing\n");
     api.say(&a_id, "AFTER_A").await;
-    // Nothing-happens assertion: readiness has arrived but is not acknowledged.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The head accepted the input, but the fake has not acknowledged initialization.
+    api.queued(&a_id, "AFTER_A").await;
     assert_eq!(rewinds(&api.events(&a_id).await), 0, "Rewound must wait for initialize success");
     assert_eq!(records(a.path(), "prompt").len(), 2, "no user prompt before initialize success");
     pending.write_all(b"ok").await.unwrap();

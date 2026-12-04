@@ -76,6 +76,9 @@ jobs:
   test:
     needs: meta
     if: needs.meta.outputs.tested != 'true'
+    # The reusable workflow succeeds when optional under-load coverage is
+    # skipped, but fails if selected coverage fails. Both publish gates below
+    # require that aggregate result, not an unconditional load-job dependency.
     uses: ./.github/workflows/test.yml
 
   linux:
@@ -90,6 +93,7 @@ jobs:
     timeout-minutes: 60
     env:
       RELEASE: ${{ needs.meta.outputs.release == 'true' && '1' || '' }}
+      UI_CARGO_PROFILE: ${{ needs.meta.outputs.release == 'true' && 'ui-release' || 'ui-edge' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -119,6 +123,7 @@ jobs:
     timeout-minutes: 60
     env:
       RELEASE: ${{ needs.meta.outputs.release == 'true' && '1' || '' }}
+      UI_CARGO_PROFILE: ${{ needs.meta.outputs.release == 'true' && 'ui-release' || 'ui-edge' }}
     steps:
       - uses: actions/checkout@v5
         with:

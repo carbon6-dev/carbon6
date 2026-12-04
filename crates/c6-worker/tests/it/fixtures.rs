@@ -325,10 +325,12 @@ async fn head_fixtures_upgrade_and_serve() {
         .await
         .unwrap_or_else(|e| panic!("{name}: {e:#}"));
         let api = format!("http://127.0.0.1:{}/api/v1", head.ui_addrs[0].port());
+        let http = reqwest::Client::new();
         let get = |path: &str| {
             let url = format!("{api}/{path}");
+            let http = http.clone();
             async move {
-                let r = reqwest::get(&url).await.unwrap();
+                let r = http.get(&url).send().await.unwrap();
                 assert!(r.status().is_success(), "{url}: {}", r.status());
                 r.json::<Value>().await.unwrap()
             }
@@ -403,7 +405,7 @@ async fn head_fixtures_upgrade_and_serve() {
                     .iter()
                     .find(|d| d["title"] == "Move notes out of its own realm?")
                     .unwrap_or_else(|| panic!("{name}: {ds}"));
-                let r = reqwest::Client::new()
+                let r = http
                     .post(format!("{api}/decisions/{}/answer", d["id"]))
                     .json(&json!({"option": "Move it", "values": {"realm": "home"}}))
                     .send()
@@ -428,12 +430,7 @@ async fn head_fixtures_upgrade_and_serve() {
         assert!(all.iter().any(|s| s["realm"] == "root"), "{name}: the assistant's conversation is in root");
         // Collections (from version 29 on): the records and their history.
         if name.as_str() >= "c6h-v0029.db" {
-            let page = reqwest::Client::new()
-                .post(format!("{api}/collections/candidates/query"))
-                .json(&json!({"sort": "name"}))
-                .send()
-                .await
-                .unwrap();
+            let page = http.post(format!("{api}/collections/candidates/query")).json(&json!({"sort": "name"})).send().await.unwrap();
             let page: Value = page.json().await.unwrap();
             assert_eq!(page["total"], 2, "{name}: {page}");
             let id = page["records"][0]["id"].as_str().unwrap();

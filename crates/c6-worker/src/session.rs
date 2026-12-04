@@ -441,6 +441,8 @@ struct RecoveryGate {
     disk_wait: Mutex<Option<String>>,
     probe: Mutex<ActorProbe>,
     request: Mutex<Option<RecoveryRequest>>,
+    #[cfg(test)]
+    before_recovery: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 const ACTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -4605,6 +4607,16 @@ impl Actor {
             self.running_flag.store(false, std::sync::atomic::Ordering::SeqCst);
             if rx.is_closed() || !recoverable {
                 return;
+            }
+            #[cfg(test)]
+            {
+                let before_recovery = gate.before_recovery.lock().unwrap().take();
+                if let Some(entered) = before_recovery {
+                    let (resume, paused) = tokio::sync::oneshot::channel();
+                    if entered.send(resume).is_ok() {
+                        let _ = paused.await;
+                    }
+                }
             }
             self.recover_supervised(&gate).await;
             // Time spent in deliberate recovery is not mailbox silence.
@@ -17579,7 +17591,11 @@ mod inbox_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal.db");
         let journal = Arc::new(Journal::open(&path).await.unwrap());
-        let manager = SessionManager::new(journal.clone(), Arc::new(HeadLink::default()), dir.path().join("worktrees"));
+        let link = Arc::new(HeadLink::default());
+        // There is no head in this fixture, and none will ever attach. Make
+        // credential failure terminal rather than testing reconnect backoff.
+        link.stop_credentials();
+        let manager = SessionManager::new(journal.clone(), link, dir.path().join("worktrees"));
         let cwd = dir.path().display().to_string();
         let spec = CreateSession { cwd: cwd.clone(), ..Default::default() };
         let started = SessionEvent {
@@ -17608,20 +17624,22 @@ mod inbox_tests {
                 WHEN NEW.command_id = 'delegated-input' BEGIN SELECT RAISE(ABORT, 'test User append failure'); END"
         };
         sqlx::query(trigger).execute(&mut fault).await.unwrap();
+        let (entered, recovering) = tokio::sync::oneshot::channel();
+        *child.recovery.before_recovery.lock().unwrap() = Some(entered);
         let (done, outcome) = tokio::sync::oneshot::channel();
         let delegated = PendingInput { delegated_by: "parent-call".into(), ..input("delegated-input", "do not redeliver me") };
         child.tx.send(ActorMsg::Delegate(Box::new(delegated), Some(done))).unwrap();
 
-        c6_testkit::eventually("delegate ran into the failed append", async || {
-            let attempted = if fail_turn_start {
-                journal.is_applied("delegated-input").await.unwrap()
-            } else {
-                child.inbox.lock().unwrap().in_flight.iter().any(|i| i.command_id == "delegated-input")
-            };
-            (attempted && !child.running.load(std::sync::atomic::Ordering::SeqCst)).then_some(())
-        })
-        .await;
+        // The failed turn has exited. Keep recovery paused until the fault is
+        // removed, so retry never races the trigger or depends on polling.
+        let resume = c6_testkit::within("the actor to acknowledge the failed append", recovering).await.unwrap();
+        assert!(!child.running.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(journal.is_applied("delegated-input").await.unwrap(), fail_turn_start);
+        if !fail_turn_start {
+            assert!(child.inbox.lock().unwrap().in_flight.iter().any(|i| i.command_id == "delegated-input"));
+        }
         sqlx::query("DROP TRIGGER input_fault").execute(&mut fault).await.unwrap();
+        resume.send(()).unwrap();
 
         let outcome = c6_testkit::within("the retained delegation to receive its outcome", outcome).await.unwrap();
         assert_eq!(outcome.reason, TurnEndReason::Error);
