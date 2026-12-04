@@ -293,12 +293,7 @@ async fn pressure_inventory(
             // The command id is durable before delivery; a crash after actor
             // acceptance retries that same id, which the actor deduplicates.
             persist_guardian(worker).await?;
-            let bytes = owned.iter().fold(0u64, |sum, folder| sum.saturating_add(folder.bytes));
-            let summary = format!(
-                "cleanup requested: about {:.1} GB of your build output on {}",
-                bytes as f64 / 1_000_000_000.0,
-                worker.identity.meta.worker_name
-            );
+            let summary = cleanup_summary(owned, &worker.identity.meta.worker_name);
             let listing = format!("{summary}\n\n{}", crate::resource_guardian::listing(owned));
             match worker.sessions.machine_reclaim_notice(session, &listing, &notice_id).await {
                 Ok(()) => {
@@ -402,6 +397,18 @@ async fn pressure_review_unavailable(worker: &Worker, mount: &str, available: Op
         tracing::info!("resource guardian requested pressure review without identified consumers");
     }
     Ok(())
+}
+
+fn cleanup_summary(folders: &[c6_api::machines::MachineBuildFolder], worker: &str) -> String {
+    let bytes = folders.iter().fold(0u64, |sum, folder| sum.saturating_add(folder.bytes));
+    let size = if folders.iter().any(|folder| folder.partial) {
+        // Round a lower bound down, never above the bytes actually observed.
+        let tenths = bytes / 100_000_000;
+        format!("at least {}.{} GB (scan incomplete)", tenths / 10, tenths % 10)
+    } else {
+        format!("about {:.1} GB", bytes as f64 / 1_000_000_000.0)
+    };
+    format!("cleanup requested: {size} of your build output on {worker}")
 }
 
 fn reclaim_card_keys(folders: &[c6_api::machines::MachineBuildFolder]) -> Vec<String> {
@@ -813,6 +820,21 @@ fn scan_each(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_cleanup_summary_keeps_partial_inventory_as_a_lower_bound() {
+        use c6_api::machines::MachineBuildFolder;
+        let mut folders = [
+            MachineBuildFolder { bytes: 1_260_000_000, partial: true, ..Default::default() },
+            MachineBuildFolder { bytes: 490_000_000, ..Default::default() },
+        ];
+        assert_eq!(
+            cleanup_summary(&folders, "Fixture worker"),
+            "cleanup requested: at least 1.7 GB (scan incomplete) of your build output on Fixture worker"
+        );
+        folders[0].partial = false;
+        assert_eq!(cleanup_summary(&folders, "Fixture worker"), "cleanup requested: about 1.8 GB of your build output on Fixture worker");
+    }
 
     #[test]
     fn large_unowned_test_data_survives_incomplete_inventory_and_receives_review_keys() {

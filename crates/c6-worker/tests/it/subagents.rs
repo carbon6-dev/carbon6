@@ -814,9 +814,10 @@ async fn background_continuation_report(report: Option<&str>) {
     let terminals =
         parent.iter().filter(|e| matches!(&e.kind, Some(Kind::BackgroundTask(t)) if t.task_id == task_id && t.state != "started"));
     assert_eq!(terminals.count(), 1);
-    for progress_id in &progress_ids {
+    for (index, progress_id) in progress_ids.iter().enumerate() {
         let delivered = parent.iter().filter(|e| matches!(&e.kind, Some(Kind::User(u)) if &u.command_id == progress_id));
-        assert_eq!(delivered.count(), 1, "progress {progress_id} should be delivered once by the end of the parent's final notice turn");
+        let expected = usize::from(index == progress_ids.len() - 1);
+        assert_eq!(delivered.count(), expected, "only the latest progress for this child joins the parent's final notice turn");
     }
     let detached_prefix = format!("subagent:local:{child_id}:");
     assert!(

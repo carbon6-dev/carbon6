@@ -6133,9 +6133,9 @@ fn render_event(
             <p class="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-400"><span>{crate::icons::rotate()}</span><span class="whitespace-pre-wrap">{text.clone()}</span></p>
         }
         .into_any(),
+        EventKind::User { command, text, .. } if command == "machine-reclaim" => machine_reclaim_line(text),
         // From another session's agent (docs/background.md §6).
         EventKind::User { .. } if !person_bubble(&e.kind) => sender_message(session, e),
-        EventKind::User { command, text, .. } if command == "machine-reclaim" => machine_reclaim_line(text),
         EventKind::User { .. } => user_message(session, e),
         EventKind::Assistant { blocks, stop_reason, .. } => {
             let interrupted = stop_reason == "interrupted";
@@ -9497,7 +9497,7 @@ mod tests {
             logged(
                 i,
                 serde_json::json!({
-                    "type": "notice_queued", "command_id": format!("progress-{i}"), "text": if i % 2 == 0 { "Progress" } else { "" },
+                    "type": "notice_queued", "command_id": format!("progress-{i}"), "text": if i.is_multiple_of(2) { "Progress" } else { "" },
                     "reason": reason, "hold": c6_api::NoticeHoldReason::parse(reason),
                     "task_notice": {"kind": "subagent", "status": "progress"}
                 }),

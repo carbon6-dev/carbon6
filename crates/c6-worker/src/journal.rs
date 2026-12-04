@@ -2456,6 +2456,71 @@ mod ownership_tests {
     }
 
     #[tokio::test]
+    async fn guardian_migration_from_target_index_schema_preserves_existing_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
+            .await
+            .unwrap();
+        let mut older = sqlx::migrate!("./migrations");
+        older.migrations = std::borrow::Cow::Owned(older.iter().filter(|migration| migration.version < 14).cloned().collect());
+        older.run(&pool).await.unwrap();
+        let spec = CreateSession { cwd: "/synthetic/workspace".into(), ..Default::default() }.encode_to_vec();
+        let data = event(1).encode_to_vec();
+        sqlx::query("INSERT INTO sessions (id, spec, created_at, last_activity, last_seq, acked_seq) VALUES ('legacy', ?, 1, 1, 1, 1)")
+            .bind(&spec)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO events (session_id, seq, data) VALUES ('legacy', 1, ?)").bind(&data).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO session_ownership (session_id, epoch) VALUES ('legacy', 7)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO resource_target_state (session_id, checkpoint_seq) VALUES ('legacy', 1)").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO resource_target_refs (session_id, path, last_used_ms, last_seq) VALUES ('legacy', '/synthetic/target', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let history: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version").fetch_all(&pool).await.unwrap();
+        assert_eq!(history.last().unwrap().0, 13);
+        pool.close().await;
+
+        let journal = Journal::open(&path).await.unwrap();
+        assert!(journal.guardian_episodes().await.unwrap().is_none());
+        let payload = br#"{"mounts":{}}"#;
+        journal.save_guardian_episodes(payload).await.unwrap();
+        journal.pool.close().await;
+
+        let reopened = Journal::open(&path).await.unwrap();
+        assert_eq!(reopened.guardian_episodes().await.unwrap().unwrap(), payload);
+        let (saved_spec, events) = reopened.load_session("legacy").await.unwrap().unwrap();
+        assert_eq!(saved_spec.encode_to_vec(), spec);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].encode_to_vec(), data);
+        assert!(reopened.unacked().await.unwrap().is_empty());
+        let cursors = reopened.session_cursors().await.unwrap();
+        assert_eq!(cursors.len(), 1);
+        assert_eq!((cursors[0].seq, cursors[0].ownership_epoch), (1, 7));
+        let previous: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE version < 14 ORDER BY version")
+                .fetch_all(&reopened.pool)
+                .await
+                .unwrap();
+        assert_eq!(previous, history);
+        let target: (i64, String) = sqlx::query_as(
+            "SELECT checkpoint_seq, path FROM resource_target_state JOIN resource_target_refs USING (session_id) WHERE session_id = 'legacy'",
+        )
+        .fetch_one(&reopened.pool)
+        .await
+        .unwrap();
+        assert_eq!(target, (1, "/synthetic/target".into()));
+        reopened.pool.close().await;
+    }
+
+    #[tokio::test]
     async fn attach_omits_only_clean_unfenced_dormant_caches() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();

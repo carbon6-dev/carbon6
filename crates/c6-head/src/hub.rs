@@ -60,7 +60,15 @@ where
             Err(e) if sqlite_busy(&e) && start.elapsed() < Duration::from_secs(1) => {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            result => return result,
+            result => {
+                #[cfg(test)]
+                if let Err(error) = &result
+                    && sqlite_busy(error)
+                {
+                    eprintln!("SQLite BUSY retry guard exhausted after {:?}: {error:#}", start.elapsed());
+                }
+                return result;
+            }
         }
     }
     run().await

@@ -3137,7 +3137,7 @@ pub(crate) mod tests {
         .unwrap();
         sqlx::query("UPDATE sessions SET notices_proceeding = 1 WHERE id = 's'").execute(&store.pool).await.unwrap();
         assert_eq!(store.pending_notices("s").await.unwrap().iter().map(|event| event.seq).collect::<Vec<_>>(), [5]);
-        sqlx::query(include_str!("../migrations/0085_quiet_progress_holds.sql")).execute(&store.pool).await.unwrap();
+        sqlx::query(include_str!("../migrations/0086_quiet_progress_holds.sql")).execute(&store.pool).await.unwrap();
         store.pool.close().await;
 
         let store = Store::open(&path).await.unwrap();

@@ -459,8 +459,14 @@ mod tests {
         assert!(!guardian.needs_critical_notice());
         guardian.sample(&sample);
         assert!(!guardian.needs_critical_notice());
+        sample.at_ms = 2;
         sample.disks[0].total = 100 * GIB;
         sample.disks[0].available = 100 * GIB;
+        guardian.sample(&sample);
+        assert!(!guardian.needs_critical_notice(), "one healthy sample does not end the episode");
+        guardian.sample(&sample);
+        assert!(!guardian.needs_critical_notice(), "a duplicate sample is not a second fresh observation");
+        sample.at_ms = 3;
         guardian.sample(&sample);
         assert!(guardian.needs_critical_notice());
     }

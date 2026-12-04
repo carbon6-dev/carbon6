@@ -30,6 +30,9 @@ const connections = [{ id: 'test', name: 'Test', kind: 'openai_compat', default_
 
 async function check(browser, origin, width, platform) {
   const writes = [];
+  const pinWrites = [];
+  let pinned = false;
+  let pinReads = 0;
   let saved;
   let contract = { version: 1, provenance: { by: 'you', at: 1 }, content: { architecture_rules: [{ value: 'Keep examples synthetic.' }] } };
   const f = await fixture(browser, origin, { width, height: width === 390 ? 844 : 1000 }, 'light', motion, () => {}, {}, {
@@ -80,6 +83,17 @@ async function check(browser, origin, width, platform) {
       } }));
       await context.route(`**/api/v1/sessions/${savedId}/view`, route => route.fulfill({ json: { catchup: false, fold: false } }));
       await context.route(`**/api/v1/sessions/${savedId}/catchup`, route => route.fulfill({ status: 204 }));
+      await context.route(`**/api/v1/sessions/${savedId}/topology-pin`, route => {
+        if (route.request().method() === 'PUT') {
+          pinned = route.request().postDataJSON();
+          assert.equal(typeof pinned, 'boolean', 'pin writes use a JSON boolean, not an object');
+          pinWrites.push(pinned);
+        } else {
+          assert.equal(route.request().method(), 'GET');
+          pinReads += 1;
+        }
+        return route.fulfill({ json: pinned });
+      });
     },
   });
   try {
@@ -165,6 +179,27 @@ async function check(browser, origin, width, platform) {
     assert.equal(await savedControls.effort.inputValue(), choices[1].effort);
     const inheritedRole = page.locator('[data-session-role-model="reviewer"]:visible');
     assert.equal(await controls(inheritedRole).connection.inputValue(), '', 'roles without overrides remain editable after starting');
+
+    await page.keyboard.press('Escape');
+    const sessionTile = page.locator('[data-tile-motion]').filter({
+      has: page.getByRole('button', { name: /subagents.*sample-default-model.*medium/i }),
+    });
+    const actions = sessionTile.getByRole('button', { name: 'Actions', exact: true });
+    const pinResponse = method => page.waitForResponse(r => new URL(r.url()).pathname === `/api/v1/sessions/${savedId}/topology-pin`
+      && r.request().method() === method);
+    const [firstRead] = await Promise.all([pinResponse('GET'), actions.click()]);
+    assert.equal(await firstRead.json(), false);
+    const pin = page.getByRole('checkbox', { name: 'Pin topology revision', exact: true });
+    const [savePin] = await Promise.all([pinResponse('PUT'), pin.check()]);
+    assert(savePin.ok());
+    assert.deepEqual(pinWrites, [true]);
+    await page.keyboard.press('Escape');
+    const [secondRead] = await Promise.all([pinResponse('GET'), actions.click()]);
+    assert.equal(await secondRead.json(), true);
+    const [clearPin] = await Promise.all([pinResponse('PUT'), pin.uncheck()]);
+    assert(clearPin.ok());
+    assert(pinReads >= 2, 'reopening the menu reloads an inherited or externally changed pin');
+    assert.deepEqual(pinWrites, [true, false]);
     assert.deepEqual(f.errors, []);
   } finally { await f.context.close(); }
 }

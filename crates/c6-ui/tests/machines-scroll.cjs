@@ -270,7 +270,8 @@ async function check(browser, origin, engine, viewport, desktop = false) {
     await card.getByRole('heading', { name: 'Options' }).waitFor();
     await card.getByRole('heading', { name: 'Recommendation' }).waitFor();
     assert.equal(await card.getByRole('link', { name: 'Machines' }).getAttribute('href'), '/admin/machines');
-    assert.equal(await card.getByRole('link', { name: 'Owner session 1' }).getAttribute('href'), '/r/home/sessions/parent');
+    // Markdown's internal session links stay in the current console workspace.
+    assert.equal(await card.getByRole('link', { name: 'Owner session 1' }).getAttribute('href'), '/admin/sessions/parent');
     assert.deepEqual(f.errors, []);
     await evidence(true, null, final);
     console.log(`PASS ${engine} ${viewport.width}x${viewport.height}: held polling, scroll geometry, retained DOM, live metadata and chart paths`);

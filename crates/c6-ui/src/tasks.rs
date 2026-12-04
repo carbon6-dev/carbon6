@@ -783,7 +783,7 @@ mod tests {
             progress(8, "shell", "Not a subagent job"),
         ];
         let rows = jobs(&events, &[child_session("child", "Child-only agent", "running", false)]);
-        assert_eq!(background_count(&rows), 3, "progress does not create jobs or change their running state");
+        assert_eq!(super::background_count(&rows), 3, "progress does not create jobs or change their running state");
         let report = |id: &str| rows.iter().find(|job| job.id == id).unwrap().progress.as_deref();
         assert_eq!(report("linked"), Some("Latest report"));
         assert_eq!(report("child"), Some(""), "the contentless update clears the earlier report");

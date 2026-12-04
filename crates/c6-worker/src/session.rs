@@ -12920,7 +12920,14 @@ mod notice_tests {
             .collect();
         assert_eq!(users.len(), 1, "one owner-visible transcript entry per episode");
         assert!(users[0].text.starts_with("cleanup requested: about 1.0 GB"));
-        assert!(request.contains(folders));
+        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert!(
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| { message["content"].as_str().is_some_and(|text| text.contains(folders)) })
+        );
     }
 
     async fn idle_session() -> (tempfile::TempDir, SessionManager, c6_testkit::MockLlm) {
