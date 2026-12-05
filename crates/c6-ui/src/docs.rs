@@ -1383,11 +1383,6 @@ pub fn DocPage(id: String) -> impl IntoView {
     let doc_rev = Memo::new(move |_| summary.with(|s| s.rev));
     let raw_open = RwSignal::new(crate::util::storage_get_global(RAW_PREF).as_deref() == Some("true"));
     let raw_phone = RwSignal::new(true);
-    let toggle_raw = move || {
-        raw_open.update(|v| *v = !*v);
-        crate::util::storage_set_global(RAW_PREF, if raw_open.get_untracked() { "true" } else { "false" });
-        raw_phone.set(true);
-    };
     let renaming = RwSignal::new(false);
     let phone_renaming = RwSignal::new(false);
     let title = RwSignal::new(String::new());
@@ -1896,8 +1891,8 @@ pub fn DocPage(id: String) -> impl IntoView {
                     </Show>
                     {move || (!archived.get() && unsent.get() > 0).then(|| send_all_button(threads, true, false))}
                     {move || (!archived.get() && !is_deck.get()).then(|| edit_doc_button(edit_all, toggle_edit, false))}
-                    <Show when=move || !is_deck.get() && tile_w.get() >= 768.0>
-                        <button class=BUTTON_QUIET aria-pressed=move || raw_open.get().to_string() on:click=move |_| toggle_raw()>"Markdown"</button>
+                    <Show when=move || { !is_deck.get() && tile_w.get() >= 768.0 }>
+                        {markdown_button(raw_open, raw_phone, false)}
                     </Show>
                     <UsedIn items=used />
                     <DocMenu owner archived busy=archive_busy archive
@@ -1932,6 +1927,9 @@ pub fn DocPage(id: String) -> impl IntoView {
                     </Show>
                     <Show when=move || !archived.get() && !is_deck.get()>
                         {edit_doc_button(edit_all, toggle_edit, true)}
+                    </Show>
+                    <Show when=move || !is_deck.get()>
+                        {markdown_button(raw_open, raw_phone, true)}
                     </Show>
                     <Show when=move || !used.with(Vec::is_empty)>
                         <div class="border-y border-zinc-200 py-1 dark:border-zinc-700">
@@ -2034,17 +2032,15 @@ pub fn DocPage(id: String) -> impl IntoView {
             <div class="grid">
                 <div class="min-w-0 [grid-area:1/1]">
                     {move || (state.get() == 2).then(bar)}
-                    <Show when=move || state.get() == 2 && !is_deck.get() && tile_w.get() < 768.0>
+                    <Show when=move || state.get() == 2 && !is_deck.get() && raw_open.get() && tile_w.get() < 768.0>
                         <nav class="flex gap-2 px-4 py-2" aria-label="Document view">
-                            <button class=BUTTON_QUIET aria-pressed=move || raw_open.get().to_string() on:click=move |_| toggle_raw()>"Markdown"</button>
-                            <Show when=move || raw_open.get()>
-                                <button class=BUTTON_QUIET aria-pressed=move || (!raw_phone.get()).to_string() on:click=move |_| raw_phone.set(false)>"Formatted"</button>
-                                <button class=BUTTON_QUIET aria-pressed=move || raw_phone.get().to_string() on:click=move |_| raw_phone.set(true)>"Raw"</button>
-                            </Show>
+                            {markdown_button(raw_open, raw_phone, false)}
+                            <button class=BUTTON_QUIET aria-pressed=move || (!raw_phone.get()).to_string() on:click=move |_| raw_phone.set(false)>"Formatted"</button>
+                            <button class=BUTTON_QUIET aria-pressed=move || raw_phone.get().to_string() on:click=move |_| raw_phone.set(true)>"Raw"</button>
                         </nav>
                     </Show>
-                    <Show when=move || raw_open.get() && raw_phone.get() && tile_w.get() < 768.0>{tab_bar}</Show>
-                    <div style=move || if raw_open.get() && !is_deck.get() && tile_w.get() >= 768.0 { "display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)" } else { "" }>
+                    <Show when=move || state.get() == 2 && !is_deck.get() && raw_open.get() && raw_phone.get() && tile_w.get() < 768.0>{tab_bar}</Show>
+                    <div style=move || { if raw_open.get() && !is_deck.get() && tile_w.get() >= 768.0 { "display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)" } else { "" } }>
                     <main data-doc-reading="" class="mx-auto w-full min-w-0 max-w-3xl space-y-4 px-4 pb-8 pt-3 focus-mode:max-w-5xl"
                         style:display=move || if raw_open.get() && !is_deck.get() && tile_w.get() < 768.0 && raw_phone.get() { "none" } else { "" }>
                         {move || error.get().map(|e| view! {
@@ -2089,6 +2085,18 @@ pub fn DocPage(id: String) -> impl IntoView {
             </Show>
         </div>
     }
+}
+
+fn markdown_button(open: RwSignal<bool>, phone_view: RwSignal<bool>, phone: bool) -> AnyView {
+    view! {
+        <button role=phone.then_some("menuitem") class=if phone { DOC_PHONE_ACTION } else { BUTTON_QUIET }
+            aria-pressed=move || open.get().to_string() on:click=move |_| {
+                open.update(|v| *v = !*v);
+                crate::util::storage_set_global(RAW_PREF, if open.get_untracked() { "true" } else { "false" });
+                phone_view.set(true);
+            }>"Markdown"</button>
+    }
+    .into_any()
 }
 
 #[component]
@@ -2195,7 +2203,7 @@ fn RawMarkdown(
             crate::util::storage_set_global(&focus_key, "");
         }
     });
-    let save = move || {
+    let save = Callback::new(move |()| {
         if readonly.try_get_untracked() != Some(false)
             || !dirty.get_untracked()
             || conflict.get_untracked()
@@ -2252,8 +2260,8 @@ fn RawMarkdown(
                 );
             }
         });
-    };
-    save_again.set_value(Some(Callback::new(move |()| save())));
+    });
+    save_again.set_value(Some(save));
     view! {
         <aside data-doc-markdown="" class="min-w-0 space-y-2 border-l border-zinc-200 p-4 dark:border-zinc-800"
             style:display=move || if visible.get() { "" } else { "none" }>
@@ -2272,7 +2280,7 @@ fn RawMarkdown(
             </Show>
             {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
             <Show when=move || error.get().is_some() && dirty.get() && !conflict.get()>
-                <button class=BUTTON_QUIET on:click=move |_| save()>"Retry save"</button>
+                <button class=BUTTON_QUIET on:click=move |_| save.run(())>"Retry save"</button>
             </Show>
             <textarea node_ref=node aria-label="Document Markdown" spellcheck="false"
                 class=format!("{INPUT} min-h-[60vh] w-full resize-y font-mono text-sm")
@@ -2285,10 +2293,10 @@ fn RawMarkdown(
                     typed.update(|n| *n += 1);
                     let n = typed.get_untracked();
                     set_timeout(move || {
-                        if typed.try_get_untracked() == Some(n) { save(); }
+                        if typed.try_get_untracked() == Some(n) { save.try_run(()); }
                     }, std::time::Duration::from_millis(500));
                 }
-                on:blur=move |_| save() />
+                on:blur=move |_| save.run(()) />
         </aside>
     }
 }

@@ -2,11 +2,12 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const playwright = require('playwright');
-const { serve, fixture, within, launchBrowser } = require('./motion.cjs');
+const playwright = require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
+const { serve, fixture, settle, within, launchBrowser } = require('./motion.cjs');
 
 const DOC = 'markdown-example';
 const ARCHIVED = 'markdown-archived';
+const DECK = 'markdown-deck';
 const NEW = 'markdown-created';
 const PROJECT = 'markdown-project';
 const TAB = 'main';
@@ -35,19 +36,23 @@ const isSave = (response, id, status) => new URL(response.url()).pathname === `/
 function sample(id, title, markdown = '') {
   return { id, title, markdown, rev: 1 };
 }
-function documentOf({ id, title, rev, markdown, archived_at }) {
+function documentOf({ id, title, rev, markdown, archived_at, kind = 'doc' }) {
   const blocks = markdown.trim().split(/\n\n+/).filter(Boolean).map((source, i) => {
     const heading = source.startsWith('# ');
     return { id: `${id}-block-${i}`, kind: heading ? 'heading' : 'paragraph', text: heading ? source.slice(2) : source,
       attrs: heading ? { level: 1 } : {}, hash: `hash-${rev}-${i}`, by: 'you', rev, children: [] };
   });
-  return { id, realm: 'home', kind: 'doc', title, rev, labels: [], created_by: 'you', updated_by: 'you',
-    created_at: 1, updated_at: rev, archived_at, tabs: [{ id: TAB, title: 'Main', blocks }] };
+  const content = kind === 'deck' ? [{ id: `${id}-slide`, kind: 'slide', text: '', attrs: { layout: 'body' },
+    hash: 'hash-slide', by: 'you', rev, children: blocks }] : blocks;
+  return { id, realm: 'home', kind, title, rev, labels: [], created_by: 'you', updated_by: 'you',
+    created_at: 1, updated_at: rev, archived_at, tabs: [{ id: TAB, title: 'Main', blocks: content },
+      ...(kind === 'deck' ? [{ id: 'other', title: 'Other', blocks: [] }] : [])] };
 }
 function docsFixture(origin) {
   const original = sample(DOC, 'Markdown example', INITIAL);
   const archived = { ...sample(ARCHIVED, 'Archived Markdown example', INITIAL), archived_at: 2 };
-  const docs = new Map([[DOC, original], [ARCHIVED, archived]]);
+  const deck = { ...sample(DECK, 'A slide deck', INITIAL), kind: 'deck' };
+  const docs = new Map([[DOC, original], [ARCHIVED, archived], [DECK, deck]]);
   const posts = [], reads = [], creates = [], attachments = [], ops = [];
   let project = { id: PROJECT, realm: 'home', title: 'Sample Markdown project', version: 1,
     state: 'quiet', labels: [], created_at: 1, updated_at: 1 };
@@ -123,7 +128,10 @@ async function runCase(browser, origin, viewport, path, view, ready, check) {
   let f;
   try {
     await fixture(browser, origin, viewport, 'light', motion, progress => { f = progress; }, {}, {
-      path, layout: layout(view), ready, instrumentation: false, setup: api.setup,
+      path, layout: layout(view), ready, instrumentation: false, setup: async args => {
+        if (view.id === DECK) await args.context.addInitScript(key => localStorage.setItem(key, 'true'), PREF);
+        await api.setup(args);
+      },
     });
     await Promise.race([check(f, api), f.crash]);
     assert.deepEqual(f.errors, [], 'no browser crashes');
@@ -137,11 +145,17 @@ async function runCase(browser, origin, viewport, path, view, ready, check) {
 
 async function editing(f, api, phone) {
   const { page } = f;
-  const markdown = button(page, 'Markdown');
+  const toggleMarkdown = async () => {
+    const markdown = button(page, 'Markdown');
+    if (phone && !await markdown.isVisible()) {
+      await button(page, 'Actions').click();
+      await page.getByRole('menuitem', { name: 'Markdown', exact: true }).click();
+    } else await markdown.click();
+  };
   f.phase = 'formatted by default';
   await text(page, INITIAL).waitFor();
   assert.equal(await raw(page).count(), 0);
-  await markdown.click();
+  await toggleMarkdown();
   await raw(page).waitFor();
   await waitValue(page, INITIAL);
   if (phone) await text(page, INITIAL).waitFor({ state: 'hidden' });
@@ -174,7 +188,7 @@ async function editing(f, api, phone) {
   } else {
     await text(page, updated).waitFor();
   }
-  await markdown.click();
+  await toggleMarkdown();
   await raw(page).waitFor({ state: 'hidden' });
   await text(page, updated).waitFor();
   assert.equal(await preference(page), 'false');
@@ -186,7 +200,7 @@ async function editing(f, api, phone) {
 
   if (!phone) {
     f.phase = 'formatted block edit refreshes the open raw editor';
-    await markdown.click();
+    await toggleMarkdown();
     await waitValue(page, updated);
     const replaced = 'Edited from the formatted document.';
     await text(page, updated).dblclick();
@@ -260,6 +274,9 @@ async function create(f, api, fromProject, phone) {
   await raw(page).blur();
   await saved;
   assert.deepEqual(api.posts, [{ markdown: PASTE, tab: TAB, if_rev: 1 }]);
+  // Opening the new document changes the tile width. Wait for its observer
+  // and layout to settle before choosing narrow-pane or side-by-side controls.
+  await settle(page);
   const formatted = button(page, 'Formatted');
   if (phone || await formatted.isVisible()) await formatted.click();
   await text(page, 'Pasted heading').waitFor();
@@ -278,6 +295,13 @@ async function main() {
           ['desktop', desktop, `/docs/${DOC}`, { view: 'docs', id: DOC }, '[data-doc-reading]', (f, api) => editing(f, api, false)],
           ['phone-390', phone, `/docs/${DOC}`, { view: 'docs', id: DOC }, '[data-doc-reading]', (f, api) => editing(f, api, true)],
           ['archived', desktop, `/docs/${ARCHIVED}`, { view: 'docs', id: ARCHIVED }, '[data-doc-reading]', archived],
+          ['phone-deck', { width: 320, height: 568 }, `/docs/${DECK}`, { view: 'docs', id: DECK }, '[data-doc-reading]', async ({ page }, api) => {
+            const tabs = page.getByRole('navigation', { name: 'Document tabs', exact: true });
+            await tabs.waitFor();
+            assert.equal(await tabs.count(), 1, 'a remembered raw preference must not duplicate deck tabs');
+            assert.equal(await page.locator(RAW).count(), 0, 'decks have no raw Markdown editor');
+            assert.deepEqual(api.reads, []);
+          }],
           ...[[desktop, false], [phone, true]].flatMap(([viewport, isPhone]) => [
             [`new-from-docs-${viewport.width}`, viewport, '/docs', { view: 'docs' }, 'button:has-text("New doc from Markdown")', (f, api) => create(f, api, false, isPhone)],
             [`new-from-project-${viewport.width}`, viewport, `/projects/${PROJECT}`, { view: 'projects', id: PROJECT }, 'button:has-text("New doc from Markdown")', (f, api) => create(f, api, true, isPhone)],
