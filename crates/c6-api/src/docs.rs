@@ -172,6 +172,15 @@ pub struct DocBatch {
     pub answering: String,
 }
 
+/// `POST /api/v1/docs/{id}/markdown`: edit one tab at the exact version read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DocMarkdownEdit {
+    pub markdown: String,
+    pub tab: String,
+    pub if_rev: i64,
+}
+
 /// One operation. Replacing or deleting a whole block needs `ifRev` (the
 /// version you read) and `ifHash` (the block's hash then): if it changed
 /// since, the batch is refused (`guard_mismatch`) and nothing lands.

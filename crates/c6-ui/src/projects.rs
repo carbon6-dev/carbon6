@@ -1069,11 +1069,18 @@ fn Documents(p: ProjectItem, apply: Callback<Result<ProjectItem, String>>) -> im
     let col = use_column();
     let title = StoredValue::new(p.fields.title.clone());
     let new_doc = move |kind: &'static str| {
-        let n = c6_api::docs::DocNew { kind: kind.into(), title: format!("{}: new {kind}", title.get_value()), ..Default::default() };
+        let n = c6_api::docs::DocNew {
+            kind: if kind == "markdown" { "doc" } else { kind }.into(),
+            title: format!("{}: new {kind}", title.get_value()),
+            ..Default::default()
+        };
         spawn_local(async move {
             match api::doc_create(&n).await {
                 Ok(d) => {
                     let did = d.summary.id.clone();
+                    if kind == "markdown" {
+                        crate::docs::open_new_markdown(&did);
+                    }
                     apply.run(api::project_doc(id.get_value(), did.clone(), String::new()).await);
                     match col {
                         Some(c) => c.open(View::Docs { id: did, target: None }, How::Beside),
@@ -1144,6 +1151,7 @@ fn Documents(p: ProjectItem, apply: Callback<Result<ProjectItem, String>>) -> im
                     <option value="review">"review"</option>
                 </select>
                 <button class=BUTTON_QUIET on:click=move |_| new_doc("doc")>{crate::icons::icon(crate::icons::Icon::Plus, crate::icons::Size::S14)}" New doc"</button>
+                <button class=BUTTON_QUIET on:click=move |_| new_doc("markdown")>"New doc from Markdown"</button>
                 <button class=BUTTON_QUIET on:click=move |_| new_doc("deck")>{crate::icons::icon(crate::icons::Icon::Plus, crate::icons::Size::S14)}" New deck"</button>
             </div>
             <h2 class="pt-2 text-xs font-medium uppercase tracking-wide text-muted">"Links"</h2>

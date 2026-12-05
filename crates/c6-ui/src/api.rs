@@ -2117,6 +2117,14 @@ pub async fn doc_ops(id: String, b: &c6_api::docs::DocBatch) -> Result<c6_api::d
     send_json(Request::post(&format!("/api/v1/docs/{}/ops", enc(&id))), b).await
 }
 
+pub async fn doc_markdown(id: &str, tab: &str, markdown: &str, rev: i64) -> Result<c6_api::docs::DocApplied, String> {
+    send_json(
+        Request::post(&format!("/api/v1/docs/{}/markdown", enc(id))),
+        &serde_json::json!({"tab": tab, "markdown": markdown, "if_rev": rev}),
+    )
+    .await
+}
+
 pub async fn doc_patch(id: String, p: &c6_api::docs::DocPatch) -> Result<c6_api::docs::Doc, String> {
     send_json(Request::patch(&format!("/api/v1/docs/{}", enc(&id))), p).await
 }

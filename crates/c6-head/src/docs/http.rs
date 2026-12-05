@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use c6_api as api;
-use c6_api::docs::{Doc, DocApplied, DocBatch, DocNew, DocPatch, DocQuery, DocRead, DocRestore, DocVersion};
+use c6_api::docs::{Doc, DocApplied, DocBatch, DocMarkdownEdit, DocNew, DocPatch, DocQuery, DocRead, DocRestore, DocVersion};
 use serde_json::Value;
 
 use crate::HeadState;
@@ -19,6 +19,7 @@ pub fn routes() -> Router<Arc<HeadState>> {
         .route("/api/v1/docs", get(list).post(create))
         .route("/api/v1/docs/{id}", get(one).patch(patch).delete(remove))
         .route("/api/v1/docs/{id}/ops", post(ops))
+        .route("/api/v1/docs/{id}/markdown", post(markdown))
         .route("/api/v1/docs/{id}/read", get(read))
         .route("/api/v1/docs/{id}/history", get(history))
         .route("/api/v1/docs/{id}/restore", post(restore))
@@ -150,6 +151,17 @@ async fn read(
 ) -> ApiResult<Json<Value>> {
     let realm = realm(&st, &caller, &r).await?;
     Ok(Json(super::read(&st, &realm, &id, &q).await?))
+}
+
+async fn markdown(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(r): Query<api::InRealm>,
+    Json(edit): Json<DocMarkdownEdit>,
+) -> ApiResult<Json<DocApplied>> {
+    let realm = realm(&st, &caller, &r).await?;
+    Ok(Json(super::edit_markdown(&st, &realm, &id, &edit, &super::by_of(&caller)).await?))
 }
 
 async fn history(

@@ -2,7 +2,7 @@
 //! that change it (docs/docs.md §7). A batch is applied to a copy; if any
 //! operation is refused, the copy is dropped and nothing lands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use c6_api::docs::{self as d, DocBlock, DocOp};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,7 @@ pub struct State {
 pub struct Applied {
     pub ids: Vec<Vec<String>>,
     pub keys: Map<String, Value>,
+    existing_chips: HashSet<String>,
 }
 
 /// The writer part of an id: who wrote it, short.
@@ -201,6 +202,131 @@ impl State {
         }
     }
 
+    /// Diff one tab against the same Markdown format the agent uses. Only
+    /// this tab's existing export supplies values for non-text tokens.
+    pub fn markdown_ops(&self, tab: &str, markdown: &str, rev: i64) -> anyhow::Result<Vec<DocOp>> {
+        let tab = self.tab_named(Some(tab))?;
+        if self.meta.kind != "doc" {
+            return Err(bad_request("raw Markdown editing is available for documents, not decks"));
+        }
+        if markdown.len() > d::MAX_TAB_TEXT {
+            return Err(bad_request("the Markdown is over the tab size limit"));
+        }
+        let mut blocks = Map::new();
+        let old = self.markdown(&tab, &mut blocks);
+        if markdown == old {
+            return Ok(Vec::new());
+        }
+        let parsed = self.parse_for("", markdown, &blocks)?;
+        let old = self.siblings(&tab, "", "");
+        let old_md: Vec<_> = old.iter().map(|r| self.markdown_of(r, &mut Map::new())).collect();
+        let fragments: Vec<_> = parsed.iter().map(parsed_markdown).collect();
+        let new_md: Vec<_> = fragments.iter().map(|(text, _)| text.as_str()).collect();
+        let anchors = markdown_anchors(&old_md, &new_md)?;
+        let mut used = vec![false; old.len()];
+        // Map each new block to its old row (and whether it must move).
+        let mut matched = vec![None; new_md.len()];
+        for &(i, j) in &anchors {
+            used[i] = true;
+            matched[j] = Some((i, false));
+        }
+        let mut unmatched = HashMap::<&str, VecDeque<usize>>::new();
+        for (i, text) in old_md.iter().enumerate().filter(|(i, _)| !used[*i]) {
+            unmatched.entry(text).or_default().push_back(i);
+        }
+        for (slot, &text) in matched.iter_mut().zip(&new_md) {
+            if slot.is_none()
+                && let Some(i) = unmatched.get_mut(text).and_then(VecDeque::pop_front)
+            {
+                used[i] = true;
+                *slot = Some((i, true));
+            }
+        }
+        // Only pair edited blocks within the same gap between stable anchors.
+        let (mut from_i, mut from_j) = (0, 0);
+        for (i, j) in anchors.into_iter().chain([(old.len(), new_md.len())]) {
+            let slots: Vec<_> = (from_i..i).filter(|&k| !used[k]).collect();
+            let edited: Vec<_> = (from_j..j).filter(|&k| matched[k].is_none()).collect();
+            for (a, b) in slots.into_iter().zip(edited) {
+                used[a] = true;
+                matched[b] = Some((a, false));
+            }
+            (from_i, from_j) = (i + 1, j + 1);
+        }
+
+        // Reorder exact matches, working backward so the next mapped row
+        // is already in place. Unmatched old rows are deleted last.
+        let mut ops = Vec::new();
+        let mut next: Option<usize> = None;
+        let mut order: Vec<_> = (0..old.len()).collect();
+        for &(i, moved) in matched.iter().rev().flatten() {
+            if moved {
+                let pos = order.iter().position(|&k| k == i).unwrap();
+                if order.get(pos + 1).copied() != next {
+                    let before = next.map(|k| old[k].id.clone());
+                    ops.push(DocOp::Move { id: old[i].id.clone(), before, after: None, tab: Some(tab.clone()) });
+                    if ops.len() > d::MAX_OPS {
+                        return Err(bad_request(format!("a batch holds at most {} operations", d::MAX_OPS)));
+                    }
+                    order.remove(pos);
+                    let dest = next.and_then(|k| order.iter().position(|&a| a == k)).unwrap_or(order.len());
+                    order.insert(dest, i);
+                }
+            }
+            next = Some(i);
+        }
+
+        let mut j = 0;
+        while j < new_md.len() {
+            if let Some((i, _)) = matched[j] {
+                if old_md[i] != new_md[j] {
+                    let r = old[i];
+                    let (text, blocks) = &fragments[j];
+                    ops.push(DocOp::Replace {
+                        id: r.id.clone(),
+                        markdown: Some(text.clone()),
+                        blocks: blocks.clone(),
+                        find: None,
+                        with_text: None,
+                        nth: None,
+                        cell: None,
+                        text: None,
+                        layout: None,
+                        notes: None,
+                        hidden: None,
+                        if_rev: Some(rev),
+                        if_hash: Some(self.hash(r)),
+                    });
+                }
+                j += 1;
+            } else {
+                let start = j;
+                j = (j + 1..new_md.len()).find(|&k| matched[k].is_some()).unwrap_or(new_md.len());
+                let before = matched.get(j).copied().flatten().map(|(i, _)| old[i].id.clone());
+                let mut blocks = Map::new();
+                for (_, values) in &fragments[start..j] {
+                    blocks.extend(values.clone());
+                }
+                ops.push(DocOp::Insert {
+                    markdown: new_md[start..j].join("\n\n"),
+                    blocks,
+                    before,
+                    after: None,
+                    section: None,
+                    slide: None,
+                    region: None,
+                    tab: Some(tab.clone()),
+                });
+            }
+        }
+        for (r, used) in old.into_iter().zip(used) {
+            if !used {
+                ops.push(DocOp::Delete { id: r.id.clone(), if_rev: Some(rev), if_hash: Some(self.hash(r)) });
+            }
+        }
+        Ok(ops)
+    }
+
     /// The text of a tab, for limits.
     fn tab_size(&self, tab: &str) -> usize {
         self.rows.values().filter(|r| r.tab == tab).map(|r| r.text.len() + r.attrs.to_string().len()).sum()
@@ -264,7 +390,7 @@ impl State {
         keep: Option<String>,
         by: &str,
         rev: i64,
-        keys: &mut Map<String, Value>,
+        done: &mut Applied,
     ) -> Vec<String> {
         let w = writer(by);
         let pos = self.positions(place, after.as_deref(), before.as_deref(), parsed.len());
@@ -272,7 +398,7 @@ impl State {
         let mut keep = keep;
         for (p, at) in parsed.into_iter().zip(pos) {
             let id = keep.take().unwrap_or_else(|| self.issue(&w));
-            self.write_parsed(&id, p, place.0, place.1, place.2, at, by, rev, keys);
+            self.write_parsed(&id, p, place.0, place.1, place.2, at, by, rev, done);
             ids.push(id);
         }
         ids
@@ -290,11 +416,11 @@ impl State {
         pos: f64,
         by: &str,
         rev: i64,
-        keys: &mut Map<String, Value>,
+        done: &mut Applied,
     ) {
         let w = writer(by);
         if let Some(k) = &p.key {
-            keys.insert(k.clone(), json!(id));
+            done.keys.insert(k.clone(), json!(id));
         }
         let mut attrs = p.attrs;
         let mut text = p.text;
@@ -303,8 +429,8 @@ impl State {
             let mut renamed = Map::new();
             let mut names = std::collections::HashMap::new();
             for (k, v) in chips {
-                let new = if self.is_chip_id(&k) { k.clone() } else { self.issue(&w) };
-                keys.insert(k.clone(), json!(new));
+                let new = if done.existing_chips.contains(&k) || self.is_chip_id(&k) { k.clone() } else { self.issue(&w) };
+                done.keys.insert(k.clone(), json!(new));
                 names.insert(k, new.clone());
                 renamed.insert(new, v);
             }
@@ -349,7 +475,7 @@ impl State {
                     let cid = self.issue(&w);
                     let mut c = c;
                     c.region = region.clone();
-                    self.write_parsed(&cid, c, tab, id, &region, at, by, rev, keys);
+                    self.write_parsed(&cid, c, tab, id, &region, at, by, rev, done);
                 }
             }
         }
@@ -406,9 +532,12 @@ impl State {
         if ops.len() > d::MAX_OPS {
             return Err(bad_request(format!("a batch holds at most {} operations", d::MAX_OPS)));
         }
-        let mut done = Applied::default();
+        // A prior replacement in the same batch may have removed a chip
+        // that a later operation is moving to another block.
+        let existing_chips = self.rows.values().filter_map(|r| r.attrs["chips"].as_object()).flat_map(|m| m.keys().cloned()).collect();
+        let mut done = Applied { existing_chips, ..Default::default() };
         for (n, op) in ops.iter().enumerate() {
-            let ids = self.apply_one(op, by, rev, &mut done.keys).map_err(|e| match e.downcast_ref::<crate::UserError>() {
+            let ids = self.apply_one(op, by, rev, &mut done).map_err(|e| match e.downcast_ref::<crate::UserError>() {
                 Some(crate::UserError::Conflict(m)) => conflict(format!("operation {}: {m}", n + 1)),
                 Some(crate::UserError::BadRequest(m)) => bad_request(format!("operation {}: {m}", n + 1)),
                 Some(crate::UserError::NotFound(m)) => not_found(format!("operation {}: {m}", n + 1)),
@@ -465,7 +594,7 @@ impl State {
         last
     }
 
-    fn apply_one(&mut self, op: &DocOp, by: &str, rev: i64, keys: &mut Map<String, Value>) -> anyhow::Result<Vec<String>> {
+    fn apply_one(&mut self, op: &DocOp, by: &str, rev: i64, done: &mut Applied) -> anyhow::Result<Vec<String>> {
         match op {
             DocOp::Insert { markdown, blocks, before, after, section, slide, region, tab } => {
                 // Where: (tab, parent, region) and the neighbours.
@@ -512,7 +641,7 @@ impl State {
                 if parsed.is_empty() {
                     return Err(bad_request("nothing to insert: the markdown is empty"));
                 }
-                Ok(self.put(parsed, (&place.0, &place.1, &place.2), lo, hi, None, by, rev, keys))
+                Ok(self.put(parsed, (&place.0, &place.1, &place.2), lo, hi, None, by, rev, done))
             }
             DocOp::Replace { id, markdown, blocks, find, with_text, nth, cell, text, layout, notes, hidden, if_rev, if_hash } => {
                 let r = self.row(id)?.clone();
@@ -527,7 +656,7 @@ impl State {
                     if parsed.is_empty() {
                         return Err(bad_request("the markdown is empty: delete the block instead"));
                     }
-                    return Ok(self.replace_with(&r, parsed, by, rev, keys));
+                    return Ok(self.replace_with(&r, parsed, by, rev, done));
                 }
                 if let Some(find) = find {
                     Self::check_text_block(&r)?;
@@ -774,7 +903,7 @@ impl State {
                 self.tabs.push(Tab { id: id.clone(), title, pos });
                 let parsed = md::parse(markdown, blocks)?;
                 let mut ids = vec![id.clone()];
-                ids.extend(self.put(parsed, (&id, "", ""), None, None, None, by, rev, keys));
+                ids.extend(self.put(parsed, (&id, "", ""), None, None, None, by, rev, done));
                 Ok(ids)
             }
             DocOp::DeleteTab { tab } => {
@@ -821,7 +950,7 @@ impl State {
 
     /// A block replaced by parsed Markdown: the first keeps its id; a
     /// slide's blocks keep theirs region by region, in order.
-    fn replace_with(&mut self, r: &Row, parsed: Vec<Parsed>, by: &str, rev: i64, keys: &mut Map<String, Value>) -> Vec<String> {
+    fn replace_with(&mut self, r: &Row, parsed: Vec<Parsed>, by: &str, rev: i64, done: &mut Applied) -> Vec<String> {
         let place = (r.tab.clone(), r.parent.clone(), r.region.clone());
         let hi = self.next_after((&place.0, &place.1, &place.2), Some(&r.id));
         // The old slide's blocks, to reuse their ids.
@@ -835,7 +964,7 @@ impl State {
         let mut parsed = parsed.into_iter();
         let first = parsed.next().unwrap();
         let mut ids = vec![r.id.clone()];
-        self.write_parsed(&r.id, first, &place.0, &place.1, &place.2, r.pos, by, rev, keys);
+        self.write_parsed(&r.id, first, &place.0, &place.1, &place.2, r.pos, by, rev, done);
         // Region blocks of a rewritten slide take the old ids in order.
         if !old_kids.is_empty() && self.rows[&r.id].kind == "slide" {
             let mut news: Vec<(String, String, f64)> =
@@ -854,10 +983,58 @@ impl State {
         }
         let rest: Vec<Parsed> = parsed.collect();
         if !rest.is_empty() {
-            ids.extend(self.put(rest, (&place.0, &place.1, &place.2), Some(r.id.clone()), hi, None, by, rev, keys));
+            ids.extend(self.put(rest, (&place.0, &place.1, &place.2), Some(r.id.clone()), hi, None, by, rev, done));
         }
         ids
     }
+}
+
+fn parsed_markdown(p: &Parsed) -> (String, Map<String, Value>) {
+    let mut blocks = Map::new();
+    let out = Out { id: p.key.as_deref().unwrap_or(""), kind: &p.kind, text: &p.text, attrs: &p.attrs, region: &p.region };
+    let text = md::write_block(&out, &mut blocks);
+    (text, blocks)
+}
+
+/// Longest common subsequence, trimming equal ends before allocating the
+/// matrix. Refuse unusually large diff windows rather than silently churn ids.
+fn markdown_anchors(old: &[String], new: &[&str]) -> anyhow::Result<Vec<(usize, usize)>> {
+    let equal = |i: usize, j: usize| old[i] == new[j];
+    let prefix = (0..old.len().min(new.len())).take_while(|&i| equal(i, i)).count();
+    let (mut end_i, mut end_j) = (old.len(), new.len());
+    while end_i > prefix && end_j > prefix && equal(end_i - 1, end_j - 1) {
+        end_i -= 1;
+        end_j -= 1;
+    }
+    let mut anchors: Vec<_> = (0..prefix).map(|i| (i, i)).collect();
+    if end_i > prefix && end_j > prefix {
+        let stride = end_j - prefix + 1;
+        let cells = (end_i - prefix + 1).saturating_mul(stride);
+        if cells > 4_000_000 {
+            return Err(bad_request("too many blocks changed at once; save the Markdown in smaller edits"));
+        }
+        let mut lcs = vec![0u32; cells];
+        let at = |i: usize, j: usize| (i - prefix) * stride + j - prefix;
+        for i in (prefix..end_i).rev() {
+            for j in (prefix..end_j).rev() {
+                lcs[at(i, j)] = if equal(i, j) { 1 + lcs[at(i + 1, j + 1)] } else { lcs[at(i + 1, j)].max(lcs[at(i, j + 1)]) };
+            }
+        }
+        let (mut i, mut j) = (prefix, prefix);
+        while i < end_i && j < end_j {
+            if equal(i, j) {
+                anchors.push((i, j));
+                i += 1;
+                j += 1;
+            } else if lcs[at(i + 1, j)] >= lcs[at(i, j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    anchors.extend((end_i..old.len()).zip(end_j..new.len()));
+    Ok(anchors)
 }
 
 pub fn check_title(t: &str) -> anyhow::Result<String> {
@@ -969,6 +1146,76 @@ mod tests {
 
     fn top(s: &State) -> Vec<String> {
         s.siblings("u.0", "", "").iter().map(|r| r.id.clone()).collect()
+    }
+
+    #[test]
+    fn raw_markdown_round_trips_and_changes_one_block() {
+        let mut s = doc(
+            "doc",
+            "# Heading\n\nBefore [link](https://example.test) <?c6 block date?>.\n\n- One\n- Two\n\n| A | B |\n| --- | --- |\n| C | D |\n\n```text\n# literal\n```\n\n<?c6 block pending?>",
+            json!({"date": {"type": "date", "date": "2030-01-02"}, "pending": {"type": "pending", "intent": "Placeholder"}}),
+        );
+        let before = s.clone();
+        let ids = top(&s);
+        let mut blocks = Map::new();
+        let exported = s.markdown("u.0", &mut blocks);
+        let equivalent = format!("\n{exported}\n");
+        assert!(s.markdown_ops("u.0", &equivalent, 1).unwrap().is_empty());
+        let edited = exported.replace("Before", "After");
+        let ops = s.markdown_ops("u.0", &edited, 1).unwrap();
+        assert!(matches!(&ops[..], [DocOp::Replace { id, if_rev: Some(1), if_hash: Some(_), .. }] if id == &ids[1]));
+        s.apply(&ops, "editor", 2).unwrap();
+        assert_eq!(top(&s), ids);
+        let mut saved_blocks = Map::new();
+        assert_eq!(s.markdown("u.0", &mut saved_blocks), edited);
+        assert_eq!(saved_blocks, blocks);
+        for id in ids.iter().filter(|&id| id != &ids[1]) {
+            assert_eq!(s.rows[id], before.rows[id]);
+        }
+        assert!(s.markdown_ops("u.0", "<?c6 block unknown?>", 2).is_err());
+    }
+
+    #[test]
+    fn raw_markdown_reorders_existing_tokens_without_reissuing_ids() {
+        let mut s = doc("doc", "First\n\n<?c6 block pending?>\n\nLast", json!({"pending": {"type": "pending", "intent": "Placeholder"}}));
+        let ids = top(&s);
+        let edited = format!("First\n\nLast\n\n<?c6 block {}?>", ids[1]);
+        let ops = s.markdown_ops("u.0", &edited, 1).unwrap();
+        assert!(matches!(&ops[..], [DocOp::Move { .. }]));
+        s.apply(&ops, "editor", 2).unwrap();
+        assert_eq!(top(&s), vec![ids[0].clone(), ids[2].clone(), ids[1].clone()]);
+        assert_eq!(s.markdown("u.0", &mut Map::new()), edited);
+    }
+
+    #[test]
+    fn raw_markdown_moves_an_inline_token_between_replaced_blocks() {
+        let mut s = doc("doc", "First <?c6 block date?>.\n\nLast.", json!({"date": {"type": "date", "date": "2030-01-02"}}));
+        let mut blocks = Map::new();
+        s.markdown("u.0", &mut blocks);
+        let chip = blocks.keys().next().unwrap();
+        let edited = format!("First.\n\nLast <?c6 block {chip}?>.");
+        let ops = s.markdown_ops("u.0", &edited, 1).unwrap();
+        assert!(matches!(&ops[..], [DocOp::Replace { .. }, DocOp::Replace { .. }]));
+        s.apply(&ops, "editor", 2).unwrap();
+        let mut saved_blocks = Map::new();
+        assert_eq!(s.markdown("u.0", &mut saved_blocks), edited);
+        assert_eq!(saved_blocks, blocks);
+    }
+
+    #[test]
+    fn raw_markdown_inserts_and_deletes_around_duplicate_paragraphs() {
+        let mut s = doc("doc", "Remove.\n\nSame.\n\nKeep.\n\nSame.\n\nEnd.", json!({}));
+        let before = s.clone();
+        let ids = top(&s);
+        let edited = "Same.\n\nKeep.\n\nNew.\n\nSame.\n\nEnd.";
+        let ops = s.markdown_ops("u.0", &edited, 1).unwrap();
+        assert!(matches!(&ops[..], [DocOp::Insert { .. }, DocOp::Delete { id, .. }] if id == &ids[0]));
+        s.apply(&ops, "editor", 2).unwrap();
+        assert_eq!(s.markdown("u.0", &mut Map::new()), edited);
+        assert!(!s.rows.contains_key(&ids[0]));
+        for id in &ids[1..] {
+            assert_eq!(s.rows[id], before.rows[id]);
+        }
     }
 
     fn replace_md(id: &str, markdown: &str, if_rev: Option<i64>, if_hash: Option<String>) -> DocOp {

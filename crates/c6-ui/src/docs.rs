@@ -15,6 +15,14 @@ use crate::api;
 use crate::util::{BUTTON, BUTTON_QUIET, ErrorBox, INPUT, ago, now_ms};
 use crate::workspace::{Go, How, Rect, View, ViewActions, use_column, use_workspace};
 
+// A preference of the person using this browser, never a document property.
+const RAW_PREF: &str = "c6:doc-markdown";
+
+pub fn open_new_markdown(id: &str) {
+    crate::util::storage_set_global(RAW_PREF, "true");
+    crate::util::storage_set_global(&format!("c6:doc-markdown-focus:{id}"), "true");
+}
+
 fn since(at: i64) -> String {
     ago(now_ms() - at)
 }
@@ -663,10 +671,13 @@ pub fn DocsPage() -> impl IntoView {
         if t.trim().is_empty() {
             return;
         }
-        let n = DocNew { kind: k.into(), title: t, ..Default::default() };
+        let n = DocNew { kind: if k == "markdown" { "doc" } else { k }.into(), title: t, ..Default::default() };
         spawn_local(async move {
             match api::doc_create(&n).await {
                 Ok(d) => {
+                    if k == "markdown" {
+                        open_new_markdown(&d.summary.id);
+                    }
                     making.set(None);
                     title.set(String::new());
                     open_doc.with_value(|f| f(d.summary.id, How::Beside));
@@ -713,6 +724,7 @@ pub fn DocsPage() -> impl IntoView {
             {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
             <div class="flex flex-wrap items-center gap-2">
                 <button class=BUTTON on:click=move |_| making.set(Some("doc"))>{crate::icons::icon(crate::icons::Icon::Plus, crate::icons::Size::S14)}" New doc"</button>
+                <button class=BUTTON_QUIET on:click=move |_| making.set(Some("markdown"))>"New doc from Markdown"</button>
                 <button class=BUTTON_QUIET on:click=move |_| making.set(Some("deck"))>{crate::icons::icon(crate::icons::Icon::Plus, crate::icons::Size::S14)}" New deck"</button>
                 <label class=format!("{BUTTON_QUIET} cursor-pointer") title="A Word, OpenDocument, PowerPoint, HTML or Markdown file becomes a doc or a deck">
                     {move || if importing.get() { "Importing…" } else { "Import…" }}
@@ -1369,6 +1381,13 @@ pub fn DocPage(id: String) -> impl IntoView {
     });
     let is_deck = Memo::new(move |_| summary.with(|s| s.kind == "deck"));
     let doc_rev = Memo::new(move |_| summary.with(|s| s.rev));
+    let raw_open = RwSignal::new(crate::util::storage_get_global(RAW_PREF).as_deref() == Some("true"));
+    let raw_phone = RwSignal::new(true);
+    let toggle_raw = move || {
+        raw_open.update(|v| *v = !*v);
+        crate::util::storage_set_global(RAW_PREF, if raw_open.get_untracked() { "true" } else { "false" });
+        raw_phone.set(true);
+    };
     let renaming = RwSignal::new(false);
     let phone_renaming = RwSignal::new(false);
     let title = RwSignal::new(String::new());
@@ -1832,6 +1851,22 @@ pub fn DocPage(id: String) -> impl IntoView {
         });
     });
 
+    let tab_bar = move || {
+        tab_names.with(|ts| ts.len() > 1).then(|| {
+        let on_tab = current.get();
+        view! {
+            <nav class="flex flex-wrap gap-1 border-b border-zinc-200 dark:border-zinc-800" aria-label="Document tabs">
+                {tab_names.get().into_iter().map(|(tid, name)| {
+                    let on = tid == on_tab;
+                    view! {
+                        <button class=format!("-mb-px border-b-2 px-2 py-1 text-sm {}", if on { "border-zinc-900 font-medium dark:border-zinc-100" } else { "border-transparent text-muted" })
+                            on:click=move |_| tab.set(tid.clone())>{name}</button>
+                    }
+                }).collect_view()}
+            </nav>
+        }
+    })
+    };
     let bar = move || {
         view! {
             <div data-doc-header="" class="sticky top-0 z-20 hidden border-b border-zinc-200 bg-white md:block dark:border-zinc-800 dark:bg-zinc-950">
@@ -1861,6 +1896,9 @@ pub fn DocPage(id: String) -> impl IntoView {
                     </Show>
                     {move || (!archived.get() && unsent.get() > 0).then(|| send_all_button(threads, true, false))}
                     {move || (!archived.get() && !is_deck.get()).then(|| edit_doc_button(edit_all, toggle_edit, false))}
+                    <Show when=move || !is_deck.get() && tile_w.get() >= 768.0>
+                        <button class=BUTTON_QUIET aria-pressed=move || raw_open.get().to_string() on:click=move |_| toggle_raw()>"Markdown"</button>
+                    </Show>
                     <UsedIn items=used />
                     <DocMenu owner archived busy=archive_busy archive
                         export=Callback::new(move |()| exporting.update(|x| *x = !*x))
@@ -1934,20 +1972,7 @@ pub fn DocPage(id: String) -> impl IntoView {
                     </p>
                 }))}
             </header>
-            {move || tab_names.with(|ts| ts.len() > 1).then(|| {
-                let on_tab = current.get();
-                view! {
-                    <nav class="flex flex-wrap gap-1 border-b border-zinc-200 dark:border-zinc-800">
-                        {tab_names.get().into_iter().map(|(tid, name)| {
-                            let on = tid == on_tab;
-                            view! {
-                                <button class=format!("-mb-px border-b-2 px-2 py-1 text-sm {}", if on { "border-zinc-900 font-medium dark:border-zinc-100" } else { "border-transparent text-muted" })
-                                    on:click=move |_| tab.set(tid.clone())>{name}</button>
-                            }
-                        }).collect_view()}
-                    </nav>
-                }
-            })}
+            {tab_bar}
             {move || exporting.get().then(|| view! { <Exports id=id.get_value() kind=summary.with_untracked(|s| s.kind.clone()) /> })}
             {move || history.get().then(|| view! { <History id=id.get_value() reload=reload_cb /> })}
             {move || (is_deck.get() && !archived.get()).then(|| shown_doc.get().map(|d| view! {
@@ -2009,7 +2034,19 @@ pub fn DocPage(id: String) -> impl IntoView {
             <div class="grid">
                 <div class="min-w-0 [grid-area:1/1]">
                     {move || (state.get() == 2).then(bar)}
-                    <main data-doc-reading="" class="mx-auto max-w-3xl space-y-4 px-4 pb-8 pt-3 focus-mode:max-w-5xl">
+                    <Show when=move || state.get() == 2 && !is_deck.get() && tile_w.get() < 768.0>
+                        <nav class="flex gap-2 px-4 py-2" aria-label="Document view">
+                            <button class=BUTTON_QUIET aria-pressed=move || raw_open.get().to_string() on:click=move |_| toggle_raw()>"Markdown"</button>
+                            <Show when=move || raw_open.get()>
+                                <button class=BUTTON_QUIET aria-pressed=move || (!raw_phone.get()).to_string() on:click=move |_| raw_phone.set(false)>"Formatted"</button>
+                                <button class=BUTTON_QUIET aria-pressed=move || raw_phone.get().to_string() on:click=move |_| raw_phone.set(true)>"Raw"</button>
+                            </Show>
+                        </nav>
+                    </Show>
+                    <Show when=move || raw_open.get() && raw_phone.get() && tile_w.get() < 768.0>{tab_bar}</Show>
+                    <div style=move || if raw_open.get() && !is_deck.get() && tile_w.get() >= 768.0 { "display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)" } else { "" }>
+                    <main data-doc-reading="" class="mx-auto w-full min-w-0 max-w-3xl space-y-4 px-4 pb-8 pt-3 focus-mode:max-w-5xl"
+                        style:display=move || if raw_open.get() && !is_deck.get() && tile_w.get() < 768.0 && raw_phone.get() { "none" } else { "" }>
                         {move || error.get().map(|e| view! {
                             <div class="flex items-start gap-2">
                                 <div class="flex-1"><ErrorBox message=e /></div>
@@ -2022,6 +2059,11 @@ pub fn DocPage(id: String) -> impl IntoView {
                             _ => content().into_any(),
                         }}
                     </main>
+                    <Show when=move || state.get() == 2 && !is_deck.get()>
+                        <RawMarkdown id=id.get_value() tab=current rev=doc_rev readonly=archived open=raw_open
+                            visible=Signal::derive(move || raw_open.get() && (tile_w.get() >= 768.0 || raw_phone.get())) reload=reload_cb />
+                    </Show>
+                    </div>
                 </div>
                 // Beside the doc, scrolling on its own.
                 <Show when=move || docked_present.get()>
@@ -2046,6 +2088,208 @@ pub fn DocPage(id: String) -> impl IntoView {
                 {move || retained_pop.get().map(|(b, _)| view! { <BlockPop block=b open=Signal::derive(move || pop_float.get()) /> })}
             </Show>
         </div>
+    }
+}
+
+#[component]
+fn RawMarkdown(
+    id: String,
+    tab: Memo<String>,
+    rev: Memo<i64>,
+    readonly: Memo<bool>,
+    open: RwSignal<bool>,
+    visible: Signal<bool>,
+    reload: Callback<()>,
+) -> impl IntoView {
+    let draft_key = StoredValue::new(format!("c6.doc-markdown-draft.{id}"));
+    let cached = StoredValue::new(crate::util::storage_get(&draft_key.get_value()));
+    let recovered = cached.get_value().and_then(|s| serde_json::from_str::<(String, i64, String)>(&s).ok());
+    let id = StoredValue::new(id);
+    let text = RwSignal::new(recovered.as_ref().map(|(_, _, text)| text.clone()).unwrap_or_default());
+    let base = RwSignal::new(recovered.as_ref().map(|(tab, rev, _)| (tab.clone(), *rev)));
+    let dirty = RwSignal::new(recovered.is_some());
+    let conflict = RwSignal::new(false);
+    let saving = RwSignal::new(false);
+    let reloading = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let refresh = RwSignal::new(0u32);
+    let generation = RwSignal::new(0u32);
+    let typed = RwSignal::new(0u32);
+    let save_again = StoredValue::new(None::<Callback<()>>);
+    let keep_draft = move || {
+        let draft = base.get_untracked().map(|(t, r)| (t, r, text.get_untracked()));
+        if dirty.get_untracked() {
+            let value = serde_json::to_string(&draft).unwrap_or_default();
+            crate::util::storage_set(&draft_key.get_value(), &value);
+            cached.set_value(Some(value));
+        } else if cached.get_value().is_some() && crate::util::storage_get(&draft_key.get_value()) == cached.get_value() {
+            // A clean read/save must not clear a newer draft from another pane.
+            crate::util::storage_set(&draft_key.get_value(), "");
+            cached.set_value(None);
+        }
+    };
+    let node = NodeRef::<leptos::html::Textarea>::new();
+    Effect::new(move || {
+        let (on, t, _rev, _refresh) = (open.get(), tab.get(), rev.get(), refresh.get());
+        if !on || saving.get_untracked() {
+            return;
+        }
+        generation.update(|n| *n += 1);
+        let n = generation.get_untracked();
+        let doc_id = id.get_value();
+        spawn_local(async move {
+            let result = api::doc_read(&doc_id, &format!("view=markdown&tab={}", api::enc(&t))).await;
+            if generation.try_get_untracked() != Some(n) || saving.get_untracked() {
+                return;
+            }
+            match result {
+                Ok(v) => {
+                    let selected = v["tabs"].as_array().and_then(|ts| ts.iter().find(|entry| entry["id"].as_str() == Some(t.as_str())));
+                    let Some((r, md)) = v["rev"].as_i64().zip(selected.and_then(|entry| entry["markdown"].as_str())) else {
+                        error.set(Some("The Markdown read was incomplete; your draft was kept. Retry the read.".into()));
+                        reloading.set(false);
+                        return;
+                    };
+                    if dirty.get_untracked() && !reloading.get_untracked() {
+                        conflict.set(base.get_untracked() != Some((t, r)));
+                        if !conflict.get_untracked() && error.get_untracked().is_none() {
+                            set_timeout(
+                                move || {
+                                    save_again.try_with_value(|f| {
+                                        if let Some(f) = f {
+                                            f.try_run(());
+                                        }
+                                    });
+                                },
+                                std::time::Duration::from_millis(500),
+                            );
+                        }
+                        return;
+                    }
+                    if text.get_untracked() != md {
+                        text.set(md.to_owned());
+                    }
+                    base.set(Some((t, r)));
+                    dirty.set(false);
+                    keep_draft();
+                    conflict.set(false);
+                    error.set(None);
+                    if reloading.get_untracked() {
+                        reload.run(());
+                    }
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            reloading.set(false);
+        });
+    });
+    Effect::new(move || {
+        let focus_key = format!("c6:doc-markdown-focus:{}", id.get_value());
+        if visible.get()
+            && base.get().is_some()
+            && !reloading.get()
+            && let Some(el) = node.get()
+            && crate::util::storage_get_global(&focus_key).as_deref() == Some("true")
+            && el.focus().is_ok()
+        {
+            crate::util::storage_set_global(&focus_key, "");
+        }
+    });
+    let save = move || {
+        if readonly.try_get_untracked() != Some(false)
+            || !dirty.get_untracked()
+            || conflict.get_untracked()
+            || saving.get_untracked()
+            || reloading.get_untracked()
+        {
+            return;
+        }
+        let Some((t, r)) = base.get_untracked() else { return };
+        if t != tab.get_untracked() {
+            conflict.set(true);
+            return;
+        }
+        let sent = text.get_untracked();
+        let doc_id = id.get_value();
+        generation.update(|n| *n += 1);
+        error.set(None);
+        saving.set(true);
+        spawn_local(async move {
+            let result = api::doc_markdown(&doc_id, &t, &sent, r).await;
+            if saving.try_get_untracked().is_none() {
+                return;
+            }
+            match result {
+                Ok(a) => {
+                    base.set(Some((t, a.rev)));
+                    dirty.set(text.get_untracked() != sent);
+                    keep_draft();
+                    error.set(None);
+                    reload.run(());
+                }
+                Err(e) => {
+                    // Keep the draft in the textarea, including on a refused guard.
+                    conflict.set(e.contains("guard_mismatch"));
+                    error.set(Some(conflict_text(&e)));
+                    if conflict.get_untracked() {
+                        reload.run(());
+                    }
+                }
+            }
+            saving.set(false);
+            refresh.update(|n| *n += 1);
+            // Typing may have continued while the preceding request was in flight.
+            if dirty.get_untracked() && !conflict.get_untracked() && error.get_untracked().is_none() {
+                set_timeout(
+                    move || {
+                        save_again.try_with_value(|f| {
+                            if let Some(f) = f {
+                                f.try_run(());
+                            }
+                        });
+                    },
+                    std::time::Duration::from_millis(500),
+                );
+            }
+        });
+    };
+    save_again.set_value(Some(Callback::new(move |()| save())));
+    view! {
+        <aside data-doc-markdown="" class="min-w-0 space-y-2 border-l border-zinc-200 p-4 dark:border-zinc-800"
+            style:display=move || if visible.get() { "" } else { "none" }>
+            <p class="text-xs text-muted">"Markdown · current tab"{move || if saving.get() { " · Saving…" } else if dirty.get() { " · Unsaved" } else { "" }}</p>
+            <Show when=move || conflict.get()>
+                <div role="status" class="text-sm">
+                    "Changed elsewhere. Reload? "
+                    <button class=BUTTON_QUIET prop:disabled=move || reloading.get() on:click=move |_| {
+                        reloading.set(true);
+                        generation.update(|n| *n += 1);
+                        typed.update(|n| *n += 1);
+                        refresh.update(|n| *n += 1);
+                    }>"Reload"</button>
+                    <p class="text-xs text-muted">"Copy your draft before reloading; reload discards local changes."</p>
+                </div>
+            </Show>
+            {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
+            <Show when=move || error.get().is_some() && dirty.get() && !conflict.get()>
+                <button class=BUTTON_QUIET on:click=move |_| save()>"Retry save"</button>
+            </Show>
+            <textarea node_ref=node aria-label="Document Markdown" spellcheck="false"
+                class=format!("{INPUT} min-h-[60vh] w-full resize-y font-mono text-sm")
+                prop:readOnly=move || readonly.get() || reloading.get() || base.with(|b| b.as_ref().is_none_or(|(t, _)| *t != tab.get()))
+                prop:value=move || text.get()
+                on:input=move |ev| {
+                    text.set(event_target_value(&ev));
+                    dirty.set(true);
+                    keep_draft();
+                    typed.update(|n| *n += 1);
+                    let n = typed.get_untracked();
+                    set_timeout(move || {
+                        if typed.try_get_untracked() == Some(n) { save(); }
+                    }, std::time::Duration::from_millis(500));
+                }
+                on:blur=move |_| save() />
+        </aside>
     }
 }
 

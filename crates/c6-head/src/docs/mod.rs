@@ -24,7 +24,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use c6_api::docs::{
-    self as d, Doc, DocApplied, DocBatch, DocChange, DocNew, DocPatch, DocQuery, DocRead, DocRestore, DocSummary, DocTab, DocVersion,
+    self as d, Doc, DocApplied, DocBatch, DocChange, DocMarkdownEdit, DocNew, DocOp, DocPatch, DocQuery, DocRead, DocRestore, DocSummary,
+    DocTab, DocVersion,
 };
 use c6_core::now_ms;
 use serde_json::{Map, Value, json};
@@ -580,23 +581,49 @@ pub async fn delete(st: &HeadState, realm: &str, id: &str, by: &str) -> anyhow::
 
 /// Applies a batch of operations as `by` (for a session, in `turn`).
 pub async fn apply(st: &HeadState, realm: &str, id: &str, batch: &DocBatch, by: &str, turn: Option<i64>) -> anyhow::Result<DocApplied> {
-    let _guard = writable(st, realm, id).await?;
     if batch.ops.is_empty() {
         return Err(bad_request("a batch needs at least one operation"));
     }
+    apply_ops(st, realm, id, by, turn, &batch.answering, |_| Ok(batch.ops.as_slice())).await
+}
+
+pub(crate) async fn edit_markdown(st: &HeadState, realm: &str, id: &str, edit: &DocMarkdownEdit, by: &str) -> anyhow::Result<DocApplied> {
+    apply_ops(st, realm, id, by, None, "", |h| {
+        if edit.if_rev != h.rev {
+            return Err(crate::conflict(format!(
+                "guard_mismatch: document is now at version {}; reload the Markdown before saving",
+                h.rev
+            )));
+        }
+        h.state.markdown_ops(&edit.tab, &edit.markdown, h.rev)
+    })
+    .await
+}
+
+async fn apply_ops<T: AsRef<[DocOp]>>(
+    st: &HeadState,
+    realm: &str,
+    id: &str,
+    by: &str,
+    turn: Option<i64>,
+    answering: &str,
+    make_ops: impl FnOnce(&Head) -> anyhow::Result<T>,
+) -> anyhow::Result<DocApplied> {
+    let _guard = writable(st, realm, id).await?;
     let pool = pool(st, realm).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let h = load(&mut tx, id).await?;
     check_writable(h.archived_at)?;
+    let ops = make_ops(&h)?;
     let rev = h.rev + 1;
     let mut after = h.state.clone();
-    let applied = after.apply(&batch.ops, by, rev)?;
-    let ops = serde_json::to_value(&batch.ops)?;
+    let applied = after.apply(ops.as_ref(), by, rev)?;
     let changes = model::changes(&h.state, &after);
     if model::is_empty(&changes) {
         return Ok(DocApplied { id: id.to_owned(), rev: h.rev, ids: applied.ids, keys: applied.keys, hashes: Map::new() });
     }
-    let changes = store(&mut tx, id, &h.state, &after, rev, &ops, by, turn, batch.answering.trim()).await?;
+    let ops = serde_json::to_value(ops.as_ref())?;
+    let changes = store(&mut tx, id, &h.state, &after, rev, &ops, by, turn, answering.trim()).await?;
     tx.commit().await?;
     let hashes = touched(&after, &changes);
     changed(st, realm, id, rev, by, "changed");
@@ -1072,6 +1099,41 @@ mod archive_tests {
     fn refused<T: std::fmt::Debug>(result: anyhow::Result<T>) {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("archived") && error.contains("Unarchive it first"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn raw_markdown_rejects_stale_save_without_new_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = head(dir.path()).await;
+        let st = &head.state;
+        let (doc, created) = create(
+            st,
+            "home",
+            &DocNew { title: "Example".into(), markdown: "# Heading\n\nOriginal.\n\nKeep.".into(), ..Default::default() },
+            "you",
+        )
+        .await
+        .unwrap();
+        let tab = doc.tabs[0].id.clone();
+        let id = &doc.summary.id;
+        let anchor = Anchor { block: doc.tabs[0].blocks[2].id.clone(), tab: tab.clone(), ..Default::default() };
+        comments::create(st, "home", id, &ThreadNew { anchor: anchor.clone(), text: "Keep this note".into(), to: String::new() }, "you")
+            .await
+            .unwrap();
+        let first = DocMarkdownEdit { markdown: "# Heading\n\nUpdated.\n\nKeep.".into(), tab, if_rev: created.rev };
+        let saved = edit_markdown(st, "home", id, &first, "you").await.unwrap();
+        assert_eq!(saved.rev, created.rev + 1);
+        assert_eq!(saved.hashes.len(), 1);
+        let stale = DocMarkdownEdit { markdown: "# Stale".into(), ..first.clone() };
+        let err = edit_markdown(st, "home", id, &stale, "you").await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<crate::UserError>(), Some(crate::UserError::Conflict(_))));
+        let versions = history(st, "home", id, 10).await.unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].rev, saved.rev);
+        assert_eq!(versions[0].ops, 1);
+        let view = read(st, "home", id, &DocRead { view: "markdown".into(), tab: Some(first.tab), ..Default::default() }).await.unwrap();
+        assert_eq!(view["tabs"][0]["markdown"], first.markdown);
+        assert_eq!(comments::list(st, "home", id).await.unwrap()[0].anchor, anchor);
     }
 
     #[tokio::test]
