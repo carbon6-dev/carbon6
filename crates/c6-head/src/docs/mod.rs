@@ -581,10 +581,13 @@ pub async fn delete(st: &HeadState, realm: &str, id: &str, by: &str) -> anyhow::
 
 /// Applies a batch of operations as `by` (for a session, in `turn`).
 pub async fn apply(st: &HeadState, realm: &str, id: &str, batch: &DocBatch, by: &str, turn: Option<i64>) -> anyhow::Result<DocApplied> {
-    if batch.ops.is_empty() {
-        return Err(bad_request("a batch needs at least one operation"));
-    }
-    apply_ops(st, realm, id, by, turn, &batch.answering, |_| Ok(batch.ops.as_slice())).await
+    apply_ops(st, realm, id, by, turn, &batch.answering, |_| {
+        if batch.ops.is_empty() {
+            return Err(bad_request("a batch needs at least one operation"));
+        }
+        Ok(batch.ops.as_slice())
+    })
+    .await
 }
 
 pub(crate) async fn edit_markdown(st: &HeadState, realm: &str, id: &str, edit: &DocMarkdownEdit, by: &str) -> anyhow::Result<DocApplied> {
@@ -1234,6 +1237,7 @@ mod archive_tests {
             patch(st, "home", id, &DocPatch { archived: Some(false), title: Some("No bypass".into()), ..Default::default() }, "you").await,
         );
         refused(apply(st, "home", id, &DocBatch::default(), "you", None).await);
+        refused(edit_markdown(st, "home", id, &DocMarkdownEdit { markdown: "No".into(), tab: "missing".into(), if_rev: 0 }, "you").await);
         refused(restore(st, "home", id, &DocRestore { rev: 1, block: None }, "you").await);
         refused(comments::create(st, "home", id, &ThreadNew { text: "No".into(), ..Default::default() }, "you").await);
         refused(comments::reply(st, "home", id, &thread.id, &CommentNew { text: "No".into(), ..Default::default() }, "you").await);

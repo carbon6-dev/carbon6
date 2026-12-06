@@ -305,11 +305,13 @@ async fn answering_while_the_model_is_running_discards_its_late_revision() {
     assert_eq!(closed["closed"], true);
     assert_eq!(closed["revisions"], json!([]));
     assert!(!messages(&closed).iter().any(|(role, _)| *role == "assistant"), "a late assistant response must not be saved: {closed}");
+    // Answering resumes the source. Match the original idle snapshot before
+    // comparing context, which includes the source's live presentation status.
+    env.ended(&source.id, 2).await;
     let done = env.decision(card.id).await;
     assert_eq!(done.state, "answered");
     assert_eq!(done.title, card.title);
     assert_eq!(done.context, card.context);
     assert!(done.sessions.is_empty());
-    env.ended(&source.id, 2).await;
     env.stop.cancel();
 }

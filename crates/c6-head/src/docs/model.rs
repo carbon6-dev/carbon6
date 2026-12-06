@@ -1208,7 +1208,7 @@ mod tests {
         let before = s.clone();
         let ids = top(&s);
         let edited = "Same.\n\nKeep.\n\nNew.\n\nSame.\n\nEnd.";
-        let ops = s.markdown_ops("u.0", &edited, 1).unwrap();
+        let ops = s.markdown_ops("u.0", edited, 1).unwrap();
         assert!(matches!(&ops[..], [DocOp::Insert { .. }, DocOp::Delete { id, .. }] if id == &ids[0]));
         s.apply(&ops, "editor", 2).unwrap();
         assert_eq!(s.markdown("u.0", &mut Map::new()), edited);
