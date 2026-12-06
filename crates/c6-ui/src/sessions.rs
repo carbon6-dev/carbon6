@@ -315,7 +315,7 @@ pub fn SessionsPage() -> impl IntoView {
                         view! { <p class="px-4 py-8 text-center text-sm text-muted">{msg}</p> }.into_any()
                     } else {
                         let sessions = sorted(sessions, choices.sort.get(), &viewed);
-                        grouped(sessions, &choices.grouping.levels.get(), String::new(), folded, &|s| view! { <SessionRow s now hover /> }.into_any(), false)
+                        grouped(sessions, &choices.grouping.levels.get(), String::new(), folded, &|s| view! { <SessionRow s now hover /> }.into_any(), false, like_this)
                     }
                 }}
             </div>
@@ -458,11 +458,16 @@ fn SortChips(choices: ListChoices, #[prop(optional)] done: Option<Callback<()>>)
     }
 }
 
-/// The label keys to group by: repo, host and model, then those of your
-/// labels.
+/// Session properties and the keys of your labels, shared by both group pickers.
 fn label_keys(sessions: &[Session]) -> Vec<String> {
-    let mut keys: Vec<String> = ["repo", "host", "model"].map(str::to_owned).to_vec();
+    let mut keys: Vec<String> =
+        ["repo", "host", "model", "work", "project", "topology", "template", "connection", "realm"].map(str::to_owned).to_vec();
     for s in sessions {
+        for key in s.grouping.keys() {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
         for l in own_labels(s) {
             if let Some((k, _)) = l.split_once(':')
                 && !keys.iter().any(|x| x == k)
@@ -501,10 +506,10 @@ fn GroupChips(choices: ListChoices) -> impl IntoView {
             }).collect_view()}
             <button role="radio" aria-checked=move || by_label.get().to_string() class=move || chip(by_label.get())
                 on:click=move |_| if !by_label.get_untracked() {
-                    // Your first label key, else the repository.
+                    // Start with work; the remaining properties and labels are below.
                     let keys = keys.get_untracked();
                     by(keys.get(3).or(keys.first()).map(String::as_str).unwrap_or("repo"));
-                }>"Label"</button>
+                }>"Property / label"</button>
         </div>
         {move || by_label.get().then(|| view! {
             <div class="flex flex-wrap items-center gap-1.5 pl-2" role="radiogroup" aria-label="Group by which label">
@@ -595,7 +600,7 @@ pub(crate) fn recent_state(s: &Session) -> (&'static str, &'static str) {
     }
 }
 
-/// How sessions are grouped: label keys, outermost first, kept in the head
+/// How sessions are grouped: properties or label keys, outermost first, kept in the head
 /// (`session_grouping`) and shared by the sessions list and the rail.
 #[derive(Clone, Copy)]
 pub struct Grouping {
@@ -668,6 +673,9 @@ impl Folded {
 /// A session's value for a label key: its first `key:` label (folders in
 /// their `~/` form).
 fn group_value(s: &Session, key: &str) -> Option<String> {
+    if let Some(group) = s.grouping.get(key) {
+        return Some(group.value.clone());
+    }
     let prefix = format!("{key}:");
     c6_api::labels::display_labels(&s.auto_labels).iter().chain(s.labels.iter()).find_map(|l| l.strip_prefix(&prefix).map(str::to_owned))
 }
@@ -681,10 +689,12 @@ fn grouped(
     folded: Folded,
     row: &dyn Fn(Session) -> AnyView,
     compact: bool,
+    launch: RwSignal<Option<SessionSeed>>,
 ) -> AnyView {
     let Some((key, rest)) = levels.split_first() else {
         return sessions.into_iter().map(row).collect_view().into_any();
     };
+    let live = api::live();
     let mut groups: Vec<(Option<String>, Vec<Session>)> = Vec::new();
     for s in sessions {
         let v = group_value(&s, key);
@@ -700,8 +710,9 @@ fn grouped(
         .map(|(value, list)| {
             let here = format!("{path}{key}:{}\u{1f}", value.as_deref().unwrap_or(""));
             let (count, running) = (list.len(), list.iter().filter(|s| s.display_status() == SessionStatus::Running).count());
-            let name = match &value {
-                Some(v) => view! { <span class="font-mono">{v.clone()}</span> }.into_any(),
+            let title = value.as_ref().map(|v| list.iter().find_map(|s| s.grouping.get(key).filter(|g| g.value == *v).map(|g| g.title.clone())).unwrap_or_else(|| v.clone()));
+            let name = match &title {
+                Some(title) => view! { <span class="font-mono">{title.clone()}</span> }.into_any(),
                 None => view! { <span class="italic">{format!("no {key}")}</span> }.into_any(),
             };
             let is_folded = {
@@ -714,7 +725,7 @@ fn grouped(
             };
             let rest = rest.to_vec();
             // Drawn once; folding hides them.
-            let rows = grouped(list, &rest, here.clone(), folded, row, compact);
+            let rows = grouped(list, &rest, here.clone(), folded, row, compact, launch);
             let (button, body) = if compact {
                 (
                     "flex w-full items-center gap-1 rounded px-1 py-0.5 text-left text-[11px] text-muted hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60",
@@ -726,9 +737,11 @@ fn grouped(
                     "divide-y divide-zinc-200 border-t border-zinc-200 pl-5 dark:divide-zinc-800 dark:border-zinc-800",
                 )
             };
+            let group_label = format!("{key}:{}", value.as_deref().unwrap_or_default());
             view! {
-                <div>
-                    <button class=button on:click=toggle title=format!("{key}: {}", value.clone().unwrap_or_else(|| format!("no {key}")))>
+                <div data-session-group=group_label>
+                    <div class="group flex items-center">
+                    <button class=button on:click=toggle title=format!("{key}: {}", title.unwrap_or_else(|| format!("no {key}")))>
                         <span class="w-3 shrink-0 text-sm text-muted">{move || if is_folded.get() { crate::icons::chevron_right() } else { crate::icons::chevron_down() }}</span>
                         {(!compact).then(|| view! { <span class="shrink-0 text-muted">{format!("{key}:")}</span> })}
                         <span class="min-w-0 truncate">{name}</span>
@@ -739,6 +752,42 @@ fn grouped(
                             } else { format!("{running} running").into_any() }}</span>
                         })}
                     </button>
+                    <button class=format!("{BUTTON_QUIET} row-action shrink-0") title="New session here" aria-label="New session here"
+                        on:click=move |_| {
+                            let path = here.clone();
+                            spawn_local(async move {
+                                let connections = api::connections().await.unwrap_or_default();
+                                let mut seed = group_seed(&path, &live.workers.get_untracked(), &live.sessions.get_untracked(), &connections, &api::realm().get_untracked());
+                                if !seed.template.is_empty() {
+                                    if let Ok(ts) = api::all_templates().await && let Some(t) = ts.iter().find(|t| t.realm == seed.realm && t.template.name == seed.template && t.template.enabled) {
+                                        seed_template(&mut seed, &t.template, &path, &connections, &live.workers.get_untracked());
+                                    } else { seed.unapplied.push(format!("template:{}", seed.template)); }
+                                }
+                                if !seed.topology.is_empty() && !api::topologies(&seed.realm).await.is_ok_and(|ts| ts.iter().any(|t| t.id == seed.topology)) {
+                                    seed.unapplied.push(format!("topology:{}", seed.topology));
+                                    seed.topology.clear();
+                                }
+                                if !seed.work.is_empty() && !seed.work.starts_with("project:")
+                                    && !api::work_list(false).await.is_ok_and(|ws| ws.iter().any(|w| w.id == seed.work)) {
+                                    seed.unapplied.push(format!("work:{}", seed.work));
+                                    seed.work = path_value(&path, "project").map(|v| format!("project:{v}")).unwrap_or_default();
+                                }
+                                if let Some(id) = seed.work.strip_prefix("project:")
+                                    && !api::projects_list(false).await.is_ok_and(|ps| ps.iter().any(|p| p.id == id && p.fields.status == "active")) {
+                                    seed.unapplied.push(seed.work.clone()); seed.work.clear();
+                                }
+                                if !seed.model.is_empty() && !api::models(seed.connection_id.clone()).await.is_ok_and(|ms| ms.contains(&seed.model)) {
+                                    seed.unapplied.push(format!("model:{}", seed.model));
+                                    seed.model.clear();
+                                }
+                                if seed.ssh.is_none() && !seed.cwd.is_empty() && api::fs_list(seed.worker_id.clone(), seed.cwd.clone(), false).await.is_err() {
+                                    seed.unapplied.push(format!("folder:{}", seed.cwd));
+                                    seed.cwd.clear();
+                                }
+                                launch.try_set(Some(seed));
+                            });
+                        }>{icons::plus()}</button>
+                    </div>
                     <div class=body class:hidden=move || is_folded.get()>
                         {rows}
                     </div>
@@ -750,7 +799,7 @@ fn grouped(
 }
 
 /// "Group by": the levels (remove, or move one out a level) and a key to
-/// add, from the labels your sessions have.
+/// add, from session properties and the labels your sessions have.
 #[component]
 pub fn GroupBar(grouping: Grouping) -> impl IntoView {
     let live = api::live();
@@ -760,18 +809,8 @@ pub fn GroupBar(grouping: Grouping) -> impl IntoView {
         spawn_local(async move { error.set(done.await.err()) });
     };
     let keys = Memo::new(move |_| {
-        let mut keys: Vec<String> = ["repo", "host", "worker", "folder", "model"].map(str::to_owned).to_vec();
-        live.sessions.with(|ss| {
-            for s in ss {
-                for l in &s.labels {
-                    if let Some((k, _)) = l.split_once(':')
-                        && !keys.iter().any(|x| x == k)
-                    {
-                        keys.push(k.to_owned());
-                    }
-                }
-            }
-        });
+        let mut keys = live.sessions.with(|ss| label_keys(ss));
+        keys.extend(["worker".to_owned(), "folder".to_owned()]);
         keys
     });
     view! {
@@ -991,7 +1030,7 @@ pub fn SessionsRail(open: RwSignal<bool>) -> impl IntoView {
                 if list.is_empty() {
                     return view! { <p class="px-2 py-2 text-xs text-muted">"No sessions match."</p> }.into_any();
                 }
-                grouped(list, &grouping.levels.get(), String::new(), folded, &move |s| view! { <RailRow s hover /> }.into_any(), true)
+                grouped(list, &grouping.levels.get(), String::new(), folded, &move |s| view! { <RailRow s hover /> }.into_any(), true, like_this)
             }}
         </div>
         </Show>
@@ -1246,6 +1285,13 @@ pub struct SessionSeed {
     pub realm: String,
     /// The session it was made from: the new one joins its work.
     pub from: String,
+    /// A group launch selects work directly, never a representative session's work.
+    pub work: String,
+    pub unapplied: Vec<String>,
+    pub grouped: bool,
+    pub topology: String,
+    pub template: String,
+    pub prompt: String,
 }
 
 impl SessionSeed {
@@ -1261,8 +1307,178 @@ impl SessionSeed {
             worktree: false,
             realm: s.realm.clone(),
             from: s.id.clone(),
+            ..Default::default()
         }
     }
+}
+
+fn path_value<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    path.split('\u{1f}')
+        .filter_map(|p| p.split_once(':'))
+        .find(|(k, v)| *k == key && !v.is_empty() && *v != "none" && *v != format!("no {k}"))
+        .map(|(_, v)| v)
+}
+
+/// Fold paths retain the actual label values (empty means the synthetic group).
+/// Resolve only fields represented by the path, not a representative session's
+/// unrelated model, work or labels. Work wins over project at either depth.
+fn group_seed(path: &str, workers: &[c6_api::Worker], sessions: &[Session], connections: &[Connection], realm: &str) -> SessionSeed {
+    let parts: Vec<_> = path
+        .split('\u{1f}')
+        .filter_map(|p| p.split_once(':'))
+        .filter(|(k, v)| !v.is_empty() && *v != "none" && *v != format!("no {k}"))
+        .collect();
+    let realm = parts.iter().find(|(k, _)| *k == "realm").map_or(realm, |(_, v)| *v);
+    let allowed = |w: &&c6_api::Worker| {
+        w.role != "memex" && w.status == WorkerStatus::Online && (w.realms.is_empty() || w.realms.iter().any(|r| r == realm))
+    };
+    let requested = parts.iter().find(|(k, _)| *k == "worker").map(|(_, v)| *v);
+    let worker = workers.iter().filter(allowed).find(|w| requested.is_none_or(|v| w.name == v || w.id.to_string() == v));
+    let mut seed = SessionSeed { grouped: true, realm: realm.to_owned(), ..Default::default() };
+    if let Some(w) = worker {
+        seed.worker_id = w.id.to_string();
+    }
+    if let Some((_, value)) = parts.iter().find(|(k, _)| *k == "connection") {
+        seed.connection_id = connections
+            .iter()
+            .find(|c| c.id == *value && (c.realms.is_empty() || c.realms.iter().any(|r| r == realm)))
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+    }
+    for (key, value) in parts {
+        let candidate = || {
+            sessions.iter().find(|s| {
+                s.realm == realm
+                    && s.worker_id.to_string() == seed.worker_id
+                    && s.ssh.is_none()
+                    && group_value(s, key).as_deref() == Some(value)
+            })
+        };
+        let applied = match key {
+            "worker" => worker.is_some(),
+            "project" => {
+                if !seed.work.is_empty() && !seed.work.starts_with("project:") {
+                    continue;
+                }
+                seed.work = format!("project:{value}");
+                true
+            }
+            "work" => {
+                seed.work = value.to_owned();
+                true
+            }
+            "template" => {
+                seed.template = value.to_owned();
+                true
+            }
+            "topology" => {
+                seed.topology = value.split('\u{1e}').next().unwrap_or_default().to_owned();
+                true
+            }
+            "realm" => true,
+            "connection" => {
+                if let Some(c) = connections.iter().find(|c| c.id == value && (c.realms.is_empty() || c.realms.iter().any(|r| r == realm)))
+                {
+                    seed.connection_id = c.id.clone();
+                    true
+                } else {
+                    false
+                }
+            }
+            "repo" | "folder" => {
+                let folder =
+                    candidate().map(|s| s.cwd.clone()).or_else(|| (key == "folder" && value.starts_with('/')).then(|| value.to_owned()));
+                if let Some(folder) = folder.filter(|_| worker.is_some()) {
+                    seed.cwd = folder;
+                    true
+                } else {
+                    false
+                }
+            }
+            "model" => {
+                let c = connections
+                    .iter()
+                    .filter(|c| {
+                        (seed.connection_id.is_empty() || c.id == seed.connection_id)
+                            && (c.realms.is_empty() || c.realms.iter().any(|r| r == realm))
+                    })
+                    .find(|c| {
+                        c.default_model.as_deref() == Some(value)
+                            || sessions.iter().any(|s| s.realm == realm && s.model == value && s.connection_id == c.id)
+                    });
+                if let Some(c) = c {
+                    seed.connection_id = c.id.clone();
+                    seed.model = value.to_owned();
+                    true
+                } else {
+                    false
+                }
+            }
+            // host is reserved for automatic labels: never submit it as a user label.
+            "host" => false,
+            _ => {
+                seed.labels.push(format!("{key}:{value}"));
+                true
+            }
+        };
+        if !applied {
+            seed.unapplied.push(format!("{key}:{value}"));
+        }
+    }
+    seed
+}
+
+/// A group creates one editable session, not a template's whole worker fleet.
+/// Header fields win over template defaults; the draft prompt remains editable.
+fn seed_template(seed: &mut SessionSeed, t: &c6_api::Template, path: &str, connections: &[Connection], workers: &[c6_api::Worker]) {
+    let has = |key: &str| path_value(path, key).is_some();
+    if !has("worker") && !has("repo") && !has("folder") && !t.workers.is_empty() {
+        if let Some(w) = workers.iter().find(|w| {
+            w.role != "memex"
+                && w.status == WorkerStatus::Online
+                && (w.realms.is_empty() || w.realms.contains(&seed.realm))
+                && t.workers.iter().any(|n| n == "*" || n == &w.name || n == &w.id.to_string())
+        }) {
+            seed.worker_id = w.id.to_string();
+        } else {
+            seed.unapplied.push(format!("worker:{}", t.workers.join(", ")));
+        }
+    }
+    if !has("repo") && !has("folder") {
+        seed.cwd = t.cwd.clone();
+        seed.worktree = t.worktree;
+        seed.ssh = t.ssh.first().cloned();
+    }
+    if !has("connection") && !has("model") {
+        seed.connection_id = connections
+            .iter()
+            .find(|c| (c.id == t.connection || c.name == t.connection) && (c.realms.is_empty() || c.realms.contains(&seed.realm)))
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        if !t.connection.is_empty() && seed.connection_id.is_empty() {
+            seed.unapplied.push(format!("connection:{}", t.connection));
+        }
+        seed.model = t.model.clone();
+    }
+    seed.effort = t.effort.clone();
+    let target = seed
+        .ssh
+        .clone()
+        .or_else(|| workers.iter().find(|w| w.id.to_string() == seed.worker_id).map(|w| w.name.clone()))
+        .unwrap_or_default();
+    seed.prompt = t.prompt.replace("{{input}}", "").replace("{{target}}", &target);
+    if seed.prompt.contains("{{date}}") || seed.prompt.contains("{{time}}") {
+        let now = js_sys::Date::new_0();
+        seed.prompt = seed
+            .prompt
+            .replace("{{date}}", &crate::util::today())
+            .replace("{{time}}", &format!("{:02}:{:02}", now.get_hours(), now.get_minutes()));
+    }
+    if !t.hosts.is_empty() {
+        seed.unapplied.push(format!("host:{}", t.hosts.join(", ")));
+    }
+    seed.labels.extend(t.labels.iter().filter(|l| !seed.labels.contains(l)).cloned().collect::<Vec<_>>());
+    seed.labels.push(format!("template:{}", t.name));
 }
 
 /// A popup with the new-session form, filled in from `seed`: change what
@@ -1285,16 +1501,21 @@ pub fn NewSessionDialog(seed: SessionSeed, #[prop(into)] on_close: Callback<()>)
                 }>
                 <div class="w-full max-w-3xl space-y-3 rounded-lg bg-white p-4 shadow-xl outline-none dark:bg-zinc-900" tabindex="-1" on:click=|ev| ev.stop_propagation()>
                     <div class="flex items-center gap-2">
-                        <h2 class="flex-1 font-medium">"New session like this one"</h2>
+                        <h2 class="flex-1 font-medium">{if seed.with_value(|s| s.grouped) { "New session here" } else { "New session like this one" }}</h2>
                         <button class=format!("{BUTTON_QUIET} text-xs text-muted") title="Close (Esc)" on:click=move |_| on_close.run(())>{crate::icons::x()}</button>
                     </div>
-                    <p class="text-xs text-muted">"A new, empty session with this one's worker, folder, model and labels (so the same agents, skills and hooks). Change anything before starting it."</p>
+                    <p class="text-xs text-muted">{if seed.with_value(|s| s.grouped) {
+                        "Pre-filled from this group and its parents. Change anything before starting it."
+                    } else { "A new, empty session with this one's worker, folder, model and labels (so the same agents, skills and hooks). Change anything before starting it." }}</p>
+                    {seed.with_value(|s| (!s.unapplied.is_empty()).then(|| view! {
+                        <p role="status" class="text-sm text-amber-700 dark:text-amber-400">{format!("Couldn't apply: {}", s.unapplied.join(", "))}</p>
+                    }))}
                     // Keep an already-mounted form interactive while nested model/catalog
                     // resources load; Suspense detaches it on input focus.
                     <Transition fallback=|| view! { <p class="text-sm text-muted">"Loading…"</p> }>
                         {move || connections.get().map(|r| match r {
                             Ok(conns) if conns.is_empty() => view! { <p class="text-sm text-muted">"Add an LLM connection in Settings to start a session."</p> }.into_any(),
-                            Ok(conns) => view! { <SessionForm connections=conns seed=seed.get_value() on_started=on_close on_cancel=on_close /> }.into_any(),
+                            Ok(conns) => view! { <SessionForm connections=conns seed=seed.get_value() first_message=seed.with_value(|s| s.prompt.clone()) on_started=on_close on_cancel=on_close /> }.into_any(),
                             Err(e) => view! { <ErrorBox message=e /> }.into_any(),
                         })}
                     </Transition>
@@ -1624,7 +1845,7 @@ fn SessionForm(
     let work_items = LocalResource::new(|| api::work_list(false));
     // Active projects, for a quick session in one (docs/projects.md §3.1).
     let quick_projects = LocalResource::new(|| api::projects_list(false));
-    let work_pick = RwSignal::new(work);
+    let work_pick = RwSignal::new(if work.is_empty() { seed.work.clone() } else { work });
     let start_realm = Signal::derive(move || {
         if seeded {
             return seed_realm.get_value();
@@ -1657,6 +1878,15 @@ fn SessionForm(
             })
         }),
     );
+    if !seed.topology.is_empty() {
+        let id = seed.topology.clone();
+        let applied = StoredValue::new(false);
+        Effect::new(move || {
+            if !applied.get_value() && topology.seed(id.clone()) {
+                applied.set_value(true);
+            }
+        });
+    }
     if !seed.from.is_empty() && work_pick.get_untracked().is_empty() {
         let from = seed.from.clone();
         spawn_local(async move {
@@ -1685,7 +1915,7 @@ fn SessionForm(
     // On Auto, the rule sets it.
     let effort_supported = move || conns.with_value(|cs| cs.iter().find(|c| c.id == connection.get()).is_some_and(|c| c.supports_effort));
 
-    let chosen_by_hand = RwSignal::new(seeded);
+    let chosen_by_hand = RwSignal::new(seeded && !seed.worker_id.is_empty());
     let ask_plan = move |other: String| {
         let w = work_pick.get_untracked();
         if w.is_empty() || matches!(w.as_str(), "new" | "none" | "guess") {
@@ -1733,9 +1963,11 @@ fn SessionForm(
     };
     // Asked again when you pick other work, or another worker than the one
     // its worktree is on.
-    Effect::new(move || {
+    Effect::new(move |first: Option<()>| {
         work_pick.track();
-        ask_plan(String::new());
+        if first.is_some() || !seed.grouped {
+            ask_plan(String::new());
+        }
     });
     Effect::new(move || {
         let w = worker.get();
@@ -2459,6 +2691,137 @@ mod tests {
             "connection_id": "", "model": "", "status": "idle", "created_at": 0, "updated_at": updated_at, "last_seq": 0
         }))
         .unwrap()
+    }
+
+    fn group_worker() -> c6_api::Worker {
+        serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001", "name": "sample-worker", "hostname": "sample",
+            "os": "linux", "arch": "aarch64", "status": "online", "enrolled_at": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn header_path_inherits_ancestors_and_work_wins_over_project() {
+        let worker = group_worker();
+        let seed = group_seed("project:sample-project\u{1f}worker:sample-worker\u{1f}", &[worker.clone()], &[], &[], "home");
+        assert_eq!(seed.work, "project:sample-project");
+        assert_eq!(seed.worker_id, worker.id.to_string());
+        assert!(seed.unapplied.is_empty());
+        for path in ["project:sample-project\u{1f}work:sample-work", "work:sample-work\u{1f}project:sample-project"] {
+            assert_eq!(group_seed(path, &[], &[], &[], "home").work, "sample-work");
+        }
+    }
+
+    #[test]
+    fn header_path_resolves_folder_repo_and_model_without_copying_other_fields() {
+        let mut s = session("sample", "Sample", 0);
+        s.cwd = "/src/sample".into();
+        s.model = "sample-model".into();
+        s.connection_id = "sample-connection".into();
+        s.auto_labels = vec!["repo:example.org/sample/repo".into(), "folder:~/sample".into()];
+        s.labels = vec!["unrelated:value".into()];
+        let connection: Connection = serde_json::from_value(serde_json::json!({
+            "id": "sample-connection", "name": "Sample", "kind": "openai", "base_url": "", "has_api_key": false, "created_at": 0
+        }))
+        .unwrap();
+        for path in ["repo:example.org/sample/repo", "folder:~/sample", "folder:/src/sample"] {
+            let seed = group_seed(path, &[group_worker()], &[s.clone()], &[], "home");
+            assert_eq!(seed.cwd, "/src/sample");
+            assert!(seed.model.is_empty());
+            assert!(seed.from.is_empty());
+            assert!(seed.labels.is_empty());
+        }
+        let seed = group_seed("model:sample-model", &[], &[s], &[connection], "home");
+        assert_eq!((seed.connection_id.as_str(), seed.model.as_str()), ("sample-connection", "sample-model"));
+    }
+
+    #[test]
+    fn header_path_skips_synthetic_groups_and_keeps_unknown_labels() {
+        let seed = group_seed("project:\u{1f}worker:none\u{1f}work:no work\u{1f}client:sample\u{1f}realm:home", &[], &[], &[], "home");
+        assert!(seed.work.is_empty());
+        assert!(seed.worker_id.is_empty());
+        assert!(seed.unapplied.is_empty());
+        assert_eq!(seed.labels, ["client:sample"]);
+        assert_eq!(seed.realm, "home");
+    }
+
+    #[test]
+    fn header_path_seeds_new_properties_and_explicit_connection_at_any_depth() {
+        let connections: Vec<Connection> = ["first", "second"]
+            .into_iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "kind": "openai", "base_url": "", "default_model": "sample-model", "has_api_key": false, "created_at": 0
+        })).unwrap()
+            })
+            .collect();
+        for path in ["connection:second\u{1f}model:sample-model", "model:sample-model\u{1f}connection:second"] {
+            let seed = group_seed(path, &[], &[], &connections, "home");
+            assert_eq!(seed.connection_id, "second");
+            assert_eq!(seed.model, "sample-model");
+        }
+        let seed =
+            group_seed("template:sample-template\u{1f}topology:sample-topology\u{1e}lead\u{1f}realm:sample-realm", &[], &[], &[], "home");
+        assert_eq!(seed.template, "sample-template");
+        assert_eq!(seed.topology, "sample-topology");
+        assert_eq!(seed.realm, "sample-realm");
+        assert!(seed.labels.is_empty());
+    }
+
+    #[test]
+    fn grouping_properties_take_precedence_without_removing_label_keys() {
+        let mut s = session("sample", "Sample", 0);
+        s.labels = vec!["work:old".into(), "client:sample".into()];
+        s.grouping.insert("work".into(), c6_api::SessionGroup { value: "actual-work".into(), title: "Readable work".into() });
+        assert_eq!(group_value(&s, "work").as_deref(), Some("actual-work"));
+        assert_eq!(group_value(&s, "client").as_deref(), Some("sample"));
+        let keys = label_keys(&[s]);
+        for key in ["work", "project", "topology", "template", "connection", "model", "realm", "client"] {
+            assert!(keys.iter().any(|k| k == key), "{key}");
+        }
+    }
+
+    #[test]
+    fn template_defaults_keep_header_placement_and_model() {
+        let t: c6_api::Template = serde_json::from_value(serde_json::json!({
+            "name": "sample-template", "workers": ["other"], "cwd": "/src/other", "connection": "other", "model": "other",
+            "prompt": "Review {{target}}: {{input}}", "labels": ["client:sample"]
+        }))
+        .unwrap();
+        let worker = group_worker();
+        let mut seed = SessionSeed {
+            worker_id: worker.id.to_string(),
+            cwd: "/src/sample".into(),
+            connection_id: "selected".into(),
+            model: "selected-model".into(),
+            ..Default::default()
+        };
+        seed_template(&mut seed, &t, "worker:sample-worker\u{1f}folder:/src/sample\u{1f}model:selected-model", &[], &[worker]);
+        assert_eq!(seed.cwd, "/src/sample");
+        assert_eq!(seed.connection_id, "selected");
+        assert_eq!(seed.model, "selected-model");
+        assert_eq!(seed.prompt, "Review sample-worker: ");
+        assert_eq!(seed.labels, ["client:sample", "template:sample-template"]);
+    }
+
+    #[test]
+    fn header_path_reports_unavailable_values_but_keeps_the_others() {
+        let mut worker = group_worker();
+        for offline in [true, false] {
+            worker.status = if offline { WorkerStatus::Offline } else { WorkerStatus::Online };
+            worker.realms = if offline { vec![] } else { vec!["other".into()] };
+            let seed = group_seed(
+                "project:sample\u{1f}worker:sample-worker\u{1f}repo:missing\u{1f}model:missing",
+                &[worker.clone()],
+                &[],
+                &[],
+                "home",
+            );
+            assert!(seed.worker_id.is_empty());
+            assert_eq!(seed.work, "project:sample");
+            assert_eq!(seed.unapplied, ["worker:sample-worker", "repo:missing", "model:missing"]);
+        }
     }
 
     fn ids(list: &[Session]) -> Vec<&str> {

@@ -315,6 +315,7 @@ pub fn session(r: &SessionRow, head: Option<WorkerId>) -> api::Session {
         instance: r.instance.clone(),
         colour: r.colour.clone(),
         work: None,
+        grouping: Default::default(),
         subagent_connection_id: r.subagent_connection_id.clone(),
         subagent_model: r.subagent_model.clone(),
         subagent_effort: r.subagent_effort.clone(),

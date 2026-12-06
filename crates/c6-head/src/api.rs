@@ -1,5 +1,6 @@
 //! HTTP API (`/api/v1`) and the embedded web UI.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1210,6 +1211,7 @@ pub async fn sessions_snapshot(st: &HeadState, caller: &Caller) -> anyhow::Resul
     let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
     let followups = crate::followups::counts(st, &ids).await?;
     let goals = crate::goals::all(st).await?;
+    let mut grouping = session_group_sources(st, &ids).await?;
     let mut sessions: Vec<_> = rows
         .into_iter()
         .map(|r| {
@@ -1217,6 +1219,7 @@ pub async fn sessions_snapshot(st: &HeadState, caller: &Caller) -> anyhow::Resul
             let tag = work.get(&r.id).or_else(|| r.root_id.as_ref().and_then(|root| work.get(root)));
             api::Session {
                 work: tag.cloned(),
+                grouping: session_groups(r, tag, grouping.remove(&r.id).unwrap_or_default()),
                 followups: followups.get(&r.id).copied().unwrap_or(0),
                 goal: goals.get(&r.id).cloned(),
                 ..crate::convert::session_with_activity(r, working.get(&r.id), st.assistant.head_id())
@@ -1225,6 +1228,98 @@ pub async fn sessions_snapshot(st: &HeadState, caller: &Caller) -> anyhow::Resul
         .collect();
     project_session_health(st, &mut sessions).await?;
     Ok(sessions)
+}
+
+#[derive(Default, sqlx::FromRow)]
+struct SessionGroupSource {
+    id: String,
+    realm_title: Option<String>,
+    connection_title: Option<String>,
+    create_spec: Option<Vec<u8>>,
+    started: Option<Vec<u8>>,
+}
+
+async fn session_group_sources(st: &HeadState, ids: &[&str]) -> anyhow::Result<HashMap<String, SessionGroupSource>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // Fetch only the authorized list's rows, in one query. Use the creation
+    // command for sessions still starting and the initial journal event for
+    // imported sessions without a head-authored creation spec.
+    let sources = sqlx::query_as::<_, SessionGroupSource>(
+        "SELECT s.id, r.name AS realm_title, c.name AS connection_title, \
+         (SELECT data FROM commands WHERE session_id = s.id ORDER BY seq LIMIT 1) AS create_spec, \
+         e.data AS started \
+         FROM sessions s LEFT JOIN realms r ON r.id = s.realm LEFT JOIN connections c ON c.id = s.connection_id \
+         LEFT JOIN events e ON e.session_id = s.id AND e.seq = 1 \
+         WHERE s.id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(&st.store.pool)
+    .await?;
+    Ok(sources.into_iter().map(|source| (source.id.clone(), source)).collect())
+}
+
+fn session_groups(
+    row: &crate::store::SessionRow,
+    work: Option<&api::work::WorkTag>,
+    source: SessionGroupSource,
+) -> BTreeMap<String, api::SessionGroup> {
+    use prost::Message as _;
+
+    let mut groups = BTreeMap::new();
+    let mut add = |key: &str, value: &str, title: &str| {
+        if !value.is_empty() {
+            let title = if title.is_empty() { value } else { title };
+            groups.insert(key.to_owned(), api::SessionGroup { value: value.to_owned(), title: title.to_owned() });
+        }
+    };
+    if let Some(work) = work {
+        add("work", &work.id, &work.title);
+        add("project", &work.project, &work.project_title);
+    }
+    add("realm", &row.realm, source.realm_title.as_deref().unwrap_or_default());
+    add("connection", &row.connection_id, source.connection_title.as_deref().unwrap_or_default());
+    add("model", &row.model, "");
+    let labels = row.user_labels();
+    let template = if row.remote_template.is_empty() {
+        labels.iter().filter_map(|label| label.strip_prefix("template:")).find(|name| !name.is_empty()).unwrap_or_default()
+    } else {
+        &row.remote_template
+    };
+    add("template", template, "");
+
+    let spec = source.create_spec.as_deref().and_then(|data| match c6_proto::decode_stored_command(data).ok()?.kind? {
+        c6_proto::session_command::Kind::Create(spec) => Some(spec),
+        _ => None,
+    });
+    let started = source.started.as_deref().and_then(|data| match c6_proto::SessionEvent::decode(data).ok()?.kind? {
+        c6_proto::session_event::Kind::Started(started) => Some(started),
+        _ => None,
+    });
+    let assignment = started
+        .as_ref()
+        .and_then(|s| s.topology_assignment.as_ref())
+        .map(|a| (a.topology_json.as_str(), a.role_json.as_deref()))
+        .or_else(|| spec.as_ref().and_then(|s| Some((s.topology_json.as_deref()?, s.topology_role_json.as_deref()))));
+    let role = started.as_ref().map(|s| s.topology_role.clone()).filter(|role| !role.is_empty()).or_else(|| {
+        let role: api::topology::Role = serde_json::from_str(assignment?.1?).ok()?;
+        (!role.name.is_empty()).then_some(role.name)
+    });
+    if let Some(role) = role.as_deref() {
+        add("role", role, "");
+    }
+    if let Some(topology) =
+        assignment.and_then(|(json, _)| serde_json::from_str::<api::topology::Topology>(json).ok()).filter(|t| !t.id.is_empty())
+    {
+        let name = if topology.name.is_empty() { &topology.id } else { &topology.name };
+        if let Some(role) = role.as_deref() {
+            add("topology", &format!("{}\u{1e}{role}", topology.id), &format!("{name} · {role}"));
+        } else {
+            add("topology", &topology.id, name);
+        }
+    }
+    groups
 }
 
 /// Project losses, leased recovery stops, and current actor waits on authorized rows.
@@ -1679,7 +1774,7 @@ async fn get_session_grouping(
     Ok(Json(serde_json::from_str(&raw).unwrap_or_default()))
 }
 
-/// Each level is a label key (`repo`, `client`), at most once.
+/// Each level is a session property or label key (`project`, `repo`), at most once.
 async fn put_session_grouping(
     State(st): State<Arc<HeadState>>,
     Extension(caller): Extension<Caller>,
@@ -1691,10 +1786,7 @@ async fn put_session_grouping(
     let mut seen = std::collections::HashSet::new();
     for l in &g.levels {
         if l.is_empty() || l.len() > 64 || !l.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)) || !seen.insert(l.clone()) {
-            return Err(ApiErr(
-                StatusCode::BAD_REQUEST,
-                format!("{l:?} is not a label key to group by (letters, digits, - _ ., each once)"),
-            ));
+            return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{l:?} is not a valid grouping key (letters, digits, - _ ., each once)")));
         }
     }
     st.store.set_setting(&grouping_key(&caller), &serde_json::to_string(&g).map_err(anyhow::Error::from)?).await?;
@@ -5836,6 +5928,79 @@ async fn decision_discussion_session(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn session_list_groups_use_stable_values_and_readable_titles() {
+        use c6_proto::{CreateSession, SessionCommand, session_command};
+        use prost::Message as _;
+
+        let (_dir, head, _mock, work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        sqlx::query("UPDATE connections SET name = 'Fixture connection' WHERE id = 'cc'").execute(pool).await.unwrap();
+        sqlx::query(r#"UPDATE sessions SET labels = '["template:review-kit"]' WHERE id = 'session'"#).execute(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm) \
+             VALUES ('quick', '', 'Quick', '', '', '', 'starting', 1, 1, 'home')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO records (id, realm, collection, fields, created_by, updated_by, created_at, updated_at) \
+             VALUES ('project-id', 'home', 'projects', ?, 'you', 'you', 1, 1)",
+        )
+        .bind(json!({"title": "Fixture project", "sessions": [{"session": "quick"}]}).to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE records SET fields = json_set(fields, '$.project', 'project-id') WHERE id = ?")
+            .bind(&work)
+            .execute(pool)
+            .await
+            .unwrap();
+        let lead = json!({"name": "lead", "count": 1, "prompt": "", "capabilities": {}});
+        let topology = json!({"id": "topology-id", "name": "Review", "kind": "", "playbook": "", "roles": [&lead]});
+        let create = SessionCommand {
+            session_id: "session".into(),
+            kind: Some(session_command::Kind::Create(CreateSession {
+                topology_json: Some(topology.to_string()),
+                topology_role_json: Some(lead.to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        sqlx::query("INSERT INTO commands (id, session_id, worker_id, data, created_at, state) VALUES ('create-fixture', 'session', '', ?, 1, 'done')")
+            .bind(create.encode_to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let list = sessions_snapshot(st, &Caller::in_realm("home")).await.unwrap();
+        let groups = &list.iter().find(|s| s.id == "session").unwrap().grouping;
+        for (key, value, title) in [
+            ("work", work.as_str(), "Fix the pager"),
+            ("project", "project-id", "Fixture project"),
+            ("topology", "topology-id\u{1e}lead", "Review · lead"),
+            ("role", "lead", "lead"),
+            ("template", "review-kit", "review-kit"),
+            ("connection", "cc", "Fixture connection"),
+            ("model", "opus", "opus"),
+            ("realm", "home", "Home"),
+        ] {
+            assert_eq!(groups[key], api::SessionGroup { value: value.into(), title: title.into() }, "{key}");
+        }
+        let quick = &list.iter().find(|s| s.id == "quick").unwrap().grouping;
+        assert_eq!(quick["project"], groups["project"]);
+        assert!(!quick.contains_key("work"));
+        assert!(!quick.contains_key("topology"));
+
+        // Non-list/older responses omit grouping and still deserialize.
+        let detail = crate::convert::session(&st.store.session("session").await.unwrap().unwrap(), None);
+        let encoded = serde_json::to_value(detail).unwrap();
+        assert!(encoded.get("grouping").is_none());
+        assert!(serde_json::from_value::<api::Session>(encoded).unwrap().grouping.is_empty());
+    }
 
     #[tokio::test]
     async fn topology_pin_route_uses_json_booleans_and_only_accepts_human_writes() {

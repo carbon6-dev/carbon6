@@ -400,6 +400,15 @@ impl SessionTopologySetup {
         (self.realm.get(), self.project.get())
     }
 
+    pub fn seed(self, id: String) -> bool {
+        if self.project.get().is_none() {
+            return false;
+        }
+        self.open.set(true);
+        self.selected.set(Some((self.context(), format!("topology:{id}"))));
+        true
+    }
+
     pub fn session(self) -> Result<Option<String>, String> {
         if let Some((context, selected)) = self.selected.get() {
             if context == self.context() && selected == PLAIN {

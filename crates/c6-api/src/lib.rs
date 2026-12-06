@@ -554,6 +554,14 @@ pub enum SessionStatus {
     Failed,
 }
 
+/// A session-list group's stable key and human-readable label.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionGroup {
+    pub value: String,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Session {
@@ -663,6 +671,12 @@ pub struct Session {
     /// side chats), in the live list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<work::WorkTag>,
+    /// Head-computed list grouping: work, project, topology, role, template,
+    /// connection, model and realm, when known. The topology value is its ID,
+    /// followed by U+001E and the role name when a role is known.
+    /// Omitted outside the live list.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub grouping: std::collections::BTreeMap<String, SessionGroup>,
     /// The default for its subagents: a connection (empty: the session's),
     /// a model (empty: the session's) and an effort.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -6515,7 +6529,7 @@ pub struct RecentView {
 }
 
 /// How the session list is grouped (`/api/v1/settings/session_grouping`):
-/// one level per label key, outermost first (`repo`, then `client`).
+/// one level per session property or label key, outermost first (`project`, then `repo`).
 /// Empty: one flat list.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
