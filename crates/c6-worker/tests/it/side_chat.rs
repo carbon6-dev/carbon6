@@ -118,7 +118,19 @@ async fn side_chat_activity_counts_are_realm_safe_and_consistent() {
     assert_eq!(main.display_status(), SessionStatus::Running);
     assert_eq!((main.side_chats_running, main.subagents_running), (3, 1));
     let detail: SessionDetail = env.get("/sessions/main").await;
-    assert_eq!(&detail.session, main, "detail and list share counts and retain raw status");
+    assert_eq!(
+        serde_json::to_value(&main.grouping).unwrap(),
+        serde_json::json!({
+            "connection": { "value": "c", "title": "c" },
+            "model": { "value": "m", "title": "m" },
+            "realm": { "value": "home", "title": "Home" },
+        }),
+        "the live list adds head-computed grouping metadata"
+    );
+    let mut expected_detail = main.clone();
+    // Grouping is explicitly a live-list projection, not detail metadata.
+    expected_detail.grouping.clear();
+    assert_eq!(detail.session, expected_detail, "detail and list share every other field, including counts and raw status");
     let stored = head.state.store.session("main").await.unwrap().unwrap();
     assert_eq!(stored.status, "idle");
     for (id, sides) in [("other", 0), ("realm-root", 1), ("side", 1), ("sibling", 0), ("nested", 0)] {
@@ -142,7 +154,11 @@ async fn side_chat_activity_counts_are_realm_safe_and_consistent() {
     assert_eq!(detail.session.display_status(), SessionStatus::Idle);
     assert_eq!((detail.session.side_chats_running, detail.session.subagents_running), (0, 0));
     let list: Vec<Session> = env.get("/sessions").await;
-    assert_eq!(list.iter().find(|s| s.id == "main").unwrap(), &detail.session);
+    let listed = list.iter().find(|s| s.id == "main").unwrap();
+    assert_eq!(listed.grouping, main.grouping, "activity changes retain the live-list grouping metadata");
+    let mut expected_detail = listed.clone();
+    expected_detail.grouping.clear();
+    assert_eq!(detail.session, expected_detail, "completed activity is consistent outside the list-only grouping projection");
     head.shutdown().await.unwrap();
 }
 

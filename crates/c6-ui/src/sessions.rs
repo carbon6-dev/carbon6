@@ -695,6 +695,7 @@ fn grouped(
         return sessions.into_iter().map(row).collect_view().into_any();
     };
     let live = api::live();
+    let catalog = crate::resources::connections();
     let mut groups: Vec<(Option<String>, Vec<Session>)> = Vec::new();
     for s in sessions {
         let v = group_value(&s, key);
@@ -756,7 +757,7 @@ fn grouped(
                         on:click=move |_| {
                             let path = here.clone();
                             spawn_local(async move {
-                                let connections = api::connections().await.unwrap_or_default();
+                                let connections = catalog.await.unwrap_or_default();
                                 let mut seed = group_seed(&path, &live.workers.get_untracked(), &live.sessions.get_untracked(), &connections, &api::realm().get_untracked());
                                 if !seed.template.is_empty() {
                                     if let Ok(ts) = api::all_templates().await && let Some(t) = ts.iter().find(|t| t.realm == seed.realm && t.template.name == seed.template && t.template.enabled) {
@@ -2704,7 +2705,7 @@ mod tests {
     #[test]
     fn header_path_inherits_ancestors_and_work_wins_over_project() {
         let worker = group_worker();
-        let seed = group_seed("project:sample-project\u{1f}worker:sample-worker\u{1f}", &[worker.clone()], &[], &[], "home");
+        let seed = group_seed("project:sample-project\u{1f}worker:sample-worker\u{1f}", std::slice::from_ref(&worker), &[], &[], "home");
         assert_eq!(seed.work, "project:sample-project");
         assert_eq!(seed.worker_id, worker.id.to_string());
         assert!(seed.unapplied.is_empty());
