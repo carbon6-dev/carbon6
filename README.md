@@ -9,6 +9,10 @@ An AI coding-agent harness for running agents on many machines from one place.
 
 See [docs/requirements.md](docs/requirements.md) and [docs/architecture.md](docs/architecture.md).
 
+Proposed designs: [engineering processes](docs/processes.md) for event-started
+project topologies, and [hierarchical heads](docs/hierarchy.md) for scoped sharing
+and policy improvement between personal and team heads.
+
 ## What it does
 
 - **Sessions on any worker, from one web UI.** You can watch output stream live (text, reasoning, tool calls and shell output), send messages mid-turn, and stop a turn. Sessions can run in a fresh git worktree.
