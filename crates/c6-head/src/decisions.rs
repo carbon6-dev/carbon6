@@ -13,6 +13,7 @@ use std::time::Duration;
 use c6_api as api;
 use c6_core::now_ms;
 use c6_proto::{SessionEvent, session_event};
+use prost::Message;
 use serde_json::{Value, json};
 use sqlx::Row;
 use tracing::{info, warn};
@@ -29,6 +30,7 @@ pub(crate) const HOUSEKEEPING: &str = "(kind = 'task' OR ref LIKE 'watch:%')";
 #[cfg(test)]
 const STALE_MS: i64 = 7 * 86_400_000;
 const SELECT_DECISION: &str = "SELECT d.*, s.status AS source_status, s.title AS source_title, s.archived AS source_archived, \
+    root.id AS root_session, root.title AS root_session_title, \
     COALESCE((SELECT value FROM settings WHERE key = 'decision_stale_days@' || d.realm), \
              (SELECT value FROM settings WHERE key = 'decision_stale_days'), '7') AS stale_days, \
     EXISTS (SELECT 1 FROM records w WHERE w.realm = d.realm AND w.collection = 'work' \
@@ -36,7 +38,14 @@ const SELECT_DECISION: &str = "SELECT d.*, s.status AS source_status, s.title AS
       AND (w.id = json_extract(d.context, '$.work') OR EXISTS (SELECT 1 FROM json_each(w.fields, '$.attached') a \
         WHERE json_extract(a.value, '$.ref') = 'decision:' || d.id))) AS work_closed FROM decisions d \
     LEFT JOIN sessions s ON s.realm = d.realm AND s.id = CASE WHEN d.ref LIKE 'watch:%' \
-    THEN json_extract(d.context, '$.watcher_session') ELSE json_extract(d.context, '$.session') END";
+    THEN json_extract(d.context, '$.watcher_session') ELSE json_extract(d.context, '$.session') END \
+    LEFT JOIN sessions root ON root.realm = s.realm AND root.id = (\
+        WITH RECURSIVE ancestors(id, parent_id, parent_call_id) AS (\
+            SELECT s.id, s.parent_id, s.parent_call_id UNION \
+            SELECT p.id, p.parent_id, p.parent_call_id FROM sessions p JOIN ancestors a ON p.id = a.parent_id \
+            WHERE a.parent_call_id IS NOT NULL AND p.realm = s.realm\
+        ) SELECT a.id FROM ancestors a WHERE a.parent_call_id IS NULL OR NOT EXISTS \
+            (SELECT 1 FROM sessions p WHERE p.id = a.parent_id AND p.realm = s.realm) LIMIT 1)";
 
 #[allow(clippy::too_many_arguments)] // Pure predicate with an injected clock and threshold.
 fn stale_reason(
@@ -93,7 +102,7 @@ fn decision_of(r: &sqlx::sqlite::SqliteRow) -> api::Decision {
     if !context.is_object() {
         context = json!({});
     }
-    for key in ["stale_reason", "source_session_status", "source_session_title"] {
+    for key in ["stale_reason", "source_session_status", "source_session_title", "root_session", "root_session_title"] {
         context.as_object_mut().unwrap().remove(key);
     }
     let presentation = context.as_object_mut().and_then(|c| c.remove("_presentation")).and_then(|v| serde_json::from_value(v).ok());
@@ -108,6 +117,11 @@ fn decision_of(r: &sqlx::sqlite::SqliteRow) -> api::Decision {
     }
     if let Ok(Some(title)) = r.try_get::<Option<String>, _>("source_title") {
         context["source_session_title"] = json!(title);
+    }
+    for key in ["root_session", "root_session_title"] {
+        if let Ok(Some(value)) = r.try_get::<Option<String>, _>(key) {
+            context[key] = json!(value);
+        }
     }
     let mut d = api::Decision {
         id: r.get("id"),
@@ -199,6 +213,8 @@ async fn open_replacing(
         "stale_reason",
         "source_session_status",
         "source_session_title",
+        "root_session",
+        "root_session_title",
     ] {
         context.remove(key);
     }
@@ -308,7 +324,18 @@ async fn open_replacing(
         let reason = format!("Replaced by decision #{id}.");
         close_row(&mut tx, old, "superseded", &reason, Some(id)).await?;
     }
+    // Commit the quiet observation with the new card, never on refresh, answer
+    // or closure. The existing progress path journals it without waking a turn.
+    let notice_worker = if reference.starts_with("session:") {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT_DECISION} WHERE d.id = ?"))).bind(id).fetch_one(&mut *tx).await?;
+        queue_root_notice(&mut tx, &decision_of(&row)).await?
+    } else {
+        None
+    };
     tx.commit().await?;
+    if let Some(worker) = notice_worker {
+        st.registry.deliver(worker);
+    }
     st.registry.bump();
     st.attention.changed();
     let decision = get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"))?;
@@ -321,6 +348,50 @@ async fn open_replacing(
         crate::triggers::on_session(st, session, "needs_approval", &decision.title).await;
     }
     Ok(decision)
+}
+
+async fn queue_root_notice(tx: &mut sqlx::SqliteConnection, d: &api::Decision) -> anyhow::Result<Option<c6_core::WorkerId>> {
+    let (Some(source), Some(root)) = (d.context["session"].as_str(), d.context["root_session"].as_str()) else {
+        return Ok(None);
+    };
+    if source == root {
+        return Ok(None);
+    }
+    let worker: String = sqlx::query_scalar("SELECT worker_id FROM sessions WHERE id = ? AND realm = ?")
+        .bind(root)
+        .bind(&d.realm)
+        .fetch_one(&mut *tx)
+        .await?;
+    let worker = worker.parse()?;
+    let title = d.context["source_session_title"].as_str().filter(|t| !t.is_empty()).unwrap_or(source);
+    let text = format!("subagent {title} is waiting on the user: {}", d.title);
+    let id = format!("subagent:decision:{}:waiting", d.id);
+    let command = c6_proto::SessionCommand {
+        command_id: id.clone(),
+        session_id: root.into(),
+        ownership_epoch: 0,
+        kind: Some(c6_proto::session_command::Kind::DelegationEnded(c6_proto::DelegationEnded {
+            child_session_id: source.into(),
+            reason: c6_proto::TurnEndReason::Completed as i32,
+            report: text.clone(),
+            wake: false,
+            task_notice: Some(c6_proto::TaskNotice {
+                kind: "subagent".into(),
+                title: title.into(),
+                session_id: source.into(),
+                status: "progress".into(),
+                markdown: text,
+            }),
+            ..Default::default()
+        })),
+    };
+    crate::store::insert_command(
+        tx,
+        &crate::store::NewCommand { id: &id, session_id: root, worker_id: worker, data: command.encode_to_vec(), text: None },
+        false,
+    )
+    .await?;
+    Ok(Some(worker))
 }
 
 /// Tells you about a new decision (approvals have their own notification,
@@ -365,8 +436,13 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
         labels: if cleanup { serde_json::from_value(d.context["worker_labels"].clone()).unwrap_or_default() } else { Vec::new() },
         // Cleanup requires the console's authenticated origin. Link to the
         // actual card without minting an approval bearer for file deletion.
-        path: cleanup.then(|| format!("/admin/decisions/{}", d.id)),
+        path: decision_root_path(d).or_else(|| cleanup.then(|| format!("/admin/decisions/{}", d.id))),
     });
+}
+
+fn decision_root_path(d: &api::Decision) -> Option<String> {
+    let root = d.context["root_session"].as_str()?;
+    (d.context["session"].as_str()? != root).then(|| format!("/sessions/{root}#decision-{}", d.id))
 }
 
 pub async fn get(st: &HeadState, id: i64) -> anyhow::Result<Option<api::Decision>> {
@@ -405,21 +481,22 @@ pub async fn list(st: &HeadState, state: &str, caller: &Caller) -> anyhow::Resul
     Ok(rows.iter().map(decision_of).collect())
 }
 
-/// A session's open decisions, to answer in it: what its agent raised or
-/// asked without stopping, what it asked a grant for, and what it was
-/// started to work on. Not its tool approvals and questions: the session
-/// shows those itself, from its log.
+/// A session's and its delegated descendants' open decisions, to answer
+/// without opening nested threads. Tool approvals and questions remain in
+/// their source logs and the waiting list. Side chats are independent.
 pub async fn of_session(st: &HeadState, session_id: &str, caller: &Caller) -> anyhow::Result<Vec<api::Decision>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{SELECT_DECISION} WHERE (d.state = 'open' OR (d.state = 'snoozed' AND d.snooze_until <= ?)) AND (? IS NULL OR d.realm = ?) \
-         AND (json_extract(d.context, '$.session') = ? OR EXISTS (SELECT 1 FROM json_each(d.sessions) WHERE value = ?)) \
+        "WITH RECURSIVE agents(id) AS (\
+             SELECT id FROM sessions WHERE id = ?1 \
+             UNION SELECT s.id FROM sessions s JOIN agents a ON s.parent_id = a.id \
+             WHERE s.parent_call_id IS NOT NULL AND s.realm = (SELECT realm FROM sessions WHERE id = ?1)\
+         ) {SELECT_DECISION} WHERE (d.state = 'open' OR (d.state = 'snoozed' AND d.snooze_until <= ?2)) AND (?3 IS NULL OR d.realm = ?3) \
+         AND (json_extract(d.context, '$.session') IN (SELECT id FROM agents) OR EXISTS (SELECT 1 FROM json_each(d.sessions) WHERE value = ?1)) \
          AND d.ref NOT LIKE 'approval:%' AND d.ref NOT LIKE 'question:%' ORDER BY d.created_at, d.id",
     )))
+    .bind(session_id)
     .bind(now_ms())
     .bind(caller.listing_realm())
-    .bind(caller.listing_realm())
-    .bind(session_id)
-    .bind(session_id)
     .fetch_all(&st.store.pool)
     .await?;
     Ok(rows.iter().map(decision_of).collect())
@@ -1948,6 +2025,135 @@ mod tests {
         .await
         .unwrap();
         (dir, head)
+    }
+
+    #[tokio::test]
+    async fn depth_two_decision_is_answerable_at_root_but_delivers_only_to_raiser() {
+        let (_dir, head) = question_head().await;
+        let st = &head.state;
+        for (id, parent, call, realm) in [
+            ("child", "session", Some("task-1"), "home"),
+            ("grandchild", "child", Some("task-2"), "home"),
+            ("side", "session", None, "home"),
+            ("foreign", "session", Some("task-3"), "root"),
+        ] {
+            sqlx::query(
+                "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm, parent_id, parent_call_id) \
+                 SELECT ?, worker_id, ?, cwd, connection_id, model, 'idle', 0, 0, ?, ?, ? FROM sessions WHERE id = 'session'",
+            )
+            .bind(id)
+            .bind(format!("Synthetic {id}"))
+            .bind(realm)
+            .bind(parent)
+            .bind(call)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        }
+        let raised = from_session(
+            st,
+            "grandchild",
+            "decision",
+            &json!({
+                "title":"Retry the synthetic job?", "options":[{"label":"Retry"}],
+                "context":{"root_session":"foreign", "root_session_title":"Untrusted title"}
+            }),
+        )
+        .await
+        .unwrap();
+        let id = raised["id"].as_i64().unwrap();
+        let caller = Caller::in_realm("home");
+        let cards = of_session(st, "session", &caller).await.unwrap();
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card.id, id);
+        assert_eq!(card.context["session"], "grandchild");
+        assert_eq!(card.context["source_session_title"], "Synthetic grandchild");
+        assert_eq!(card.context["root_session"], "session");
+        assert_eq!(card.context["root_session_title"], "Asking agent");
+        assert_eq!(decision_root_path(card), Some(format!("/sessions/session#decision-{id}")));
+        let waiting = crate::attention::of_session(st, "session", &caller).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].decision_id, Some(id));
+        assert_eq!(waiting[0].session_id.as_deref(), Some("session"));
+        let attention = crate::attention::get(st, &caller).await.unwrap();
+        assert_eq!(attention.waiting[0].session_id.as_deref(), Some("session"));
+        assert_eq!(attention.waiting[0].detail, "Asking agent");
+
+        // A refresh of the same request does not enqueue another root notice.
+        let reference = reference_of(st, id).await.unwrap();
+        open(
+            st,
+            &api::DecisionIn {
+                title: card.title.clone(),
+                context: card.context.clone(),
+                source: card.source.clone(),
+                ..Default::default()
+            },
+            "home",
+            &reference,
+        )
+        .await
+        .unwrap();
+        let commands: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT data FROM commands WHERE session_id = 'session'").fetch_all(&st.store.pool).await.unwrap();
+        assert_eq!(commands.len(), 1);
+        let notice = c6_proto::SessionCommand::decode(commands[0].as_slice()).unwrap();
+        let Some(c6_proto::session_command::Kind::DelegationEnded(notice)) = notice.kind else { panic!("quiet report") };
+        assert!(!notice.wake);
+        assert!(notice.call_id.is_empty());
+        assert_eq!(notice.child_session_id, "grandchild");
+        assert_eq!(notice.report, "subagent Synthetic grandchild is waiting on the user: Retry the synthetic job?");
+        assert_eq!(notice.task_notice.unwrap().status, "progress");
+
+        // Answer through the root's card, not a second request or a root input.
+        let http = reqwest::Client::new();
+        let response = http
+            .post(format!("http://127.0.0.1:{}/api/v1/decisions/{id}/answer", head.ui_addrs[0].port()))
+            .json(&json!({"option":"Retry"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(of_session(st, "session", &caller).await.unwrap().is_empty());
+        assert!(crate::attention::of_session(st, "session", &caller).await.unwrap().is_empty());
+        let commands: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT session_id, text FROM commands ORDER BY created_at, id").fetch_all(&st.store.pool).await.unwrap();
+        assert_eq!(commands.len(), 2, "answer adds no extra root notice");
+        assert!(
+            commands.iter().any(|(session, text)| session == "grandchild" && text.as_deref().is_some_and(|t| t.contains("Answer: Retry")))
+        );
+
+        for source in ["side", "foreign"] {
+            let raised = from_session(st, source, "decision", &json!({"title":"Independent question"})).await.unwrap();
+            let card = get(st, raised["id"].as_i64().unwrap()).await.unwrap().unwrap();
+            assert_eq!(card.context["root_session"], source);
+            assert!(decision_root_path(&card).is_none());
+        }
+        assert!(of_session(st, "session", &caller).await.unwrap().is_empty(), "no side-chat or cross-realm descendants");
+        let old = from_session(st, "grandchild", "decision", &json!({"title":"Use the first synthetic plan?"})).await.unwrap();
+        let next = from_session(
+            st,
+            "grandchild",
+            "decision",
+            &json!({
+                "title":"Use the revised synthetic plan?", "supersedes":[old["id"]]
+            }),
+        )
+        .await
+        .unwrap();
+        let cards = of_session(st, "session", &caller).await.unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, next["id"].as_i64().unwrap());
+        assert_eq!(get(st, old["id"].as_i64().unwrap()).await.unwrap().unwrap().state, "superseded");
+        from_session(st, "grandchild", "decision_withdraw", &json!({"id":next["id"], "reason":"The synthetic plan is obsolete."}))
+            .await
+            .unwrap();
+        assert!(of_session(st, "session", &caller).await.unwrap().is_empty());
+        let notices: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE session_id = 'session'").fetch_one(&st.store.pool).await.unwrap();
+        assert_eq!(notices, 3, "only opening each new descendant request queues a quiet notice");
+        head.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -208,12 +208,12 @@ async fn links(st: &HeadState, note: &Note) -> anyhow::Result<Links> {
     }
     // Workflow approvals ("wf:<run>") have no session page; decisions
     // ("dc:") have the decisions page.
-    let session_url = note
-        .session_id
-        .as_ref()
-        .filter(|id| !id.starts_with("wf:"))
-        .map(|id| if id.starts_with("dc:") { format!("{base}/decisions") } else { format!("{base}/sessions/{id}") })
-        .or_else(|| note.path.as_ref().map(|p| format!("{base}{p}")));
+    let session_url = note.path.as_ref().map(|p| format!("{base}{p}")).or_else(|| {
+        note.session_id
+            .as_ref()
+            .filter(|id| !id.starts_with("wf:"))
+            .map(|id| if id.starts_with("dc:") { format!("{base}/decisions") } else { format!("{base}/sessions/{id}") })
+    });
     let approve_url = match (&note.session_id, &note.call_id) {
         (Some(s), Some(c)) => Some(format!("{base}/approve/{}", sign(st, s, c, c6_core::now_ms() + LINK_TTL_MS).await?)),
         _ => None,
@@ -518,6 +518,33 @@ pub async fn approve_answer(State(st): State<Arc<HeadState>>, Path(token): Path<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn descendant_decision_link_opens_root_card_and_keeps_same_answer_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        head.state.store.set_setting(PUBLIC_URL, "https://carbon6.test").await.unwrap();
+        let note = Note {
+            session_id: Some("dc:".into()),
+            call_id: Some("42".into()),
+            path: Some("/sessions/synthetic-root#decision-42".into()),
+            ..Default::default()
+        };
+        let got = links(&head.state, &note).await.unwrap();
+        assert_eq!(got.session_url.as_deref(), Some("https://carbon6.test/sessions/synthetic-root#decision-42"));
+        let token = got.approve_url.unwrap().split("/approve/").nth(1).unwrap().to_owned();
+        assert_eq!(verify(&head.state, &token).await, Some(("dc:".into(), "42".into())));
+        head.shutdown().await.unwrap();
+    }
 
     #[test]
     fn notification_copy_is_cleaned_without_mutating_the_original_note() {

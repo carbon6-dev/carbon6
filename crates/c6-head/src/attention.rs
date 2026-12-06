@@ -191,20 +191,21 @@ async fn waiting(st: &HeadState, realm: Option<&str>) -> anyhow::Result<Vec<api:
 }
 
 /// Everything answerable in a session, including its offered task cards,
-/// and approvals/questions in its subagents at any depth. Side chats are
+/// and decisions/approvals/questions in its subagents at any depth. Side chats are
 /// independent conversations, not subagents. Don't use the live session
 /// list here: it deliberately contains only top-level sessions.
 pub async fn of_session(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Result<Vec<api::AttentionItem>> {
     let rows = sqlx::query(
         "WITH RECURSIVE agents(id) AS (\
              SELECT id FROM sessions WHERE parent_id = ?1 AND parent_call_id IS NOT NULL \
-             UNION SELECT s.id FROM sessions s JOIN agents a ON s.parent_id = a.id WHERE s.parent_call_id IS NOT NULL\
+                 AND realm = (SELECT realm FROM sessions WHERE id = ?1) \
+             UNION SELECT s.id FROM sessions s JOIN agents a ON s.parent_id = a.id WHERE s.parent_call_id IS NOT NULL \
+                 AND s.realm = (SELECT realm FROM sessions WHERE id = ?1)\
          ) SELECT id, kind, title, ref, context, sessions, realm, updated_at FROM decisions \
          WHERE (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?2)) AND (?3 IS NULL OR realm = ?3) \
          AND (json_extract(context, '$.session') = ?1 \
               OR EXISTS (SELECT 1 FROM json_each(decisions.sessions) WHERE value = ?1) \
-              OR ((ref LIKE 'approval:%' OR ref LIKE 'question:%' OR ref LIKE 'session:%') \
-                  AND json_extract(context, '$.session') IN (SELECT id FROM agents))) \
+              OR json_extract(context, '$.session') IN (SELECT id FROM agents)) \
          ORDER BY updated_at, id",
     )
     .bind(id)
@@ -247,6 +248,22 @@ async fn waiting_items(st: &HeadState, rows: Vec<sqlx::sqlite::SqliteRow>) -> an
     // decision. A malformed reference must not disclose another realm's title.
     let ids: Vec<&str> = out.iter().filter_map(|i| i.session_id.as_deref()).collect();
     if !ids.is_empty() {
+        // A decision_request remains owned by its raiser, but belongs to the
+        // root conversation in attention. Tool calls retain their exact child
+        // addresses. Follow delegation edges only: side chats are independent.
+        let roots = sqlx::query(
+            "WITH RECURSIVE ancestors(source, id, parent_id, parent_call_id, realm, title) AS (\
+                 SELECT id, id, parent_id, parent_call_id, realm, title FROM sessions WHERE id IN (SELECT value FROM json_each(?)) \
+                 UNION SELECT a.source, p.id, p.parent_id, p.parent_call_id, p.realm, p.title \
+                 FROM ancestors a JOIN sessions p ON p.id = a.parent_id AND p.realm = a.realm WHERE a.parent_call_id IS NOT NULL\
+             ) SELECT source, id, realm, title FROM ancestors a WHERE parent_call_id IS NULL OR NOT EXISTS \
+                 (SELECT 1 FROM sessions p WHERE p.id = a.parent_id AND p.realm = a.realm)",
+        )
+        .bind(serde_json::to_string(&ids)?)
+        .fetch_all(&st.store.pool)
+        .await?;
+        let roots: HashMap<(String, String), (String, String)> =
+            roots.into_iter().map(|r| ((r.get("realm"), r.get("source")), (r.get("id"), display_title(r.get("title"))))).collect();
         let rows = sqlx::query("SELECT id, realm, title FROM sessions WHERE id IN (SELECT value FROM json_each(?))")
             .bind(serde_json::to_string(&ids)?)
             .fetch_all(&st.store.pool)
@@ -260,6 +277,12 @@ async fn waiting_items(st: &HeadState, rows: Vec<sqlx::sqlite::SqliteRow>) -> an
         for item in &mut out {
             if let (Some(realm), Some(session)) = (&item.realm, &item.session_id) {
                 item.detail = titles.get(&(realm.clone(), session.clone())).cloned().unwrap_or_default();
+                if item.kind == "decision"
+                    && let Some((root, title)) = roots.get(&(realm.clone(), session.clone()))
+                {
+                    item.session_id = Some(root.clone());
+                    item.detail = title.clone();
+                }
             }
         }
     }

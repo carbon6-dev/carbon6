@@ -108,12 +108,22 @@ fn later(due: StoredValue<bool>, tick: RwSignal<u32>) {
     );
 }
 
-/// Decisions as they're shown: kept while the next load comes (so nothing
-/// blanks and the page doesn't jump), each card by its id and version, so
-/// an unchanged card keeps what you typed in it.
+type DecisionResult = Option<Result<Vec<Decision>, String>>;
+
+/// Keep the last result until the next load so the cards don't blink.
+fn retained_decisions(list: LocalResource<Result<Vec<Decision>, String>>) -> Signal<DecisionResult> {
+    let shown = RwSignal::new(None);
+    Effect::new(move || {
+        if let Some(result) = list.get() {
+            shown.set(Some(result));
+        }
+    });
+    shown.into()
+}
+
+/// An unchanged card keeps what you typed in it.
 #[component]
-fn Cards(list: LocalResource<Result<Vec<Decision>, String>>, refresh: Callback<()>, #[prop(optional)] in_session: bool) -> impl IntoView {
-    let shown = RwSignal::new(None::<Result<Vec<Decision>, String>>);
+fn Cards(shown: Signal<DecisionResult>, refresh: Callback<()>, #[prop(optional)] in_session: bool) -> impl IntoView {
     // A revision changes the card's version and rebuilds it. Keep its thread
     // expanded while the fresh card and durable history load.
     let discussions = RwSignal::new(std::collections::BTreeSet::<i64>::new());
@@ -122,14 +132,12 @@ fn Cards(list: LocalResource<Result<Vec<Decision>, String>>, refresh: Callback<(
     let discussion_errors = RwSignal::new(std::collections::BTreeMap::<i64, String>::new());
     let overrides = RwSignal::new(ReviewOverrides::new());
     let review_busy = RwSignal::new(false);
-    Effect::new(move || {
-        if let Some(r) = list.get() {
-            shown.set(Some(r));
-        }
-    });
     // In order, each group's decisions together under its name.
     let groups = Memo::new(move |_| {
-        card_groups(shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| in_session || !housekeeping(d)))
+        card_groups(
+            shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| in_session || !housekeeping(d)),
+            !in_session,
+        )
     });
     let review = Memo::new(move |_| {
         shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| !in_session && housekeeping(d)).collect::<Vec<_>>()
@@ -179,7 +187,9 @@ fn Cards(list: LocalResource<Result<Vec<Decision>, String>>, refresh: Callback<(
     }
 }
 
-type Groups = Vec<(String, Vec<Decision>)>;
+// Root ID (scoped by realm), with the real batch group kept separate.
+type GroupKey = (Option<(String, String)>, String);
+type Groups = Vec<(GroupKey, Vec<Decision>)>;
 
 fn housekeeping(d: &Decision) -> bool {
     // Task offers have their own grouping and Start together workflow.
@@ -198,14 +208,34 @@ fn housekeeping(d: &Decision) -> bool {
         }
 }
 
-fn card_groups(decisions: impl Iterator<Item = Decision>) -> Groups {
+fn decision_source(d: &Decision) -> Option<&str> {
+    d.context["session"].as_str().or_else(|| d.context["watcher_session"].as_str()).or_else(|| d.source.strip_prefix("session:"))
+}
+
+fn decision_root(d: &Decision) -> Option<&str> {
+    d.context["root_session"].as_str().filter(|id| !id.is_empty())
+}
+
+fn descendant_root(d: &Decision) -> Option<&str> {
+    decision_root(d).filter(|root| decision_source(d).is_some_and(|source| source != *root))
+}
+
+fn card_groups(decisions: impl Iterator<Item = Decision>, by_root: bool) -> Groups {
     let mut groups: Groups = Vec::new();
     let mut decisions: Vec<_> = decisions.collect();
     decisions.sort_by_key(|d| !d.waiting);
+    let roots = if by_root {
+        decisions.iter().filter_map(|d| Some((d.realm.clone(), descendant_root(d)?.to_owned()))).collect::<std::collections::BTreeSet<_>>()
+    } else {
+        Default::default()
+    };
     for d in decisions {
-        match groups.iter_mut().find(|(g, _)| *g == d.group) {
+        let root =
+            decision_root(&d).or_else(|| decision_source(&d)).map(|id| (d.realm.clone(), id.to_owned())).filter(|r| roots.contains(r));
+        let key = (root, d.group.clone());
+        match groups.iter_mut().find(|(g, _)| *g == key) {
             Some((_, ds)) => ds.push(d),
-            None => groups.push((d.group.clone(), vec![d])),
+            None => groups.push((key, vec![d])),
         }
     }
     groups
@@ -222,10 +252,27 @@ fn CardGroups(
     view! {
                 <For each=move || groups.get() key=|(g, _)| g.clone() let:group>
                     <div class="space-y-2">
-                        {(!group.0.is_empty()).then(|| {
+                        {(group.0.0.is_some() || !group.0.1.is_empty()).then(|| {
                             let g = group.0.clone();
-                            let n = move || groups.with(|gs| gs.iter().find(|(x, _)| *x == g).map_or(0, |(_, ds)| ds.len()));
-                            let name = group.0.clone();
+                            let root = g.0.clone().map(|(_, id)| {
+                                let g = g.clone();
+                                let fallback = id.clone();
+                                let title = move || groups.with(|gs| {
+                                    gs.iter().filter(|(key, _)| key.0 == g.0).flat_map(|(_, ds)| ds).find_map(|d| {
+                                        d.context["root_session_title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned)
+                                    }).unwrap_or_else(|| fallback.clone())
+                                });
+                                view! { <Go to=View::session(id) class="underline">{title}</Go> }
+                            });
+                            let label = move || groups.with(|gs| {
+                                let ds = gs.iter().find(|(x, _)| *x == g).map(|(_, ds)| ds.as_slice()).unwrap_or_default();
+                                let name = match (g.0.is_some(), g.1.is_empty()) {
+                                    (true, false) => format!(" · {}", g.1),
+                                    (_, true) => String::new(),
+                                    (false, false) => g.1.clone(),
+                                };
+                                format!("{name} ({})", ds.len())
+                            });
                             // Task cards can start several together (docs/batch-starts.md).
                             let g2 = group.0.clone();
                             let tasks = Signal::derive(move || {
@@ -233,7 +280,7 @@ fn CardGroups(
                             });
                             view! {
                                 <div class="flex items-baseline gap-3">
-                                    <h2 class="text-xs font-medium uppercase tracking-wide text-muted">{move || format!("{name} ({})", n())}</h2>
+                                    <h2 class="min-w-0 break-words text-xs font-medium uppercase tracking-wide text-muted">{root}{label}</h2>
                                     <crate::capture::CardsTogether cards=tasks refresh />
                                 </div>
                             }
@@ -242,8 +289,7 @@ fn CardGroups(
                             let g = group.0.clone();
                             view! {
                                 <For each=move || groups.with(|gs| gs.iter().find(|(x, _)| *x == g).map(|(_, ds)| ds.clone()).unwrap_or_default())
-                                    key=|d| (d.id, d.updated_at, d.context["source_session_status"].as_str().map(str::to_owned),
-                                        d.context["stale_reason"].as_str().map(str::to_owned)) let:d>
+                                    key=review_key let:d>
                                     <DecisionCard d refresh in_session discussions discussion_errors />
                                 </For>
                             }
@@ -490,7 +536,7 @@ fn ReviewActions(
 }
 
 /// Task offers have their own heading; they are not waiting for an answer.
-fn waiting_heading(in_session: bool, groups: Memo<Vec<(String, Vec<Decision>)>>) -> impl IntoView {
+fn waiting_heading(in_session: bool, groups: Memo<Groups>) -> impl IntoView {
     view! {
         <Show when=move || in_session && groups.with(|gs| gs.iter().any(|(_, ds)| ds.iter().any(|d| d.kind != "task")))>
             <p class="text-xs font-medium uppercase tracking-wide text-muted">"Waiting for you"</p>
@@ -544,7 +590,7 @@ pub fn DecisionsPage() -> impl IntoView {
                     Err(message) => view! { <ErrorBox message /> }.into_any(),
                 })}
             </details>
-            <Cards list refresh />
+            <Cards shown=retained_decisions(list) refresh />
         </main>
     }
 }
@@ -697,11 +743,27 @@ pub fn DecisionPage(id: i64) -> impl IntoView {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SessionDecisionList {
+    descendants: Signal<DecisionResult>,
+    own: Signal<DecisionResult>,
+    refresh: Callback<()>,
+}
+
+impl SessionDecisionList {
+    pub(crate) fn has_descendants(self) -> bool {
+        self.descendants.with(|result| matches!(result, Some(Ok(ds)) if !ds.is_empty()))
+    }
+
+    pub(crate) fn is_pinned(self, id: i64) -> bool {
+        self.descendants.with_untracked(|result| matches!(result, Some(Ok(ds)) if ds.iter().any(|d| d.id == id)))
+    }
+}
+
 /// A session's open decisions, answered where you are (Decisions lists
 /// them too). Reloads as sessions change (at most every 10 seconds), and
 /// every 30 seconds, not while you type.
-#[component]
-pub fn SessionDecisions(session: String) -> impl IntoView {
+pub(crate) fn session_decision_list(session: String) -> SessionDecisionList {
     let tick = RwSignal::new(0u32);
     let handle = set_interval_with_handle(
         move || {
@@ -733,7 +795,29 @@ pub fn SessionDecisions(session: String) -> impl IntoView {
     });
     reload_quietly(tick);
     let refresh = Callback::new(move |()| tick.update(|t| *t += 1));
-    view! { <Cards list refresh in_session=true /> }
+    let shown = retained_decisions(list);
+    let partition = |pinned| {
+        Signal::derive(move || {
+            shown.get().map(|result| {
+                result.map(|mut ds| {
+                    session.with_value(|id| ds.retain(|d| (descendant_root(d) == Some(id.as_str())) == pinned));
+                    ds
+                })
+            })
+        })
+    };
+    SessionDecisionList { own: partition(false), descendants: partition(true), refresh }
+}
+
+#[component]
+pub(crate) fn SessionDecisions(
+    session: String,
+    #[prop(optional)] list: Option<SessionDecisionList>,
+    #[prop(optional)] pinned: bool,
+) -> impl IntoView {
+    let list = list.unwrap_or_else(|| session_decision_list(session));
+    let shown = if pinned { list.descendants } else { list.own };
+    view! { <Cards shown refresh=list.refresh in_session=true /> }
 }
 
 pub(crate) fn card_id(id: i64) -> String {
@@ -827,15 +911,20 @@ pub(crate) fn DecisionCard(
         d.context["facts"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
     let things: Vec<String> =
         d.context["things"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-    let session = d.context["session"]
-        .as_str()
-        .or_else(|| d.context["watcher_session"].as_str())
-        .or_else(|| d.source.strip_prefix("session:"))
-        .map(str::to_owned);
+    let session = decision_source(&d).map(str::to_owned);
     let task_session = StoredValue::new(session.clone());
     let session_event = d.context["session_event_seq"].as_u64().filter(|seq| *seq > 0);
     let session_status = d.context["source_session_status"].as_str().map(str::to_owned);
-    let source_title = d.context["source_session_title"].as_str().unwrap_or("raising session").to_owned();
+    let titled_source = d.context["source_session_title"].as_str().filter(|title| !title.trim().is_empty());
+    let source_title = titled_source.unwrap_or("raising session").to_owned();
+    let subagent = descendant_root(&d).is_some();
+    let origin = session.as_ref().map(|id| {
+        let to = View::Session {
+            id: id.clone(),
+            target: session_event.map(|at| Target { at: Some(at), anchor: Some(format!("{id}-e{at}")), ..Default::default() }),
+        };
+        (to, format!("from subagent {}", titled_source.unwrap_or(id)))
+    });
     let open = matches!(d.state.as_str(), "open" | "snoozed");
     let source_activity = session_status.as_deref().map(|status| match status {
         "archived" | "failed" | "cancelled" | "stopped" | "ended" => "Ended",
@@ -910,9 +999,12 @@ pub(crate) fn DecisionCard(
                 </details>
             })}
             <div class="flex flex-wrap items-center gap-2 text-xs text-muted">
+                {origin.filter(|_| subagent).map(|(to, name)| view! {
+                    <Go to class="text-sky-700 hover:underline dark:text-sky-400">{name} " " {icon(Icon::ArrowUpRight, Size::S14)}</Go>
+                })}
                 {(!in_session && session.is_none()).then(|| view! { <span>{format!("from {}", d.source)}</span> })}
-                {session.as_ref().filter(|_| !in_session).map(|s| view! { <Go to=View::session(s.clone()) class="text-sky-700 hover:underline dark:text-sky-400">"Source session "{icon(Icon::ArrowUpRight, Size::S14)}</Go> })}
-                {session.zip(session_event).map(|(id, at)| {
+                {session.as_ref().filter(|_| !in_session && !subagent).map(|s| view! { <Go to=View::session(s.clone()) class="text-sky-700 hover:underline dark:text-sky-400">"Source session "{icon(Icon::ArrowUpRight, Size::S14)}</Go> })}
+                {session.zip(session_event).filter(|_| !subagent).map(|(id, at)| {
                     let anchor = Some(format!("{id}-e{at}"));
                     view! { <Go to={View::Session { id, target: Some(Target { at: Some(at), anchor, ..Default::default() }) }}
                         class="text-sky-700 hover:underline dark:text-sky-400">"Where it was asked "{icon(Icon::ArrowUpRight, Size::S14)}</Go> }
@@ -2093,13 +2185,37 @@ mod tests {
     }
 
     #[test]
+    fn delegation_groups_by_root_identity_without_mixing_batch_groups_or_realms() {
+        let card = |id, realm: &str, session: &str, root: Option<&str>, group: &str| Decision {
+            id,
+            realm: realm.into(),
+            context: json!({ "session": session, "root_session": root }),
+            group: group.into(),
+            ..Default::default()
+        };
+        let cards = [
+            card(1, "home", "root", None, ""),
+            card(2, "home", "grandchild", Some("root"), ""),
+            card(3, "home", "child", Some("root"), "Batch"),
+            card(4, "other", "root", None, ""),
+        ];
+        assert_eq!(descendant_root(&cards[0]), None);
+        assert_eq!(descendant_root(&cards[1]), Some("root"));
+        let groups = card_groups(cards.into_iter(), true);
+        assert_eq!(
+            groups.iter().map(|(_, ds)| ds.iter().map(|d| d.id).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            [vec![1, 2], vec![3], vec![4]]
+        );
+    }
+
+    #[test]
     fn waiting_heading_requires_a_non_task_decision_in_the_session() {
         let html = |in_session: bool, kinds: &[&str]| {
             let owner = Owner::new();
             owner.with(|| {
                 untrack(|| {
                     let decisions: Vec<Decision> = kinds.iter().map(|k| Decision { kind: (*k).into(), ..Default::default() }).collect();
-                    let groups = Memo::new(move |_| vec![("Suggested tasks".into(), decisions.clone())]);
+                    let groups = Memo::new(move |_| vec![((None, "Suggested tasks".into()), decisions.clone())]);
                     waiting_heading(in_session, groups).to_html()
                 })
             })

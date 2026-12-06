@@ -6355,6 +6355,31 @@ impl Actor {
             // The source command remains pending; do not tell it twice.
             return Ok(());
         }
+        if ended.task_notice.as_ref().is_some_and(|n| n.kind == "subagent" && n.status == "progress") {
+            // A head observation (including a descendant waiting on a user)
+            // is context, not a delegation outcome. Do not settle a waiter or
+            // suppress it because this child completed an earlier turn.
+            let reported = c6_proto::SubagentReported {
+                command_id: command_id.clone(),
+                child_session_id: ended.child_session_id,
+                status: "progress".into(),
+                ..Default::default()
+            };
+            self.notice(
+                PendingInput {
+                    command_id,
+                    text: ended.report,
+                    command: "task-notification".into(),
+                    task_notice: ended.task_notice,
+                    ..Default::default()
+                },
+                busy,
+                false,
+            )
+            .await?;
+            self.writer.append(session_event::Kind::SubagentReported(reported)).await?;
+            return Ok(());
+        }
         if ended.task_notice.as_ref().is_some_and(|n| n.kind == "recovery" && n.status == "waiting") {
             // A resource observation is not the child's turn outcome. Do not
             // resolve its waiter, manufacture a completion envelope, or let
@@ -14086,6 +14111,88 @@ mod notice_tests {
         retry().unwrap();
         assert!(retry().unwrap_err().to_string().contains("still in progress"));
         assert_eq!(action.await, RecoveryAction::Retry);
+    }
+
+    #[tokio::test]
+    async fn remote_decision_progress_stays_quiet_and_does_not_finish_waiter() {
+        let (_dir, manager, mock) = idle_session().await;
+        let _clock = pause_clock();
+        let command_id = "subagent:decision:42:waiting";
+        let text = "subagent Reviewer is waiting on the user: Approve the synthetic review?";
+        // Give the observation a matching call ID to exercise the live-waiter path.
+        let call_id = "remote-review";
+        let mut waiter = manager.wait_remote("held", call_id);
+        let command = SessionCommand {
+            command_id: command_id.into(),
+            session_id: "held".into(),
+            kind: Some(session_command::Kind::DelegationEnded(c6_proto::DelegationEnded {
+                child_session_id: "reviewer".into(),
+                call_id: call_id.into(),
+                reason: TurnEndReason::Completed as i32,
+                report: text.into(),
+                task_notice: Some(c6_proto::TaskNotice {
+                    kind: "subagent".into(),
+                    title: "Reviewer".into(),
+                    session_id: "reviewer".into(),
+                    status: "progress".into(),
+                    markdown: text.into(),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        manager.handle(command.clone()).await.unwrap();
+        manager.handle(command).await.unwrap();
+        barrier(&manager, "remote-decision-progress-received").await;
+        tokio::time::advance(MAX_WAIT + TICK).await;
+        barrier(&manager, "remote-decision-progress-stays-quiet").await;
+        assert_waiting(&manager, &mock, 1).await;
+
+        let events = manager.journal.events_after("held", 0, u32::MAX).await.unwrap();
+        let queued: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Some(session_event::Kind::NoticeQueued(n)) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let [notice] = queued.as_slice() else { panic!("expected exactly one queued notice") };
+        assert_eq!(notice.command_id, command_id);
+        assert_eq!(notice.text, text);
+        assert!(!notice.wake);
+
+        mock.push(c6_testkit::Reply::Text("Saw the decision update.".into()));
+        manager
+            .actor("held")
+            .await
+            .unwrap()
+            .unwrap()
+            .send(ActorMsg::Input(
+                Box::new(PendingInput {
+                    command_id: "natural-user".into(),
+                    text: "Continue the synthetic review.".into(),
+                    human_origin: true,
+                    ..Default::default()
+                }),
+                None,
+                Box::new(CommandChoice { candidates_json: String::new(), labels: Vec::new(), claude_code: None }),
+            ))
+            .unwrap();
+        let (events, request) = completed_batch(&manager, &mock).await;
+        assert!(request.contains("Continue the synthetic review."));
+        assert_eq!(request.matches(text).count(), 1);
+        let reports: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Some(session_event::Kind::SubagentReported(r)) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let [report] = reports.as_slice() else { panic!("expected exactly one progress receipt") };
+        assert_eq!(report.command_id, command_id);
+        assert_eq!(report.status, "progress");
+        assert!(report.call_id.is_empty());
+        assert!(matches!(waiter.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
     }
 
     #[tokio::test]

@@ -502,6 +502,23 @@ The assistant runs in the head with its own tools and is unaffected. In Claude C
 
 With a list, the stock base-prompt sentences about file and shell tools are omitted when the required tools are removed. Memory notes remain, with `remember` and `forget` instructions only for the available tools. The secrets section needs a shell tool or browser; the skills index needs the skill loader; task-card guidance needs both `task_propose` and `task_withdraw`. The stock tool instructions in memex briefs and side-chat notes are also omitted when their tools are removed. Without a list, or with those tools retained, the prompt bytes stay the same. The editable `session.base` is not rewritten: assembly removes only the exact stock tool sentences. Keep any custom tool instructions consistent with your lists.
 
+### Decisions that need the user
+
+When a subagent calls `decision_request`, its card is also available in the root
+session's waiting area, even at multiple levels of delegation. The card says
+**from subagent <title>** and links to the raising thread at its recorded event.
+The user can answer there without hunting through nested threads. This is the
+same decision, not a copy: its answer is delivered only to the raising subagent
+as before. Closing, withdrawing or superseding it updates the root view too.
+Attention and Decisions group it under the root conversation, and notifications
+open the root card. Side chats do not share these cards across their boundary.
+
+The root agent receives one quiet progress observation when a new card opens:
+“subagent <title> is waiting on the user: <question>”. It does not repeatedly
+wake the root or complete any pending delegation. Like other quiet progress,
+it is carried into a natural turn and may be replaced by newer progress from
+the same child. The user's answer sends no additional root observation.
+
 ### Records
 
 `SubagentSpawned.model` and the child's session row (`connection_id`, `model`, `effort`) name where it runs, so the thread header shows "connection · model" and its cost is priced on its own connection. Changing the session's default writes `SubagentModelSet` (applied with its command id, replayed on reload) and updates `sessions.subagent_connection_id`, `subagent_model` and `subagent_effort`. A change made while a turn runs applies to that turn's next `Task` call.

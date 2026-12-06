@@ -5,6 +5,29 @@ Old cards without structured presentation remain readable and keep their existin
 actions. The action-bearing option labels and application context are authoritative;
 clarifying wording must never replace them.
 
+## Questions from subagents
+
+A decision raised by a subagent, including a subagent of a subagent, is also
+answerable in the root conversation's waiting area. It uses the same structured
+card, labelled **from subagent** with the raising session's title and a link to
+its thread at the recorded event. There is only one decision: answering in the
+root, the child's thread or Decisions settles the same card and delivers the
+answer to the raising agent, not the root agent.
+
+Attention and Decisions group these requests under the root conversation's
+title and link. Notifications open the root's card; any notification answer
+action still addresses the original decision. Withdrawal, supersession, closure
+and answers remove the open card from the root's waiting area on refresh.
+Side chats remain independent; only subagent delegation edges are followed,
+within the same realm.
+
+Opening a new request also queues one quiet observation for the root agent:
+“subagent <title> is waiting on the user: <question>”. It follows the existing
+quiet-progress rules: it is available at a natural turn, does not itself start
+a turn, and may be coalesced with later progress from that child. Refreshing the
+same card does not queue it again. Answering or closing it adds no root notice;
+the raising agent receives answers through the existing delivery flow.
+
 ## A readable question
 
 New agent questions carry a structured presentation, in this order:

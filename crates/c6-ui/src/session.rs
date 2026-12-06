@@ -812,6 +812,8 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
     // Where it was found: a window reaching back to there, if that's known.
     let window = match target.at.or_else(|| target.anchor.as_deref().and_then(|a| anchor_seq(a, &id))) {
         Some(seq) => Window::At(seq),
+        // Decision cards come from their own resource, not the event log.
+        None if target.anchor.as_deref().is_some_and(|a| a.starts_with("decision-")) => Window::Tail,
         None if target.anchor.is_some() => Window::All,
         None => Window::Tail,
     };
@@ -911,8 +913,8 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
     if let Some(anchor) = target.anchor.clone() {
         let terms = serde_json::to_string(&crate::search::terms(&target.q)).unwrap_or_else(|_| "[]".into());
         let root = root.clone();
-        match anchor.strip_prefix('e').and_then(|n| n.parse::<u64>().ok()) {
-            // `e<seq>`: an event of this session, once it has loaded.
+        match anchor_seq(&anchor, &id) {
+            // `e<seq>` or `<session>-e<seq>`: an event of this session.
             Some(seq) => {
                 let session = id.clone();
                 let done = RwSignal::new(false);
@@ -1016,6 +1018,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         }
     });
     let waiting = Memo::new(move |_| waiting_shown.with(|items| events.with(|evs| waiting_on_you(&id_stored.get_value(), evs, items))));
+    let decision_list = crate::decisions::session_decision_list(id.clone());
     let find_root = root.clone();
     // "New like this": a popup with the new-session form, filled in from
     // this session as it is now (its labels, its current model).
@@ -1147,6 +1150,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         background,
         running: Signal::derive(running),
         waiting,
+        decision_list,
         root: meta_root,
         wide,
         glance_at,
@@ -1383,6 +1387,14 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         </ScrollBox>
         </div>
             <div class="hidden md:contents"><SubagentWaiting chrome /></div>
+            <Show when=move || decision_list.has_descendants()>
+                <section aria-label="Subagent decisions" class=format!("{READING_ROW} shrink-0 px-4 pt-2")>
+                    <div class=format!("{READING} min-w-0 max-h-[min(40dvh,22rem)] overflow-y-auto")>
+                        <crate::decisions::SessionDecisions session=id_stored.get_value() list=decision_list pinned=true />
+                    </div>
+                    {glance_room(wide)}
+                </section>
+            </Show>
             <PhoneStatus chrome streaming=feed.streaming latest=Signal::derive(move || feed.to.get().is_none()) />
             <Show when=move || own_session.with(Option::is_some) fallback=|| view! { <p class="px-3 py-2 text-xs text-muted">"Loading session…"</p> }>
             {move || {
@@ -1579,6 +1591,7 @@ pub struct SessionChrome {
     pub(crate) running: Signal<bool>,
     /// Its decisions/cards and approvals/questions throughout its subagents.
     pub(crate) waiting: Memo<Vec<Waiting>>,
+    decision_list: crate::decisions::SessionDecisionList,
     /// Its pane's root, where its transcript's events are found.
     root: StoredValue<String>,
     /// The glance is a column beside the transcript.
@@ -1710,7 +1723,11 @@ impl SessionChrome {
     pub(crate) fn go_waiting(&self, waiting: Waiting) {
         match waiting.target {
             WaitingTarget::Decision(id) => {
-                self.go_latest.run(());
+                // A descendant card is already pinned, even while reading
+                // older messages. Only transcript cards need Latest.
+                if !self.decision_list.is_pinned(id) {
+                    self.go_latest.run(());
+                }
                 reveal_when_rendered(self.root.get_value(), crate::decisions::card_id(id), "[]".into(), self.navigation);
             }
             WaitingTarget::Call { session, call, seq } => {
@@ -3876,7 +3893,11 @@ fn Transcript(
                 </div>
             })}
             <Show when=move || to.get().is_none()>
-                <crate::decisions::SessionDecisions session=id.get_value() />
+                {if let Some(chrome) = chrome {
+                    view! { <crate::decisions::SessionDecisions session=id.get_value() list=chrome.decision_list /> }.into_any()
+                } else {
+                    view! { <crate::decisions::SessionDecisions session=id.get_value() /> }.into_any()
+                }}
                 <RecoveryBanner recovery session_id=id.get_value() />
             </Show>
             {move || secrets.get().into_iter().map(|c| view! { <SecretCardView card=c on_dismiss=Callback::new(move |id: String| secrets.update(|s| s.retain(|x| x.call_id != id))) /> }).collect_view()}

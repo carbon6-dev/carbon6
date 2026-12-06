@@ -91,6 +91,12 @@ fn target(i: &AttentionItem) -> View {
                 .as_ref()
                 .map(|call| crate::workspace::Target { anchor: Some(crate::session::waiting_card_id(s, call)), ..Default::default() }),
         },
+        // The head resolves a delegated decision's session and detail to
+        // its root. Its card there retains the link back to the source.
+        ("decision", Some(s), _) if i.decision_id.is_some() => View::Session {
+            id: s.clone(),
+            target: i.decision_id.map(|id| crate::workspace::Target { anchor: Some(crate::decisions::card_id(id)), ..Default::default() }),
+        },
         ("notice" | "turn_ended" | "failed", Some(s), _) => View::session(s.clone()),
         ("comment_answer", _, Some(d)) => View::Docs { id: d.clone(), target: None },
         ("brief", ..) => View::Brief,
@@ -458,6 +464,13 @@ mod tests {
         assert_eq!(target(&AttentionItem { session_id: s.clone(), ..item("failed") }), View::session("s1"));
         assert_eq!(target(&AttentionItem { session_id: s.clone(), ..item("notice") }), View::session("s1"));
         assert_eq!(target(&AttentionItem { session_id: s, ..item("decision") }), View::Decisions);
+        assert_eq!(
+            target(&AttentionItem { session_id: Some("root".into()), decision_id: Some(42), ..item("decision") }),
+            View::Session {
+                id: "root".into(),
+                target: Some(crate::workspace::Target { anchor: Some("decision-42".into()), ..Default::default() })
+            }
+        );
         assert_eq!(
             target(&AttentionItem { doc_id: Some("d1".into()), ..item("comment_answer") }),
             View::Docs { id: "d1".into(), target: None }
