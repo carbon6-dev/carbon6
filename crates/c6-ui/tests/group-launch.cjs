@@ -43,7 +43,7 @@ async function check(browser, origin, width) {
     // Wait for the live worker update in the standalone form. Its default is
     // deliberately different from the worker the group should supply.
     await workerChip(tile, defaultWorker.name).click();
-    const workerSelect = root => root.getByLabel('Worker', { exact: true });
+    const workerSelect = root => root.getByRole('combobox', { name: 'Worker', exact: true });
     await workerSelect(tile).locator(`option[value="${groupedWorker.id}"]`).waitFor({ state: 'attached' });
     assert.equal(await workerSelect(tile).inputValue(), defaultWorker.id);
     await workerChip(tile, defaultWorker.name).click();
@@ -65,7 +65,7 @@ async function check(browser, origin, width) {
       await workerChip(dialogForm, groupedWorker.name).click();
       assert.equal(await workerSelect(dialogForm).inputValue(), groupedWorker.id, 'worker group preselects its worker');
       await dialogForm.getByRole('button', { name: 'More', exact: true }).click();
-      const work = dialogForm.getByLabel('Work', { exact: true });
+      const work = dialogForm.getByRole('combobox', { name: 'Work', exact: true });
       await work.waitFor();
       await work.locator(`option[value="project:${project.id}"]:checked`).waitFor({ state: 'attached' });
       assert.equal(await work.inputValue(), `project:${project.id}`, 'nested worker group inherits its parent project');

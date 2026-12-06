@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The last accepted production wasm, not a guessed fixed ceiling. When a build
-# shrinks, lower these two numbers in that commit. Raising them needs a reason
-# in the commit message. Allow 3% for ordinary compiler/build variation.
+# Accepted production baselines for size reporting. Raw allows 3% for ordinary
+# compiler/build variation; Brotli has an explicit user-approved ceiling below.
+# Raising either ceiling needs a reason in the commit message.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Retain typed views: erase_components made ordinary live snapshots clear and
@@ -42,6 +42,10 @@ accepted_raw=12741064
 # still fits its existing allowance, so retain that baseline.
 # The same combined Linux release measures 2,874,984 Brotli bytes.
 accepted_br=3067218
+# 2026-12-06: deliberate user-approved increase for group-header launch and
+# the next few features. Its measured Linux release is 3,166,871 Brotli bytes.
+# This is the exact ceiling, not a baseline with another 3% added on top.
+ceiling_br=3200000
 dist=${UI_DIST:-crates/c6-ui/dist}
 shopt -s nullglob
 wasm=("$dist"/*_bg.wasm)
@@ -62,15 +66,15 @@ status=0
 measure() {
     local label=$1 file=$2 accepted=$3 target=$4 bytes ceiling delta
     bytes=$(wc -c < "$file")
-    ceiling=$(((accepted * 103 + 99) / 100))
+    ceiling=${5:-$(((accepted * 103 + 99) / 100))}
     delta=$((bytes - accepted))
     printf 'ui-size: %s %d bytes (%+d vs accepted %d; ceiling %d; target %d)\n' \
         "$label" "$bytes" "$delta" "$accepted" "$ceiling" "$target"
     if ((bytes > ceiling)); then
-        echo "ui-size: $label exceeds the accepted build + 3%; shrink it or explain a budget increase in the commit" >&2
+        echo "ui-size: $label exceeds the UI size ceiling; shrink it or explain a budget increase in the commit" >&2
         status=1
     fi
 }
 measure raw "$file" "$accepted_raw" 8000000
-measure brotli "$file.br" "$accepted_br" 2000000
+measure brotli "$file.br" "$accepted_br" 2000000 "$ceiling_br"
 exit "$status"

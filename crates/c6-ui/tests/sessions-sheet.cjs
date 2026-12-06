@@ -35,7 +35,7 @@ async function main() {
           });
         const { page } = f, tile = page.locator('[data-tile-surface]').first();
         if (!before) {
-          await page.getByText('Visible synthetic root', { exact: true }).first().waitFor();
+          await tile.getByText('Visible synthetic root', { exact: true }).waitFor();
           assert.equal(await page.getByText(/^Hidden synthetic /).count(), 0,
             'session lists hide both internal subagents and side chats, including older-head inventories');
         }
