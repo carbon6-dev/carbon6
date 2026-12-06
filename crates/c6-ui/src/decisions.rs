@@ -445,7 +445,7 @@ fn ReviewRow(
 
 #[component]
 fn ReviewActions(
-    shown: RwSignal<Option<Result<Vec<Decision>, String>>>,
+    shown: Signal<DecisionResult>,
     refresh: Callback<()>,
     overrides: RwSignal<ReviewOverrides>,
     busy: RwSignal<bool>,
