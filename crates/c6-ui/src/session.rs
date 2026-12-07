@@ -6162,6 +6162,8 @@ fn render_event(
         EventKind::User { .. } => user_message(session, e),
         EventKind::Assistant { blocks, stop_reason, .. } => {
             let interrupted = stop_reason == "interrupted";
+            // Claude Code can send the agent's only reply as narration: then it is the reply, full size.
+            let reply = !blocks.iter().any(|b| matches!(b, ContentBlock::Text { text, .. } if !text.trim().is_empty()));
             view! {
                 <div class="space-y-2">
                     {blocks.iter().map(|b| match b {
@@ -6170,7 +6172,7 @@ fn render_event(
                         }.into_any(),
                         ContentBlock::Text { text, citations } => reply_text(text, citations, paths.get_untracked().as_ref()),
                         ContentBlock::Thinking { text } => view! { <Thinking text=text.clone() show=crate::settings::show_thinking() /> }.into_any(),
-                        ContentBlock::Narration { text } => view! { <SummarizedUpdate text=text.clone() /> }.into_any(),
+                        ContentBlock::Narration { text } => view! { <SummarizedUpdate text=text.clone() reply /> }.into_any(),
                         ContentBlock::ToolUse { id, name, input_json } => {
                             // Memos: a card redraws for its own result and output, not
                             // for every other call's (or every streamed token).
@@ -6255,10 +6257,10 @@ fn thinking_only(kind: &EventKind) -> bool {
 /// Keep each summary in its own item so a future full-text action can live
 /// beside its label without flattening the transcript into generated HTML.
 #[component]
-fn SummarizedUpdate(text: String) -> impl IntoView {
+fn SummarizedUpdate(text: String, #[prop(optional)] reply: bool) -> impl IntoView {
     let (col, ws) = (crate::workspace::use_column(), use_context::<crate::workspace::Workspace>());
     view! {
-        <div data-summarized-update class="summarized-update flex items-start gap-2 text-xs text-muted">
+        <div data-summarized-update class="summarized-update flex items-start gap-2 text-xs text-muted" class:summarized-reply=reply>
             <crate::components::CopyButton text=text.clone() label="Copy summarized update" />
             <span class="shrink-0 font-medium">"Summarized update"</span>
             <div class="md min-w-0 flex-1" on:click=move |ev| if let Some(ws) = ws { crate::mentions::follow_link(&ev, col, ws); } inner_html=markdown::to_html(&text)></div>

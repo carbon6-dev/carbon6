@@ -269,6 +269,8 @@ html.dark {
   .md { @apply text-sm leading-relaxed; overflow-wrap: anywhere; }
   /* A server summary stays visible but is quieter than the actual reply. */
   .summarized-update .md { @apply text-xs; }
+  /* Unless it is the message's only reply: then it reads like one. */
+  .summarized-reply .md { @apply text-sm text-zinc-900 dark:text-zinc-100; }
   .md > * + * { @apply mt-3; }
   .md h1 { @apply text-lg font-semibold; }
   .md h2 { @apply text-base font-semibold; }
