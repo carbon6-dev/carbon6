@@ -790,9 +790,6 @@ impl Subagents for Runner {
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let p = &self.parent;
-        if p.spec.topology_json.is_some() || saved_role(&p.spec).is_some() {
-            return Err("topology roles cannot delegate to a remote template; use a Task role instead".into());
-        }
         let depth = depth_of(&p.spec);
         self.check_depth()?;
         // Waiting before it starts: its first turn may end at once.

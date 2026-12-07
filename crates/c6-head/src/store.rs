@@ -257,6 +257,7 @@ pub async fn check_upgrade(path: &Path) -> anyhow::Result<c6_core::upgrade::Repo
 /// Settings each realm may set for itself; where it hasn't, root's applies
 /// (docs/realms-ux.md §9). A realm's own is kept as `<key>@<realm>`.
 pub const PER_REALM: &[&str] = &[
+    crate::project_contract::CAPABILITY_DEDUPE_SECONDS,
     "session_suggestions",
     "web_search",
     "assistant",
@@ -812,9 +813,10 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         if let Some(run) = capability {
-            sqlx::query("INSERT INTO project_capability_runs (id, parent_id, child_id, project_id, capability, contract, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            sqlx::query("INSERT INTO project_capability_runs (id, parent_id, child_id, project_id, capability, contract, created_at, caller_context, input_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(&run.id).bind(&s.parent_id).bind(&s.id).bind(&run.project)
-                .bind(&run.name).bind(&run.contract).bind(c6_core::now_ms()).execute(&mut *tx).await?;
+                .bind(&run.name).bind(&run.contract).bind(run.created_at)
+                .bind(&run.caller_context).bind(&run.input_key).execute(&mut *tx).await?;
         }
         for c in commands {
             insert_command(&mut tx, c, held).await?;

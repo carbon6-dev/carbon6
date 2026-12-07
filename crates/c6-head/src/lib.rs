@@ -223,6 +223,7 @@ pub struct HeadState {
     /// When each session sent other sessions messages in the last hour,
     /// rebuilt from durable commands at startup (docs/background.md §6).
     pub(crate) messages_sent: std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<i64>>>,
+    pub(crate) capability_starts: [tokio::sync::Mutex<()>; 32],
     /// Catch-ups' paragraphs and timelines' turns and lines, made when
     /// looked at.
     pub(crate) catchup: catchup::Cache,
@@ -402,6 +403,7 @@ async fn start_bound(
         docs: Default::default(),
         attention: Default::default(),
         messages_sent,
+        capability_starts: Default::default(),
         catchup: Default::default(),
         backups: Default::default(),
         watchers: Default::default(),

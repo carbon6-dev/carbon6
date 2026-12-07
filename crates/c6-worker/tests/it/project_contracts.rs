@@ -98,6 +98,7 @@ fn contract_edit(expected_version: u64, rule: &str) -> Value {
 #[tokio::test]
 async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     let (head_dir, worker_dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let template_folder = tempfile::tempdir().unwrap();
     let head = c6_head::start(HeadConfig {
         data_dir: head_dir.path().to_owned(),
         bind: vec!["127.0.0.1".parse().unwrap()],
@@ -150,7 +151,7 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
         Method::PUT,
         "settings/templates",
         json!([{
-            "name": "ci-observer", "workers": ["worker-a"], "cwd": folder.path(),
+            "name": "ci-observer", "workers": ["worker-a"], "cwd": template_folder.path(),
             "connection": "widget-model", "model": "widget-model", "agents": true, "prompt": format!("{{{{input}}}}\n\n{CHILD}")
         }]),
     )
@@ -235,7 +236,8 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     .await;
 
     let launch_scope = user_prompt_scope(LAUNCH);
-    mock.push_about(&launch_scope, tool_reply(json!({"name": CI_CAPABILITY, "input": {"part": "widget-panel"}})));
+    let caller_note = "Check the widget without rebuilding it.";
+    mock.push_about(&launch_scope, tool_reply(json!({"name": CI_CAPABILITY, "input": {"part": "widget-panel", "notes": caller_note}})));
     mock.push_about(&launch_scope, Reply::Text("The synthetic CI observation was queued.".into()));
     let terminal = json!({"status": "succeeded", "details": {"observation": "widget-panel-ready"}});
     // Match the real guard pattern but shadow gh with a shell function. This
@@ -249,6 +251,8 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     assert_eq!(started["status"], "queued");
     let run_id = started["details"]["run_id"].as_str().unwrap();
     let child_id = started["details"]["sessions"][0].as_str().unwrap();
+    assert_eq!(started["caller_context"]["session_id"], session.id);
+    assert_eq!(started["caller_context"]["cwd"], json!(folder.path().canonicalize().unwrap()));
     let v2 = system_for(&mock, LAUNCH);
     assert!(v2.contains(POLICY_V2) && !v2.contains(POLICY_V1));
     assert!(v2.contains(CI_CAPABILITY) && v2.contains(CI_COMMAND_PATTERN));
@@ -308,13 +312,18 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     assert!(!child_system.contains(CI_COMMAND_PATTERN));
     let child_request = mock.requests().into_iter().find(|r| r["messages"].to_string().contains(&child_scope)).unwrap();
     assert!(child_request["messages"].to_string().contains("widget-panel"));
+    assert!(child_request["messages"].to_string().contains(caller_note));
+    assert!(child_request["messages"].to_string().contains(started["caller_context"]["cwd"].as_str().unwrap()));
     let children: Vec<Session> =
         http.get(format!("{api}/sessions/{}/children", session.id)).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert!(children.iter().any(|child| child.id == child_id && child.parent_call_id.is_some()));
 
     write(&http, &api, Method::POST, &messages_path, json!({"text": STATUS})).await;
     let observed = tool_result(&completed_turn(&http, &api, &session.id, STATUS, &mock).await);
-    assert_eq!(observed, terminal);
+    assert_eq!(observed["status"], terminal["status"]);
+    assert_eq!(observed["details"], terminal["details"]);
+    assert_eq!(observed["run_id"], run_id);
+    assert_eq!(observed["caller_context"], started["caller_context"]);
 
     stop.cancel();
     within("the contract test worker to stop", connection_task).await.unwrap().unwrap();

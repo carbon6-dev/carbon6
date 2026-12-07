@@ -386,6 +386,7 @@ Native stdin and separate stdout/stderr are unavailable. When the CLI supplies a
 ## 14. Where a subagent runs
 
 For a subagent on another worker, folder or repository, started from a template, see docs/remote-subagents.md.
+An authorized `Task` template is an external delegation even when the caller has a topology role. The template uses its own permissions and does not fill a role in the topology.
 
 A subagent may run on another connection and model than its parent: a cheap model for searches, or a GPT model under a Claude session. carbon6 runs it in its own loop whatever the parent runs on, so it works for every main model, Claude Code included. One on a Claude Code connection is the exception: it runs as a Claude Code session of its own (see "On Claude Code" below).
 

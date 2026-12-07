@@ -64,10 +64,15 @@ impl Env {
     }
 
     async fn create(&self, worker: &Worker, cwd: &Path, prompt: &str) -> String {
+        self.create_with_topology(worker, cwd, prompt, None).await
+    }
+
+    async fn create_with_topology(&self, worker: &Worker, cwd: &Path, prompt: &str, topology: Option<&str>) -> String {
         let s: Value = self
             .http
             .post(format!("{}/sessions", self.api))
-            .json(&json!({"worker_id": worker.identity.meta.worker_id.0, "cwd": cwd.display().to_string(), "connection_id": self.conn_id, "model": "m", "prompt": prompt}))
+            .json(&json!({"worker_id": worker.identity.meta.worker_id.0, "cwd": cwd.display().to_string(), "connection_id": self.conn_id,
+                "model": "m", "prompt": prompt, "topology": topology}))
             .send()
             .await
             .unwrap()
@@ -604,12 +609,12 @@ fn turn_finished(events: &[Event]) -> bool {
         .unwrap_or(false)
 }
 
-/// A template agents may start runs as a session of its own on the worker
+/// A topology lead's authorized template runs as a session of its own on the worker
 /// it names, in its folder, with its prompt before the task; the parent's
 /// call gets its report, and SendMessage continues it through the head.
 /// One agents may not start is refused, and not offered.
 #[tokio::test]
-async fn a_template_runs_a_subagent_on_another_worker() {
+async fn a_topology_lead_runs_an_external_template_on_another_worker() {
     let env = Env::new().await;
     let (sa, sb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (alpha, stop_a) = env.worker("alpha", sa.path()).await;
@@ -622,6 +627,24 @@ async fn a_template_runs_a_subagent_on_another_worker() {
         {"name": "private", "workers": ["beta"], "cwd": there_path, "connection": "m", "model": "m", "prompt": "x"}
     ]))
     .await;
+    let topology: c6_api::topology::Topology = env
+        .http
+        .post(format!("{}/topologies?realm=home", env.api))
+        .header("x-c6-realm", "home")
+        .json(
+            &json!({"id": "", "name": "Widget checks", "kind": "review", "autonomous": false, "playbook": "Review the labels.", "roles": [
+                {"name": "lead", "count": 1, "prompt": "Lead the review.", "capabilities": {"read_only": true}},
+                {"name": "reviewer", "count": 1, "prompt": "Check the labels.", "capabilities": {"read_only": true}}
+            ]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
 
     // The parent asks for the template; the subagent runs on beta.
     env.mock.push(Reply::ToolCalls(vec![(
@@ -631,7 +654,7 @@ async fn a_template_runs_a_subagent_on_another_worker() {
     env.mock.push(Reply::ToolCalls(vec![("bash".into(), r#"{"command":"pwd"}"#.into())]));
     env.mock.push(Reply::Text("I am in the other project.".into()));
     env.mock.push(Reply::Text("Done.".into()));
-    let id = env.create(&alpha, here.path(), "go").await;
+    let id = env.create_with_topology(&alpha, here.path(), "go", Some(&topology.id)).await;
     assert_eq!(env.turn_ended_after(&id, 0).await, TurnEndReason::Completed);
 
     // Task offered the template agents may start, not the other.
@@ -666,6 +689,22 @@ async fn a_template_runs_a_subagent_on_another_worker() {
     assert_eq!(child.parent_call_id.as_deref(), Some(call_id.as_str()));
     assert!(child.labels.contains(&"template:over-there".to_owned()) && child.labels.contains(&format!("started-by:{id}")));
     let child_events = env.events(&child_id).await;
+    let started_tools = |events: &[Event]| {
+        events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::Started { tools, .. } => Some(tools.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(!started_tools(&events).iter().any(|t| t == "write"), "the lead is read-only");
+    assert!(started_tools(&child_events).iter().any(|t| t == "write"), "the external child uses its own tool permissions");
+    let child_started = env.head.state.store.events_after(&child_id, 0, 1).await.unwrap().pop().unwrap();
+    let Some(c6_proto::session_event::Kind::Started(child_started)) = child_started.kind else {
+        panic!("expected the child's Started event")
+    };
+    assert!(child_started.topology_role.is_empty() && child_started.topology_assignment.is_none());
     let first_message = child_events.iter().find_map(|e| match &e.kind {
         EventKind::User { text, .. } => Some(text.clone()),
         _ => None,
@@ -737,6 +776,19 @@ async fn a_template_runs_a_subagent_on_another_worker() {
     env.turn_ended_after(&id, seq).await;
     let (out, is_error) = result_of(&env.events(&id).await, "task").unwrap();
     assert!(is_error && out.contains("not one agents may start") && out.contains("over-there"), "{out}");
+
+    // Specifying a topology role with an otherwise launchable template starts nothing.
+    let seq = last_seq(&env.events(&id).await);
+    env.mock.push(Reply::ToolCalls(vec![(
+        "task".into(),
+        json!({"description": "mixed delegation", "prompt": "Check the labels.", "template": "over-there", "role": "reviewer"}).to_string(),
+    )]));
+    env.mock.push(Reply::Text("Refused the mixed request.".into()));
+    env.message(&id, "try both choices", false).await;
+    assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
+    let (out, is_error) = result_of(&env.events(&id).await, "task").unwrap();
+    assert!(is_error && out.contains("choose either template or a topology role, not both"), "{out}");
+    assert_eq!(env.children(&id).await.len(), 1);
     stop_a.cancel();
     stop_b.cancel();
 }

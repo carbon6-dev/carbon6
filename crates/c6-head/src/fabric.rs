@@ -151,9 +151,6 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         }
         // Its own remote subagents (docs/remote-subagents.md).
         if let Some(what) = what.strip_prefix("subagent_") {
-            if what == "start" && crate::sessions::session_requires_topology(st, &session.id).await? {
-                return Err(crate::forbidden("topology sessions cannot start unrestricted templates; use Task roles instead"));
-            }
             return crate::remote::for_session(st, &session, what, &params).await;
         }
         // A side chat or subagent works for its parent's conversation.
@@ -201,7 +198,7 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             // to this one (docs/packages.md §6).
             "template_start" => {
                 if crate::sessions::session_requires_topology(st, &session.id).await? {
-                    return Err(crate::forbidden("topology sessions cannot start unrestricted templates; use Task roles instead"));
+                    return Err(crate::forbidden("topology sessions cannot use standalone template_start"));
                 }
                 let own = crate::realms::of_session(st, &target).await?.unwrap_or_else(|| crate::realms::HOME.to_owned());
                 let realm = params["realm"].as_str().filter(|r| !r.is_empty()).unwrap_or(&own).to_owned();
@@ -1068,10 +1065,9 @@ mod tests {
         sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm, parent_id, parent_call_id) VALUES ('role-child', ?, 'Writer', '', 'cc', 'opus', 'idle', 1, 1, ?, 'session', 'task-call')")
             .bind(worker.to_string()).bind(crate::realms::HOME).execute(&st.store.pool).await.unwrap();
         for session in ["session", "role-child"] {
-            for method in ["session.template_start", "session.subagent_start"] {
-                let error = handle(st, worker, method, json!({"session_id": session, "template": "widget-check"})).await.unwrap_err();
-                assert!(error.to_string().contains("use Task roles"), "{error:#}");
-            }
+            let error =
+                handle(st, worker, "session.template_start", json!({"session_id": session, "template": "widget-check"})).await.unwrap_err();
+            assert!(error.to_string().contains("standalone template_start"), "{error:#}");
         }
     }
 

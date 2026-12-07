@@ -72,12 +72,22 @@ pub const DEFAULTS: &[Prompt] = &[
     Prompt {
         name: "project.contract_reminder",
         description: "Deterministic capability trigger reminder. Substitution: {{capabilities}}.",
-        default: "The project contract declares a capability for this task: {{capabilities}}. Use the capability instead of improvising.",
+        default: "The project contract declares a capability for this task: {{capabilities}}. Use the capability instead of improvising. Leave rerun unset when acting on this reminder.",
     },
     Prompt {
         name: "project.capability",
         description: "A declared capability's task and structured result instructions. Substitution: {{invocation}}.",
         default: "Run the project's declared capability with these inputs and result schema:\n{{invocation}}\n\nReturn your final result as a JSON object with status and details. Do not claim success without evidence.",
+    },
+    Prompt {
+        name: "project.capability_caller_context",
+        description: "Caller checkout and notes in a capability child's first turn. Substitutions: {{context}}, {{notes}} (JSON).",
+        default: "You are running for the caller described below. Inputs refer to the caller's repository, branch and commit, not to your own working folder unless the capability explicitly says otherwise. A null field is unknown; do not infer it from your checkout.\n\nCaller context: {{context}}\nCaller notes: {{notes}}",
+    },
+    Prompt {
+        name: "project.capability_runner",
+        description: "Limits for the capability child's own execution. Substitution: {{capability}}.",
+        default: "You are running the '{{capability}}' capability. Perform it directly; do not invoke this capability or delegate a retry of it. Make at most two direct attempts at the overall procedure in this run, even if other instructions request retries. If completion is inconclusive or blocked by infrastructure, return one final unknown or infrastructure-failed result with the evidence; do not start another run. An evidenced product failure remains product-failed.",
     },
     Prompt {
         name: "project.contract_failure",
@@ -689,6 +699,7 @@ pub async fn for_worker(st: &HeadState, realm: &str) -> String {
                 || k == "session.keep_warm"
                 || k == "session.idle_compact"
                 || k == "session.carbon6"
+                || k == "project.contract_reminder"
                 || k == "topology.role"
                 || k == "decision.guidance"
         })

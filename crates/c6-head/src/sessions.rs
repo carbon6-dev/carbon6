@@ -795,7 +795,9 @@ async fn session_spec(
     let selected = start.and_then(|req| {
         req.topology
             .as_deref()
-            .or_else(|| contract.as_ref().and_then(|c| c.content.default_topology.as_deref()))
+            // A linked template is an external delegation, not an assignment
+            // to the calling project's default topology.
+            .or_else(|| contract.as_ref().filter(|_| row.remote_template.is_empty())?.content.default_topology.as_deref())
             .filter(|id| !id.is_empty())
     });
     let (topology_json, topology_role_json, topology_prompt, topology_worktree) = if let Some(id) = selected {

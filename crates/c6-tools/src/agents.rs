@@ -329,6 +329,10 @@ impl Tool for Task {
             Ok(group) => group,
             Err(e) => return ToolOutput::err(e),
         };
+        let template = input["template"].as_str().map(str::trim).filter(|t| !t.is_empty());
+        if template.is_some() && input.get("role").is_some() {
+            return ToolOutput::err("choose either template or a topology role, not both");
+        }
         let agent = match input["subagent_type"].as_str().filter(|t| !t.is_empty() && *t != "general-purpose") {
             None => None,
             Some(t) => match self.agents.iter().find(|a| a.name == t) {
@@ -346,10 +350,10 @@ impl Tool for Task {
         if agent.is_some() && !choice.role.is_empty() {
             return ToolOutput::err("choose either a topology role or subagent_type, not both");
         }
-        if let Some(template) = input["template"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(template) = template {
             if agent.is_some() || !choice.is_empty() {
                 return ToolOutput::err(
-                    "a template sets where and on what its subagent runs: leave out role, subagent_type, connection, model and effort",
+                    "a template sets where and on what its subagent runs: leave out subagent_type, connection, model and effort",
                 );
             }
             let on = input["on"].as_str().unwrap_or_default().trim().to_owned();

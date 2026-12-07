@@ -22,7 +22,8 @@ pub use turn::{
 };
 
 pub const PROJECT_CONTRACT_REMINDER: &str = "Project contract reminder: The recent tool activity matches these documented capabilities: \
-    {{capabilities}}. Check the project contract and use the appropriate capability if it applies, before improvising an alternative.";
+    {{capabilities}}. Check the project contract and use the appropriate capability if it applies, before improvising an alternative. \
+    Leave rerun unset when acting on this reminder.";
 
 /// What a subagent is told (docs/os.md §4.6: an editable prompt).
 pub const SUBAGENT_NOTE: &str = "You are a subagent working for another agent, which does not receive this conversation automatically. \
@@ -58,7 +59,8 @@ then continue the task and finish with your report.";
 /// Introduces, in Task's description, the templates an agent may start as
 /// remote subagents (docs/remote-subagents.md §6: an editable prompt).
 pub const SUBAGENT_TEMPLATES: &str = "Templates (set template, and on when it lists several places): each starts the subagent as a \
-session of its own in a place set up by the user: another worker, folder, repository or model, with its own tools. It does not \
+session of its own in a place set up by the user: another worker, folder, repository or model, with its own tools. A template is \
+external to the caller's topology: leave out role; it does not take a role slot or inherit role permissions. It does not \
 receive this conversation or copies of your files automatically; give it a complete prompt. File access depends on where it runs \
 and the tools and OS permissions available there; changes happen there. This is delegation, not isolation.";
 

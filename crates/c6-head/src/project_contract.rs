@@ -3,6 +3,7 @@
 use c6_api::project_contract::*;
 use c6_core::now_ms;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::realms::Caller;
 use crate::{HeadState, bad_request, forbidden, not_found};
@@ -17,6 +18,9 @@ pub async fn history(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Resul
 pub(crate) fn worker_json(contract: &ProjectContract) -> anyhow::Result<String> {
     let mut worker_contract = contract.clone();
     worker_contract.content.default_topology = None;
+    for item in &mut worker_contract.content.capabilities {
+        item.value.inputs = effective_inputs(&item.value.inputs);
+    }
     Ok(serde_json::to_string(&worker_contract)?)
 }
 
@@ -306,6 +310,100 @@ pub struct RunStart {
     pub project: String,
     pub name: String,
     pub contract: String,
+    pub created_at: i64,
+    pub caller_context: String,
+    pub input_key: String,
+}
+
+pub const CAPABILITY_DEDUPE_SECONDS: &str = "capability_dedupe_seconds";
+pub const DEFAULT_CAPABILITY_DEDUPE_SECONDS: u32 = 600;
+
+fn effective_inputs(declared: &Value) -> Value {
+    let mut schema = declared.clone();
+    let fields = &mut schema["properties"];
+    if !fields.is_object() {
+        *fields = json!({});
+    }
+    fields["notes"] = json!({"type":"string","maxLength":2000});
+    fields["rerun"] = json!({"type":"boolean"});
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|key| key != "notes" && key != "rerun");
+    }
+    schema
+}
+
+fn invocation_inputs(declared: &Value, input: Option<&Value>) -> anyhow::Result<(Value, Value, bool)> {
+    let empty = json!({});
+    let mut fields = input.unwrap_or(&empty).as_object().cloned().ok_or_else(|| bad_request("capability input must be an object"))?;
+    let notes = fields.remove("notes");
+    let rerun = fields.remove("rerun");
+    let effective = effective_inputs(declared);
+    for (name, value) in [("notes", &notes), ("rerun", &rerun)] {
+        if let Some(value) = value {
+            crate::schema::validate(&effective["properties"][name], value).map_err(|e| bad_request(format!("{name}: {}", e.join("; "))))?;
+        }
+    }
+    // Validate the procedure's inputs separately: whole-object rules and
+    // alternatives must not reject the optional invocation metadata.
+    let mut declared = declared.clone();
+    if let Some(required) = declared.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|key| key != "notes" && key != "rerun");
+    }
+    let input = Value::Object(fields);
+    crate::schema::validate(&declared, &input).map_err(|e| {
+        let mut accepted: Vec<_> = effective["properties"].as_object().into_iter().flat_map(|m| m.keys().map(String::as_str)).collect();
+        accepted.sort_unstable();
+        bad_request(format!("{}; accepted fields: {}", e.join("; "), accepted.join(", ")))
+    })?;
+    Ok((input, notes.unwrap_or(Value::Null), rerun == Some(Value::Bool(true))))
+}
+
+pub(crate) fn caller_context(session: &crate::store::SessionRow, project: &str, project_name: &str, worker: &Value) -> Value {
+    let field = |name| worker[name].as_str().filter(|s| !s.is_empty());
+    let origin = field("origin");
+    let repo_label = Some(session.repo.as_str()).filter(|s| !s.is_empty());
+    json!({
+        "session_id":session.id,"session_title":session.title,
+        "worker_id":session.worker_id,"worker":if session.worker_name.is_empty() { &session.worker_id } else { &session.worker_name },
+        "cwd":field("cwd").unwrap_or(&session.cwd),
+        "repository":origin.or(repo_label),"repo_label":repo_label,"origin":origin,
+        "branch":field("branch"),"sha":field("sha"),
+        "project_id":project,"project_name":project_name,
+    })
+}
+
+pub(crate) fn input_key(input: &Value, notes: &Value, context: &Value) -> String {
+    let mut key = json!([input, notes, context["repository"], context["branch"], context["sha"]]);
+    key.sort_all_objects();
+    hex::encode(Sha256::digest(key.to_string().as_bytes()))
+}
+
+async fn reusable_run(
+    st: &HeadState,
+    session: &crate::store::SessionRow,
+    project: &str,
+    name: &str,
+    key: &str,
+    now: i64,
+    seconds: u32,
+) -> anyhow::Result<Option<(String, i64)>> {
+    if seconds == 0 {
+        return Ok(None);
+    }
+    let window = i64::from(seconds) * 1000;
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT id, created_at FROM project_capability_runs WHERE parent_id = ? AND project_id = ? AND capability = ? \
+         AND input_key = ? AND created_at BETWEEN ? AND ? ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(&session.id)
+    .bind(project)
+    .bind(name)
+    .bind(key)
+    .bind(now.saturating_sub(window))
+    .bind(now)
+    .fetch_optional(&st.store.pool)
+    .await?;
+    Ok(row.map(|(id, created)| (id, now - created)))
 }
 
 /// Resolve all enclosing runs, including a newly constructed child whose row
@@ -346,6 +444,15 @@ pub(crate) async fn filter_spec(st: &HeadState, realm: &str, spec: &mut c6_proto
 /// Starts only the declared procedure. Missing targets and transport failures
 /// are infrastructure outcomes, never evidence that the product failed.
 pub async fn capability(st: &HeadState, session: &crate::store::SessionRow, p: &Value) -> anyhow::Result<Value> {
+    capability_at(st, session, p, now_ms).await
+}
+
+pub(crate) async fn capability_at(
+    st: &HeadState,
+    session: &crate::store::SessionRow,
+    p: &Value,
+    clock: impl FnOnce() -> i64,
+) -> anyhow::Result<Value> {
     if let Some(run) = p["run_id"].as_str() {
         return capability_result(st, session, run).await;
     }
@@ -354,7 +461,16 @@ pub async fn capability(st: &HeadState, session: &crate::store::SessionRow, p: &
     };
     let running = running_capabilities(st, session).await?;
     if p["action"] == "list" || p["name"].as_str().is_none() {
-        let capabilities: Vec<_> = contract.content.capabilities.iter().filter(|c| !running.contains(&c.value.name)).collect();
+        let capabilities: Vec<_> = contract
+            .content
+            .capabilities
+            .into_iter()
+            .filter(|c| !running.contains(&c.value.name))
+            .map(|mut c| {
+                c.value.inputs = effective_inputs(&c.value.inputs);
+                c
+            })
+            .collect();
         return Ok(json!({"version":contract.version,"capabilities":capabilities}));
     }
     let name = p["name"].as_str().unwrap_or_default();
@@ -362,6 +478,23 @@ pub async fn capability(st: &HeadState, session: &crate::store::SessionRow, p: &
         return Err(bad_request(format!("you are running the '{name}' capability; perform it directly")));
     }
     let cap = contract.content.capabilities.iter().find(|c| c.value.name == name).ok_or_else(|| not_found("no such project capability"))?;
+    let (input, notes, rerun) = invocation_inputs(&cap.value.inputs, p.get("input"))?;
+    let project_name = crate::projects::load(st, &pid).await?.map(|p| p.fields.title).unwrap_or_default();
+    let context = caller_context(session, &pid, &project_name, &p["caller_context"]);
+    let key = input_key(&input, &notes, &context);
+    let seconds = st
+        .store
+        .setting_for(CAPABILITY_DEDUPE_SECONDS, &session.realm)
+        .await?
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_CAPABILITY_DEDUPE_SECONDS);
+    // Serialize lookup and child insertion for overlapping RPCs in this head.
+    let shard = session.id.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
+    let _start = st.capability_starts[shard % st.capability_starts.len()].lock().await;
+    let now = clock();
+    if !rerun && let Some((id, age_ms)) = reusable_run(st, session, &pid, name, &key, now, seconds).await? {
+        return reuse_result(st, session, &id, age_ms).await;
+    }
     let direct = match &cap.value.location {
         CapabilityLocation::Worker { worker, folder } => Some(c6_api::Template {
             name: "project-capability".into(),
@@ -379,19 +512,18 @@ pub async fn capability(st: &HeadState, session: &crate::store::SessionRow, p: &
         CapabilityLocation::Template { name } => name.as_str(),
         _ => "project-capability",
     };
-    let input_value = p.get("input").cloned().unwrap_or(json!({}));
-    crate::schema::validate(&cap.value.inputs, &input_value).map_err(|e| bad_request(e.join("; ")))?;
-    let input = json!({"capability":name,"input":p.get("input").cloned().unwrap_or(json!({})),
+    let input = json!({"capability":name,"input":input,
         "result_schema":cap.value.result_schema,
         "result_statuses":["queued","running","infrastructure-failed","product-failed","skipped","unknown","succeeded"]});
     let run_id = uuid::Uuid::now_v7().to_string();
     let template_prompt = crate::prompts::get(st, "project.capability", &session.realm).await;
+    let context_prompt = crate::prompts::get(st, "project.capability_caller_context", &session.realm).await;
+    let runner_prompt = crate::prompts::get(st, "project.capability_runner", &session.realm).await;
     let prompt = format!(
-        "{}\n\nYou are running the '{name}' capability. Perform it directly; do not invoke this capability or delegate a retry of it. \
-         Make at most two direct attempts at the overall procedure in this run, even if other instructions request retries. \
-         If completion is inconclusive or blocked by infrastructure, return one final unknown or infrastructure-failed result \
-         with the evidence; do not start another run. An evidenced product failure remains product-failed.",
+        "{}\n\n{}\n\n{}",
         c6_api::prompts::fill(&template_prompt, &[("invocation", &input.to_string())]),
+        c6_api::prompts::fill(&context_prompt, &[("context", &context.to_string()), ("notes", &notes.to_string())]),
+        c6_api::prompts::fill(&runner_prompt, &[("capability", name)]),
     );
     let on = match &cap.value.location {
         CapabilityLocation::Worker { worker, .. } => worker.as_str(),
@@ -413,37 +545,55 @@ pub async fn capability(st: &HeadState, session: &crate::store::SessionRow, p: &
         description: name,
         call_id: &run_id,
         depth,
-        capability: Some(RunStart { id: run_id.clone(), project: pid, name: name.to_owned(), contract: serde_json::to_string(&contract)? }),
+        capability: Some(RunStart {
+            id: run_id.clone(),
+            project: pid,
+            name: name.to_owned(),
+            contract: serde_json::to_string(&contract)?,
+            created_at: now,
+            caller_context: context.to_string(),
+            input_key: key,
+        }),
     };
     let started = match direct {
         Some(ref template) => crate::templates::start_subagent_with(st, session, &request, template, "").await,
         None => crate::templates::start_subagent(st, session, &request).await,
     };
     match started {
-        Ok((child, _)) => Ok(serde_json::to_value(CapabilityResult {
-            status: CapabilityStatus::Queued,
-            details: json!({"run_id":run_id,"sessions":[child.id],"errors":[]}),
-        })?),
-        Err(error) => Ok(serde_json::to_value(CapabilityResult {
-            status: CapabilityStatus::InfrastructureFailed,
-            details: json!({"error":error.to_string()}),
-        })?),
+        Ok((child, _)) => Ok(json!({"status":CapabilityStatus::Queued,"run_id":run_id,"caller_context":context,
+            "details":{"run_id":run_id,"sessions":[child.id],"errors":[]}})),
+        Err(error) => Ok(json!({"status":CapabilityStatus::InfrastructureFailed,"caller_context":context,
+            "details":{"error":error.to_string()}})),
     }
 }
 
+async fn reuse_result(st: &HeadState, session: &crate::store::SessionRow, run: &str, age_ms: i64) -> anyhow::Result<Value> {
+    let mut result = capability_result(st, session, run).await?;
+    result["reused"] = Value::Bool(true);
+    result["age_ms"] = json!(age_ms);
+    Ok(result)
+}
+
 async fn capability_result(st: &HeadState, parent: &crate::store::SessionRow, run: &str) -> anyhow::Result<Value> {
-    type RunRow = (String, String, String, Option<String>, Option<i64>);
+    type RunRow = (String, String, String, Option<String>, Option<i64>, Option<String>);
     let record: Option<RunRow> = sqlx::query_as(
-        "SELECT child_id, capability, contract, result, end_seq FROM project_capability_runs WHERE id = ? AND parent_id = ?",
+        "SELECT child_id, capability, contract, result, end_seq, caller_context FROM project_capability_runs WHERE id = ? AND parent_id = ?",
     )
     .bind(run)
     .bind(&parent.id)
     .fetch_optional(&st.store.pool)
     .await?;
-    let (child_id, name, snapshot, saved, end_seq) = record.ok_or_else(|| not_found("no capability run owned by this session"))?;
+    let (child_id, name, snapshot, saved, end_seq, context) = record.ok_or_else(|| not_found("no capability run owned by this session"))?;
+    let evidence = |mut value: Value| -> anyhow::Result<Value> {
+        value["run_id"] = json!(run);
+        if let Some(context) = &context {
+            value["caller_context"] = serde_json::from_str(context)?;
+        }
+        Ok(value)
+    };
     let child = st.store.session(&child_id).await?.filter(|s| s.realm == parent.realm).ok_or_else(|| not_found("no capability session"))?;
     if let Some(saved) = saved {
-        return Ok(serde_json::from_str(&saved)?);
+        return evidence(serde_json::from_str(&saved)?);
     }
     let contract: ProjectContract = serde_json::from_str(&snapshot)?;
     let cap =
@@ -509,9 +659,9 @@ async fn capability_result(st: &HeadState, parent: &crate::store::SessionRow, ru
         // Concurrent readers must observe the same first terminal result.
         let saved: String =
             sqlx::query_scalar("SELECT result FROM project_capability_runs WHERE id = ?").bind(run).fetch_one(&st.store.pool).await?;
-        return Ok(serde_json::from_str(&saved)?);
+        return evidence(serde_json::from_str(&saved)?);
     }
-    Ok(value)
+    evidence(value)
 }
 
 /// Capture results at the durable end hook, before later messages can change

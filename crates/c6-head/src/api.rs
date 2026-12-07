@@ -89,6 +89,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/settings/web-search", get(get_web_search).put(put_web_search))
         .route("/api/v1/settings/brief", get(get_brief).put(put_brief))
         .route("/api/v1/settings/subagent-limits", get(get_subagent_limits).put(put_subagent_limits))
+        .route("/api/v1/settings/capability-dedupe-seconds", get(get_capability_dedupe_seconds).put(put_capability_dedupe_seconds))
         .route("/api/v1/settings/claude-code-tools", get(get_claude_code_tools).put(put_claude_code_tools))
         .route("/api/v1/settings/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/api/v1/settings/commands", get(get_commands_setting).put(put_commands))
@@ -1723,6 +1724,7 @@ fn per_realm_key(name: &str) -> ApiResult<&'static str> {
         "web-search" => Ok(crate::sessions::WEB_SEARCH),
         "assistant" => Ok(crate::assistant::SETTING),
         "subagent-limits" => Ok(crate::sessions::SUBAGENT_LIMITS),
+        "capability-dedupe-seconds" => Ok(crate::project_contract::CAPABILITY_DEDUPE_SECONDS),
         "claude-code-tools" => Ok(crate::sessions::CLAUDE_CODE_TOOLS),
         "brief" => Ok(crate::memex::BRIEF),
         "work" => Ok(crate::work::SETTING),
@@ -2358,6 +2360,17 @@ async fn put_claude_code_tools(State(st): State<Arc<HeadState>>, Json(t): Json<a
 
 async fn get_subagent_limits(State(st): State<Arc<HeadState>>) -> ApiResult<Json<api::SubagentLimits>> {
     Ok(Json(crate::sessions::subagent_limits(&st, None).await?))
+}
+
+async fn get_capability_dedupe_seconds(State(st): State<Arc<HeadState>>) -> ApiResult<Json<u32>> {
+    use crate::project_contract::{CAPABILITY_DEDUPE_SECONDS, DEFAULT_CAPABILITY_DEDUPE_SECONDS};
+    let raw = st.store.setting(CAPABILITY_DEDUPE_SECONDS).await?;
+    Ok(Json(raw.and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_CAPABILITY_DEDUPE_SECONDS)))
+}
+
+async fn put_capability_dedupe_seconds(State(st): State<Arc<HeadState>>, Json(seconds): Json<u32>) -> ApiResult<StatusCode> {
+    st.store.set_setting(crate::project_contract::CAPABILITY_DEDUPE_SECONDS, &seconds.to_string()).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn put_subagent_limits(State(st): State<Arc<HeadState>>, Json(l): Json<api::SubagentLimits>) -> ApiResult<StatusCode> {

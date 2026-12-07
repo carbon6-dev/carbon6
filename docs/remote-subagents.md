@@ -88,11 +88,13 @@ The oneshot is fulfilled by a new head→worker `SessionCommand`, **`DelegationE
 - `template`: the name of a subagent template from the list in the tool's description;
 - `on`: which of the template's workers, hosts or SSH targets, when it names several.
 
-With `template` set, `subagent_type`, `connection`, `model` and `effort` are refused, because the template fixes them. Why extend `Task` rather than add a tool? Starting a subagent is what `Task` means, `SendMessage` already continues it, and this way Claude Code sessions get it for free through `mcp__carbon6__Task`. The weaker-model argument from docs/subagents.md §6 is about a tool that can both start and resume. Adding a placement choice to "start" is a different case.
+With `template` set, omit `role`, `subagent_type`, `connection`, `model` and `effort`. A topology lead or role can call an authorized template. The child is external to the topology: it uses its own session permissions, not the caller's role capabilities, and does not count as a role or join the caller's batch board. The existing `remote` spawn metadata identifies the template and its target. This does not bypass template authorization or ordinary tree limits.
+
+Why extend `Task` rather than add a tool? Starting a subagent is what `Task` means, `SendMessage` already continues it, and this way Claude Code sessions get it for free through `mcp__carbon6__Task`. The weaker-model argument from docs/subagents.md §6 is about a tool that can both start and resume. Adding a placement choice to "start" is a different case.
 
 **The list.** The head sends the realm's subagent templates in the spec (`CreateSession.subagent_templates_json`, like `subagent_connections_json`): name, description, where it runs (`worker-b:~/src/infra`, worktree or not), connection·model, and the choices for `on`. The tool's description lists them. A session keeps its list, like its connections. A template that was edited or deleted since then is resolved fresh at call time, and the error lists the current ones.
 
-`template_start` stays as it is, for fire-and-forget and fleets.
+`template_start` stays as it is, for fire-and-forget and fleets. It remains unavailable to topology sessions.
 
 **Claude Code parents** stay foreground only (docs/subagents.md §14), so a Claude Code session waits for its remote child within its turn. Native parents may use `run_in_background`.
 

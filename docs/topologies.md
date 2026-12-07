@@ -314,11 +314,17 @@ default when work is independent. Every call obeys the existing tree-wide
 subagent concurrency and depth settings.
 
 Unlabelled descendants inherit the caller's restrictions; a non-lead role
-cannot delegate broader permissions to itself. Role Tasks do not combine with
-named-agent or remote-template Tasks. An own-worktree role on an unsupported
+cannot give a local role Task broader permissions. Role Tasks do not combine
+with named-agent or remote-template Tasks. An own-worktree role on an unsupported
 remote place fails explicitly rather than silently sharing the parent's tree.
-The standalone template-start path is also refused for topology sessions;
-read-only roles do not receive writable kit tools.
+Read-only roles do not receive writable kit tools.
+
+Leads and roles can also delegate through `Task` using an authorized template,
+for example `template: "document-check"` with no `role`. This is an external
+delegation: the child is linked to the call but does not join the topology,
+count as one of its roles, or inherit role capabilities. The template's own
+session permissions and the usual template authorization and tree limits apply.
+The standalone `template_start` path is still refused for topology sessions.
 
 A role needs `may_build` to run classified build commands and to record
 integration builds and results. The deny-only guard recognizes common Cargo,

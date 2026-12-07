@@ -44,7 +44,7 @@ impl Tool for Capability {
         };
         match head.call("session.capability", input.clone()).await {
             Ok(v) => {
-                if let Some(run) = v["details"]["run_id"].as_str().or_else(|| input["run_id"].as_str()) {
+                if let Some(run) = v["run_id"].as_str().or_else(|| v["details"]["run_id"].as_str()).or_else(|| input["run_id"].as_str()) {
                     ctx.session.background.observe_capability_result(
                         run,
                         input["name"].as_str().unwrap_or("Project capability"),
@@ -99,7 +99,7 @@ mod tests {
         ctx.session.set_head(Some(Arc::new(ExpectedCall(
             input.clone(),
             Ok(json!({
-                "status":"queued","details":{"run_id":"run-a","sessions":["child-a"]}
+                "status":"queued","run_id":"run-a","details":{"run_id":"other-id","sessions":["child-a"]}
             })),
         ))));
         assert!(!Capability::new(false).call(&ctx, input).await.is_error);
@@ -112,7 +112,12 @@ mod tests {
         assert_eq!(changes.iter().filter(|e| e.notify).count(), 1);
         assert!(changes.iter().any(|e| e.state == crate::TaskState::Subscription && e.output.contains("phase:running")));
         assert!(!wait.call(&ctx, json!({"capability_run":"run-a","until":"failure","timeout":60})).await.is_error);
-        ctx.session.background.observe_capability_result("run-a", "widget", "product-failed", "Schema-validated failure");
+        let status_query = json!({"run_id":"run-a"});
+        let terminal = json!({"status":"product-failed","run_id":"run-a","details":{"finding":"Schema-validated failure"}});
+        ctx.session.set_head(Some(Arc::new(ExpectedCall(status_query.clone(), Ok(terminal.clone())))));
+        let result = Capability::new(false).call(&ctx, status_query).await;
+        assert!(!result.is_error);
+        assert_eq!(serde_json::from_str::<Value>(&result.content).unwrap(), terminal);
         let changes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(changes.iter().filter(|e| e.notify).count(), 1, "terminal phase must not add a second wake");
         assert!(changes.iter().any(|e| e.state == crate::TaskState::Failed && e.exit_code.is_none()));

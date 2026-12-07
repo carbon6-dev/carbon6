@@ -105,6 +105,76 @@ async fn ci_run_fixture(st: &HeadState) -> (String, ProjectContract) {
 }
 
 #[tokio::test]
+async fn capability_reuses_an_active_or_completed_run_only_for_matching_recent_input() {
+    let (_dir, head, _mock, _work) = routing_fixture().await;
+    let st = &head.state;
+    let (project, _) = ci_run_fixture(st).await;
+    let parent = st.store.session("session").await.unwrap().unwrap();
+    let checkout = json!({"cwd":"/work/product","origin":"github.com/example-org/product","branch":"main","sha":"abc"});
+    let context = contract::caller_context(&parent, &project, "Widget", &checkout);
+    assert_eq!(context["repository"], "github.com/example-org/product");
+    assert_eq!(context["session_id"], "session");
+    assert_eq!(context["project_id"], project);
+    let key = contract::input_key(&json!({}), &json!("Check the latest result."), &context);
+    sqlx::query("UPDATE project_capability_runs SET created_at = 1000, input_key = ?, caller_context = ? WHERE id = ?")
+        .bind(key)
+        .bind(context.to_string())
+        .bind(CI_RUN)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET status = 'running' WHERE id = ?").bind(CI_CHILD).execute(&st.store.pool).await.unwrap();
+
+    let request = json!({"name":CI_CAPABILITY,"input":{"rerun":false,"notes":"Check the latest result."},"caller_context":checkout});
+    let running = contract::capability_at(st, &parent, &request, || 2000).await.unwrap();
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["run_id"], CI_RUN);
+    assert_eq!(running["reused"], true);
+    assert_eq!(running["age_ms"], 1000);
+    assert_eq!(running["caller_context"], context);
+
+    sqlx::query("UPDATE project_capability_runs SET result = ? WHERE id = ?")
+        .bind(r#"{"status":"succeeded","details":{}}"#)
+        .bind(CI_RUN)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+    let mut request = request;
+    request["input"].as_object_mut().unwrap().remove("rerun");
+    let completed = contract::capability_at(st, &parent, &request, || 601000).await.unwrap();
+    assert_eq!(completed["run_id"], CI_RUN);
+    assert_eq!(completed["reused"], true);
+    assert_eq!(completed["age_ms"], 600000);
+    assert_eq!(completed["status"], "succeeded");
+    assert_eq!(completed["details"], json!({}));
+
+    let mut changed = request.clone();
+    changed["caller_context"]["sha"] = json!("def");
+    let mut forced = request.clone();
+    forced["input"]["rerun"] = json!(true);
+    for (input, now) in [(&changed, 2000), (&forced, 2000), (&request, 601001)] {
+        let fresh = contract::capability_at(st, &parent, input, || now).await.unwrap();
+        assert!(fresh.get("reused").is_none());
+        // A new attempt reaches placement, which fails because the fixture has no template.
+        assert_eq!(fresh["status"], "infrastructure-failed");
+        assert!(fresh["details"]["error"].as_str().unwrap().contains(CI_CHILD));
+    }
+
+    let mut unknown = request.clone();
+    unknown["input"]["repository"] = json!("example-org/product");
+    let err = contract::capability_at(st, &parent, &unknown, || 2000).await.unwrap_err().to_string();
+    assert!(err.contains("repository") && err.contains("accepted fields: notes, rerun"));
+    let mut too_long = request.clone();
+    too_long["input"]["notes"] = json!("é".repeat(2001));
+    let err = contract::capability_at(st, &parent, &too_long, || 2000).await.unwrap_err().to_string();
+    assert!(err.contains("notes") && err.contains("2000"));
+    let listed = contract::capability(st, &parent, &json!({"action":"list"})).await.unwrap();
+    assert_eq!(listed["capabilities"][0]["value"]["inputs"]["properties"]["notes"]["maxLength"], 2000);
+    assert_eq!(listed["capabilities"][0]["value"]["inputs"]["properties"]["rerun"]["type"], "boolean");
+    head.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn capability_run_scope_hides_its_own_capability_and_rejects_reentry() {
     let (_dir, head, _mock, _work) = routing_fixture().await;
     let st = &head.state;
@@ -129,13 +199,14 @@ async fn capability_run_scope_hides_its_own_capability_and_rejects_reentry() {
         assert_eq!(spec.running_capabilities, names, "{id}");
         let effective: ProjectContract = serde_json::from_str(spec.project_contract_json.as_deref().unwrap()).unwrap();
         let (expected, prompt) = if running { (&filtered, &filtered_prompt) } else { (&accepted, &full_prompt) };
-        assert_eq!(&effective, expected, "{id}");
+        let expected_worker: ProjectContract = serde_json::from_str(&contract::worker_json(expected).unwrap()).unwrap();
+        assert_eq!(effective, expected_worker, "{id}");
         assert_eq!(spec.project_contract_prompt.as_ref(), Some(prompt), "{id}");
         let ci_reminders = if running { vec![] } else { vec![CI_CAPABILITY.to_owned()] };
         assert_eq!(effective.reminders("gh run view"), ci_reminders, "{id}");
         assert_eq!(effective.reminders("widget-check"), [OTHER_CAPABILITY.to_owned()], "{id}");
         let list = contract::capability(st, &row, &json!({"action":"list"})).await.unwrap();
-        assert_eq!(list, json!({"version":expected.version,"capabilities":expected.content.capabilities}), "{id}");
+        assert_eq!(list, json!({"version":effective.version,"capabilities":effective.content.capabilities}), "{id}");
         if running {
             let err = contract::capability(st, &row, &json!({"name":CI_CAPABILITY,"input":{}})).await.unwrap_err();
             assert!(

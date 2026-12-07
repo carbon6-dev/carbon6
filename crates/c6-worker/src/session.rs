@@ -2687,6 +2687,7 @@ impl SessionManager {
                     session_id: session_id.to_owned(),
                     on_behalf_of: on_behalf_of.clone(),
                     inherited: Some(inherited),
+                    tools: Arc::downgrade(&session_tools),
                 }) as Arc<dyn c6_tools::HeadCaller>
             }));
         } else {
@@ -2695,6 +2696,7 @@ impl SessionManager {
                 session_id: session_id.to_owned(),
                 on_behalf_of: on_behalf_of.clone(),
                 inherited: None,
+                tools: Arc::downgrade(&session_tools),
             })));
         }
         if parent.is_none() || parent_claude_code || started.tool_profile == crate::claude_code::PROFILE {
@@ -10446,11 +10448,21 @@ struct SessionHead {
     session_id: String,
     on_behalf_of: String,
     inherited: Option<Arc<dyn c6_tools::HeadCaller>>,
+    // SessionTools owns this HeadCaller, so this back-reference must be weak.
+    tools: std::sync::Weak<SessionTools>,
 }
 
 #[async_trait::async_trait]
 impl c6_tools::HeadCaller for SessionHead {
     async fn call(&self, method: &str, mut params: serde_json::Value) -> Result<serde_json::Value, String> {
+        if method == "session.capability" {
+            // Capture before any delegation to an inherited HeadCaller. Both
+            // the workspace and the run's owning session must be the caller's.
+            let tools = self.tools.upgrade();
+            let mut params = capability_call_params(params, tools.as_deref()).await;
+            params["session_id"] = serde_json::json!(self.session_id);
+            return self.link.call(method, params).await.map_err(|e| format!("{e:#}"));
+        }
         // Permission-sensitive calls use the actual subagent, not the lead
         // on whose behalf realm-wide helpers normally act.
         let caller = if matches!(
@@ -10469,6 +10481,186 @@ impl c6_tools::HeadCaller for SessionHead {
         }
         params["session_id"] = serde_json::json!(caller);
         self.link.call(method, params).await.map_err(|e| format!("{e:#}"))
+    }
+}
+
+async fn capability_call_params(mut params: serde_json::Value, tools: Option<&SessionTools>) -> serde_json::Value {
+    if !params.is_object() {
+        params = serde_json::json!({});
+    }
+    let fields = params.as_object_mut().expect("capability params are an object");
+    fields.remove("caller_context");
+    // List and run-status queries don't start a run and don't need to probe Git.
+    if fields.get("run_id").and_then(serde_json::Value::as_str).is_none()
+        && fields.get("action").and_then(serde_json::Value::as_str) != Some("list")
+        && fields.get("name").and_then(serde_json::Value::as_str).is_some()
+    {
+        fields.insert("caller_context".into(), capability_caller_context(tools).await);
+    }
+    params
+}
+
+// Fixed read-only commands; no model-supplied args or shell interpolation.
+const CAPABILITY_GIT_QUERIES: [&[&str]; 3] =
+    [&["remote", "get-url", "origin"], &["symbolic-ref", "--quiet", "HEAD"], &["rev-parse", "--verify", "HEAD"]];
+const CAPABILITY_CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn capability_caller_context(tools: Option<&SessionTools>) -> serde_json::Value {
+    let cwd = tools.map(SessionTools::cwd);
+    let mut git = [String::new(), String::new(), String::new()];
+    if let Some(cwd) = &cwd {
+        if let Some(ssh) = tools.and_then(SessionTools::ssh) {
+            // Run all lookups in one SSH call; frame missing values as empty
+            // fields. Never probe the worker's own filesystem as a fallback.
+            let mut script = format!("cd {} && {{\n", c6_tools::remote::quote(&cwd.to_string_lossy()));
+            for args in CAPABILITY_GIT_QUERIES {
+                script.push_str(&format!("value=$(git {} 2>/dev/null) || value=; printf '%s\\000' \"$value\"\n", args.join(" ")));
+            }
+            script.push('}');
+            if let Ok((0, stdout, _)) = ssh.run(&script, b"", CAPABILITY_CONTEXT_TIMEOUT).await {
+                let mut parts = stdout.split(|&b| b == 0);
+                if let (Some(origin), Some(branch), Some(sha), Some(end), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+                    && end.is_empty()
+                {
+                    git = [origin, branch, sha].map(|value| std::str::from_utf8(value).unwrap_or_default().to_owned());
+                }
+            }
+        } else {
+            let read = |args: &'static [&'static str]| async move {
+                let out = c6_tools::process::session_command("git")
+                    .current_dir(cwd)
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await;
+                match out {
+                    Ok(out) if out.status.success() => String::from_utf8(out.stdout).unwrap_or_default(),
+                    _ => String::new(),
+                }
+            };
+            if let Ok((origin, branch, sha)) = tokio::time::timeout(CAPABILITY_CONTEXT_TIMEOUT, async {
+                tokio::join!(read(CAPABILITY_GIT_QUERIES[0]), read(CAPABILITY_GIT_QUERIES[1]), read(CAPABILITY_GIT_QUERIES[2]))
+            })
+            .await
+            {
+                git = [origin, branch, sha];
+            }
+        }
+    }
+    let [origin, branch, sha] = git.each_ref().map(|s| s.trim_end_matches('\n'));
+    let branch = branch.strip_prefix("refs/heads/").filter(|b| !b.is_empty() && !b.chars().any(char::is_control));
+    let sha = (matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha);
+    serde_json::json!({"cwd": cwd.as_deref().and_then(Path::to_str), "origin": capability_origin(origin), "branch": branch, "sha": sha})
+}
+
+/// Normalize known transports to the same host/path form as repo labels.
+/// Never fall back to emitting an unparsed URL, authority, or helper command.
+fn capability_origin(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return None;
+    }
+    let raw = raw.split(['?', '#']).next()?;
+    let (host, path) = if let Some((scheme, rest)) = raw.split_once("://") {
+        let url = reqwest::Url::parse(raw).ok()?;
+        match scheme.to_ascii_lowercase().as_str() {
+            "https" | "http" | "ssh" | "git" | "git+ssh" if !rest.starts_with('/') => {
+                (Some(url.host_str()?.to_ascii_lowercase()), url.path().to_owned())
+            }
+            "file" if url.host_str().is_none() && url.path().starts_with('/') => (None, url.path().to_owned()),
+            _ => return None,
+        }
+    } else if let Some((authority, path)) = raw.split_once(':').filter(|(a, _)| !a.contains('/')) {
+        let host = authority.rsplit('@').next()?;
+        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) || path.starts_with(':') {
+            return None;
+        }
+        (Some(host.to_ascii_lowercase()), path.to_owned())
+    } else {
+        (None, raw.to_owned())
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let path = if host.is_some() { path.trim_start_matches('/') } else { path };
+    if path.is_empty() || path.contains('@') {
+        return None;
+    }
+    Some(host.map_or_else(|| path.to_owned(), |host| format!("{host}/{path}")))
+}
+
+#[cfg(test)]
+mod capability_context_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn origin_strips_url_credentials_and_drops_ambiguous_transports() {
+        for raw in [
+            "https://username:password@EXAMPLE.test/owner/widget.git?access_token=secret#fragment",
+            "ssh://username@EXAMPLE.test:2222/owner/widget.git/",
+            "username@EXAMPLE.test:owner/widget.git",
+        ] {
+            assert_eq!(capability_origin(raw).as_deref(), Some("example.test/owner/widget"));
+        }
+        assert_eq!(capability_origin("/srv/git/widget.git").as_deref(), Some("/srv/git/widget"));
+        for raw in [
+            "ext::not-a-url",
+            "unknown://name:secret@example.test/owner/widget",
+            "https:///example.test/owner/widget",
+            "https://username:secret",
+        ] {
+            assert_eq!(capability_origin(raw), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_replaces_claimed_context_and_leaves_capability_input_intact() {
+        let claimed = json!({"cwd":"/fake","sha":"not-a-commit"});
+        let start =
+            capability_call_params(json!({"name":"widget","input":{"caller_context":claimed},"caller_context":claimed}), None).await;
+        assert_eq!(start["caller_context"], json!({"cwd":null,"origin":null,"branch":null,"sha":null}));
+        assert_eq!(start["input"]["caller_context"], claimed);
+        for request in [json!({"name":"widget","action":"list"}), json!({"name":"widget","run_id":"run-a"})] {
+            let mut spoofed = request.clone();
+            spoofed["caller_context"] = claimed.clone();
+            assert_eq!(capability_call_params(spoofed, None).await, request);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_repository_cwd_does_not_inherit_worker_git_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("missing-directory");
+        let tools = SessionTools::new(cwd.clone());
+        assert_eq!(capability_caller_context(Some(&tools)).await, json!({"cwd":cwd,"origin":null,"branch":null,"sha":null}));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_context_reads_current_remote_cwd_and_full_sha() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("fake-ssh");
+        let cwd = "/remote/widget's workspace";
+        let sha = "0a".repeat(20);
+        // The final argument to ssh is the command line. Match the quoted
+        // relocated cwd exactly and return the outputs as if it ran there.
+        let script = format!(
+            "#!/bin/sh\nfor arg do last=\"$arg\"; done\ncase \"$last\" in\n{}*) printf '%s\\000' 'git@example.test:owner/widget.git' 'refs/heads/feature/widget' '{sha}' ;;\n*) exit 1 ;;\nesac\n",
+            c6_tools::remote::quote(&format!("cd {} && {{", c6_tools::remote::quote(cwd))),
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ssh = Arc::new(c6_tools::remote::SshHost::new("example.test", "/remote").with_program(&program));
+        let tools = SessionTools::with_ssh("/remote/initial".into(), Some(ssh));
+        tools.relocate(cwd.into());
+        assert_eq!(
+            capability_caller_context(Some(&tools)).await,
+            json!({"cwd":cwd,"origin":"example.test/owner/widget","branch":"feature/widget","sha":sha})
+        );
     }
 }
 
