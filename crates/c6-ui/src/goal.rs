@@ -49,8 +49,9 @@ pub fn GoalStrip(session: String, top_level: bool, updates_busy: RwSignal<bool>,
             return None;
         }
         let (words, frame) = goal.as_ref().map_or_else(|| (String::new(), QUIET_FRAME), standing);
+        let goal_attribute = goal.as_ref().map(|_| "");
         Some(view! {
-            <div class=format!("rounded-lg border px-2 py-1.5 text-sm {frame}") data-goal=goal.as_ref().map(|_| "")>
+            <div class=format!("rounded-lg border px-2 py-1.5 text-sm {frame}") data-goal=goal_attribute>
                 {goal.map(|g| {
                     let state = g.state.clone();
                     let detail = match state.as_str() {

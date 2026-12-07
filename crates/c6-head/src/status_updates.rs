@@ -85,7 +85,9 @@ async fn last_message(tx: &mut SqliteConnection, id: &str, now: i64, step: i64) 
     for row in rows {
         let event = SessionEvent::decode(row.get::<Vec<u8>, _>("data").as_slice())?;
         if let Some(session_event::Kind::Assistant(a)) = event.kind
-            && a.blocks.iter().any(|b| matches!(&b.block, Some(content_block::Block::Text(t)) if !t.trim().is_empty()))
+            && a.blocks.iter().any(
+                |b| matches!(&b.block, Some(content_block::Block::Text(t) | content_block::Block::Narration(t)) if !t.trim().is_empty()),
+            )
         {
             return Ok(Some(row.get("ts")));
         }
@@ -184,7 +186,47 @@ async fn tick(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{interval, next_tick};
+    use super::{interval, last_message, next_tick};
+    use c6_proto::{AssistantMessage, ContentBlock, SessionEvent, content_block, session_event};
+    use prost::Message;
+    use sqlx::{Connection, SqliteConnection};
+
+    #[tokio::test]
+    async fn recent_reply_text_or_narration_skips_a_tick_but_private_thinking_does_not() {
+        // Only the persisted event projection this read consumes; no worker or
+        // alternate skip algorithm. Check protobuf decoding and the SQL window.
+        let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE events (session_id TEXT, seq INTEGER, ts INTEGER, data BLOB)").execute(&mut db).await.unwrap();
+        let now = 900_000;
+        let step = interval(5).unwrap();
+        for (i, block, ts, expected) in [
+            (0, content_block::Block::Text("A reply".into()), 800_000, Some(800_000)),
+            (1, content_block::Block::Narration("A narration-only reply".into()), 800_000, Some(800_000)),
+            (2, content_block::Block::Thinking("Private reasoning".into()), 800_000, None),
+            (3, content_block::Block::Text(" \n".into()), 800_000, None),
+            (4, content_block::Block::Narration(" \n".into()), 800_000, None),
+            (5, content_block::Block::Text("An old reply".into()), 750_000, None),
+        ] {
+            let id = format!("synthetic-{i}");
+            let event = SessionEvent {
+                kind: Some(session_event::Kind::Assistant(AssistantMessage {
+                    blocks: vec![ContentBlock { block: Some(block), ..Default::default() }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            sqlx::query("INSERT INTO events (session_id, seq, ts, data) VALUES (?, 1, ?, ?)")
+                .bind(&id)
+                .bind(ts)
+                .bind(event.encode_to_vec())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            let recent = last_message(&mut db, &id, now, step).await.unwrap();
+            assert_eq!(recent, expected);
+            assert_eq!(next_tick(now, step, recent).1, expected.is_none());
+        }
+    }
 
     #[test]
     fn interval_bounds() {

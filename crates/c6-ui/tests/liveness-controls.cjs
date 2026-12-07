@@ -70,8 +70,83 @@ async function childStrip(browser, origin, width) {
   });
   try {
     assert.equal(await f.page.locator('[data-keep-going]').count(), 0, 'subagents do not offer a top-level-only toggle');
+    assert.equal(await f.page.locator('[data-session-updates]').count(), 0, 'subagents do not offer scheduled updates');
     assert.deepEqual(f.errors, []);
   } finally { await f.context.close(); }
+}
+
+async function updates(browser, origin, width) {
+  const writes = [];
+  const goal = { text: 'Finish the synthetic task', state: 'active', turns: 2, max_turns: 10,
+    deadline: 2000000000000, why: '', left: 'Run the remaining checks', created_at: 1, updated_at: 1 };
+  let schedule = { every_minutes: 30, next_due_at: 1900000000000, last_update_at: null };
+  let arrived, release, reject = false;
+  const pending = () => new Promise(resolve => { arrived = resolve; });
+  const f = await fixture(browser, origin, { width, height: 1000 }, 'light', motion, () => {}, {}, {
+    ready: 'textarea', instrumentation: false,
+    setup: async ({ context }) => {
+      await context.route('**/api/v1/sessions/parent', route => route.fulfill({ json: {
+        session: { ...session(), goal, updates: schedule }, worker_name: 'Fixture', worker_online: true, queued: [],
+      } }));
+      await context.route('**/api/v1/sessions/parent/keep-going', route => route.fulfill({
+        json: { enabled: false, state: 'ready', why: '', left: '' },
+      }));
+      await context.route('**/api/v1/sessions/parent/updates', async route => {
+        const method = route.request().method();
+        if (method === 'GET') return route.fulfill({ json: schedule });
+        const body = method === 'PUT' ? route.request().postDataJSON() : null;
+        writes.push({ method, body });
+        if (reject) return route.fulfill({ status: 400, json: { error: 'Fixture updates rejected' } });
+        await new Promise(resolve => { release = resolve; arrived(); });
+        schedule = method === 'DELETE' ? null : { ...schedule, every_minutes: body.every_minutes };
+        return route.fulfill(method === 'DELETE' ? { status: 204 } : { json: schedule });
+      });
+    },
+  });
+  try {
+    const page = f.page, area = page.locator('textarea').first();
+    // The strip reads the live session list, not the detail endpoint.
+    await f.setState('idle', { goal, updates: schedule });
+    const strip = page.locator('[data-session-updates]');
+    await strip.getByRole('status').filter({ hasText: 'updates every 30 min' }).waitFor();
+    await page.locator('[data-goal]').getByText(goal.text, { exact: true }).waitFor();
+    const bounds = await strip.boundingBox();
+    assert(bounds.x >= 0 && bounds.x + bounds.width <= width + 1, 'updates and goal fit the viewport');
+    await area.fill('/updates 4');
+    await page.getByRole('button', { name: /^Send(?: \(Enter\))?$/ }).click();
+    await page.getByText('Use /updates with 5–720 minutes', { exact: false }).waitFor();
+    assert.equal(await area.inputValue(), '/updates 4');
+    assert.equal(writes.length, 0);
+    let request = pending();
+    await area.fill('/updates 15');
+    await page.getByRole('button', { name: /^Send(?: \(Enter\))?$/ }).click();
+    await request;
+    assert.equal(await strip.getByRole('button', { name: 'Turn off periodic updates' }).isDisabled(), true);
+    // An in-flight settings response cannot erase newer composer input.
+    await area.fill('Keep this unsent text');
+    release();
+    await f.setState('idle', { goal, updates: { ...schedule, every_minutes: 15 } });
+    await strip.getByText('updates every 15 min', { exact: false }).waitFor();
+    assert.equal(await area.inputValue(), 'Keep this unsent text');
+    reject = true;
+    await strip.getByRole('button', { name: 'Turn off periodic updates' }).click();
+    await page.getByText('Fixture updates rejected', { exact: false }).waitFor();
+    assert.equal(await strip.getByRole('button', { name: 'Turn off periodic updates' }).isEnabled(), true);
+    reject = false;
+    request = pending();
+    await strip.getByRole('button', { name: 'Turn off periodic updates' }).click();
+    await request;
+    release();
+    await f.setState('idle', { goal, updates: null });
+    await strip.waitFor({ state: 'detached' });
+    await page.locator('[data-goal]').getByText(goal.text, { exact: true }).waitFor();
+    assert.equal(await area.inputValue(), 'Keep this unsent text');
+    assert.deepEqual(writes, [{ method: 'PUT', body: { every_minutes: 15 } },
+      { method: 'DELETE', body: null }, { method: 'DELETE', body: null }]);
+    assert(!f.requests.some(request => /^POST .*\/(messages|interrupt)$/.test(request)), 'updates do not inject ordinary input or interrupt');
+    assert(!f.consoleMessages.some(message => /bad live event/.test(message.text)), 'live goal/update rows must decode');
+    assert.deepEqual(f.errors, []);
+  } finally { if (release) release(); await f.context.close(); }
 }
 
 async function settings(browser, origin, width) {
@@ -121,6 +196,7 @@ async function settings(browser, origin, width) {
       for (const width of [1440, 390]) {
         await within(`${engine} keep going ${width}`, () => strip(browser, origin, width));
         await within(`${engine} subagent controls ${width}`, () => childStrip(browser, origin, width));
+        await within(`${engine} periodic updates and goal ${width}`, () => updates(browser, origin, width));
         await within(`${engine} idle settings ${width}`, () => settings(browser, origin, width));
       }
     } finally { await browser.close(); }
