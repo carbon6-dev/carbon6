@@ -266,6 +266,18 @@ message SessionLiveness {
   int64 keep_warm_next_ms = 10;
   // Idle dependency: background, schedule, user, or nothing; empty while active or unknown.
   string waiting_on = 11;
+  // Absent on older workers. Unknown process health still counts here.
+  optional uint32 non_stalled_background_processes = 12;
+  repeated ProcessLivenessIncident process_incidents = 13;
+  bool waiting_on_background = 14;
+}
+
+message ProcessLivenessIncident {
+  string task_id = 1;
+  string incident_id = 2;
+  string kind = 3;
+  int64 stalled_since_ms = 4;
+  string evidence = 5;
 }
 
 enum SessionActorState {

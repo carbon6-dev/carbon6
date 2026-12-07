@@ -572,6 +572,8 @@ async fn create_assistant_with_origin(
         base_prompt: crate::assistant::prompt(st, &req.context, &realm).await,
         keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
         background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
+        liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
+        liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
         labels,
         notice_quiet_seconds: limits.notice_quiet_seconds,
         notice_max_wait_seconds: limits.notice_max_wait_seconds,
@@ -963,6 +965,8 @@ async fn session_config(
         claude_code_trim_at: limits.claude_code_trim_at,
         keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
         background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
+        liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
+        liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
         session_recovery_seconds: limits.session_recovery_seconds,
         disk_recovery_initial_seconds: limits.disk_recovery_initial_seconds,
         disk_recovery_max_seconds: limits.disk_recovery_max_seconds,
@@ -2620,6 +2624,8 @@ pub async fn refresh_notice_limits(st: &HeadState, worker: Option<WorkerId>) -> 
                 claude_code_trim_at: Some(limits.claude_code_trim_at),
                 keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
                 background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
+                liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
+                liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
             })),
         };
         // Offline sessions receive the latest settings when restored. Do not
@@ -3451,6 +3457,8 @@ pub async fn release_notices(st: &HeadState, session_id: &str) -> anyhow::Result
                 claude_code_trim_at: Some(limits.claude_code_trim_at),
                 keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
                 background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
+                liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
+                liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
             }),
         })),
     };

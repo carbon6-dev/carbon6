@@ -184,6 +184,21 @@ pub const DEFAULTS: &[Prompt] = &[
         default: "Session {{child}} needs attention: {{reason}}. Its recorded work is preserved. Open the session to continue or restart it; check for surviving work before restarting.",
     },
     Prompt {
+        name: "session.liveness_stall",
+        description: "Wake to the owner of a stalled background process. Substitutions: {{child}}, {{task}}, {{kind}}, {{since}}, {{evidence}}.",
+        default: "Background task {{task}} has shown no progress since {{since}}. Evidence: {{evidence}}\nThe process is still running; this is not a task result. Check what it is waiting for and decide whether to keep it running or stop it. Do not poll it or launch duplicate work.",
+    },
+    Prompt {
+        name: "session.liveness_deadlock",
+        description: "Wake to the owner of a background process with evidence of deadlock. Substitutions: {{child}}, {{task}}, {{kind}}, {{since}}, {{evidence}}.",
+        default: "Background task {{task}} appears deadlocked (since {{since}}). Evidence: {{evidence}}\nThe process has not been stopped. Inspect the lock dependency and decide whether to keep the process for inspection or stop it. This is not a task result.",
+    },
+    Prompt {
+        name: "session.liveness_escalate",
+        description: "Wake to an ancestor about an ongoing process incident. Substitutions: {{child}}, {{task}}, {{kind}}, {{since}}, {{evidence}}.",
+        default: "Session {{child}} still has a background process incident ({{kind}}) on task {{task}} since {{since}}. Evidence: {{evidence}}\nThe process is still running. Check with the session that owns it; this is not a completion or permission to stop, restart, or duplicate it.",
+    },
+    Prompt {
         name: "session.subagent_recovery_stuck",
         description: "Notice to the parent agent when its child needs manual journal recovery. Substitutions: {{child}}, {{reason}}.",
         default: "Subagent {{child}} could not recover its session automatically. Its unfinished work is not a result. Its queued messages are held until the user retries or restarts its agent. Reason: {{reason}}",

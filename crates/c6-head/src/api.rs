@@ -2396,6 +2396,9 @@ async fn put_subagent_limits(State(st): State<Arc<HeadState>>, Json(l): Json<api
         (l.liveness_worker_grace_seconds, "the worker reconnection grace period", 3600),
         (l.liveness_model_silence_seconds, "the model silence limit", 86400),
         (l.liveness_tree_silence_seconds, "the session tree silence limit", 86400),
+        (l.liveness_process_sample_seconds, "the background process observation interval", 3600),
+        (l.liveness_process_stall_seconds, "the background process stall limit", 86400),
+        (l.liveness_escalate_seconds, "the background incident escalation interval", 86400),
     ] {
         if !(1..=max).contains(&seconds) {
             return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{label} is 1 to {max} seconds")));

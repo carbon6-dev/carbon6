@@ -355,6 +355,12 @@ fn notice_report(
     backgrounds: &HashMap<&str, &str>,
 ) -> Option<Report> {
     if let Some(n) = notice {
+        if n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "escalate") {
+            // Timestamps, PIDs and output are evidence, not a new failure
+            // signature when the same command stalls again.
+            let source = backgrounds.get(n.task_id.as_str()).copied().unwrap_or(n.title.as_str());
+            return Some(Report { source: normalized(source), body: n.status.clone(), failed: true, peer: false });
+        }
         let task = command_id.strip_prefix("task:").and_then(|id| id.rsplit_once(':'));
         let source = children.get(n.session_id.as_str()).or_else(|| task.and_then(|(id, _)| backgrounds.get(id)));
         let title = if n.title.is_empty() { n.session_id.as_str() } else { n.title.as_str() };
@@ -823,6 +829,7 @@ mod tests {
                     title: title.into(),
                     status: status.into(),
                     markdown: "Worker stopped before an outcome was recorded.".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }));

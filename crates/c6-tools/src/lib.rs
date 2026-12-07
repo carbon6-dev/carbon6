@@ -4,6 +4,7 @@ pub mod agents;
 pub mod api_reference;
 pub mod apps;
 mod background;
+pub use background::progress as process_progress;
 mod bash;
 pub mod batches;
 pub mod browser;

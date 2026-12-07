@@ -35,6 +35,7 @@ mod resource_pressure;
 mod role_guard;
 pub mod role_guard_bridge;
 pub use resource_pressure::Measurement as ResourceMeasurement;
+mod process_liveness;
 pub mod rpc;
 pub mod session;
 mod subagent;
@@ -205,6 +206,7 @@ impl Worker {
             overrides: Default::default(),
             _lock: lock,
         });
+        session::SessionManager::start_process_monitor(&worker);
         // Optional attribution must never replay an old journal on the
         // startup path. Each historical transaction covers at most 128
         // events, releasing the writer between pages for live work.

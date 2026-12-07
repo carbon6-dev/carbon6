@@ -2506,6 +2506,12 @@ pub struct SubagentLimits {
     /// Report pending descendants after this many seconds of tree-wide silence.
     #[serde(default = "default_liveness_tree_silence_seconds")]
     pub liveness_tree_silence_seconds: u32,
+    #[serde(default = "default_liveness_process_sample_seconds")]
+    pub liveness_process_sample_seconds: u32,
+    #[serde(default = "default_liveness_process_stall_seconds")]
+    pub liveness_process_stall_seconds: u32,
+    #[serde(default = "default_liveness_escalate_seconds")]
+    pub liveness_escalate_seconds: u32,
     /// Last-resort ceiling on a chain of messages between sessions (default 50). A send adds
     /// one to the last session message delivered; direct UI or HTTP API
     /// input resets the session's count to 0. Sends beyond this limit are refused.
@@ -2531,6 +2537,9 @@ pub const DEFAULT_LIVENESS_SWEEP_SECONDS: u32 = 30;
 pub const DEFAULT_LIVENESS_WORKER_GRACE_SECONDS: u32 = 30;
 pub const DEFAULT_LIVENESS_MODEL_SILENCE_SECONDS: u32 = 600;
 pub const DEFAULT_LIVENESS_TREE_SILENCE_SECONDS: u32 = 1800;
+pub const DEFAULT_LIVENESS_PROCESS_SAMPLE_SECONDS: u32 = 30;
+pub const DEFAULT_LIVENESS_PROCESS_STALL_SECONDS: u32 = 600;
+pub const DEFAULT_LIVENESS_ESCALATE_SECONDS: u32 = 900;
 pub const DEFAULT_MAX_MESSAGE_HOPS: u32 = 50;
 pub const DEFAULT_MESSAGES_PER_HOUR: u32 = 0;
 
@@ -2648,6 +2657,18 @@ fn default_liveness_tree_silence_seconds() -> u32 {
     DEFAULT_LIVENESS_TREE_SILENCE_SECONDS
 }
 
+fn default_liveness_process_sample_seconds() -> u32 {
+    DEFAULT_LIVENESS_PROCESS_SAMPLE_SECONDS
+}
+
+fn default_liveness_process_stall_seconds() -> u32 {
+    DEFAULT_LIVENESS_PROCESS_STALL_SECONDS
+}
+
+fn default_liveness_escalate_seconds() -> u32 {
+    DEFAULT_LIVENESS_ESCALATE_SECONDS
+}
+
 fn default_subagent_depth() -> u32 {
     DEFAULT_SUBAGENT_DEPTH
 }
@@ -2682,6 +2703,9 @@ impl Default for SubagentLimits {
             liveness_worker_grace_seconds: DEFAULT_LIVENESS_WORKER_GRACE_SECONDS,
             liveness_model_silence_seconds: DEFAULT_LIVENESS_MODEL_SILENCE_SECONDS,
             liveness_tree_silence_seconds: DEFAULT_LIVENESS_TREE_SILENCE_SECONDS,
+            liveness_process_sample_seconds: DEFAULT_LIVENESS_PROCESS_SAMPLE_SECONDS,
+            liveness_process_stall_seconds: DEFAULT_LIVENESS_PROCESS_STALL_SECONDS,
+            liveness_escalate_seconds: DEFAULT_LIVENESS_ESCALATE_SECONDS,
             max_message_hops: DEFAULT_MAX_MESSAGE_HOPS,
             messages_per_hour: DEFAULT_MESSAGES_PER_HOUR,
         }
@@ -2768,6 +2792,9 @@ mod notice_settings_tests {
         assert_eq!(json["liveness_worker_grace_seconds"], 30);
         assert_eq!(json["liveness_model_silence_seconds"], 600);
         assert_eq!(json["liveness_tree_silence_seconds"], 1800);
+        assert_eq!(json["liveness_process_sample_seconds"], 30);
+        assert_eq!(json["liveness_process_stall_seconds"], 600);
+        assert_eq!(json["liveness_escalate_seconds"], 900);
         json["notice_tokens_per_hour"] = 10_000_000_000u64.into();
         assert_eq!(serde_json::from_value::<SubagentLimits>(json).unwrap().notice_tokens_per_hour, 10_000_000_000);
     }

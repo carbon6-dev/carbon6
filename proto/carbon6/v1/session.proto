@@ -358,6 +358,9 @@ message TaskNotice {
   string session_id = 3;
   string status = 4;
   string markdown = 5;
+  string task_id = 6;
+  // A wait settled by this notice, so recovery does not report it missing.
+  string wait_command_id = 7;
 }
 
 message UserMessage {
@@ -716,6 +719,8 @@ message NoticeLimits {
   optional string keep_warm_json = 10;
   // JSON background observation settings. Absent: preserve the current policy.
   optional string background_progress_json = 15;
+  optional uint32 liveness_process_sample_seconds = 16;
+  optional uint32 liveness_process_stall_seconds = 17;
 }
 
 // Sets the session's default for its subagents (unset `model`: the
@@ -896,6 +901,8 @@ message CreateSession {
   optional string topology_prompt = 63;
   // Capability runs in this session's ancestry, resolved by the head from run records.
   repeated string running_capabilities = 64;
+  optional uint32 liveness_process_sample_seconds = 65;
+  optional uint32 liveness_process_stall_seconds = 66;
 }
 
 // How a new git worktree is made: the branch ({{id}} is the session's

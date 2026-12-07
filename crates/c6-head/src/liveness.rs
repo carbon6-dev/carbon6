@@ -225,7 +225,9 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
     // metadata edit or another heartbeat from the same dead incarnation.
     let resolved = sqlx::query(
         "UPDATE liveness_incidents SET resolved_at = ? WHERE resolved_at IS NULL AND EXISTS \
-         (SELECT 1 FROM sessions s WHERE s.id = session_id AND (s.last_seq > liveness_incidents.last_seq \
+         (SELECT 1 FROM sessions s WHERE s.id = session_id AND (\
+          (process_incident_id IS NULL AND s.last_seq > liveness_incidents.last_seq) \
+          OR (process_incident_id IS NOT NULL AND (s.archived != 0 OR s.observed != 0)) \
           OR (liveness_incidents.worker_id IS NOT NULL AND (s.worker_id <> liveness_incidents.worker_id \
               OR s.ownership_epoch <> liveness_incidents.ownership_epoch))))",
     )
@@ -237,26 +239,36 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
         st.attention.changed();
     }
     let mut limits = HashMap::new();
+    let open_processes: HashSet<String> = sqlx::query_scalar(
+        "SELECT DISTINCT session_id FROM liveness_incidents WHERE process_incident_id IS NOT NULL AND resolved_at IS NULL",
+    )
+    .fetch_all(st.store.pool())
+    .await?
+    .into_iter()
+    .collect();
     for s in &sessions {
         if let std::collections::hash_map::Entry::Vacant(entry) = limits.entry(s.realm.clone()) {
             entry.insert(crate::sessions::subagent_limits(st, Some(&s.realm)).await?);
+        }
+        let l = &limits[&s.realm];
+        let Ok(worker) = s.worker_id.parse::<WorkerId>() else { continue };
+        let stamp = st.registry.connection_stamp(worker);
+        let current = evidence
+            .get(&s.id)
+            .filter(|e| e.worker == worker && Some(e.connection) == stamp.live && e.report.ownership_epoch as i64 == s.ownership_epoch);
+        if let Some(e) = current.filter(|e| open_processes.contains(&s.id) || !e.report.process_incidents.is_empty()) {
+            reconcile_processes(st, s, e, l.liveness_escalate_seconds, now).await?;
         }
         let waiting =
             matches!(s.status.as_str(), "running" | "waiting") || s.notices_proceeding || pending.contains(&s.id) || tasks.contains(&s.id);
         if !waiting {
             continue;
         }
-        let l = &limits[&s.realm];
-        let worker: WorkerId = s.worker_id.parse()?;
-        let stamp = st.registry.connection_stamp(worker);
         let mut checked_evidence = None;
-        let cause = if let Some(connection) = stamp.live {
+        let cause = if stamp.live.is_some() {
             st.liveness.disconnected.lock().unwrap().remove(&worker);
             // Reports from superseded connections/owners cannot certify work.
-            let e = evidence
-                .get(&s.id)
-                .filter(|e| e.worker == worker && e.connection == connection && e.report.ownership_epoch as i64 == s.ownership_epoch);
-            if let Some(e) = e {
+            if let Some(e) = current {
                 checked_evidence = Some(e);
                 let r = &e.report;
                 let last: Option<i64> =
@@ -365,10 +377,7 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
                     && e.fresh_after(progress.get(&s.id).copied())
                     && matches!(SessionActorState::try_from(e.report.actor_state), Ok(SessionActorState::Running | SessionActorState::Idle))
                     && e.report.held_process != HeldProcessState::Exited as i32
-                    && (e.report.running_background_processes > 0
-                        || e.report.actor_state == SessionActorState::Running as i32
-                            && e.report.activity_kind == SessionActivityKind::Tool as i32
-                            && !e.report.waiting_on_subagents)
+                    && exempts_tree_silence(&e.report)
             })
         });
         if live_work {
@@ -391,7 +400,7 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
     // Retry durable incidents whose parent could not be queued last time.
     let undelivered = sqlx::query(
         "SELECT i.id, i.session_id, i.kind, i.cause FROM liveness_incidents i JOIN sessions s ON s.id = i.session_id \
-         WHERE i.delivered = 0 AND i.resolved_at IS NULL AND (i.kind <> 'lost' OR \
+         WHERE i.process_incident_id IS NULL AND i.delivered = 0 AND i.resolved_at IS NULL AND (i.kind <> 'lost' OR \
            (i.last_seq = s.last_seq AND (i.worker_id IS NULL OR (i.worker_id = s.worker_id AND i.ownership_epoch = s.ownership_epoch))))",
     )
     .fetch_all(st.store.pool())
@@ -401,6 +410,193 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
         deliver(st, s, &row.get::<String, _>("id"), &row.get::<String, _>("kind"), &row.get::<String, _>("cause")).await?;
     }
     Ok(())
+}
+
+fn exempts_tree_silence(r: &c6_proto::SessionLiveness) -> bool {
+    r.non_stalled_background_processes.unwrap_or(r.running_background_processes) > 0
+        || r.actor_state == SessionActorState::Running as i32
+            && r.activity_kind == SessionActivityKind::Tool as i32
+            && !r.waiting_on_subagents
+            && !r.waiting_on_background
+}
+
+/// Reconcile worker episodes independently of journal activity: reacting to a
+/// notice (or any other turn progress) doesn't fix a background process.
+async fn reconcile_processes(st: &HeadState, s: &SessionRow, e: &Evidence, escalate_seconds: u32, now: i64) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
+    let episodes: Vec<_> = e
+        .report
+        .process_incidents
+        .iter()
+        .filter(|p| matches!(p.kind.as_str(), "stall" | "deadlock") && !p.incident_id.is_empty() && !p.task_id.is_empty())
+        .filter(|p| seen.insert(p.incident_id.as_str()))
+        .collect();
+    let templates = if episodes.is_empty() {
+        None
+    } else {
+        Some((
+            crate::prompts::get(st, "session.liveness_stall", &s.realm).await,
+            crate::prompts::get(st, "session.liveness_deadlock", &s.realm).await,
+            crate::prompts::get(st, "session.liveness_escalate", &s.realm).await,
+        ))
+    };
+    let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let Some(owner) = sqlx::query_as::<_, SessionRow>(
+        "SELECT * FROM sessions WHERE id = ? AND worker_id = ? AND ownership_epoch = ? AND archived = 0 AND observed = 0",
+    )
+    .bind(&s.id)
+    .bind(&s.worker_id)
+    .bind(s.ownership_epoch)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    // Absence in an explicitly supported report, not a disconnect or a report
+    // from an old worker, means the process resumed or ended.
+    let mut changed = false;
+    if e.report.non_stalled_background_processes.is_some() {
+        changed = sqlx::query(
+            "UPDATE liveness_incidents SET resolved_at = ? WHERE session_id = ? AND process_incident_id IS NOT NULL \
+             AND resolved_at IS NULL AND process_incident_id NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(now)
+        .bind(&s.id)
+        .bind(serde_json::to_string(&seen)?)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            != 0;
+    }
+    let mut deliveries = HashSet::new();
+    let mut notes = Vec::new();
+    if let Some((stall, deadlock, escalate)) = templates {
+        for p in episodes {
+            let upserted = sqlx::query(
+                "INSERT INTO liveness_incidents (id, session_id, kind, cause, observed_at, last_seq, worker_id, ownership_epoch, \
+                 process_incident_id, process_task_id, process_stalled_since_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(session_id, process_incident_id) WHERE process_incident_id IS NOT NULL DO UPDATE SET \
+                   kind = excluded.kind, cause = excluded.cause, resolved_at = NULL, worker_id = excluded.worker_id, \
+                   ownership_epoch = excluded.ownership_epoch WHERE resolved_at IS NOT NULL OR kind <> excluded.kind OR cause <> excluded.cause",
+            )
+            .bind(uuid::Uuid::now_v7().to_string())
+            .bind(&s.id)
+            .bind(&p.kind)
+            .bind(&p.evidence)
+            .bind(now)
+            .bind(owner.last_seq)
+            .bind(&s.worker_id)
+            .bind(s.ownership_epoch)
+            .bind(&p.incident_id)
+            .bind(&p.task_id)
+            .bind(p.stalled_since_ms)
+            .execute(&mut *tx)
+            .await?;
+            changed |= upserted.rows_affected() != 0;
+            let (id, previous, at, notified): (String, Option<String>, Option<i64>, bool) = sqlx::query_as(
+                "SELECT id, process_last_recipient, process_last_issued_at, delivered FROM liveness_incidents \
+                 WHERE session_id = ? AND process_incident_id = ?",
+            )
+            .bind(&s.id)
+            .bind(&p.incident_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if notified || at.is_some_and(|at| elapsed(now, at) < i64::from(escalate_seconds) * 1000) {
+                continue;
+            }
+            let since = chrono::DateTime::from_timestamp_millis(p.stalled_since_ms)
+                .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .unwrap_or_else(|| p.stalled_since_ms.to_string());
+            let substitutions =
+                [("child", s.id.as_str()), ("task", &p.task_id), ("kind", &p.kind), ("since", &since), ("evidence", &p.evidence)];
+            if let Some(previous) = previous {
+                // Traverse one durable edge per interval. A missing, hidden or
+                // cross-realm ancestor must not receive the observation.
+                let Some(last) = sqlx::query_as::<_, SessionRow>("SELECT * FROM sessions WHERE id = ? AND realm = ?")
+                    .bind(&previous)
+                    .bind(&owner.realm)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                else {
+                    continue;
+                };
+                let text = c6_api::prompts::fill(&escalate, &substitutions);
+                if let Some(parent) = &last.parent_id {
+                    let Some(parent) = sqlx::query_as::<_, SessionRow>(
+                        "SELECT * FROM sessions WHERE id = ? AND realm = ? AND archived = 0 AND observed = 0",
+                    )
+                    .bind(parent)
+                    .bind(&owner.realm)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    else {
+                        continue;
+                    };
+                    deliveries.insert(issue_process_wake(&mut tx, &parent, &id, "", "escalate", text, now).await?);
+                } else {
+                    sqlx::query("UPDATE liveness_incidents SET delivered = 1 WHERE id = ?").bind(&id).execute(&mut *tx).await?;
+                    notes.push(crate::notify::Note {
+                        event: "failed",
+                        title: format!("Background process needs attention: {}", owner.title),
+                        message: text,
+                        priority: "high",
+                        session_id: Some(owner.id.clone()),
+                        labels: owner.all_labels(),
+                        ..Default::default()
+                    });
+                }
+            } else {
+                let template = if p.kind == "deadlock" { &deadlock } else { &stall };
+                let text = c6_api::prompts::fill(template, &substitutions);
+                deliveries.insert(issue_process_wake(&mut tx, &owner, &id, &p.task_id, &p.kind, text, now).await?);
+            }
+            changed = true;
+        }
+    }
+    // Pin the same connection-scoped episode snapshot at commit, but never
+    // hold this fence while waiting for a SQLite writer.
+    let commit = st.registry.liveness_commit.lock().await;
+    if st.shutdown.is_cancelled()
+        || st.registry.connection_stamp(e.worker).live != Some(e.connection)
+        || !st.liveness.evidence.lock().unwrap().get(&s.id).is_some_and(|latest| latest.generation == e.generation)
+    {
+        drop(commit);
+        tx.rollback().await?;
+        return Ok(());
+    }
+    tx.commit().await?;
+    drop(commit);
+    for worker in deliveries {
+        st.registry.deliver(worker);
+    }
+    for note in notes {
+        st.notifier.send(note);
+    }
+    if changed {
+        st.registry.bump();
+        st.attention.changed();
+    }
+    Ok(())
+}
+
+async fn issue_process_wake(
+    tx: &mut sqlx::SqliteConnection,
+    recipient: &SessionRow,
+    id: &str,
+    task: &str,
+    status: &str,
+    text: String,
+    now: i64,
+) -> anyhow::Result<WorkerId> {
+    let command_id = format!("liveness:process:{id}:{}", recipient.id);
+    let worker = crate::remote::queue_process_notice(tx, recipient, &command_id, task, status, text).await?;
+    sqlx::query("UPDATE liveness_incidents SET process_last_recipient = ?, process_last_issued_at = ? WHERE id = ?")
+        .bind(&recipient.id)
+        .bind(now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(worker)
 }
 
 async fn record_silence(st: &HeadState, s: &SessionRow, cause: &str, now: i64) -> anyhow::Result<()> {
@@ -562,9 +758,11 @@ async fn background_sessions(st: &HeadState, ancestors: bool) -> anyhow::Result<
     // to the tree sweep. Standalone dormant children aren't materialized.
     Ok(sqlx::query_as(concat!(
         "WITH RECURSIVE active(id, parent_id) AS (\
-            SELECT s.id, s.parent_id FROM sessions s WHERE s.archived = 0 AND s.observed = 0 AND ",
+            SELECT s.id, s.parent_id FROM sessions s WHERE s.archived = 0 AND s.observed = 0 AND (",
         crate::sessions::background_session_sql!(),
-        " UNION SELECT p.id, p.parent_id FROM active a JOIN sessions p ON p.id = a.parent_id \
+        " OR EXISTS (SELECT 1 FROM liveness_incidents i WHERE i.session_id = s.id \
+                    AND i.process_incident_id IS NOT NULL AND i.resolved_at IS NULL))\
+         UNION SELECT p.id, p.parent_id FROM active a JOIN sessions p ON p.id = a.parent_id \
            WHERE ? AND p.archived = 0 AND p.observed = 0\
          ) SELECT s.* FROM active a JOIN sessions s ON s.id = a.id",
     ))
@@ -587,6 +785,11 @@ pub async fn snapshot(st: &HeadState) -> anyhow::Result<Value> {
                 "id": r.get::<String,_>("id"), "session_id": r.get::<String,_>("session_id"), "realm": r.get::<String,_>("realm"),
                 "title": r.get::<String,_>("title"), "kind": r.get::<String,_>("kind"), "cause": r.get::<String,_>("cause"),
                 "observed_at": r.get::<i64,_>("observed_at"), "resolved_at": r.get::<Option<i64>,_>("resolved_at"),
+                "process_incident_id": r.get::<Option<String>,_>("process_incident_id"),
+                "task_id": r.get::<Option<String>,_>("process_task_id"),
+                "stalled_since_ms": r.get::<Option<i64>,_>("process_stalled_since_ms"),
+                "last_issued_at": r.get::<Option<i64>,_>("process_last_issued_at"),
+                "user_notification_issued": r.get::<Option<String>,_>("process_incident_id").map(|_| r.get::<bool,_>("delivered")),
             })
         })
         .collect();
@@ -607,7 +810,13 @@ pub async fn snapshot(st: &HeadState) -> anyhow::Result<Value> {
             "activity_kind": e.map_or(0, |e| e.report.activity_kind), "held_process": e.map_or(0, |e| e.report.held_process),
             "running_background_tasks": e.map_or(0, |e| e.report.running_background_tasks),
             "running_background_processes": e.map_or(0, |e| e.report.running_background_processes),
+            "non_stalled_background_processes": e.and_then(|e| e.report.non_stalled_background_processes),
+            "process_incidents": e.map(|e| e.report.process_incidents.iter().map(|p| json!({
+                "task_id": p.task_id, "incident_id": p.incident_id, "kind": p.kind,
+                "stalled_since_ms": p.stalled_since_ms, "evidence": p.evidence,
+            })).collect::<Vec<_>>()).unwrap_or_default(),
             "waiting_on_subagents": e.is_some_and(|e| e.report.waiting_on_subagents),
+            "waiting_on_background": e.is_some_and(|e| e.report.waiting_on_background),
             "waiting_on": e.map(|e| e.report.waiting_on.as_str()).unwrap_or(""),
             "keep_warm_next_ms": e.and_then(|e| (e.report.keep_warm_next_ms > 0).then_some(e.report.keep_warm_next_ms)),
         })
@@ -618,6 +827,133 @@ pub async fn snapshot(st: &HeadState) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_process_and_its_wait_do_not_mask_tree_silence() {
+        let mut r = c6_proto::SessionLiveness {
+            actor_state: SessionActorState::Running as i32,
+            activity_kind: SessionActivityKind::Tool as i32,
+            running_background_processes: 1,
+            waiting_on_background: true,
+            ..Default::default()
+        };
+        assert!(exempts_tree_silence(&r), "missing new health retains the previous process exemption");
+        r.non_stalled_background_processes = Some(0);
+        assert!(!exempts_tree_silence(&r), "a tool waiting on the stalled process does not certify work");
+        r.non_stalled_background_processes = Some(1);
+        assert!(exempts_tree_silence(&r), "another non-stalled process still certifies work");
+        r.non_stalled_background_processes = Some(0);
+        r.waiting_on_background = false;
+        assert!(exempts_tree_silence(&r), "an unrelated live tool still certifies work");
+    }
+
+    #[tokio::test]
+    async fn a_process_episode_wakes_once_per_hop_at_durable_intervals() {
+        use prost::Message;
+
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let _sweep = st.liveness.sweep.lock().await;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ? WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        for (id, parent) in [("middle", "session"), ("owner", "middle")] {
+            sqlx::query(
+                "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm, \
+                 parent_id, parent_call_id, root_id) SELECT ?, worker_id, ?, cwd, connection_id, model, 'idle', 1, 1, realm, ?, \
+                 'call', id FROM sessions WHERE id = 'session'",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(parent)
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        }
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        let live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
+        let health = |episode, supported| SessionLivenessReport {
+            sessions: vec![c6_proto::SessionLiveness {
+                session_id: "owner".into(),
+                actor_state: SessionActorState::Idle as i32,
+                non_stalled_background_processes: if supported { Some(0) } else { None },
+                process_incidents: if episode {
+                    vec![c6_proto::ProcessLivenessIncident {
+                        task_id: "background-1".into(),
+                        incident_id: "episode-1".into(),
+                        kind: "deadlock".into(),
+                        stalled_since_ms: 8000,
+                        evidence: "process still exists; no progress".into(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let owner = st.store.session("owner").await.unwrap().unwrap();
+        let reconcile = |now| {
+            let e = st.liveness.evidence.lock().unwrap()["owner"].clone();
+            let owner = &owner;
+            async move { reconcile_processes(st, owner, &e, 900, now).await.unwrap() }
+        };
+        let commands = || async {
+            sqlx::query_as::<_, (String, Vec<u8>)>(
+                "SELECT session_id, data FROM commands WHERE id LIKE 'liveness:process:%' ORDER BY rowid",
+            )
+            .fetch_all(st.store.pool())
+            .await
+            .unwrap()
+        };
+        let issued = || async {
+            sqlx::query_as::<_, (Option<String>, Option<i64>, bool, Option<i64>)>(
+                "SELECT process_last_recipient, process_last_issued_at, delivered, resolved_at FROM liveness_incidents \
+                 WHERE process_incident_id = 'episode-1'",
+            )
+            .fetch_one(st.store.pool())
+            .await
+            .unwrap()
+        };
+        report(st, worker, live.conn_id, health(true, true)).await;
+        reconcile(10_000).await;
+        reconcile(909_999).await;
+        assert_eq!(commands().await.len(), 1);
+        assert_eq!(issued().await, (Some("owner".into()), Some(10_000), false, None));
+        progress(st, "owner").await;
+        reconcile(1_000_000).await;
+        assert_eq!(issued().await, (Some("middle".into()), Some(1_000_000), false, None));
+        reconcile(1_899_999).await;
+        assert_eq!(commands().await.len(), 2, "a late issue starts a new full interval");
+        reconcile(1_900_000).await;
+        reconcile(2_799_999).await;
+        assert_eq!(issued().await, (Some("session".into()), Some(1_900_000), false, None));
+        reconcile(2_800_000).await;
+        reconcile(2_800_001).await;
+        assert_eq!(issued().await, (Some("session".into()), Some(1_900_000), true, None));
+        let queued = commands().await;
+        assert_eq!(queued.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["owner", "middle", "session"]);
+        for (i, (_, data)) in queued.iter().enumerate() {
+            let cmd = c6_proto::SessionCommand::decode(data.as_slice()).unwrap();
+            let Some(c6_proto::session_command::Kind::DelegationEnded(ended)) = cmd.kind else { panic!("not a notice") };
+            assert!(ended.wake && ended.call_id.is_empty());
+            assert_eq!(ended.child_session_id, cmd.command_id, "synthetic non-group source");
+            let notice = ended.task_notice.unwrap();
+            assert_eq!(notice.kind, "liveness");
+            assert_eq!(notice.status, if i == 0 { "deadlock" } else { "escalate" });
+            assert_eq!(notice.task_id, if i == 0 { "background-1" } else { "" });
+        }
+        assert_eq!(snapshot(st).await.unwrap()["incidents"][0]["task_id"], "background-1");
+        report(st, worker, live.conn_id, health(false, false)).await;
+        reconcile(2_800_002).await;
+        assert_eq!(issued().await.3, None, "a legacy report cannot clear known process health");
+        report(st, worker, live.conn_id, health(false, true)).await;
+        reconcile(2_800_003).await;
+        assert_eq!(issued().await.3, Some(2_800_003));
+    }
 
     #[tokio::test]
     async fn a_full_report_withdraws_only_its_own_missing_evidence() {

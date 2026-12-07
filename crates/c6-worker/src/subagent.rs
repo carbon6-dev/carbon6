@@ -49,6 +49,8 @@ impl LaunchLimits {
                 claude_code_trim_at: Some(spec.claude_code_trim_at),
                 keep_warm_json: spec.keep_warm_json.clone(),
                 background_progress_json: spec.background_progress_json.clone(),
+                liveness_process_sample_seconds: spec.liveness_process_sample_seconds,
+                liveness_process_stall_seconds: spec.liveness_process_stall_seconds,
             },
         }
     }
@@ -74,6 +76,12 @@ impl LaunchLimits {
         }
         if let Some(settings) = &limits.background_progress_json {
             spec.background_progress_json = Some(settings.clone());
+        }
+        if limits.liveness_process_sample_seconds.is_some() {
+            spec.liveness_process_sample_seconds = limits.liveness_process_sample_seconds;
+        }
+        if limits.liveness_process_stall_seconds.is_some() {
+            spec.liveness_process_stall_seconds = limits.liveness_process_stall_seconds;
         }
         if let Some(depth) = limits.max_subagent_depth {
             spec.max_subagent_depth = depth;
@@ -1405,7 +1413,14 @@ pub fn task_report_notice(title: &str, sid: &str, reason: TurnEndReason, report:
     } else {
         format!("Subagent {status}.\n\n{report}")
     };
-    c6_proto::TaskNotice { kind: "subagent".into(), title: title.into(), session_id: sid.into(), status: status.into(), markdown }
+    c6_proto::TaskNotice {
+        kind: "subagent".into(),
+        title: title.into(),
+        session_id: sid.into(),
+        status: status.into(),
+        markdown,
+        ..Default::default()
+    }
 }
 
 /// A subagent's depth in its tree: a local subagent's from its delegation,
@@ -2128,6 +2143,7 @@ mod tests {
             claude_code_trim_at: Some(123_456),
             keep_warm_json: Some(r#"{"enabled":false}"#.into()),
             background_progress_json: Some("null".into()),
+            ..Default::default()
         };
         LaunchLimits::apply_notice_limits(&mut edited, &update);
         *limits.lock().unwrap() = LaunchLimits::of(&edited);

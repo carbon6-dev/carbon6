@@ -195,6 +195,29 @@ impl Subscriptions {
         Self::take_result(&mut state, Outcome::Message)
     }
 
+    /// Capture the exact registration alongside the durable notice. An
+    /// ancestor escalation is an independent wake, like a message.
+    pub fn wait_command_for_liveness(&self, target: Option<&str>) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state.wait.as_ref().filter(|w| target.is_none_or(|target| w.target == target)).map(|w| w.command_id.clone())
+    }
+
+    /// The durable liveness notice is itself the wake and result. Cancel
+    /// only that registration's timer, not the process or its observer.
+    pub fn wake_for_liveness(&self, command_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.wait.as_ref().is_some_and(|w| w.command_id == command_id) {
+            state.wait.take();
+        }
+    }
+
+    pub fn waiting_on_background(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.wait.as_ref().is_some_and(|w| {
+            w.deadline > Instant::now() && state.tasks.get(&w.target).is_some_and(|t| t.event.kind != crate::TaskKind::Agent)
+        })
+    }
+
     /// Called by every task producer, before the existing worker notice path.
     pub(crate) fn send(self: &Arc<Self>, event: TaskEvent) {
         self.send_observed(event, None);
@@ -594,6 +617,23 @@ mod tests {
 
     fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<TaskEvent>) -> Vec<TaskEvent> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_liveness_notice_settles_only_the_wait_and_cancels_its_timeout() {
+        let (observer, mut rx) = observer();
+        observer.send(event("bg1", TaskState::Started));
+        drain(&mut rx);
+        observer.subscribe_as("bg1", "finished", Duration::from_secs(28_000), Some("call")).unwrap();
+        assert!(observer.waiting_on_background());
+        assert!(observer.wait_command_for_liveness(Some("other")).is_none());
+        let receipt = observer.wait_command_for_liveness(Some("bg1")).unwrap();
+        assert_eq!(receipt, "subscription:call");
+        observer.wake_for_liveness(&receipt);
+        assert!(!observer.waiting());
+        assert!(observer.contains("bg1"), "the task remains observed");
+        tokio::time::advance(Duration::from_secs(28_001)).await;
+        assert!(drain(&mut rx).iter().all(|event| event.state != TaskState::Subscription));
     }
 
     #[tokio::test(start_paused = true)]

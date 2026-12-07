@@ -84,6 +84,9 @@ The realm's subagent settings expose these bounds (in seconds):
 | `liveness_model_silence_seconds` | 600 |
 | `session_recovery_seconds` (existing worker recovery bound) | 180 |
 | `liveness_tree_silence_seconds` | 1800 |
+| `liveness_process_sample_seconds` | 30 |
+| `liveness_process_stall_seconds` | 600 |
+| `liveness_escalate_seconds` | 900 |
 
 Reports and worker-link changes also trigger sweeps. Thus disconnection and
 affirmative actor death normally become visible within a minute; model and
@@ -148,11 +151,11 @@ foreground and the final terminal background event. Uncounted servers and
 watchers do not hold a delegation open.
 The sweep covers background work as well as foreground actors. A parent with
 pending descendants gets a pending-work summary, with ids and since times,
-only after 30 minutes with no recorded progress and no live tool or counted
-background work anywhere in its tree (including the parent and idle
+only after 30 minutes with no recorded progress and no live tool or non-stalled
+counted background work anywhere in its tree (including the parent and idle
 intermediates). Worker evidence for this exemption must match the live worker
 connection and ownership epoch and follow the latest progress. A tool call
-or notifying background process can run longer than the silence window without
+or progressing background process can run longer than the silence window without
 producing a false alarm; stale evidence, exited processes and stopped actors
 cannot exempt the tree. Heartbeats alone still do not reset the progress clock.
 The worker separately reports counted background processes and tools waiting
@@ -160,6 +163,38 @@ only on subagents: a parent's Task/SendMessage dependency is not itself live
 process work and cannot mask a silent child. The existing total background-task
 count remains available for actor-loss checks. These distinctions use additive
 worker-link fields; upgrade workers for background-process tree coverage.
+
+## Progress of background work
+
+The worker samples counted local shell tasks, whether or not the owner has
+called `wait_for`. A rise in process-group CPU time, I/O bytes or output size,
+or a change in the set of live PIDs, counts as progress. Linux uses `/proc`;
+macOS samples what libproc can see. Unobservable tasks, including remote or
+opaque native tasks, are unknown, not stalled. Unknown work keeps its previous
+tree-silence exemption; a known stall or deadlock does not. A `wait_for` tool
+waiting on background work is not independent live work.
+
+On Linux, a blocked lock request whose holder is in the same task, or a cycle
+among counted tasks on the worker, is reported on observation without waiting
+for the stall window. A one-way wait on another task inherits progress only
+while that holder is making progress. An incident includes the task ID and
+command, since time, process tree, available states and wait channels, and an
+output tail. Lock evidence names the holder and the file path when it can be
+resolved, or the device and inode otherwise.
+
+`session.liveness_stall` and `session.liveness_deadlock` are editable waking
+notices. A notice for the awaited task ends the wait without stopping the
+process. Ordinary subagent progress remains quiet. One notice is issued per
+episode; new progress rearms detection. Repeated reports use the adaptive
+notice guard. If the incident remains open for one escalation interval after
+the wake is queued, `session.liveness_escalate` wakes the owner's parent. It
+moves up one ancestor per interval, then notifies the user one interval after
+the root wake. These wakes are not task results. Ending the task or observing
+recovery stops escalation.
+
+The worker link and `GET /api/v1/liveness` include active process incidents.
+Incident and wake IDs are stable across head retries; workers checkpoint active
+episodes so a surviving held task can retain its incident after a restart.
 
 ## Visibility and tests
 

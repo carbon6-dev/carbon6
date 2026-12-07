@@ -683,6 +683,7 @@ pub(crate) async fn recovery_notice(
                     session_id: child.id.clone(),
                     status: "waiting".into(),
                     markdown: text.clone(),
+                    ..Default::default()
                 }
             } else {
                 c6_worker::task_report_notice(&child.title, &child.id, TurnEndReason::Error, &text)
@@ -839,6 +840,44 @@ pub(crate) async fn silence_notice(st: &HeadState, parent: &SessionRow, incident
         },
     )
     .await
+}
+
+/// A process incident is an ordinary guarded wake. Its synthetic source never
+/// matches a real child. Commit its durable escalation cursor with this command.
+pub(crate) async fn queue_process_notice(
+    tx: &mut sqlx::SqliteConnection,
+    recipient: &SessionRow,
+    id: &str,
+    task: &str,
+    status: &str,
+    text: String,
+) -> anyhow::Result<WorkerId> {
+    let worker_id = recipient.worker_id.parse()?;
+    let cmd = SessionCommand {
+        command_id: id.to_owned(),
+        session_id: recipient.id.clone(),
+        ownership_epoch: 0,
+        kind: Some(session_command::Kind::DelegationEnded(DelegationEnded {
+            child_session_id: id.to_owned(),
+            reason: TurnEndReason::Completed as i32,
+            task_notice: Some(c6_proto::TaskNotice {
+                task_id: task.to_owned(),
+                kind: "liveness".into(),
+                title: "Background process liveness".into(),
+                status: status.to_owned(),
+                markdown: text.clone(),
+                ..Default::default()
+            }),
+            report: text,
+            wake: true,
+            ..Default::default()
+        })),
+    };
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?)").bind(id).fetch_one(&mut *tx).await? {
+        let command = NewCommand { id, session_id: &recipient.id, worker_id, data: cmd.encode_to_vec(), text: None };
+        crate::store::insert_command(tx, &command, false).await?;
+    }
+    Ok(worker_id)
 }
 
 /// Queues `ended` for the parent: delivered when its worker is connected,

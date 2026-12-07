@@ -381,6 +381,7 @@ async fn queue_root_notice(tx: &mut sqlx::SqliteConnection, d: &api::Decision) -
                 session_id: source.into(),
                 status: "progress".into(),
                 markdown: text,
+                ..Default::default()
             }),
             ..Default::default()
         })),

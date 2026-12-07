@@ -449,6 +449,7 @@ mod tests {
             session_id: "ops".into(),
             status: "completed".into(),
             markdown: "## Checks passed\n\nAll **done**.".into(),
+            ..Default::default()
         };
         let input = SessionEvent {
             seq: 2,

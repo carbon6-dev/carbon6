@@ -65,6 +65,7 @@ pub struct SessionManager {
     pulls: Arc<tokio::sync::Semaphore>,
     /// What the last ping's liveness said, for sending only changes.
     liveness_sent: Arc<Mutex<LivenessSent>>,
+    process_reports: Arc<Mutex<Option<crate::process_liveness::Reports>>>,
 }
 
 /// liveness_delta_v1 (docs/control-plane.md §6.2).
@@ -98,6 +99,8 @@ fn notice_limits_of(spec: &CreateSession) -> c6_proto::NoticeLimits {
         claude_code_trim_at: Some(spec.claude_code_trim_at),
         keep_warm_json: spec.keep_warm_json.clone(),
         background_progress_json: spec.background_progress_json.clone(),
+        liveness_process_sample_seconds: spec.liveness_process_sample_seconds,
+        liveness_process_stall_seconds: spec.liveness_process_stall_seconds,
     }
 }
 
@@ -431,6 +434,7 @@ enum RecoveryAction {
 #[derive(Default)]
 struct RecoveryGate {
     epoch: u64,
+    process_policy: Arc<Mutex<crate::process_liveness::Policy>>,
     /// A projection of the actor's timer, not independent work/liveness evidence.
     keep_warm_next_ms: std::sync::atomic::AtomicI64,
     has_turn: std::sync::atomic::AtomicBool,
@@ -913,7 +917,48 @@ impl SessionManager {
             config_rev: Arc::default(),
             pulls: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_PULLS)),
             liveness_sent: Arc::default(),
+            process_reports: Arc::default(),
         }
+    }
+
+    pub(crate) fn start_process_monitor(worker: &Arc<crate::Worker>) {
+        use crate::process_liveness::{Monitor, Owner};
+
+        let path = worker.sessions.state_dir.join("process-liveness.json");
+        let worker = Arc::downgrade(worker);
+        tokio::spawn(async move {
+            let Ok(mut monitor) = tokio::task::spawn_blocking(move || Monitor::open(path)).await else { return };
+            let started = tokio::time::Instant::now();
+            let wall_start = c6_core::now_ms();
+            let mut ticks = tokio::time::interval(Duration::from_secs(1));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let Some(worker) = worker.upgrade() else { break };
+                let owners = worker
+                    .sessions
+                    .actors
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, a)| !a.tx.is_closed())
+                    .map(|(id, a)| (id.clone(), Owner { tools: a.tools.clone(), policy: *a.recovery.process_policy.lock().unwrap() }))
+                    .collect();
+                let reports = worker.sessions.process_reports.clone();
+                drop(worker);
+                let now = wall_start.saturating_add(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
+                let Ok(next) = tokio::task::spawn_blocking(move || {
+                    let observed = monitor.observe(now, &owners, &c6_tools::process_progress::SystemSampler);
+                    *reports.lock().unwrap() = Some(observed);
+                    monitor
+                })
+                .await
+                else {
+                    break;
+                };
+                monitor = next;
+            }
+        });
     }
 
     /// Recovered turns must not capture a legacy spec before the first head
@@ -1179,6 +1224,7 @@ impl SessionManager {
         use c6_proto::{SessionActorState, SessionLiveness};
 
         let actors = self.actors.lock().unwrap().clone();
+        let process_reports = self.process_reports.lock().unwrap().clone();
         let held = if actors.values().any(|a| a.claude_code.load(Ordering::Acquire)) {
             crate::claude_code::held_liveness(&self.claude_dir().join("held"))
         } else {
@@ -1207,6 +1253,14 @@ impl SessionManager {
                 let held_process = if a.claude_code.load(Ordering::Acquire) { held.get(&session_id).copied() } else { None };
                 let (running_background_tasks, running_background_processes) = background_liveness_counts(&a.tools.background.list());
                 let (activity_kind, waiting_on_subagents) = liveness_activity(state, a.recovery.activity.load(Ordering::Relaxed));
+                let process_incidents: Vec<_> = process_reports
+                    .as_ref()
+                    .and_then(|r| r.get(&session_id))
+                    .into_iter()
+                    .flatten()
+                    .filter(|(marker, episode)| a.tools.background.is_process_target(&episode.task_id, marker))
+                    .map(|(_, episode)| episode.clone())
+                    .collect();
                 SessionLiveness {
                     session_id,
                     ownership_epoch: a.recovery.epoch,
@@ -1216,6 +1270,11 @@ impl SessionManager {
                     waiting_on_subagents,
                     running_background_tasks,
                     running_background_processes,
+                    non_stalled_background_processes: process_reports
+                        .as_ref()
+                        .map(|_| running_background_processes.saturating_sub(process_incidents.len() as u32)),
+                    process_incidents,
+                    waiting_on_background: a.tools.background.subscriptions().waiting_on_background(),
                     held_process: held_process.unwrap_or_default() as i32,
                     waiting_on: if state != SessionActorState::Idle {
                         ""
@@ -2663,6 +2722,7 @@ impl SessionManager {
         let spec_default = spec.clone();
         let claude_code = Arc::new(std::sync::atomic::AtomicBool::new(started.tool_profile == crate::claude_code::PROFILE));
         self.disk.configure(&spec);
+        let process_policy = Arc::new(Mutex::new(crate::process_liveness::Policy::of(&spec)));
         let mut actor = Actor {
             config_ready: self.config_ready.load(std::sync::atomic::Ordering::SeqCst),
             config_generation: self.config_generation.load(std::sync::atomic::Ordering::SeqCst),
@@ -2708,6 +2768,7 @@ impl SessionManager {
             subagent_default: Arc::new(Mutex::new(crate::subagent::SubagentDefault::of(&spec_default))),
             subagent_catalog: Arc::new(Mutex::new(subagent_catalog(&spec_default))),
             launch_limits: Arc::new(Mutex::new(crate::subagent::LaunchLimits::of(&spec_default))),
+            process_policy: process_policy.clone(),
             running_flag: Arc::default(),
             claude_code: claude_code.clone(),
             claude: None,
@@ -2719,6 +2780,7 @@ impl SessionManager {
         };
         let recovery = Arc::new(RecoveryGate {
             epoch,
+            process_policy,
             activity: actor.writer.activity.clone(),
             has_turn: std::sync::atomic::AtomicBool::new(turns > 0),
             ..Default::default()
@@ -3153,7 +3215,12 @@ fn unavailable_subscriptions_in(events: &[SessionEvent]) -> Vec<(PendingInput, b
         return Vec::new();
     };
     let command_id = format!("subscription:{}", result.call_id);
-    if known.contains(command_id.as_str()) {
+    if known.contains(command_id.as_str())
+        || events.iter().any(|e| {
+            matches!(&e.kind, Some(session_event::Kind::NoticeQueued(n))
+            if n.task_notice.as_ref().is_some_and(|notice| notice.wait_command_id == command_id))
+        })
+    {
         return Vec::new();
     }
     let text = "Observer unavailable after worker recovery. The wait's in-memory observer could not be restored. Reattach to the task or capability observer, then register wait_for with its observed ID. Until then, do not retry or poll. This is not a claim that the task failed.".to_owned();
@@ -4278,6 +4345,7 @@ struct Actor {
     subagent_catalog: crate::subagent::SharedCatalog,
     // The active turn can make another Task call after settings change.
     launch_limits: Arc<Mutex<crate::subagent::LaunchLimits>>,
+    process_policy: Arc<Mutex<crate::process_liveness::Policy>>,
     /// Shared with the manager: a turn is running.
     running_flag: Arc<std::sync::atomic::AtomicBool>,
     /// Shared with the manager: it runs Claude Code now.
@@ -4794,6 +4862,7 @@ impl Actor {
         self.spec = spec;
         self.writer.set_keep_warm_capture(&self.spec);
         configure_subscriptions(&self.session_tools, &self.spec);
+        *self.process_policy.lock().unwrap() = crate::process_liveness::Policy::of(&self.spec);
         *self.launch_limits.lock().unwrap() = crate::subagent::LaunchLimits::of(&self.spec);
         if let Some(started) = events.iter().find_map(|e| match &e.kind {
             Some(session_event::Kind::Started(s)) => Some(s.clone()),
@@ -5500,6 +5569,7 @@ impl Actor {
                         let previous = crate::subagent::LaunchLimits::of(&self.spec);
                         crate::subagent::LaunchLimits::apply_notice_limits(&mut self.spec, &limits);
                         configure_subscriptions(&self.session_tools, &self.spec);
+                        *self.process_policy.lock().unwrap() = crate::process_liveness::Policy::of(&self.spec);
                         self.writer.set_keep_warm_capture(&self.spec);
                         if previous == crate::subagent::LaunchLimits::of(&self.spec) {
                             continue;
@@ -5522,6 +5592,8 @@ impl Actor {
                                     "claude_code_trim_enabled": self.spec.claude_code_trim_enabled.unwrap_or(true),
                                     "claude_code_trim_at": self.spec.claude_code_trim_at,
                                     "keep_warm_json": limits.keep_warm_json,
+                                    "liveness_process_sample_seconds": limits.liveness_process_sample_seconds,
+                                    "liveness_process_stall_seconds": limits.liveness_process_stall_seconds,
                                 }).to_string(),
                                 priority: "low".into(),
                                 quiet: true,
@@ -6339,6 +6411,33 @@ impl Actor {
     /// notice, which wakes the session if a call had waited. The log then
     /// says it came, so the head stops sending it.
     async fn remote_report(&mut self, command_id: String, ended: c6_proto::DelegationEnded, busy: bool) -> anyhow::Result<()> {
+        if ended
+            .task_notice
+            .as_ref()
+            .is_some_and(|n| n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "escalate"))
+        {
+            let reported = c6_proto::SubagentReported {
+                command_id: command_id.clone(),
+                child_session_id: ended.child_session_id,
+                status: ended.task_notice.as_ref().map_or_else(String::new, |n| n.status.clone()),
+                ..Default::default()
+            };
+            self.notice(
+                PendingInput {
+                    command_id,
+                    text: ended.report,
+                    command: "task-notification".into(),
+                    task_notice: ended.task_notice,
+                    ..Default::default()
+                },
+                busy,
+                true,
+            )
+            .await?;
+            // A receipt for the transport command, not a child completion.
+            self.writer.append(session_event::Kind::SubagentReported(reported)).await?;
+            return Ok(());
+        }
         if self.withdrawn.contains(&ended.child_session_id) {
             self.writer
                 .append(session_event::Kind::SubagentReported(c6_proto::SubagentReported {
@@ -6942,6 +7041,12 @@ impl Actor {
         if !self.noticed.insert(input.command_id.clone()) {
             return Ok(());
         }
+        let liveness =
+            input.task_notice.as_mut().filter(|n| n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "escalate"));
+        if let Some(n) = liveness {
+            let target = (n.status != "escalate").then_some(n.task_id.as_str());
+            n.wait_command_id = self.session_tools.background.subscriptions().wait_command_for_liveness(target).unwrap_or_default();
+        }
         // The first durable receipt precedes scheduling. Do not briefly mark
         // an automatic input as needing the user while its snapshot catches up.
         let progress = progress_child(&input).is_some();
@@ -6966,6 +7071,14 @@ impl Actor {
                 self.unrecorded_notices.push((input, wake));
             }
             return Err(e);
+        }
+        if let Some(n) = input.task_notice.as_ref().filter(|n| n.kind == "liveness") {
+            if !n.wait_command_id.is_empty() {
+                self.session_tools.background.subscriptions().wake_for_liveness(&n.wait_command_id);
+            }
+            if n.status == "escalate" && !self.runs_claude_code() {
+                self.session_tools.wake_delegations_for_message();
+            }
         }
         if busy {
             self.launch_pressure.advise(&self.writer).await;
@@ -7993,6 +8106,7 @@ impl Actor {
         self.tools = tools;
         self.writer.set_keep_warm_capture(&self.spec);
         configure_subscriptions(&self.session_tools, &self.spec);
+        *self.process_policy.lock().unwrap() = crate::process_liveness::Policy::of(&self.spec);
         self.manager.disk.configure(&self.spec);
         *self.subagent_default.lock().unwrap() = crate::subagent::SubagentDefault::of(&self.spec);
         *self.subagent_catalog.lock().unwrap() = subagent_catalog(&self.spec);
@@ -14136,6 +14250,7 @@ mod notice_tests {
                     session_id: "reviewer".into(),
                     status: "progress".into(),
                     markdown: text.into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -14196,6 +14311,54 @@ mod notice_tests {
     }
 
     #[tokio::test]
+    async fn durable_process_notice_wakes_the_owner_before_its_observer_deadline() {
+        let (_dir, manager, mock) = idle_session().await;
+        let _clock = pause_clock();
+        manager.actor("held").await.unwrap().unwrap();
+        let tools = manager.actors.lock().unwrap()["held"].tools.clone();
+        // Inject an observation into the same wait registry used by shell tasks.
+        tools.background.observe_capability_result("fixture", "Fixture work", "running", "");
+        let subscriptions = tools.background.subscriptions();
+        let target = "capability:fixture";
+        subscriptions.subscribe(target, "finished", Duration::from_secs(28_000)).unwrap();
+        assert!(subscriptions.waiting());
+
+        let command_id = "liveness:process:fixture:held";
+        let text = "Fixture process has stalled and is still running.";
+        let command = SessionCommand {
+            command_id: command_id.into(),
+            session_id: "held".into(),
+            kind: Some(session_command::Kind::DelegationEnded(c6_proto::DelegationEnded {
+                child_session_id: command_id.into(),
+                report: text.into(),
+                task_notice: Some(c6_proto::TaskNotice {
+                    kind: "liveness".into(),
+                    status: "stall".into(),
+                    task_id: target.into(),
+                    markdown: text.into(),
+                    ..Default::default()
+                }),
+                wake: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        mock.push(c6_testkit::Reply::Text("Saw the process evidence.".into()));
+        manager.handle(command.clone()).await.unwrap();
+        manager.handle(command).await.unwrap();
+        assert!(!subscriptions.waiting());
+        assert!(tools.background.list().iter().any(|task| task.id == target && task.running));
+        let log = manager.journal.events_after("held", 0, u32::MAX).await.unwrap();
+        assert!(log.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::NoticeQueued(n))
+            if n.command_id == command_id && n.wake
+                && n.task_notice.as_ref().is_some_and(|t| !t.wait_command_id.is_empty()))));
+        tokio::time::advance(MAX_WAIT + TICK).await;
+        let (log, request) = completed_batch(&manager, &mock).await;
+        assert!(request.contains(text));
+        assert_eq!(log.iter().filter(|e| matches!(&e.kind, Some(session_event::Kind::User(u)) if u.command_id == command_id)).count(), 1);
+    }
+
+    #[tokio::test]
     async fn parent_disk_wait_notice_is_not_a_subagent_completion() {
         let (_dir, manager, _mock) = idle_session().await;
         let _clock = pause_clock();
@@ -14216,6 +14379,7 @@ mod notice_tests {
                         session_id: "child".into(),
                         status: "waiting".into(),
                         markdown: text.into(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 })),

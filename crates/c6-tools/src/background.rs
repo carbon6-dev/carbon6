@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{Concurrency, Tool, ToolCtx, ToolOutput};
 
 pub mod introspection;
+pub mod progress;
 pub use introspection::{InspectOptions, TaskIntrospection};
 
 /// Output kept per stream (and combined model buffer); older bytes are dropped.
@@ -1400,6 +1401,32 @@ impl Background {
         }));
         v.extend(self.sink.capabilities());
         v
+    }
+
+    /// Counted local shells with launch identity. Remote carriers and opaque
+    /// native tasks are not safe proxies for their actual process trees.
+    pub fn process_targets(&self, owner: &str) -> Vec<progress::ProcessTarget> {
+        let held = self.held.lock().unwrap().clone();
+        self.procs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.kind == TaskKind::Shell && p.notify && p.remote.is_none() && p.status.lock().unwrap().is_none())
+            .filter_map(|(id, p)| {
+                Some(progress::ProcessTarget {
+                    owner: owner.into(),
+                    id: id.clone(),
+                    command: self.secrets.redact(&p.command),
+                    pgid: p.pgid?.as_raw(),
+                    marker: p.inspection_marker.clone()?,
+                    output: held.as_ref().map(|d| d.join(id).join("out")),
+                })
+            })
+            .collect()
+    }
+
+    pub fn is_process_target(&self, id: &str, marker: &str) -> bool {
+        self.get(id).is_some_and(|p| p.inspection_marker.as_deref() == Some(marker) && p.status.lock().unwrap().is_none())
     }
 }
 

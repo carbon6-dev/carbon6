@@ -89,6 +89,8 @@ impl CreateSession {
             claude_code_trim_at,
             keep_warm_json,
             background_progress_json,
+            liveness_process_sample_seconds,
+            liveness_process_stall_seconds,
         );
         // Old creation specs can carry a model-only explicit choice without
         // the newer provenance bit or a subsequent choice event.
@@ -369,6 +371,7 @@ mod tests {
                 claude_code_trim_at: Some(10_000_000_000),
                 keep_warm_json: Some(r#"{"enabled":false}"#.into()),
                 background_progress_json: Some("null".into()),
+                ..Default::default()
             }),
         };
         assert_eq!(ReleaseNotices::decode(release.encode_to_vec().as_slice()).unwrap(), release);
