@@ -932,7 +932,7 @@ mod platform {
 
     fn blocked_pipe(pid: i32, fds: &Inventory) -> Option<((u64, u64), bool)> {
         let (call, [read_fd]) = syscall::<1>(pid)?;
-        if call != libc::SYS_read as i64 && call != libc::SYS_readv as i64 {
+        if call != libc::SYS_read && call != libc::SYS_readv {
             return None;
         }
         let &(pipe, mode) = fds.pipes.get(&i32::try_from(read_fd).ok()?)?;
@@ -947,14 +947,14 @@ mod platform {
     // process-group and pidfd selectors); Some(None) means any child.
     fn wait_target(pid: i32) -> Option<Option<i32>> {
         let (call, [first, second]) = syscall::<2>(pid)?;
-        if call == libc::SYS_wait4 as i64 {
+        if call == libc::SYS_wait4 {
             return match first as i32 {
                 -1 => Some(None),
                 pid if pid > 0 => Some(Some(pid)),
                 _ => None,
             };
         }
-        if call == libc::SYS_waitid as i64 {
+        if call == libc::SYS_waitid {
             return match first {
                 0 => Some(None),                                                  // P_ALL
                 1 => i32::try_from(second).ok().filter(|&pid| pid > 0).map(Some), // P_PID
@@ -970,7 +970,7 @@ mod platform {
             return None;
         }
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()?;
-        Some(now.saturating_sub((time.tv_sec as i64).saturating_mul(1000).saturating_add(time.tv_nsec as i64 / 1_000_000)))
+        Some(now.saturating_sub(time.tv_sec.saturating_mul(1000).saturating_add(time.tv_nsec / 1_000_000)))
     }
 
     fn held_marker(marker: &str) -> Option<()> {
