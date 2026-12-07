@@ -14,10 +14,17 @@ pub struct Topology {
     pub name: String,
     /// Free-text task kind, for example development.
     pub kind: String,
+    /// Whether the topology enables Keep going by default for its lead.
+    #[serde(default = "default_autonomous")]
+    pub autonomous: bool,
     /// Lead instructions for planning, batching, review and returning findings.
     pub playbook: String,
     /// Responsibilities and permissions. A role named lead is the session itself.
     pub roles: Vec<Role>,
+}
+
+fn default_autonomous() -> bool {
+    true
 }
 
 pub type RoleModels = std::collections::BTreeMap<String, crate::SubagentModelChoice>;
@@ -381,6 +388,7 @@ mod tests {
             revision: 1,
             name: "Widget".into(),
             kind: "development".into(),
+            autonomous: true,
             playbook: "Review complete batches.".into(),
             roles: vec![Role {
                 name: "lead".into(),

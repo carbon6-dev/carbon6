@@ -149,6 +149,8 @@ struct Evidence {
     lessons: Vec<Value>,
     project: Option<Value>,
     contrast: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_liveness: Option<Value>,
 }
 
 /// Decisions are the lesson store: retain both successful and failed trials,
@@ -308,6 +310,7 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
         lessons: learned,
         project: project.map(|(id, contract)| json!({"id":id,"contract":contract})),
         contrast: None,
+        idle_liveness: crate::idle::metrics(st, Some(&lead.id)).await?.pop(),
     };
     let limit = def.contrast_pairs.min(8) as usize;
     let pairs = contrast::pairs(&evidence.details, &evidence.cycles, limit);
@@ -329,7 +332,7 @@ pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now
             let available_settings = settings::context(st, lead, &evidence.topology).await?;
             let data =
                 serde_json::to_string(&json!({"topology":evidence.topology,"project":evidence.project,"settings":available_settings,
-                "lessons":evidence.lessons,"contrast":evidence.contrast}))?;
+                "lessons":evidence.lessons,"contrast":evidence.contrast,"idle_liveness":evidence.idle_liveness}))?;
             let answer = wording(st, def, lead, "topology.throughput.contrast", data).await?;
             propose(st, lead, &evidence, &answer, &available_settings, &cards, now).await?;
         }
@@ -703,6 +706,7 @@ async fn measure(
                 lessons: vec![],
                 project: None,
                 contrast: None,
+                idle_liveness: None,
             };
             if setting_trial {
                 settings::revert(st, &d, &evidence, now).await?;
@@ -742,6 +746,7 @@ mod tests {
             revision: 1,
             name: "Widget".into(),
             kind: "development".into(),
+            autonomous: true,
             playbook: "Review complete batches.".into(),
             roles: vec![Role {
                 name: "lead".into(),
@@ -811,6 +816,7 @@ mod tests {
             lessons: vec![],
             project: None,
             contrast: None,
+            idle_liveness: None,
         }
     }
 

@@ -29,6 +29,7 @@ pub fn TopologySettings(realm: String) -> impl IntoView {
                     revision: 0,
                     name: String::new(),
                     kind: String::new(),
+                    autonomous: true,
                     playbook: String::new(),
                     roles: Vec::new(),
                 })
@@ -201,6 +202,7 @@ fn TopologyEditor(
     let id = StoredValue::new(topology.id);
     let name = RwSignal::new(topology.name);
     let kind = RwSignal::new(topology.kind);
+    let autonomous = RwSignal::new(topology.autonomous);
     let playbook = RwSignal::new(topology.playbook);
     let roles = RwSignal::new(serde_json::to_string_pretty(&topology.roles).unwrap_or_default());
     let pending = RwSignal::new(false);
@@ -219,6 +221,7 @@ fn TopologyEditor(
             revision: revision.get_untracked(),
             name: name.get_untracked().trim().to_owned(),
             kind: kind.get_untracked().trim().to_owned(),
+            autonomous: autonomous.get_untracked(),
             playbook: playbook.get_untracked(),
             roles,
         };
@@ -254,6 +257,11 @@ fn TopologyEditor(
             </label>
             <label class="block">"Task kind"
                 <input class=INPUT prop:value=move || kind.get() on:input=move |ev| kind.set(event_target_value(&ev)) />
+            </label>
+            <label class="flex items-center gap-2">
+                <input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || autonomous.get()
+                    on:change=move |ev| autonomous.set(event_target_checked(&ev)) />
+                "Enable Keep going by default for the lead"
             </label>
             <label class="block">"Lead playbook"
                 <textarea class=INPUT rows="6" prop:value=move || playbook.get() on:input=move |ev| playbook.set(event_target_value(&ev))></textarea>

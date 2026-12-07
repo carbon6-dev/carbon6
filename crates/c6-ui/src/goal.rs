@@ -2,7 +2,7 @@
 //! like, where it stands (working toward it, paused, reached, needs you,
 //! stopped), why, and Pause, Resume, Stop and Clear.
 
-use c6_api::SessionGoal;
+use c6_api::{SessionGoal, SessionIdle};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -72,6 +72,69 @@ pub fn GoalStrip(session: String) -> impl IntoView {
                 {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
             </div>
         })
+    }
+}
+
+#[component]
+pub fn KeepGoingStrip(session: String) -> impl IntoView {
+    let sid = StoredValue::new(session);
+    let status = RwSignal::new(None::<SessionIdle>);
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    // Serialize reads and writes so a poll cannot overwrite a newer toggle.
+    let request = move |enabled: Option<bool>| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        let id = sid.get_value();
+        spawn_local(async move {
+            let result = match enabled {
+                Some(enabled) => api::set_keep_going(id, enabled).await,
+                None => api::keep_going(id).await,
+            };
+            match result {
+                Ok(current) => {
+                    status.try_set(Some(current));
+                    error.try_set(None);
+                }
+                Err(e) => {
+                    error.try_set(Some(e));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    request(None);
+    let tick = set_interval_with_handle(move || request(None), std::time::Duration::from_secs(15)).ok();
+    on_cleanup(move || {
+        if let Some(tick) = tick {
+            tick.clear();
+        }
+    });
+    view! {
+        <div class="rounded-lg border px-2 py-1.5 text-xs" data-keep-going="">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span class="font-medium">"Keep going"</span>
+                {move || status.get().map(|s| {
+                    let enabled = s.enabled;
+                    let words = if !enabled { "Off".into() } else if s.state.is_empty() { "On".into() } else { s.state.replace('_', " ") };
+                    view! {
+                        <span class="text-muted" role="status">{words}</span>
+                        <button type="button" class=format!("{BUTTON_QUIET} ml-auto py-0.5 text-xs")
+                            title=if enabled { "Turn off automatic continuation" } else { "Turn on automatic continuation" }
+                            disabled=move || busy.get() on:click=move |_| request(Some(!enabled))>
+                            {if enabled { "Turn off" } else { "Turn on" }}
+                        </button>
+                    }
+                })}
+            </div>
+            {move || status.get().filter(|s| s.enabled).map(|s| view! {
+                {(!s.why.is_empty()).then(|| view! { <p class="mt-0.5 text-muted">{s.why}</p> })}
+                {(!s.left.is_empty()).then(|| view! { <p class="mt-0.5 text-muted">"Left: "{s.left}</p> })}
+            })}
+            {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
+        </div>
     }
 }
 

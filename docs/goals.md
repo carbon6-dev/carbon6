@@ -13,6 +13,9 @@ You set a goal on a session: what done looks like ("the parser handles empty inp
 
 Every turn ends when the agent thinks it's done or needs you. A goal decides what happens next.
 
+Without a goal, a topology lead or a session with **Keep going** on can
+[check for idle time with work left](liveness.md#idle-with-work-left).
+
 ## 2. Setting one
 
 - **`/goal <what done looks like>`** in the message box (a built-in command, run by the head unless a custom command takes the name). It sets or replaces the session's goal, with defaults of 20 turns and 8 hours.

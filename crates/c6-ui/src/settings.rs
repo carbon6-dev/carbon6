@@ -4609,6 +4609,16 @@ fn SubagentLimitsSetting() -> impl IntoView {
                     <input type="number" min="1" max="86400" class=format!("{INPUT} py-1")
                         prop:value=move || setting.with(|s| s.liveness_tree_silence_seconds.to_string()) on:input=move |ev| setting.update(|s| s.liveness_tree_silence_seconds = number(&ev)) />
                 </label>
+                <label class="space-y-0.5">
+                    <span class="text-xs text-muted">"Keep going turn limit"</span>
+                    <input type="number" min="1" max="1000" class=format!("{INPUT} py-1")
+                        prop:value=move || setting.with(|s| s.idle_check_max_turns.to_string()) on:input=move |ev| setting.update(|s| s.idle_check_max_turns = number(&ev)) />
+                </label>
+                <label class="space-y-0.5">
+                    <span class="text-xs text-muted">"Keep going idle check timeout (seconds)"</span>
+                    <input type="number" min="1" max="3600" class=format!("{INPUT} py-1")
+                        prop:value=move || setting.with(|s| s.idle_check_timeout_seconds.to_string()) on:input=move |ev| setting.update(|s| s.idle_check_timeout_seconds = number(&ev)) />
+                </label>
             </div>
             <div class="flex items-center justify-end gap-3">
                 {move || status.get().map(|r| match r {

@@ -409,6 +409,7 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
         let Some(s) = sessions.iter().find(|s| s.id == row.get::<String, _>("session_id")) else { continue };
         deliver(st, s, &row.get::<String, _>("id"), &row.get::<String, _>("kind"), &row.get::<String, _>("cause")).await?;
     }
+    crate::idle::sweep_at(st, now).await?;
     Ok(())
 }
 
@@ -773,6 +774,7 @@ async fn background_sessions(st: &HeadState, ancestors: bool) -> anyhow::Result<
 
 /// Read-only, realm-filterable evidence and retained incident history.
 pub async fn snapshot(st: &HeadState) -> anyhow::Result<Value> {
+    let idle = crate::idle::metrics(st, None).await?;
     let rows = sqlx::query(
         "SELECT i.*, s.realm, s.title FROM liveness_incidents i JOIN sessions s ON s.id = i.session_id ORDER BY observed_at DESC LIMIT 200",
     )
@@ -821,7 +823,7 @@ pub async fn snapshot(st: &HeadState) -> anyhow::Result<Value> {
             "keep_warm_next_ms": e.and_then(|e| (e.report.keep_warm_next_ms > 0).then_some(e.report.keep_warm_next_ms)),
         })
     }).collect();
-    Ok(json!({"incidents": incidents, "sessions": evidence}))
+    Ok(json!({"incidents": incidents, "sessions": evidence, "idle": idle}))
 }
 
 #[cfg(test)]

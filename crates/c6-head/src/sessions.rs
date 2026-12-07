@@ -1532,7 +1532,7 @@ fn default_title(prompt: Option<&str>) -> String {
 }
 
 /// An input (which may also switch the model or carry attachments).
-fn input_command(command_id: &str, session_id: &str, input: UserInput) -> Vec<u8> {
+pub(crate) fn input_command(command_id: &str, session_id: &str, input: UserInput) -> Vec<u8> {
     SessionCommand {
         command_id: command_id.to_owned(),
         session_id: session_id.to_owned(),
@@ -1967,6 +1967,7 @@ pub async fn task_card_input(st: &HeadState, session_id: &str, text: String, com
         &api::SendMessage { text, ..Default::default() },
         Uuid::now_v7().to_string(),
         UserInput { command: command.into(), task_card_origin: c6_proto::TaskCardOrigin::Answer as i32, ..Default::default() },
+        false,
     )
     .await?;
     Ok(())
@@ -1989,8 +1990,22 @@ pub async fn send_input_as(
         req,
         id,
         UserInput { delegated_by: delegated_by.to_owned(), api_origin, human_origin, ..Default::default() },
+        false,
     )
     .await
+}
+
+/// The public send route is external input, even on an unauthenticated head
+/// where the input carries neither browser nor API token provenance.
+pub(crate) async fn send_requested_input(
+    st: &HeadState,
+    session_id: &str,
+    req: &api::SendMessage,
+    api_origin: Option<c6_proto::ApiMessageOrigin>,
+    human_origin: bool,
+) -> anyhow::Result<api::QueuedInput> {
+    send_input_with(st, session_id, req, Uuid::now_v7().to_string(), UserInput { api_origin, human_origin, ..Default::default() }, true)
+        .await
 }
 
 /// What the model gets for `text` in `session`: the text with what it
@@ -2018,6 +2033,7 @@ async fn send_input_with(
     req: &api::SendMessage,
     id: String,
     input: UserInput,
+    external: bool,
 ) -> anyhow::Result<api::QueuedInput> {
     let text = req.text.trim();
     let files = attachments(&req.attachments)?;
@@ -2068,8 +2084,14 @@ async fn send_input_with(
     if req.send_now && !sends_now(st, worker_id) {
         interrupt_on(st, &session, String::new()).await?;
     }
+    let user_input = external || input.human_origin || input.api_origin.is_some();
     let data = input_command(&id, session_id, input);
-    st.store.enqueue_command(&NewCommand { id: &id, session_id, worker_id, data, text: Some(&shown) }).await?;
+    let command = NewCommand { id: &id, session_id, worker_id, data, text: Some(&shown) };
+    if user_input {
+        crate::idle::enqueue_user(st, &command).await?;
+    } else {
+        st.store.enqueue_command(&command).await?;
+    }
     if let Some(shift) = shift
         && let Err(e) = crate::task_shift::record(st, &session, &id, shift).await
     {
@@ -3719,6 +3741,7 @@ async fn ingest_batch(
     crate::watchers::on_events(st, &batch.session_id, subagent, &ing.events).await;
     crate::memex::on_events(st, &batch.session_id, &ing.events).await;
     crate::decisions::on_events(st, &batch.session_id, &ing.events).await;
+    crate::idle::on_activity(st, &batch.session_id, &ing.events).await;
     crate::goals::on_events(st, &batch.session_id, &ing.events).await;
     crate::naming::on_events(st, &batch.session_id, &ing.events).await;
     crate::starts::on_events(st, &batch.session_id, &ing.events).await;
@@ -4069,7 +4092,7 @@ async fn original_topology(st: &HeadState, session: &SessionRow) -> anyhow::Resu
     }
 }
 
-async fn topology_for_role_models(st: &HeadState, row: &SessionRow) -> anyhow::Result<Option<api::topology::Topology>> {
+pub(crate) async fn topology_for_role_models(st: &HeadState, row: &SessionRow) -> anyhow::Result<Option<api::topology::Topology>> {
     let Some((owner, spec)) = original_topology(st, row).await? else { return Ok(None) };
     let original: api::topology::Topology = serde_json::from_str(spec.topology_json.as_deref().unwrap_or_default())?;
     let latest = match pinned_topology(st, row, &owner).await? {

@@ -40,6 +40,7 @@ pub mod grants;
 pub mod guard;
 pub mod hosts;
 pub mod hub;
+pub mod idle;
 pub mod imports;
 pub mod instances;
 pub mod kitjobs;

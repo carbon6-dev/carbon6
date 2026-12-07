@@ -519,6 +519,7 @@ mod tests {
             revision: 1,
             name: "Shared review".into(),
             kind: "development".into(),
+            autonomous: true,
             playbook: "Review each batch.".into(),
             roles: vec![Role { name: "lead".into(), count: 1, prompt: "Review.".into(), capabilities: Default::default() }],
         }

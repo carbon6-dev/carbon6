@@ -1195,3 +1195,384 @@ async fn local_send_message_loss_releases_the_waiter_before_the_child_journals_t
     assert_eq!(losses, [child.as_str()]);
     assert_eq!(env.events(&child).await, before, "the actor is still wedged before the delegated input");
 }
+
+const IDLE_CONTINUE: &str = "Nothing is in flight";
+const IDLE_OPEN_CARD: &str = "Open a decision card";
+
+fn idle_verdict(verdict: &str, why: &str, left: &str) -> Reply {
+    Reply::Text(json!({"verdict": verdict, "why": why, "left": left}).to_string())
+}
+
+// The checker uses the watcher digest ("agent: …"), while session naming
+// can independently see the same opening reply ("Agent: …").
+fn idle_check_scope(reply: &str) -> String {
+    format!("agent: {reply}")
+}
+
+async fn idle_json(response: reqwest::Response) -> Value {
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(status.is_success(), "idle liveness API: {status} {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn keep_going(env: &Env, id: &str, enabled: bool) -> Value {
+    idle_json(env.http.put(format!("{}/sessions/{id}/keep-going", env.api)).json(&json!({"enabled": enabled})).send().await.unwrap()).await
+}
+
+async fn idle_setting(env: &Env, id: &str) -> Value {
+    idle_json(env.http.get(format!("{}/sessions/{id}/keep-going", env.api)).send().await.unwrap()).await
+}
+
+async fn idle_state(env: &Env, id: &str, state: &str) -> Value {
+    eventually_or(
+        &format!("Keep going for {id} to be {state}"),
+        async || {
+            let setting = idle_setting(env, id).await;
+            (setting["state"] == state).then_some(setting)
+        },
+        || env.mock.log(),
+    )
+    .await
+}
+
+async fn idle_metric(env: &Env, id: &str) -> Option<Value> {
+    let snapshot = idle_json(env.http.get(format!("{}/liveness", env.api)).send().await.unwrap()).await;
+    snapshot["idle"].as_array().expect("system.liveness idle metrics").iter().find(|r| r["session_id"] == id).cloned()
+}
+
+async fn idle_checks(env: &Env, id: &str) -> Vec<Value> {
+    let activity = idle_json(env.http.get(format!("{}/system/activity", env.api)).send().await.unwrap()).await;
+    activity["calls"].as_array().unwrap().iter().filter(|c| c["what"] == "idle check" && c["about"] == id).cloned().collect()
+}
+
+async fn idle_initial_turn(env: &Env, node: &Node, cwd: &Path, prompt: &str, reply: &str) -> (String, Arc<Notify>) {
+    let gate = env.mock.push_gated_about(&user_prompt_scope(prompt), Reply::Text(reply.into()));
+    let id = env.create(&node.worker, cwd, prompt).await;
+    model_requested(env, &id, prompt).await;
+    (id, gate)
+}
+
+async fn idle_nudge(env: &Env, id: &str, floor: u64, prefix: &str) -> (u64, String) {
+    eventually_or(
+        "the idle liveness input to reach the worker journal",
+        async || {
+            env.events(id).await.into_iter().filter(|e| e.seq > floor).find_map(|e| match e.kind {
+                EventKind::User { text, .. } if text.starts_with(prefix) => Some((e.seq, text)),
+                _ => None,
+            })
+        },
+        || env.mock.log(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn keep_going_checks_quiescence_then_continues_without_user_input() {
+    let env = Env::new().await;
+    let node = Node::start(&env, "idle-continue").await;
+    let project = tempfile::tempdir().unwrap();
+    let route = env
+        .http
+        .put(format!("{}/settings/routes", env.api))
+        .json(&json!([{"name": "Goal checker", "applies_to": ["task:goal"], "connection": env.conn_id,
+            "model": "idle-check-model", "enabled": true}]))
+        .send()
+        .await
+        .unwrap();
+    assert!(route.status().is_success(), "settings/routes: {}", route.text().await.unwrap());
+    let (id, turn) = idle_initial_turn(&env, &node, project.path(), "Finish the idle parser fixture.", "The parser fix is in.").await;
+    assert_eq!(idle_setting(&env, &id).await["state"], "off");
+    assert_eq!(keep_going(&env, &id, true).await["enabled"], true);
+    let check = env.mock.push_gated_about(
+        &idle_check_scope("The parser fix is in."),
+        idle_verdict("continue", "parser is fixed", "update the fixture guide"),
+    );
+    let resumed = env.mock.push_gated_about(IDLE_CONTINUE, Reply::Text("The fixture guide is updated.".into()));
+    env.mock.push_about(&idle_check_scope("The fixture guide is updated."), idle_verdict("done", "the guide is now updated", ""));
+
+    turn.notify_one();
+    idle_state(&env, &id, "checking").await;
+    let call = eventually("the idle check to reach the gated model", async || {
+        idle_checks(&env, &id).await.into_iter().find(|c| c["ended_at"].is_null())
+    })
+    .await;
+    assert_eq!(call["model"], "idle-check-model", "idle and explicit goal checks share task:goal routing");
+    check.notify_one();
+    let (seq, text) = idle_nudge(&env, &id, 0, IDLE_CONTINUE).await;
+    assert!(text.contains("update the fixture guide"), "{text}");
+    resumed.notify_one();
+    assert_eq!(end_after(&env, &id, seq).await, TurnEndReason::Completed);
+    let done = idle_state(&env, &id, "done").await;
+    assert_eq!(done["why"], "the guide is now updated");
+    env.idle_after(&id, seq).await;
+    let metric = idle_metric(&env, &id).await.expect("checked session is measured");
+    assert_eq!(metric["misses"], 0, "a delivered nudge is not a miss: {metric}");
+    assert!(
+        metric["intervals"].as_array().unwrap().iter().any(|r| {
+            r["started_at"].as_i64().zip(r["ended_at"].as_i64()).is_some_and(|(a, b)| a <= b)
+                && r["reason"].as_str().is_some_and(|reason| !reason.is_empty())
+        }),
+        "completed idle interval: {metric}"
+    );
+    assert_eq!(env.events(&id).await.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count(), 2);
+    assert_eq!(idle_checks(&env, &id).await.len(), 2);
+}
+
+fn idle_question(question: &str) -> Reply {
+    Reply::ToolCalls(vec![(
+        "decision_request".into(),
+        json!({
+            "question": question,
+            "situation": "The fixture does not say which region to use.",
+            "impact": "That choice determines which fixture is updated.",
+            "default_if_unanswered": "Leave the fixtures unchanged.",
+            "options": [
+                {"label": "Use west", "does": "Update the west fixture.", "pros": ["Makes the west fixture current"], "cons": ["Does not update east"]},
+                {"label": "Leave unchanged", "does": "Do not update either fixture.", "pros": ["No unintended changes"], "cons": ["The fixture update is deferred"]}
+            ],
+            "recommendation": {"option": "Leave unchanged", "why": "Don't guess the target region.", "confidence": "high"},
+            "deadline_minutes": 60,
+            "default_answer": "Leave unchanged"
+        })
+        .to_string(),
+    )])
+}
+
+#[tokio::test]
+async fn keep_going_needs_you_opens_one_request_and_waits_on_it() {
+    let env = Env::new().await;
+    let node = Node::start(&env, "idle-needs-you").await;
+    let project = tempfile::tempdir().unwrap();
+    let (id, turn) =
+        idle_initial_turn(&env, &node, project.path(), "Update the regional fixture.", "The target region is unspecified.").await;
+    let check = env.mock.push_gated_about(
+        &idle_check_scope("The target region is unspecified."),
+        idle_verdict("needs_you", "only the maintainer knows the region", "choose the target region"),
+    );
+    let question = "Which region should the fixture target?";
+    env.mock.push_about(IDLE_OPEN_CARD, idle_question(question));
+    env.mock.push_about(IDLE_OPEN_CARD, Reply::Text("I opened the region request and will wait for the answer.".into()));
+    keep_going(&env, &id, true).await;
+
+    turn.notify_one();
+    idle_state(&env, &id, "checking").await;
+    check.notify_one();
+    let (seq, _) = idle_nudge(&env, &id, 0, IDLE_OPEN_CARD).await;
+    assert_eq!(end_after(&env, &id, seq).await, TurnEndReason::Completed);
+    idle_state(&env, &id, "waiting_person").await;
+    env.idle_after(&id, seq).await;
+
+    // Sweep the settled turn as well: the open question suppresses another
+    // checker call or reminder, rather than spawning a second Requests card.
+    sweep(&env, c6_core::now_ms()).await;
+    let cards = idle_json(env.http.get(format!("{}/sessions/{id}/decisions", env.api)).send().await.unwrap()).await;
+    let cards = cards.as_array().unwrap();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["title"], question);
+    assert_eq!(cards[0]["state"], "open");
+    assert_eq!(cards[0]["waiting"], true);
+    assert!(cards[0]["deadline"].is_i64(), "{cards:?}");
+    assert_eq!(cards[0]["default_answer"], "Leave unchanged");
+    let attention = idle_json(env.http.get(format!("{}/attention", env.api)).send().await.unwrap()).await;
+    assert!(attention["waiting"].as_array().unwrap().iter().any(|r| r["session_id"] == id && r["title"] == question), "{attention}");
+    assert_eq!(idle_checks(&env, &id).await.len(), 1, "don't check again with an open request");
+    assert_eq!(env.events(&id).await.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count(), 2);
+}
+
+#[tokio::test]
+async fn keep_going_waits_for_a_background_child_and_does_not_check_the_child() {
+    let env = Env::new().await;
+    let node = Node::start(&env, "idle-with-child").await;
+    let project = tempfile::tempdir().unwrap();
+    let parent_prompt = "Delegate the idle liveness fixture in the background.";
+    let parent_scope = user_prompt_scope(parent_prompt);
+    let child_prompt = "Check the fixture's edge case in the child.";
+    let child_message = format!("{child_prompt}\n\n---\n{}", c6_agent::SUBAGENT_NOTE);
+    let delegate = env.mock.push_gated_about(
+        &parent_scope,
+        Reply::ToolCalls(vec![(
+            "task".into(),
+            json!({"description": "Check the fixture in the background", "prompt": child_prompt, "run_in_background": true}).to_string(),
+        )]),
+    );
+    env.mock.push_about(&parent_scope, Reply::Text("Waiting for the fixture's child report.".into()));
+    let finish_child = env.mock.push_gated_about(&user_prompt_scope(&child_message), Reply::Text("The child fixture is checked.".into()));
+    let parent = env.create(&node.worker, project.path(), parent_prompt).await;
+    model_requested(&env, &parent, parent_prompt).await;
+    keep_going(&env, &parent, true).await;
+    delegate.notify_one();
+    let child = eventually_or(
+        "the local background child to be recorded",
+        async || {
+            env.events(&parent).await.into_iter().find_map(|e| match e.kind {
+                EventKind::SubagentSpawned { child_session_id, remote: None, .. } => Some(child_session_id),
+                _ => None,
+            })
+        },
+        || env.mock.log(),
+    )
+    .await;
+    model_requested(&env, &child, &child_message).await;
+    assert_eq!(end_after(&env, &parent, 0).await, TurnEndReason::Completed);
+    let waiting = idle_state(&env, &parent, "waiting_work").await;
+    assert_eq!(waiting["enabled"], true);
+    sweep(&env, c6_core::now_ms()).await;
+    assert!(idle_checks(&env, &parent).await.is_empty(), "pending work is not idle quiescence");
+    assert_eq!(idle_setting(&env, &child).await["state"], "off");
+    let enable_child =
+        env.http.put(format!("{}/sessions/{child}/keep-going", env.api)).json(&json!({"enabled": true})).send().await.unwrap();
+    assert_eq!(enable_child.status(), reqwest::StatusCode::BAD_REQUEST, "children cannot opt themselves into Keep going");
+
+    // Turn off the parent while it waits. The real child report still wakes
+    // it normally, but neither this turn nor the child's end runs a check.
+    let disabled = keep_going(&env, &parent, false).await;
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["state"], "off");
+    let parent_floor = env.events(&parent).await.last().unwrap().seq;
+    env.mock.push_about(&parent_scope, Reply::Text("Received the fixture report.".into()));
+    finish_child.notify_one();
+    assert_eq!(end_after(&env, &child, 0).await, TurnEndReason::Completed);
+    assert_eq!(end_after(&env, &parent, parent_floor).await, TurnEndReason::Completed);
+    env.idle_after(&parent, parent_floor + 1).await;
+    sweep(&env, c6_core::now_ms()).await;
+    assert!(idle_checks(&env, &parent).await.is_empty(), "an overridden-off parent must not be checked");
+    assert!(idle_checks(&env, &child).await.is_empty(), "a delegated child must not be checked");
+    assert!(idle_metric(&env, &child).await.is_none(), "children must not contribute idle intervals");
+}
+
+async fn idle_webhook(env: &Env) -> mpsc::UnboundedReceiver<Value> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let router = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |axum::Json(note): axum::Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                tx.send(note).unwrap();
+                "ok"
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let stop = head(env).shutdown.clone();
+    tokio::spawn(async move { axum::serve(listener, router).with_graceful_shutdown(stop.cancelled_owned()).await.unwrap() });
+    let response = env
+        .http
+        .put(format!("{}/settings/channels", env.api))
+        .json(&json!([{"name": "idle test webhook", "kind": "webhook", "url": url}]))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "settings/channels: {}", response.text().await.unwrap());
+    rx
+}
+
+#[tokio::test]
+async fn keep_going_stops_repeating_the_same_left_and_notifies_the_user() {
+    let env = Env::new().await;
+    let node = Node::start(&env, "idle-stalled").await;
+    let project = tempfile::tempdir().unwrap();
+    let mut notifications = idle_webhook(&env).await;
+    let (id, turn) = idle_initial_turn(&env, &node, project.path(), "Fix the repeat fixture.", "The first retry still failed.").await;
+    keep_going(&env, &id, true).await;
+
+    let reports = ["The first retry still failed.", "The second retry still failed."];
+    let left = ["Fix CI for the fixture", "fix  ci for the fixture"];
+    let checks: Vec<_> = reports
+        .iter()
+        .zip(left)
+        .map(|(report, left)| {
+            env.mock.push_gated_about(&idle_check_scope(report), idle_verdict("continue", "the fixture is still failing", left))
+        })
+        .collect();
+    env.mock.push_about(IDLE_CONTINUE, Reply::Text(reports[1].into()));
+    turn.notify_one();
+    for (i, check) in checks.iter().enumerate() {
+        eventually_or(
+            "the next idle check to reach the mock model",
+            async || {
+                let calls = idle_checks(&env, &id).await;
+                (calls.len() == i + 1 && calls.iter().any(|c| c["ended_at"].is_null())).then_some(())
+            },
+            || env.mock.log(),
+        )
+        .await;
+        check.notify_one();
+    }
+    let stopped = idle_state(&env, &id, "stopped").await;
+    let why = stopped["why"].as_str().unwrap();
+    assert!(why.contains("no progress"), "{stopped}");
+    let note = within("the user to receive a notification explaining the idle stop", async {
+        loop {
+            let note = notifications.recv().await.expect("test webhook closed");
+            if note["session_id"] == id && note["message"].as_str().is_some_and(|msg| msg.contains(why)) {
+                break note;
+            }
+        }
+    })
+    .await;
+    assert!(!note["title"].as_str().unwrap().is_empty(), "{note}");
+    env.idle_after(&id, 0).await;
+    sweep(&env, c6_core::now_ms()).await;
+    let events = env.events(&id).await;
+    assert_eq!(events.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count(), 2);
+    assert_eq!(events.iter().filter(|e| matches!(&e.kind, EventKind::User { text, .. } if text.starts_with(IDLE_CONTINUE))).count(), 1);
+    assert_eq!(idle_checks(&env, &id).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_user_nudge_while_the_idle_check_is_pending_counts_one_miss() {
+    let env = Env::new().await;
+    let node = Node::start(&env, "idle-nudge-miss").await;
+    let project = tempfile::tempdir().unwrap();
+    let (id, turn) =
+        idle_initial_turn(&env, &node, project.path(), "Fix the waiting fixture.", "The waiting fixture still needs work.").await;
+    let first_check = env.mock.push_gated_about(
+        &idle_check_scope("The waiting fixture still needs work."),
+        idle_verdict("continue", "there is more work", "apply the old plan"),
+    );
+    let nudge = "Use the revised plan for the waiting fixture.";
+    let nudged_turn = env.mock.push_gated_about(&user_prompt_scope(nudge), Reply::Text("The revised plan is complete.".into()));
+    env.mock.push_about(&idle_check_scope("The revised plan is complete."), idle_verdict("done", "the revised plan is done", ""));
+    keep_going(&env, &id, true).await;
+    turn.notify_one();
+    idle_state(&env, &id, "checking").await;
+    eventually("the old check to be in flight", async || idle_checks(&env, &id).await.into_iter().find(|c| c["ended_at"].is_null())).await;
+
+    let before = idle_metric(&env, &id).await.unwrap();
+    assert_eq!(before["misses"], 0);
+    let open = before["intervals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["reason"] == "no_work_in_flight" && r["ended_at"].is_null())
+        .expect("the check's no-work interval to be open");
+    let floor = env.events(&id).await.last().unwrap().seq;
+    let response = env.http.post(format!("{}/sessions/{id}/messages", env.api)).json(&json!({"text": nudge})).send().await.unwrap();
+    assert!(response.status().is_success(), "sending user nudge: {}", response.text().await.unwrap());
+    model_requested(&env, &id, nudge).await;
+    let after = idle_metric(&env, &id).await.unwrap();
+    assert_eq!(after["misses"], 1, "a real user had to nudge idle work: {after}");
+    assert!(
+        after["intervals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| { r["reason"] == open["reason"] && r["started_at"] == open["started_at"] && r["ended_at"].is_i64() }),
+        "the nudge closes the measured idle interval: {after}"
+    );
+
+    // A stale continue response must not inject its own turn on top of the
+    // user's revision; the new turn gets its own fresh check instead.
+    first_check.notify_one();
+    nudged_turn.notify_one();
+    assert_eq!(end_after(&env, &id, floor).await, TurnEndReason::Completed);
+    assert_eq!(idle_state(&env, &id, "done").await["why"], "the revised plan is done");
+    env.idle_after(&id, floor + 1).await;
+    assert_eq!(idle_metric(&env, &id).await.unwrap()["misses"], 1);
+    let events = env.events(&id).await;
+    assert_eq!(events.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count(), 2);
+    assert!(!events.iter().any(|e| matches!(&e.kind, EventKind::User { text, .. } if text.starts_with(IDLE_CONTINUE))));
+    assert_eq!(idle_checks(&env, &id).await.len(), 2);
+}

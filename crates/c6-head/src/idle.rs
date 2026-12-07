@@ -1,0 +1,604 @@
+//! The implicit objective at the top of an autonomous session's tree.
+//! SQLite fences the check, the continuation, and a person's intervening input.
+
+use c6_api as api;
+use c6_core::now_ms;
+use c6_proto::{SessionEvent, TurnEndReason, UserInput, session_event::Kind};
+use serde_json::{Value, json};
+use sqlx::{Row, SqliteConnection};
+
+use crate::store::{NewCommand, SessionRow};
+use crate::{HeadState, bad_request, not_found};
+
+#[derive(Clone, Debug, Default, sqlx::FromRow)]
+struct Idle {
+    enabled: Option<bool>,
+    state: String,
+    why: String,
+    left_to_do: String,
+    checked_seq: i64,
+    check_until: i64,
+    deferred_check: Option<String>,
+    generation: i64,
+    turns: i64,
+    card_requested: bool,
+}
+
+async fn row(st: &HeadState, id: &str) -> anyhow::Result<Option<Idle>> {
+    Ok(sqlx::query_as("SELECT * FROM session_idle WHERE session_id = ?").bind(id).fetch_optional(st.store.pool()).await?)
+}
+
+fn eligible(s: &SessionRow) -> bool {
+    s.parent_call_id.is_none() && !s.observed && s.archived == 0 && !crate::watchers::is_watcher(s)
+}
+
+pub async fn get(st: &HeadState, id: &str) -> anyhow::Result<api::SessionIdle> {
+    let s = st.store.session(id).await?.ok_or_else(|| not_found("no such session"))?;
+    let r = row(st, id).await?.unwrap_or_default();
+    let enabled = eligible(&s)
+        && match r.enabled {
+            Some(enabled) => enabled,
+            None => crate::sessions::topology_for_role_models(st, &s).await?.is_some_and(|t| t.autonomous),
+        };
+    let state = if !enabled {
+        "off"
+    } else if s.status == "running" {
+        "working"
+    } else if r.state.is_empty() {
+        "ready"
+    } else {
+        &r.state
+    };
+    Ok(api::SessionIdle { enabled, state: state.into(), why: r.why, left: r.left_to_do })
+}
+
+pub async fn set(st: &HeadState, id: &str, enabled: bool) -> anyhow::Result<api::SessionIdle> {
+    let s = st.store.session(id).await?.ok_or_else(|| not_found("no such session"))?;
+    if !eligible(&s) {
+        return Err(bad_request("Keep going is for top-level sessions, not subagents, watchers, or archived sessions"));
+    }
+    let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let changed = sqlx::query(
+        "INSERT INTO session_idle (session_id, enabled) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET enabled = excluded.enabled, \
+         state = 'ready', why = '', left_to_do = '', turns = 0, card_requested = 0, checked_seq = 0, check_until = 0, deferred_check = NULL, \
+         generation = generation + 1 \
+         WHERE session_idle.enabled IS NOT excluded.enabled OR (excluded.enabled AND state = 'stopped')",
+    )
+    .bind(id).bind(enabled).execute(&mut *tx).await?.rows_affected() > 0;
+    if changed {
+        interval(&mut tx, id, None, now_ms()).await?;
+    }
+    tx.commit().await?;
+    if enabled && changed {
+        on_turn_end(st, id).await;
+    }
+    st.registry.bump();
+    get(st, id).await
+}
+
+/// The wait behind a settled turn. A pending decision on a child belongs to
+/// the same tree; side chats (forks with no parent call) do not.
+async fn blockers(db: &mut SqliteConnection, id: &str) -> anyhow::Result<(bool, bool)> {
+    Ok(sqlx::query_as(
+        "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id \
+         WHERE s.parent_call_id IS NOT NULL AND s.realm = (SELECT realm FROM sessions WHERE id = ?1)) \
+         SELECT EXISTS(SELECT 1 FROM sessions s JOIN tree t ON t.id = s.id WHERE s.archived = 0 AND \
+           (s.notices_proceeding OR (s.id != ?1 AND s.status IN ('running', 'waiting', 'starting')))) \
+         OR EXISTS(SELECT 1 FROM running_tasks WHERE counted = 1 AND session_id IN tree) \
+         OR EXISTS(SELECT 1 FROM remote_delegations WHERE state = 'waiting' AND parent_id IN tree) \
+         OR EXISTS(SELECT 1 FROM commands WHERE session_id IN tree AND state IN ('pending', 'held') AND text IS NOT NULL), \
+         EXISTS(SELECT 1 FROM decisions d WHERE d.realm = (SELECT realm FROM sessions WHERE id = ?1) \
+           AND d.state IN ('open', 'snoozed') AND d.ref NOT LIKE 'watch:%' AND d.kind != 'task' \
+           AND (json_extract(d.context, '$.session') IN tree OR EXISTS(SELECT 1 FROM json_each(d.sessions) WHERE value IN tree)))",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?)
+}
+
+fn subscribed(events: &[SessionEvent]) -> bool {
+    use c6_tools::subscriptions::{WAIT_ACCEPTED, WAIT_ALREADY};
+    let Some((i, result)) = events.iter().enumerate().rev().find_map(|(i, event)| match &event.kind {
+        Some(Kind::ToolResult(r))
+            if matches!(r.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for")
+                && !r.is_error
+                && r.output.contains(WAIT_ACCEPTED)
+                && !r.output.contains(WAIT_ALREADY) =>
+        {
+            Some((i, r))
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    let id = format!("subscription:{}", result.call_id);
+    !events[i + 1..].iter().any(|event| match &event.kind {
+        Some(Kind::NoticeQueued(n)) => n.command_id == id,
+        Some(Kind::User(u)) => u.command_id == id,
+        _ => false,
+    })
+}
+
+async fn interval(db: &mut SqliteConnection, id: &str, reason: Option<&str>, now: i64) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE session_idle_intervals SET ended_at = MAX(started_at, ?2) WHERE session_id = ?1 AND ended_at IS NULL AND reason IS NOT ?3",
+    )
+    .bind(id)
+    .bind(now)
+    .bind(reason)
+    .execute(&mut *db)
+    .await?;
+    if let Some(reason) = reason {
+        sqlx::query("INSERT OR IGNORE INTO session_idle_intervals (session_id, started_at, reason) VALUES (?, ?, ?)")
+            .bind(id)
+            .bind(now)
+            .bind(reason)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A human/external message and its miss measurement share the same queue
+/// transaction. A second nudge, a decision answer, or our own input isn't a miss.
+pub(crate) async fn enqueue_user(st: &HeadState, c: &NewCommand<'_>) -> anyhow::Result<()> {
+    let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let idle: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN session_idle i ON i.session_id = s.id \
+         WHERE s.id = ? AND s.status = 'idle' AND s.archived = 0 AND i.enabled IS NOT 0 AND EXISTS \
+         (SELECT 1 FROM session_idle_intervals m WHERE m.session_id = s.id AND m.ended_at IS NULL) \
+         AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id AND g.state = 'active'))",
+    )
+    .bind(c.session_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if idle && blockers(&mut tx, c.session_id).await? == (false, false) {
+        sqlx::query("UPDATE session_idle SET misses = misses + 1, turns = 0, card_requested = 0, left_to_do = '', generation = generation + 1, state = 'ready', why = '', deferred_check = NULL WHERE session_id = ?")
+            .bind(c.session_id).execute(&mut *tx).await?;
+        interval(&mut tx, c.session_id, None, now_ms()).await?;
+    }
+    crate::store::insert_command(&mut tx, c, false).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn on_turn_end(st: &HeadState, id: &str) {
+    if let Err(error) = observe(st, id, now_ms()).await {
+        tracing::warn!(session = id, %error, "observing idle session");
+    }
+}
+
+pub(crate) async fn on_activity(st: &HeadState, id: &str, events: &[SessionEvent]) {
+    if let Some(start) = events.iter().rev().find(|e| matches!(e.kind, Some(Kind::TurnStarted(_)))) {
+        let result = sqlx::query(
+            "UPDATE session_idle_intervals SET ended_at = MAX(started_at, ?2) WHERE session_id = ?1 AND ended_at IS NULL \
+             AND EXISTS(SELECT 1 FROM session_idle WHERE session_id = ?1 AND checked_seq < ?3)",
+        )
+        .bind(id)
+        .bind(now_ms())
+        .bind(start.seq as i64)
+        .execute(st.store.pool())
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(session = id, %error, "closing idle interval");
+        }
+    }
+    if events
+        .iter()
+        .any(|e| matches!(e.kind, Some(Kind::BackgroundTask(_) | Kind::SubagentReported(_) | Kind::TurnEnded(_) | Kind::NoticeQueued(_))))
+        && let Ok(Some(s)) = st.store.session(id).await
+    {
+        let owner = s.root_id.as_deref().filter(|_| s.parent_call_id.is_some()).unwrap_or(id);
+        if (owner != id || !events.iter().any(|e| matches!(e.kind, Some(Kind::TurnEnded(_)))))
+            && row(st, owner).await.is_ok_and(|r| r.is_some())
+        {
+            on_turn_end(st, owner).await;
+        }
+    }
+}
+
+/// A background-only completion, decision resolution, or lost check can
+/// leave no new TurnEnded. Revisit only sessions enrolled by a turn or toggle.
+pub(crate) async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT i.session_id FROM session_idle i JOIN sessions s ON s.id = i.session_id WHERE i.enabled IS NOT 0 \
+         AND (i.state IN ('waiting_work', 'waiting_person', 'checking', 'ready') OR EXISTS(SELECT 1 FROM session_idle_intervals m \
+         WHERE m.session_id = i.session_id AND m.ended_at IS NULL AND (s.archived != 0 OR s.status != 'idle')))",
+    )
+    .fetch_all(st.store.pool())
+    .await?;
+    for id in ids {
+        if let Err(error) = observe(st, &id, now).await {
+            tracing::warn!(session = id, %error, "revisiting idle session");
+        }
+    }
+    Ok(())
+}
+
+async fn attached_objective(st: &HeadState, id: &str) -> anyhow::Result<Option<String>> {
+    let Some((work, _)) = crate::work::of_session(st, id).await?.filter(|(work, _)| !work.is_empty()) else { return Ok(None) };
+    Ok(crate::work::title_and_goal(st, &work).await.map(|(_, done)| done).filter(|done| !done.trim().is_empty()))
+}
+
+async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
+    let Some(s) = st.store.session(id).await? else { return Ok(()) };
+    let old = row(st, id).await?;
+    let goal_active = crate::goals::get(st, id).await?.is_some_and(|g| g.state == "active");
+    if !eligible(&s) || s.status != "idle" || goal_active {
+        if old.is_some() {
+            let mut db = st.store.pool().acquire().await?;
+            interval(&mut db, id, None, now).await?;
+        }
+        return Ok(());
+    }
+    let topology = crate::sessions::topology_for_role_models(st, &s).await?;
+    if !old.as_ref().and_then(|r| r.enabled).unwrap_or_else(|| topology.as_ref().is_some_and(|t| t.autonomous)) {
+        if old.is_some() {
+            let mut db = st.store.pool().acquire().await?;
+            interval(&mut db, id, None, now).await?;
+        }
+        return Ok(());
+    }
+    let events = st.store.effective_events(id).await?;
+    let Some((end_index, end, reason)) = end_of(&events) else { return Ok(()) };
+    let seq = end.seq as i64;
+    if reason == TurnEndReason::WorkerRestarted {
+        return Ok(());
+    }
+    let limits = crate::sessions::subagent_limits(st, Some(&s.realm)).await?;
+    let seconds = limits.idle_check_timeout_seconds.clamp(1, 3_600);
+    let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    if !at_boundary(&mut tx, &s).await? {
+        return Ok(());
+    }
+    sqlx::query("INSERT OR IGNORE INTO session_idle (session_id) VALUES (?)").bind(id).execute(&mut *tx).await?;
+    let r: Idle = sqlx::query_as("SELECT * FROM session_idle WHERE session_id = ?").bind(id).fetch_one(&mut *tx).await?;
+    if r.enabled == Some(false) || old.as_ref().is_some_and(|old| old.generation != r.generation) {
+        return Ok(());
+    }
+    let (work, person) = blockers(&mut tx, id).await?;
+    let work = work || subscribed(&events);
+    if r.checked_seq >= seq {
+        // An expired check may have been interrupted by a head restart. Don't
+        // spend a second model call for this end; make the failure visible.
+        if r.state == "checking" && now >= r.check_until {
+            stop(&mut tx, id, "the idle check did not finish", now).await?;
+            tx.commit().await?;
+            st.registry.bump();
+            crate::goals::tell(st, &s, "Keep going stopped", "the idle check did not finish", true);
+        } else if work || person {
+            interval(&mut tx, id, (!work && person && r.state != "done").then_some("waiting_on_person"), now).await?;
+            tx.commit().await?;
+        } else if r.checked_seq == seq
+            && r.state != "checking"
+            && let Some(saved) = &r.deferred_check
+        {
+            // A blocker that appeared during the check won the race. Use
+            // the completed verdict if its turn is still the latest one.
+            let result: Result<(String, Value), String> = serde_json::from_str(saved)?;
+            sqlx::query("UPDATE session_idle SET state = 'checking', check_until = ? WHERE session_id = ?")
+                .bind(now.saturating_add(i64::from(seconds) * 1_000 + 5_000))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            interval(&mut tx, id, Some("no_work_in_flight"), now).await?;
+            tx.commit().await?;
+            finish(st, &s, &r, seq, i64::from(limits.idle_check_max_turns.clamp(1, 1_000)), result.map_err(anyhow::Error::msg)).await?;
+        }
+        return Ok(());
+    }
+    if work || person {
+        let state = if work { "waiting_work" } else { "waiting_person" };
+        sqlx::query("UPDATE session_idle SET state = ?, why = '' WHERE session_id = ?").bind(state).bind(id).execute(&mut *tx).await?;
+        interval(&mut tx, id, (!work).then_some("waiting_on_person"), now).await?;
+        tx.commit().await?;
+        if r.state != state {
+            st.registry.bump();
+        }
+        return Ok(());
+    }
+    if matches!(reason, TurnEndReason::Interrupted | TurnEndReason::Error | TurnEndReason::Unspecified) {
+        let why = if reason == TurnEndReason::Interrupted { "you stopped the turn" } else { "the turn ended with an error" };
+        sqlx::query("UPDATE session_idle SET checked_seq = ? WHERE session_id = ?").bind(seq).bind(id).execute(&mut *tx).await?;
+        stop(&mut tx, id, why, now).await?;
+        tx.commit().await?;
+        st.registry.bump();
+        if reason != TurnEndReason::Interrupted {
+            crate::goals::tell(st, &s, "Keep going stopped", why, true);
+        }
+        return Ok(());
+    }
+    let Some(arc) = st.arc() else { return Ok(()) };
+    sqlx::query("UPDATE session_idle SET checked_seq = ?, check_until = ?, state = 'checking', why = '', deferred_check = NULL WHERE session_id = ?")
+        .bind(seq).bind(now.saturating_add(i64::from(seconds) * 1_000 + 5_000)).bind(id).execute(&mut *tx).await?;
+    interval(&mut tx, id, Some("no_work_in_flight"), now).await?;
+    tx.commit().await?;
+    st.registry.bump();
+    let start = events[..end_index].iter().rposition(|e| matches!(e.kind, Some(Kind::TurnStarted(_)))).unwrap_or(0);
+    let digest = crate::watchers::digest(&events[start..=end_index]);
+    let first = events.iter().find_map(|e| match &e.kind {
+        Some(Kind::User(u)) if !u.text.trim().is_empty() && u.task_notice.is_none() && !u.command_id.starts_with("idle:") => {
+            Some(u.text.clone())
+        }
+        _ => None,
+    });
+    let cap = i64::from(limits.idle_check_max_turns.clamp(1, 1_000));
+    tokio::spawn(async move {
+        let check = tokio::time::timeout(std::time::Duration::from_secs(seconds.into()), async {
+            let objective = match attached_objective(&arc, &s.id).await? {
+                Some(done) => done,
+                None => match topology {
+                    Some(t) if first.is_none() => crate::topologies::render_lead(&arc, &s.realm, &t).await,
+                    _ => first.unwrap_or_default(),
+                },
+            };
+            let template = crate::prompts::get(&arc, "session.idle_check", &s.realm).await;
+            let prompt = api::prompts::fill(&template, &[("objective", &objective), ("turn", &digest), ("previous", &r.left_to_do)]);
+            let (connection, model) = crate::goals::model_for(&arc, &s).await?;
+            let (v, _) = crate::watchers::ask_json(&arc, &s.realm, "idle check", &s.id, &connection, &model, prompt).await?;
+            Ok::<_, anyhow::Error>((objective, v))
+        })
+        .await;
+        let result = match check {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("the idle check timed out")),
+        };
+        if let Err(error) = finish(&arc, &s, &r, seq, cap, result).await {
+            tracing::warn!(session = %s.id, %error, "applying idle check");
+        }
+    });
+    Ok(())
+}
+
+fn end_of(events: &[SessionEvent]) -> Option<(usize, &SessionEvent, TurnEndReason)> {
+    for (i, e) in events.iter().enumerate().rev() {
+        match &e.kind {
+            Some(Kind::TurnEnded(t)) => return Some((i, e, TurnEndReason::try_from(t.reason).unwrap_or_default())),
+            Some(Kind::TurnStarted(_) | Kind::User(_)) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn at_boundary(db: &mut SqliteConnection, s: &SessionRow) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND last_seq = ?2 AND ownership_epoch = ?3 AND worker_id = ?4 AND archived = 0 AND status = 'idle') \
+         AND NOT EXISTS(SELECT 1 FROM goals WHERE session_id = ?1 AND state = 'active') \
+         AND NOT EXISTS(SELECT 1 FROM session_moves WHERE session_id = ?1 AND state NOT IN ('done', 'failed'))",
+    ).bind(&s.id).bind(s.last_seq).bind(s.ownership_epoch).bind(&s.worker_id).fetch_one(db).await?)
+}
+
+async fn stop(db: &mut SqliteConnection, id: &str, why: &str, now: i64) -> anyhow::Result<()> {
+    sqlx::query("UPDATE session_idle SET state = 'stopped', why = ?, check_until = 0, deferred_check = NULL WHERE session_id = ?")
+        .bind(why)
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    interval(db, id, Some("after_failure"), now).await
+}
+
+enum Next {
+    Done,
+    Continue,
+    Card,
+    Stop(String),
+}
+
+fn next(verdict: &str, old: &Idle, left: &str, cap: i64) -> Next {
+    match verdict {
+        "done" => Next::Done,
+        "needs_you" if old.card_requested => Next::Stop("the session did not open a decision card".into()),
+        "needs_you" => Next::Card,
+        "continue" if old.turns > 0 && crate::goals::same(&old.left_to_do, left) => {
+            Next::Stop(format!("no progress in two checks: {left}"))
+        }
+        "continue" => Next::Continue,
+        _ => Next::Stop("the idle check returned an unknown verdict".into()),
+    }
+    .bounded(old.turns, cap, left)
+}
+
+impl Next {
+    fn bounded(self, turns: i64, cap: i64, left: &str) -> Self {
+        // A card request is useful even on the last turn. A stagnant session
+        // stops early; changing evidence can earn the full realm budget.
+        if matches!(self, Self::Continue) && turns >= cap {
+            Self::Stop(format!("used {cap} continuation turns; left: {left}"))
+        } else {
+            self
+        }
+    }
+}
+
+async fn finish(
+    st: &HeadState,
+    s: &SessionRow,
+    old: &Idle,
+    seq: i64,
+    cap: i64,
+    result: anyhow::Result<(String, Value)>,
+) -> anyhow::Result<()> {
+    let id = &s.id;
+    let now = now_ms();
+    let saved = serde_json::to_string(&result.as_ref().map_err(ToString::to_string))?;
+    let (objective, v, failed) = match result {
+        Ok((objective, v)) => (objective, v, None),
+        Err(error) => (String::new(), Value::Null, Some(error.to_string())),
+    };
+    let brief = |field: &str| v[field].as_str().unwrap_or_default().trim().chars().take(500).collect::<String>();
+    let (why, left) = (brief("why"), brief("left"));
+    let mut next = failed.map_or_else(|| next(v["verdict"].as_str().unwrap_or_default(), old, &left, cap), Next::Stop);
+    if matches!(next, Next::Continue | Next::Card)
+        && let Some(reason) = crate::usage::blocked(st, &s.all_labels(), &s.realm).await?
+    {
+        next = Next::Stop(reason);
+    }
+    let dispatch = match next {
+        Next::Continue => Some("session.idle_continue"),
+        Next::Card => Some("session.idle_needs_card"),
+        _ => None,
+    };
+    let message = if let Some(prompt) = dispatch {
+        let template = crate::prompts::get(st, prompt, &s.realm).await;
+        Some(api::prompts::fill(&template, &[("objective", &objective), ("why", &why), ("left", &left)]))
+    } else {
+        None
+    };
+    // A harmless journal suffix (usage or a quiet notice) does not invalidate
+    // a verdict. A new turn, rewind, updated subscription, or owner does.
+    let Some(current) = st.store.session(id).await? else { return Ok(()) };
+    let enabled = eligible(&current)
+        && match old.enabled {
+            Some(enabled) => enabled,
+            None => crate::sessions::topology_for_role_models(st, &current).await?.is_some_and(|t| t.autonomous),
+        };
+    let (same_end, wait) = if current.last_seq == s.last_seq {
+        (true, false)
+    } else {
+        let events = st.store.effective_events(id).await?;
+        (end_of(&events).is_some_and(|(_, end, _)| end.seq as i64 == seq), subscribed(&events))
+    };
+    let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_idle WHERE session_id = ? AND checked_seq = ? AND generation = ? AND state = 'checking' AND enabled IS NOT 0)")
+        .bind(id).bind(seq).bind(old.generation).fetch_one(&mut *tx).await?;
+    if !valid {
+        return Ok(());
+    }
+    if !enabled {
+        sqlx::query("UPDATE session_idle SET state = 'ready', check_until = 0, deferred_check = NULL WHERE session_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        interval(&mut tx, id, None, now).await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+    let (work, person) = blockers(&mut tx, id).await?;
+    let work = work || wait;
+    if !same_end
+        || current.ownership_epoch != s.ownership_epoch
+        || current.worker_id != s.worker_id
+        || !at_boundary(&mut tx, &current).await?
+        || work
+        || person
+    {
+        // New work or input wins. If there is no newer turn after the wait,
+        // reuse the verdict; never run this end's model check twice.
+        let state = if person && !work { "waiting_person" } else { "waiting_work" };
+        sqlx::query("UPDATE session_idle SET state = ?, deferred_check = ?, check_until = 0 WHERE session_id = ?")
+            .bind(state)
+            .bind(same_end.then_some(saved))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        interval(&mut tx, id, (state == "waiting_person").then_some("waiting_on_person"), now).await?;
+        tx.commit().await?;
+        st.registry.bump();
+        if person && !work && matches!(next, Next::Card) {
+            crate::goals::tell(st, s, "Keep going is waiting for you", &why, true);
+        }
+        return Ok(());
+    }
+    let notice = match next {
+        Next::Done => {
+            sqlx::query("UPDATE session_idle SET state = 'done', why = ?, left_to_do = '', turns = 0, card_requested = 0, check_until = 0, deferred_check = NULL WHERE session_id = ?")
+                .bind(&why).bind(id).execute(&mut *tx).await?;
+            interval(&mut tx, id, None, now).await?;
+            Some(("Keep going finished", why, false))
+        }
+        Next::Stop(why) => {
+            stop(&mut tx, id, &why, now).await?;
+            Some(("Keep going stopped", why, true))
+        }
+        Next::Continue | Next::Card => {
+            let text = message.unwrap_or_default();
+            anyhow::ensure!(!text.trim().is_empty(), "empty idle continuation prompt");
+            let worker_id = s.worker_id.parse()?;
+            let command = format!("idle:{id}:{seq}:{}", old.generation);
+            let data = crate::sessions::input_command(
+                &command,
+                id,
+                UserInput { text: text.clone(), labels: s.head_labels(), ..Default::default() },
+            );
+            crate::store::insert_command(&mut tx, &NewCommand { id: &command, session_id: id, worker_id, data, text: Some(&text) }, false)
+                .await?;
+            sqlx::query("UPDATE session_idle SET state = ?, why = ?, left_to_do = ?, turns = turns + 1, card_requested = ?, check_until = 0, deferred_check = NULL WHERE session_id = ?")
+            .bind(if matches!(next, Next::Card) { "needs_card" } else { "continuing" }).bind(&why).bind(&left).bind(matches!(next, Next::Card)).bind(id).execute(&mut *tx).await?;
+            interval(&mut tx, id, None, now).await?;
+            tx.commit().await?;
+            crate::sessions::publish_queue(st, id).await;
+            st.registry.deliver(worker_id);
+            st.registry.bump();
+            return Ok(());
+        }
+    };
+    tx.commit().await?;
+    st.registry.bump();
+    if let Some((title, why, high)) = notice {
+        crate::goals::tell(st, s, title, &why, high);
+    }
+    Ok(())
+}
+
+pub(crate) async fn metrics(st: &HeadState, session: Option<&str>) -> anyhow::Result<Vec<Value>> {
+    let rows = sqlx::query(
+        "SELECT session_id, state, misses, (SELECT json_group_array(json_object('started_at', started_at, 'ended_at', ended_at, 'reason', reason)) \
+          FROM (SELECT started_at, ended_at, reason FROM session_idle_intervals WHERE session_id = i.session_id ORDER BY id DESC LIMIT 50)) AS intervals \
+         FROM session_idle i WHERE (?1 IS NULL OR i.session_id = ?1) ORDER BY (SELECT MAX(id) FROM session_idle_intervals WHERE session_id = i.session_id) DESC LIMIT 200",
+    ).bind(session).fetch_all(st.store.pool()).await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            json!({
+                "session_id": r.get::<String, _>("session_id"), "state": r.get::<String, _>("state"), "misses": r.get::<i64, _>("misses"),
+                "intervals": serde_json::from_str::<Value>(&r.get::<String, _>("intervals")).unwrap_or_default(),
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_left_and_the_turn_budget_stop_continuations() {
+        assert!(matches!(next("continue", &Idle::default(), "Fix the test", 2), Next::Continue));
+        let old = Idle { turns: 1, left_to_do: "Fix the test".into(), ..Idle::default() };
+        assert!(matches!(next("continue", &old, "fix  the test", 2), Next::Stop(why) if why.contains("no progress")));
+        assert!(matches!(next("continue", &old, "Write the guide", 2), Next::Continue));
+        assert!(matches!(next("continue", &old, "Write the guide", 1), Next::Stop(why) if why.contains("1 continuation")));
+        assert!(matches!(next("done", &old, "", 1), Next::Done));
+    }
+
+    #[test]
+    fn asks_for_a_card_once_instead_of_repeating_the_blocker() {
+        let mut state = Idle::default();
+        assert!(matches!(next("needs_you", &state, "confirm scope", 1), Next::Card));
+        state.card_requested = true;
+        assert!(matches!(next("needs_you", &state, "confirm scope", 1), Next::Stop(why) if why.contains("decision card")));
+    }
+
+    #[tokio::test]
+    async fn idle_intervals_track_reason_changes_without_duplicate_samples() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("INSERT INTO session_idle (session_id, enabled) VALUES ('session', 0)").execute(&mut *tx).await.unwrap();
+        interval(&mut tx, "session", Some("no_work_in_flight"), 10).await.unwrap();
+        interval(&mut tx, "session", Some("no_work_in_flight"), 11).await.unwrap();
+        interval(&mut tx, "session", Some("waiting_on_person"), 15).await.unwrap();
+        interval(&mut tx, "session", None, 25).await.unwrap();
+        tx.commit().await.unwrap();
+        let data = metrics(st, Some("session")).await.unwrap();
+        assert_eq!(
+            data[0]["intervals"],
+            json!([
+                {"started_at": 15, "ended_at": 25, "reason": "waiting_on_person"},
+                {"started_at": 10, "ended_at": 15, "reason": "no_work_in_flight"},
+            ])
+        );
+        assert_eq!(data[0]["misses"], 0);
+    }
+}

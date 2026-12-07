@@ -113,6 +113,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/colour", put(set_session_colour))
         .route("/api/v1/sessions/{id}/todos", post(add_session_todo))
         .route("/api/v1/sessions/{id}/goal", get(get_goal).put(set_goal).patch(patch_goal).delete(clear_goal))
+        .route("/api/v1/sessions/{id}/keep-going", get(get_keep_going).put(set_keep_going))
         .route("/api/v1/sessions/{id}/followups", get(list_followups).post(add_followup))
         .route("/api/v1/sessions/{id}/followups/send", post(send_followups))
         .route("/api/v1/sessions/{id}/followups/{followup}", axum::routing::patch(edit_followup).delete(remove_followup))
@@ -2399,10 +2400,14 @@ async fn put_subagent_limits(State(st): State<Arc<HeadState>>, Json(l): Json<api
         (l.liveness_process_sample_seconds, "the background process observation interval", 3600),
         (l.liveness_process_stall_seconds, "the background process stall limit", 86400),
         (l.liveness_escalate_seconds, "the background incident escalation interval", 86400),
+        (l.idle_check_timeout_seconds, "the Keep going idle check timeout", 3600),
     ] {
         if !(1..=max).contains(&seconds) {
             return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{label} is 1 to {max} seconds")));
         }
+    }
+    if !(1..=1000).contains(&l.idle_check_max_turns) {
+        return Err(ApiErr(StatusCode::BAD_REQUEST, "the Keep going turn limit is 1 to 1000 turns".into()));
     }
     if !(1..=1000).contains(&l.max_message_hops) {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "a chain of session messages is 1 to 1000 long".into()));
@@ -2623,16 +2628,7 @@ async fn send_message(
     // You answered: you'd seen how it stood (docs/work.md §3), not the
     // turn this starts.
     let at = now_ms();
-    let queued = crate::sessions::send_input_as(
-        &st,
-        &id,
-        &req,
-        uuid::Uuid::now_v7().to_string(),
-        "",
-        caller.api_origin(),
-        caller.human_origin(st.auth.required),
-    )
-    .await?;
+    let queued = crate::sessions::send_requested_input(&st, &id, &req, caller.api_origin(), caller.human_origin(st.auth.required)).await?;
     // The message is queued: failing to note this mustn't make the send
     // look failed (and get it sent twice).
     if let Err(e) = crate::work::seen_session(&st, &id, at).await {
@@ -3385,7 +3381,7 @@ async fn get_liveness(State(st): State<Arc<HeadState>>, Extension(caller): Exten
             rows.retain(|r| r["session_id"].as_str().is_some_and(|id| ids.contains(id)));
             rows
         };
-        snapshot = serde_json::json!({"incidents": visible("incidents"), "sessions": visible("sessions")});
+        snapshot = serde_json::json!({"incidents": visible("incidents"), "sessions": visible("sessions"), "idle": visible("idle")});
     }
     Ok(Json(snapshot))
 }
@@ -5702,6 +5698,25 @@ async fn clear_goal(
     visible_session(&st, &caller, &id).await?;
     crate::goals::clear(&st, &id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_keep_going(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<api::SessionIdle>> {
+    visible_session(&st, &caller, &id).await?;
+    Ok(Json(crate::idle::get(&st, &id).await?))
+}
+
+async fn set_keep_going(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(req): Json<api::SessionIdleSet>,
+) -> ApiResult<Json<api::SessionIdle>> {
+    visible_session(&st, &caller, &id).await?;
+    Ok(Json(crate::idle::set(&st, &id, req.enabled).await?))
 }
 
 async fn list_followups(

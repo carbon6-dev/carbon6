@@ -1,9 +1,38 @@
-# Deterministic session liveness
+# Session liveness
 
-The head checks work without calling a model. Worker health reports describe
+The head checks whether work is in flight without calling a model. Worker health reports describe
 the actual session actor, not just the last durable turn status. A periodic
 sweep (30 seconds by default) also checks disconnected workers and silence.
 Every wait must either have live work behind it or produce a visible reason.
+
+## Idle with work left
+
+Topology leads keep going by default. Turn **Keep going** on for another
+top-level session, or off to override a topology's default. Subagent turns
+are reports to their parent, not independent objectives. A work item's
+**done when** is the objective; otherwise the check uses the first message
+or the topology lead's brief. An active [goal](goals.md) still uses its own
+checks and limits.
+
+At turn end, queued messages, running subagents, counted tasks and registered
+waits go first. A pending decision from anywhere in the tree also lets the
+session wait. When none of these is present, a short check decides whether
+the objective is done, needs a person, or should continue. If it needs a
+person, the head asks the session to open a decision card with a deadline
+and safe default rather than leave the question in chat. The prompts are
+editable. The head rechecks a wait when work settles, including on its
+regular sweep if nothing started another turn.
+
+The head notifies you when the objective is done or it stops: two checks
+with the same work left, a failed check, or the realm's continuation limit.
+Stop also takes precedence over continuation. A new message can start
+another turn. Keep going is evaluated at new turn ends; enabling it explicitly
+also checks an already-idle session with a completed turn.
+
+`system.liveness` reports recent idle intervals and each session's miss
+count. A miss is a new message from you while unfinished work is idle with
+no work or decision pending. Time waiting on a decision is shown separately.
+The throughput watcher receives these measurements for the lead it checks.
 
 ## Evidence and bounds
 

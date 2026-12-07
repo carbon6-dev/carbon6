@@ -164,7 +164,7 @@ async fn send_continue(st: &HeadState, s: &crate::store::SessionRow, g: &api::Se
 }
 
 /// Tells you where a goal went.
-fn tell(st: &HeadState, s: &crate::store::SessionRow, what: &str, why: &str, high: bool) {
+pub(crate) fn tell(st: &HeadState, s: &crate::store::SessionRow, what: &str, why: &str, high: bool) {
     st.notifier.send(crate::notify::Note {
         event: "goal",
         title: format!("{}: {what}", s.title),
@@ -191,6 +191,7 @@ pub async fn on_events(st: &HeadState, session_id: &str, events: &[SessionEvent]
         .map(|r| r.rows_affected() == 1)
         .unwrap_or(false);
     if !claimed {
+        crate::idle::on_turn_end(st, session_id).await;
         return;
     }
     let Some(arc) = st.arc() else { return };
@@ -297,14 +298,14 @@ async fn stalls_of(st: &HeadState, session: &str) -> anyhow::Result<i64> {
 }
 
 /// What is left, said the same way again.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     norm(a) == norm(b)
 }
 
 /// The model that checks: a `task:goal` routing rule's, else the
 /// session's own (when the head can call it), else Ask's.
-async fn model_for(st: &HeadState, s: &crate::store::SessionRow) -> anyhow::Result<(String, String)> {
+pub(crate) async fn model_for(st: &HeadState, s: &crate::store::SessionRow) -> anyhow::Result<(String, String)> {
     let mut fallback = None;
     if !s.connection_id.is_empty() && crate::pools::cannot_answer(st, &s.connection_id).await.is_none() {
         fallback = Some((s.connection_id.clone(), s.model.clone()));

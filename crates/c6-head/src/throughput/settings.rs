@@ -706,6 +706,7 @@ mod tests {
             id: "trial-board".into(),
             name: "Trial board".into(),
             kind: "development".into(),
+            autonomous: true,
             revision: 1,
             playbook: String::new(),
             roles: vec![],
