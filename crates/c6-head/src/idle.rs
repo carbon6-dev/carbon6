@@ -81,7 +81,7 @@ pub async fn set(st: &HeadState, id: &str, enabled: bool) -> anyhow::Result<api:
 async fn blockers(db: &mut SqliteConnection, id: &str) -> anyhow::Result<(bool, bool)> {
     Ok(sqlx::query_as(
         "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id \
-         WHERE s.parent_call_id IS NOT NULL AND s.realm = (SELECT realm FROM sessions WHERE id = ?1)) \
+         WHERE s.parent_call_id IS NOT NULL AND +s.realm = (SELECT realm FROM sessions WHERE id = ?1)) \
          SELECT EXISTS(SELECT 1 FROM sessions s JOIN tree t ON t.id = s.id WHERE s.archived = 0 AND \
            (s.notices_proceeding OR (s.id != ?1 AND s.status IN ('running', 'waiting', 'starting')))) \
          OR EXISTS(SELECT 1 FROM running_tasks WHERE counted = 1 AND session_id IN tree) \

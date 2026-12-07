@@ -490,7 +490,7 @@ pub async fn of_session(st: &HeadState, session_id: &str, caller: &Caller) -> an
         "WITH RECURSIVE agents(id) AS (\
              SELECT id FROM sessions WHERE id = ?1 \
              UNION SELECT s.id FROM sessions s JOIN agents a ON s.parent_id = a.id \
-             WHERE s.parent_call_id IS NOT NULL AND s.realm = (SELECT realm FROM sessions WHERE id = ?1)\
+             WHERE s.parent_call_id IS NOT NULL AND +s.realm = (SELECT realm FROM sessions WHERE id = ?1)\
          ) {SELECT_DECISION} WHERE (d.state = 'open' OR (d.state = 'snoozed' AND d.snooze_until <= ?2)) AND (?3 IS NULL OR d.realm = ?3) \
          AND (json_extract(d.context, '$.session') IN (SELECT id FROM agents) OR EXISTS (SELECT 1 FROM json_each(d.sessions) WHERE value = ?1)) \
          AND d.ref NOT LIKE 'approval:%' AND d.ref NOT LIKE 'question:%' ORDER BY d.created_at, d.id",
@@ -1559,7 +1559,7 @@ pub(crate) async fn push_approval(st: &HeadState, session: &crate::store::Sessio
         // supplied. The reference is assigned only by the session route.
         let rows = sqlx::query(
             "WITH RECURSIVE tree(id) AS (
-               SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id WHERE s.realm = ?2
+               SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id WHERE +s.realm = ?2
              )
              SELECT d.*, t.id AS source_session, json_extract(d.answer, '$._browser_note') AS browser_note FROM decisions d JOIN tree t
                ON d.source = 'session:' || t.id AND instr(d.ref, 'session:' || t.id || ':') = 1

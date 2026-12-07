@@ -198,9 +198,9 @@ pub async fn of_session(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Re
     let rows = sqlx::query(
         "WITH RECURSIVE agents(id) AS (\
              SELECT id FROM sessions WHERE parent_id = ?1 AND parent_call_id IS NOT NULL \
-                 AND realm = (SELECT realm FROM sessions WHERE id = ?1) \
+                 AND +realm = (SELECT realm FROM sessions WHERE id = ?1) \
              UNION SELECT s.id FROM sessions s JOIN agents a ON s.parent_id = a.id WHERE s.parent_call_id IS NOT NULL \
-                 AND s.realm = (SELECT realm FROM sessions WHERE id = ?1)\
+                 AND +s.realm = (SELECT realm FROM sessions WHERE id = ?1)\
          ) SELECT id, kind, title, ref, context, sessions, realm, updated_at FROM decisions \
          WHERE (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?2)) AND (?3 IS NULL OR realm = ?3) \
          AND (json_extract(context, '$.session') = ?1 \

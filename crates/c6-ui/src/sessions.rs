@@ -764,24 +764,33 @@ fn grouped(
                                         seed_template(&mut seed, &t.template, &path, &connections, &live.workers.get_untracked());
                                     } else { seed.unapplied.push(format!("template:{}", seed.template)); }
                                 }
-                                if !seed.topology.is_empty() && !api::topologies(&seed.realm).await.is_ok_and(|ts| ts.iter().any(|t| t.id == seed.topology)) {
+                                // Independent checks run together: one slow lookup must not delay the form by the sum of all of them.
+                                let check_work = !seed.work.is_empty() && !seed.work.starts_with("project:");
+                                let check_folder = seed.ssh.is_none() && !seed.cwd.is_empty();
+                                let (topologies, works, projects, models, folder) = futures::join!(
+                                    async { if seed.topology.is_empty() { None } else { Some(api::topologies(&seed.realm).await) } },
+                                    async { if check_work { Some(api::work_list(false).await) } else { None } },
+                                    async { if seed.work.is_empty() && path_value(&path, "project").is_none() { None } else { Some(api::projects_list(false).await) } },
+                                    async { if seed.model.is_empty() { None } else { Some(api::models(seed.connection_id.clone()).await) } },
+                                    async { if check_folder { Some(api::fs_list(seed.worker_id.clone(), seed.cwd.clone(), false).await) } else { None } },
+                                );
+                                if topologies.is_some_and(|r| !r.is_ok_and(|ts| ts.iter().any(|t| t.id == seed.topology))) {
                                     seed.unapplied.push(format!("topology:{}", seed.topology));
                                     seed.topology.clear();
                                 }
-                                if !seed.work.is_empty() && !seed.work.starts_with("project:")
-                                    && !api::work_list(false).await.is_ok_and(|ws| ws.iter().any(|w| w.id == seed.work)) {
+                                if works.is_some_and(|r| !r.is_ok_and(|ws| ws.iter().any(|w| w.id == seed.work))) {
                                     seed.unapplied.push(format!("work:{}", seed.work));
                                     seed.work = path_value(&path, "project").map(|v| format!("project:{v}")).unwrap_or_default();
                                 }
                                 if let Some(id) = seed.work.strip_prefix("project:")
-                                    && !api::projects_list(false).await.is_ok_and(|ps| ps.iter().any(|p| p.id == id && p.fields.status == "active")) {
+                                    && !projects.is_some_and(|r| r.is_ok_and(|ps| ps.iter().any(|p| p.id == id && p.fields.status == "active"))) {
                                     seed.unapplied.push(seed.work.clone()); seed.work.clear();
                                 }
-                                if !seed.model.is_empty() && !api::models(seed.connection_id.clone()).await.is_ok_and(|ms| ms.contains(&seed.model)) {
+                                if models.is_some_and(|r| !r.is_ok_and(|ms| ms.contains(&seed.model))) {
                                     seed.unapplied.push(format!("model:{}", seed.model));
                                     seed.model.clear();
                                 }
-                                if seed.ssh.is_none() && !seed.cwd.is_empty() && api::fs_list(seed.worker_id.clone(), seed.cwd.clone(), false).await.is_err() {
+                                if folder.is_some_and(|r| r.is_err()) {
                                     seed.unapplied.push(format!("folder:{}", seed.cwd));
                                     seed.cwd.clear();
                                 }
