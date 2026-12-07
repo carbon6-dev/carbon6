@@ -741,12 +741,17 @@ mod tests {
             },
             provenance: contract.provenance.clone(),
         });
-        let expected = serde_json::to_value(&contract).unwrap();
+        let mut expected = serde_json::to_value(&contract).unwrap();
         assert!(expected["content"].get("default_topology").is_none());
+        expected["content"]["capabilities"][0]["value"]["inputs"]["properties"] = json!({
+            "notes": {"type":"string", "maxLength":2000},
+            "rerun": {"type":"boolean"},
+        });
 
         contract.content.default_topology = Some("widget-review".into());
         let worker: Value = serde_json::from_str(&worker_json(&contract).unwrap()).unwrap();
         assert_eq!(worker, expected);
+        assert_eq!(contract.content.capabilities[0].value.inputs, json!({"type":"object"}));
         assert!(serde_json::to_value(&contract).unwrap()["content"].get("default_topology").is_some());
     }
 

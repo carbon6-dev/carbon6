@@ -33,21 +33,38 @@ impl History {
     }
 }
 
-/// Executable basename and, for common multi-command tools, a known verb.
-/// Arbitrary arguments, flags, paths and environment values do not enter the key.
+/// Executable basename and, for common multi-command tools, a known verb or
+/// shell script basename. Paths, other arguments and environment values do not
+/// enter the key; shell setup commands do not become the executable.
 pub(super) fn command_class(command: &str) -> String {
     let mut command = command.to_owned();
     'scripts: for _ in 0..16 {
-        let Some(words) = shell_words(&command) else { break };
+        let Some((words, remaining)) = shell_words(&command) else { break };
         let mut argv = words.as_slice();
         loop {
             while argv.first().is_some_and(|arg| assignment(&arg.text)) {
                 argv = &argv[1..];
             }
-            let Some((exe, rest)) = argv.split_first() else { break 'scripts };
+            let Some((exe, rest)) = argv.split_first() else {
+                if let Some(remaining) = remaining {
+                    command = remaining.to_owned();
+                    continue 'scripts;
+                }
+                break 'scripts;
+            };
             let Some(name) = exe.literal().and_then(|s| s.rsplit('/').next()).filter(|s| label(s)) else { break 'scripts };
             let literal = |i: usize| rest.get(i).and_then(Word::literal);
             match name {
+                "cd" | "umask" | "export" | "source" | "." => {
+                    let Some(remaining) = remaining else { return name.into() };
+                    command = remaining.to_owned();
+                    continue 'scripts;
+                }
+                "set" if literal(0).is_some_and(|arg| arg.starts_with('-')) => {
+                    let Some(remaining) = remaining else { return name.into() };
+                    command = remaining.to_owned();
+                    continue 'scripts;
+                }
                 "direnv" if literal(0) == Some("exec") && rest.len() > 2 => argv = &rest[2..],
                 "env" => {
                     let Some(rest) = after_options(rest, &["-i", "--ignore-environment"], &["-u", "--unset", "-C", "--chdir"]) else {
@@ -98,6 +115,15 @@ pub(super) fn command_class(command: &str) -> String {
                     let Some(script) = literal(1) else { return name.into() };
                     command = script.to_owned();
                     continue 'scripts;
+                }
+                "bash" | "sh" => {
+                    let script =
+                        after_options(rest, &["--noprofile", "--norc", "-e", "-u", "-x", "-v", "-E", "-T", "-f", "-n"], &["-o", "-O"])
+                            .and_then(|args| args.first())
+                            .and_then(Word::literal)
+                            .and_then(|script| script.rsplit('/').next())
+                            .filter(|script| label(script));
+                    return script.map_or_else(|| name.into(), |script| format!("{name} {script}"));
                 }
                 _ => {
                     let verb = rest.iter().find(|arg| !arg.text.starts_with(['-', '+'])).and_then(Word::literal);
@@ -183,15 +209,17 @@ impl Word {
     }
 }
 
-/// Literal argv of the first simple command, without expansion. Stop at shell
-/// operators; reject substitutions whose contents could contain shell syntax.
-fn shell_words(input: &str) -> Option<Vec<Word>> {
+/// Literal argv of the first simple command, without expansion, and the rest
+/// only after a sequential or successful-command separator. Do not cross pipes,
+/// background jobs or fallbacks; reject shell substitutions without evaluating.
+fn shell_words(input: &str) -> Option<(Vec<Word>, Option<&str>)> {
     let mut args = Vec::new();
     let mut word = Word::default();
     let mut started = false;
     let mut quote = None;
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut remaining = None;
+    let mut chars = input.char_indices().peekable();
+    while let Some((offset, c)) = chars.next() {
         if c == '\0' {
             return None;
         }
@@ -210,7 +238,7 @@ fn shell_words(input: &str) -> Option<Vec<Word>> {
             }
             '"' if quote == Some('"') => quote = None,
             '\\' => {
-                let next = chars.next()?;
+                let (_, next) = chars.next()?;
                 if next != '\n' {
                     if quote == Some('"') && !matches!(next, '$' | '`' | '"' | '\\') {
                         word.text.push('\\');
@@ -227,18 +255,27 @@ fn shell_words(input: &str) -> Option<Vec<Word>> {
             }
             '#' if quote.is_none() && !started && !args.is_empty() => break,
             '#' if quote.is_none() && !started => {
-                chars.by_ref().take_while(|&c| c != '\n').for_each(drop);
+                chars.by_ref().take_while(|&(_, c)| c != '\n').for_each(drop);
             }
             '\n' if quote.is_none() && !started && args.is_empty() => {}
-            '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')' if quote.is_none() => break,
+            '\n' | ';' if quote.is_none() => {
+                remaining = Some(&input[offset + c.len_utf8()..]);
+                break;
+            }
+            '&' if quote.is_none() && chars.peek().is_some_and(|&(_, c)| c == '&') => {
+                chars.next();
+                remaining = Some(&input[offset + 2..]);
+                break;
+            }
+            '|' | '&' | '<' | '>' | '(' | ')' if quote.is_none() => break,
             '`' => return None,
-            '$' if chars.peek() == Some(&'{') => {
+            '$' if chars.peek().is_some_and(|&(_, c)| c == '{') => {
                 // Accept simple ${NAME}, not shell parameter operators that
                 // may themselves contain expansions, commands, or quotes.
                 chars.next();
                 let mut count = 0;
                 loop {
-                    match chars.next()? {
+                    match chars.next()?.1 {
                         '}' if count != 0 => break,
                         b if b.is_ascii_alphabetic() || b == '_' || (count != 0 && b.is_ascii_digit()) => count += 1,
                         _ => return None,
@@ -248,7 +285,7 @@ fn shell_words(input: &str) -> Option<Vec<Word>> {
                 word.text.push('$');
                 started = true;
             }
-            '$' if matches!(chars.peek().copied(), Some('(' | '\'' | '"')) => return None,
+            '$' if matches!(chars.peek().map(|&(_, c)| c), Some('(' | '\'' | '"')) => return None,
             _ => {
                 word.dynamic |= c == '$' || (quote.is_none() && matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '~'));
                 word.text.push(c);
@@ -262,7 +299,7 @@ fn shell_words(input: &str) -> Option<Vec<Word>> {
     if started {
         args.push(word);
     }
-    Some(args)
+    Some((args, remaining))
 }
 
 #[cfg(test)]
@@ -288,6 +325,47 @@ mod tests {
         ] {
             assert_eq!(command_class(input), class, "{input}");
         }
+    }
+
+    #[test]
+    fn command_classes_skip_shell_setup_but_not_real_programs() {
+        for (input, class) in [
+            ("cd '/tmp/a b; c && d' && cargo test --workspace", "cargo test"),
+            ("cd /tmp/work; cargo check", "cargo check"),
+            ("umask 077; cargo build", "cargo build"),
+            ("export MODE=ci TOKEN=\"$TOKEN\"; cargo test", "cargo test"),
+            ("set -euo pipefail; cargo clippy", "cargo clippy"),
+            ("source \"$HOME/setup.sh\" && cargo nextest run", "cargo nextest"),
+            (". '/tmp/setup file'; cargo fmt", "cargo fmt"),
+            ("MODE=ci; cargo test", "cargo test"),
+            ("MODE=\"$MODE\"\ncargo test", "cargo test"),
+            ("cd /tmp/work && umask 077; export MODE=ci; set -eu; source ./setup; . ./other; FLAG=1; env cargo test", "cargo test"),
+            ("bash -lc 'cd /tmp/work && export MODE=ci; cargo test'", "cargo test"),
+            ("cd /tmp/work && bash -eu /tmp/run-check.sh --private-arg", "bash run-check.sh"),
+            ("sh '/tmp/check file.sh'", "sh"),
+            ("bash \"$SCRIPT\"", "bash"),
+            ("cd /tmp/work && cat status.log; bash /tmp/check.sh", "cat"),
+            ("cd /tmp/work && false; cargo test", "false"),
+            ("cd /tmp/work || cargo test", "cd"),
+            ("cd /tmp/work | cargo test", "cd"),
+            ("cd /tmp/work & cargo test", "cd"),
+            ("export MODE=$(unknown); cargo test", "shell"),
+            ("MODE=ci", "shell"),
+            ("cd /tmp/work", "cd"),
+        ] {
+            assert_eq!(command_class(input), class, "{input}");
+        }
+    }
+
+    #[test]
+    fn integration_watch_command_uses_the_script_class_after_shell_prefixes() {
+        // The incident's command shape, with synthetic paths and commit ID.
+        let command = "cd /synthetic/integration/worktree && umask 077; export GH_REPO=carbon6-dev/carbon6; \
+                       bash /synthetic/integration/bin/c6-integration-watch.sh 0123456789abcdef capability \
+                       > /synthetic/integration/logs/capability-remote.log 2>&1";
+        assert_eq!(command_class(command), "bash c6-integration-watch.sh");
+        let wrapped = format!("bash -lc '{}'", command);
+        assert_eq!(command_class(&wrapped), "bash c6-integration-watch.sh");
     }
 
     #[test]

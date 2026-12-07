@@ -159,6 +159,7 @@ pub fn scope(name: &str) -> Option<Scope> {
         "settings.workflows.",
         "settings.prompts.",
         "settings.subagent_limits.",
+        "settings.capability_dedupe_seconds.",
         "settings.claude_code_tools.",
         "settings.web_search.",
         "settings.decision_clarity.",
@@ -594,6 +595,8 @@ fn build() -> Vec<Op> {
         op!("settings.claude_code_tools.put", "settings", "PUT" "/api/v1/settings/claude-code-tools", Write, Input::Body(schema::<api::ClaudeCodeTools>), "Sets which of carbon6's tools Claude Code sessions get (a routing rule's tool list narrows them further), and whether they keep all of Claude Code's own tools (native_all) or only its coding tools."),
         op!("settings.subagent_limits.get", "settings", "GET" "/api/v1/settings/subagent-limits", Read, Input::None, "Subagent depth (default 5), concurrency (0 means no count cap), adaptive notice guard and optional hourly token cap (0 means off), Claude Code idle time, liveness, Keep going limits (12 turns and a 90 second check timeout), and session-message ceilings (50 hops by default; deprecated hourly message cap off by default)."),
         op!("settings.subagent_limits.put", "settings", "PUT" "/api/v1/settings/subagent-limits", Write, Input::Body(schema::<api::SubagentLimits>), "Sets subagent depth and concurrency, notice batching and adaptive loop warning and backoff settings, optional hourly token cap, Claude Code idle time, liveness, Keep going limits, and session-message ceilings. The hop count increases per send and resets on direct user input; longer chains are refused. Set notice_tokens_per_hour or the deprecated messages_per_hour to 0 to disable that cap."),
+        op!("settings.capability_dedupe_seconds.get", "settings", "GET" "/api/v1/settings/capability-dedupe-seconds", Read, Input::None, "Capability invocation reuse window in seconds (default 600; 0 disables reuse)."),
+        op!("settings.capability_dedupe_seconds.put", "settings", "PUT" "/api/v1/settings/capability-dedupe-seconds", Write, Input::Body(schema::<u32>), "Sets the capability invocation reuse window in seconds. Matching calls from the same session reuse a recent active or completed run; 0 disables reuse and rerun bypasses it."),
         op!("settings.public_url.get", "notifications", "GET" "/api/v1/settings/public_url", Read, Input::None, "The address links in notifications point to."),
         op!("settings.public_url.put", "notifications", "PUT" "/api/v1/settings/public_url", Write, Input::Body(schema::<api::PublicUrl>), "Sets the address links in notifications point to."),
         op!("settings.assistant.get", "assistant", "GET" "/api/v1/settings/assistant", Read, Input::None, "Which model the assistant uses (none: routes for the label assistant, else the default)."),
@@ -1645,6 +1648,9 @@ mod tests {
         // Every operation has a scope (docs/realms-ux.md §3).
         let unplaced: Vec<&str> = ops().iter().map(|o| o.name).filter(|n| scope(n).is_none()).collect();
         assert!(unplaced.is_empty(), "operations without a scope (place them in catalog::scope): {unplaced:?}");
+        for method in ["GET", "PUT"] {
+            assert_eq!(route_scope(method, "/api/v1/settings/capability-dedupe-seconds"), Scope::Realm);
+        }
         // The memex methods the UI calls.
         let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../c6-ui/src");
         let ui: Vec<String> = std::fs::read_dir(&ui_dir)
