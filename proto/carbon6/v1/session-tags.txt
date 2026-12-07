@@ -472,3 +472,9 @@ carbon6.v1.CreateSession 61 optional:string topology_json
 carbon6.v1.CreateSession 62 optional:string topology_role_json
 carbon6.v1.CreateSession 63 optional:string topology_prompt
 carbon6.v1.CreateSession 64 repeated:string running_capabilities
+carbon6.v1.CreateSession 65 optional:uint32 liveness_process_sample_seconds
+carbon6.v1.CreateSession 66 optional:uint32 liveness_process_stall_seconds
+carbon6.v1.NoticeLimits 16 optional:uint32 liveness_process_sample_seconds
+carbon6.v1.NoticeLimits 17 optional:uint32 liveness_process_stall_seconds
+carbon6.v1.TaskNotice 6 string task_id
+carbon6.v1.TaskNotice 7 string wait_command_id
