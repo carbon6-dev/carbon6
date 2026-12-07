@@ -2053,6 +2053,14 @@ pub async fn set_keep_going(id: String, enabled: bool) -> Result<c6_api::Session
     send_json(Request::put(&format!("/api/v1/sessions/{id}/keep-going")), &c6_api::SessionIdleSet { enabled }).await
 }
 
+pub async fn set_session_updates(id: String, request: c6_api::UpdatesSet) -> Result<c6_api::SessionUpdates, String> {
+    send_json(Request::put(&format!("/api/v1/sessions/{id}/updates")), &request).await
+}
+
+pub async fn clear_session_updates(id: String) -> Result<(), String> {
+    empty(Request::delete(&format!("/api/v1/sessions/{id}/updates")).send().await).await
+}
+
 // --- Capture (docs/capture.md) ------------------------------------------------
 
 /// A to-do on a session's work; the work it went to.

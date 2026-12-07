@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use crate::{Concurrency, TaskEvent, TaskSink, TaskState, Tool, ToolCtx, ToolOutput};
 
-pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task or capability_run id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. Use until=progress to opt in to the next substantive subagent update. Continue independent work before waiting.";
+pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task or capability_run id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. Use until=progress to opt in to the next substantive subagent update. Continue independent work before waiting. Do not use wait_for to schedule periodic updates for the user.";
 pub const POLLING_NOTE: &str = "This looks like repeated status polling. Don't spend turns or run a sleep loop waiting: start the observer in the background, then use wait_for. If no observer exists, report observer unavailable instead of silently polling.";
 pub const WAIT_ACCEPTED: &str = "Subscribed. End this turn now;";
 pub const WAIT_ALREADY: &str = "already waiting for this task and condition";

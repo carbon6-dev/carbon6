@@ -28,6 +28,7 @@ pub mod remote;
 mod search;
 pub mod subscriptions;
 pub mod templates;
+pub mod updates;
 mod util;
 mod web;
 

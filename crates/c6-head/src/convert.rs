@@ -322,6 +322,7 @@ pub fn session(r: &SessionRow, head: Option<WorkerId>) -> api::Session {
         topology_models: serde_json::from_str(&r.topology_models).unwrap_or_default(),
         followups: 0,
         goal: None,
+        updates: None,
     }
 }
 

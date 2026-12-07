@@ -694,6 +694,25 @@ pub struct Session {
     /// The goal it works toward (docs/goals.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<SessionGoal>,
+    /// The schedule for periodic status messages (docs/status-updates.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<SessionUpdates>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionUpdates {
+    pub every_minutes: u32,
+    pub next_due_at: UnixMs,
+    /// When the head last queued a status request, not when it was answered.
+    pub last_update_at: Option<UnixMs>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UpdatesSet {
+    #[cfg_attr(feature = "schema", schemars(range(min = 5, max = 720)))]
+    pub every_minutes: u32,
 }
 
 /// A session's goal (docs/goals.md): after each turn a check decides

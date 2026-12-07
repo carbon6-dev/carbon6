@@ -2796,6 +2796,7 @@ impl SessionManager {
             notice_pause: None,
             notice_warning: None,
             deferred: Vec::new(),
+            status_updates: Vec::new(),
             unrecorded_notices: Vec::new(),
             pending_task_event: None,
             rewinds: VecDeque::new(),
@@ -4358,6 +4359,8 @@ struct Actor {
     /// Notices waiting for a merge/group barrier or explicit input, and
     /// whether each may start an unattended turn.
     deferred: Vec<(PendingInput, bool)>,
+    /// Wakes that belong to the next turn, never an in-flight tool boundary.
+    status_updates: Vec<PendingInput>,
     /// Notices whose first durable queue write failed, never mixed with the
     /// held (already durable) batch until their own marker is recorded.
     unrecorded_notices: Vec<(PendingInput, bool)>,
@@ -4934,6 +4937,7 @@ impl Actor {
         self.withdrawn = withdrawn_sources(&events);
         self.inbox.lock().unwrap().recover(&taken, &self.withdrawn, self.claude.is_some());
         self.deferred.clear();
+        self.status_updates.clear();
         let (_, noticed, pending) = notices_of(&events);
         self.notice_arrivals.clear();
         self.notice_deadline = None;
@@ -5156,6 +5160,14 @@ impl Actor {
                 if let Err(e) = self.writer.append(session_event::Kind::Error(ErrorEvent { message })).await {
                     error!(session = %self.writer.session_id, "recording a waiting switch: {e:#}");
                     return;
+                }
+            }
+            if running.is_none() && !self.status_updates.is_empty() {
+                let mut inbox = self.inbox.lock().unwrap();
+                for input in self.status_updates.drain(..) {
+                    if !withdrawn_input(&self.withdrawn, &input) {
+                        inbox.push(input, None);
+                    }
                 }
             }
             // A message can be queued before an in-flight wait_for registers.
@@ -6453,6 +6465,23 @@ impl Actor {
     /// notice, which wakes the session if a call had waited. The log then
     /// says it came, so the head stops sending it.
     async fn remote_report(&mut self, command_id: String, ended: c6_proto::DelegationEnded, busy: bool) -> anyhow::Result<()> {
+        if ended.task_notice.as_ref().is_some_and(|n| n.kind == "status_update") {
+            // The NoticeQueued receipt acknowledges this command itself. No
+            // child completion, task observation, or wait re-registration.
+            return self
+                .notice(
+                    PendingInput {
+                        command_id,
+                        text: ended.report,
+                        command: "task-notification".into(),
+                        task_notice: ended.task_notice,
+                        ..Default::default()
+                    },
+                    busy,
+                    true,
+                )
+                .await;
+        }
         if ended.task_notice.as_ref().is_some_and(|n| {
             n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "orphan" | "hung" | "budget" | "escalate")
         }) {
@@ -7202,6 +7231,12 @@ impl Actor {
     /// for the next explicit input. Guards explain every pause to the user.
     async fn deliver_notice(&mut self, input: PendingInput, busy: bool, wake: bool, _announce: bool) -> anyhow::Result<()> {
         if self.withdrawn_input(&input) {
+            return Ok(());
+        }
+        if input.task_notice.as_ref().is_some_and(|notice| notice.kind == "status_update") {
+            // Independent of notice merge windows and model-loop suppression:
+            // the user explicitly scheduled this wake. Recovery also enters here.
+            self.status_updates.push(input);
             return Ok(());
         }
         if input.command_id.ends_with(":requested-update") && !self.noticed.contains(&input.command_id) {
@@ -9580,6 +9615,13 @@ fn builtin_tools(
     let mut tools = c6_tools::tools_for(profile);
     tools.retain(|t| t.spec().name != "wait_for");
     tools.push(Arc::new(c6_tools::WaitFor(spec_prompt(spec, "session.background_wait", c6_tools::subscriptions::WAIT_GUIDANCE))));
+    // A worker-local subagent has no independent session on the head.
+    if spec.delegation.is_none() {
+        tools.push(Arc::new(c6_tools::updates::Updates::new(
+            profile == ToolProfile::Claude,
+            spec_prompt(spec, "session.updates_tool", c6_tools::updates::UPDATES_GUIDANCE),
+        )));
+    }
     // Deliverables for the Outputs panel; memory across sessions.
     tools.push(Arc::new(c6_tools::Publish::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::Remember::new(profile == ToolProfile::Claude)));
@@ -9722,13 +9764,13 @@ fn builtin_tools(
 /// Settings → Agents says otherwise (docs/background.md §4): its subagents,
 /// documents and session messages.
 pub const CLAUDE_CODE_DEFAULT_TOOLS: &[&str] =
-    &["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions", "wait_for"];
+    &["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions", "wait_for", "Updates"];
 
 /// carbon6's tools loaded into Claude Code's prompt up front unless
 /// Settings → Agents says otherwise; the rest wait behind its tool search:
 /// subagents, documents, the work it serves, memory and task cards.
 pub const CLAUDE_CODE_CORE_TOOLS: &[&str] =
-    &["Task", "SendMessage", "doc", "Work", "Carbon6", "Remember", "Forget", "TaskPropose", "TaskWithdraw", "wait_for"];
+    &["Task", "SendMessage", "doc", "Work", "Carbon6", "Remember", "Forget", "TaskPropose", "TaskWithdraw", "wait_for", "Updates"];
 
 /// The tools chosen for the session's Claude Code: `None` for every one the
 /// session has (automatic), else those named (from an older head that
@@ -10411,7 +10453,10 @@ impl c6_tools::HeadCaller for SessionHead {
     async fn call(&self, method: &str, mut params: serde_json::Value) -> Result<serde_json::Value, String> {
         // Permission-sensitive calls use the actual subagent, not the lead
         // on whose behalf realm-wide helpers normally act.
-        let caller = if matches!(method, "session.batches" | "session.template_start" | "session.decision" | "session.decision_withdraw") {
+        let caller = if matches!(
+            method,
+            "session.batches" | "session.template_start" | "session.decision" | "session.decision_withdraw" | "session.updates"
+        ) {
             &self.session_id
         } else {
             if let Some(parent) = &self.inherited {
@@ -12014,7 +12059,7 @@ mod claude_code_tools_tests {
         let names: Vec<String> = claude_code_tool_names().into_iter().map(|(n, _)| n).collect();
         assert_eq!(
             &names[..CLAUDE_CODE_DEFAULT_TOOLS.len()],
-            ["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions", "wait_for"]
+            ["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions", "wait_for", "Updates"]
         );
         for offered in
             ["PublishFile", "Remember", "Forget", "TodoAdd", "TaskPropose", "TaskWithdraw", "MemexSearch", "MailSend", "WebFetch"]

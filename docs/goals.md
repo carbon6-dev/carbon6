@@ -15,6 +15,8 @@ Every turn ends when the agent thinks it's done or needs you. A goal decides wha
 
 Without a goal, a topology lead or a session with **Keep going** on can
 [check for idle time with work left](liveness.md#idle-with-work-left).
+To get progress reports without telling the session to continue, use
+[periodic updates](status-updates.md).
 
 ## 2. Setting one
 

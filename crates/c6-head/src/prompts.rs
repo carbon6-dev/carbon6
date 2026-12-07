@@ -90,6 +90,11 @@ pub const DEFAULTS: &[Prompt] = &[
         default: c6_tools::subscriptions::WAIT_GUIDANCE,
     },
     Prompt {
+        name: "session.updates_tool",
+        description: "Guidance for the updates tool, which schedules periodic user-facing updates rather than waiting on background work.",
+        default: c6_tools::updates::UPDATES_GUIDANCE,
+    },
+    Prompt {
         name: "session.polling_detected",
         description: "One-time feedback when a shell command looks like a polling loop or an adjacent repeated read-only status command.",
         default: c6_tools::subscriptions::POLLING_NOTE,
@@ -422,6 +427,14 @@ pub const DEFAULTS: &[Prompt] = &[
         name: "session.goal_continue",
         description: "The message that keeps a session going toward its goal (docs/goals.md). Placeholders: {{goal}}, {{left}}, {{turn}}, {{max}}.",
         default: text::GOAL_CONTINUE,
+    },
+    Prompt {
+        name: "session.status_update",
+        description: "The waking notice sent when a periodic status update is due (docs/status-updates.md).",
+        default: "Periodic status update: write a short message for the user. Say what finished since your last update, \
+                  what's running now (include task or session IDs), what's next, your ETA (or say if it's unknown), \
+                  and whether you need anything from the user. Use the evidence you have; don't invent progress. \
+                  Then return to waiting for work already in flight. Keep existing waits: don't call wait_for again just because of this update.",
     },
     Prompt {
         name: "session.idle_check",

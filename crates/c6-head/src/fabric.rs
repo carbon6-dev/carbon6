@@ -162,6 +162,17 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             "batches" => crate::batches::for_session(st, from, &session, &params).await,
             "capability" => crate::project_contract::capability(st, &session, &params).await,
             "contract_failure" => crate::project_contract::failure(st, &session, &params).await,
+            "updates" => match (params.get("every_minutes"), params.get("off")) {
+                (None, Some(Value::Bool(true))) => {
+                    crate::status_updates::clear(st, &session.id).await?;
+                    Ok(Value::Null)
+                }
+                (Some(value), None) => {
+                    let minutes = value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad_request("invalid interval"))?;
+                    Ok(serde_json::to_value(crate::status_updates::set(st, &session.id, minutes).await?)?)
+                }
+                _ => Err(bad_request("supply every_minutes or off: true")),
+            },
             "cache_lifetime" => Ok(serde_json::to_value(crate::cache_lifetime::for_session(st, &session, &params).await?)?),
             "decision" if !params["push_approval"].is_null() => {
                 crate::decisions::push_approval(st, &session, &params["push_approval"]).await

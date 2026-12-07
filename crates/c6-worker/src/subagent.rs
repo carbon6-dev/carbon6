@@ -328,6 +328,8 @@ fn filter_tools(tools: Vec<Arc<dyn Tool>>, parent: Option<(&[Arc<dyn Tool>], boo
                 // Nor into messages to other sessions, sent in its top-level
                 // session's name (docs/background.md §6).
                 && !c6_tools::messages::is_message_tool(&name)
+                // Local subagents have no own head-side update schedule.
+                && !name.eq_ignore_ascii_case("updates")
                 && agent.is_none_or(|a| a.allows(&name))
                 && parent.is_none_or(|(tools, search)| {
                     tools.iter().any(|t| c6_tools::tool_allowed(&[t.spec().name], &name))

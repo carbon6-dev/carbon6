@@ -3,6 +3,8 @@
 
 #[path = "background_liveness.rs"]
 mod background_liveness;
+#[path = "status_updates.rs"]
+mod status_updates;
 
 use super::{Env, run_worker};
 use c6_api::{DEFAULT_LIVENESS_MODEL_SILENCE_SECONDS, DEFAULT_LIVENESS_TREE_SILENCE_SECONDS, DEFAULT_LIVENESS_WORKER_GRACE_SECONDS};

@@ -409,6 +409,7 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
         let Some(s) = sessions.iter().find(|s| s.id == row.get::<String, _>("session_id")) else { continue };
         deliver(st, s, &row.get::<String, _>("id"), &row.get::<String, _>("kind"), &row.get::<String, _>("cause")).await?;
     }
+    crate::status_updates::sweep(st, now).await?;
     crate::idle::sweep_at(st, now).await?;
     Ok(())
 }

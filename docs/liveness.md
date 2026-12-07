@@ -14,6 +14,9 @@ are reports to their parent, not independent objectives. A work item's
 or the topology lead's brief. An active [goal](goals.md) still uses its own
 checks and limits.
 
+[Periodic status updates](status-updates.md) report progress without resolving
+registered waits or replacing these checks.
+
 At turn end, queued messages, running subagents, counted tasks and registered
 waits go first. A pending decision from anywhere in the tree also lets the
 session wait. When none of these is present, a short check decides whether

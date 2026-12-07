@@ -833,6 +833,9 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         Memo::new(move |_| live.session(&id).or_else(|| detail.get().and_then(Result::ok).map(|d| d.session)))
     };
     let status = Memo::new(move |_| own_session.get().map_or(SessionStatus::Starting, |s| s.status));
+    let top_level = Memo::new(move |_| {
+        own_session.with(|s| s.as_ref().is_some_and(|s| s.parent_id.is_none() && s.parent_call_id.is_none() && s.fork_seq.is_none()))
+    });
     let liveness_loss = Memo::new(move |_| own_session.with(|s| s.as_ref().and_then(|s| s.liveness_loss.clone())));
     let archived = Signal::derive(move || own_session.get().is_some_and(|s| s.archived));
     let running = move || {
@@ -1427,6 +1430,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
                         });
                         view! {
                             <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived error model=choice files subagents=subagents no_claude_code ask recovery=feed.composer header_model=model_disclosure shift_events=events
+                                top_level=top_level.get()
                                 topology_roles=Signal::derive(move || detail.get().and_then(Result::ok).map(|d| d.topology_roles).unwrap_or_default()) />
                         }.into_any()
                     }
@@ -7435,6 +7439,9 @@ fn Composer(
     /// Inside a side chat instead of fixed at the bottom of the page.
     #[prop(optional)]
     inline: bool,
+    /// The root session's composer can control periodic updates.
+    #[prop(optional)]
+    top_level: bool,
     /// Offer a model picker; sending with another model switches to it.
     #[prop(optional)]
     model: Option<ModelChoice>,
@@ -7585,8 +7592,16 @@ fn Composer(
             let id = id.clone();
             async move {
                 let mut list = api::commands(id).await.unwrap_or_default();
-                // A side chat has no /clear.
-                list.retain(|c| !(inline && c.name == "clear" && c.source == "built-in"));
+                // Side chats have no /clear, and only the root has /updates.
+                list.retain(|c| c.source != "built-in" || !(inline && c.name == "clear" || !top_level && c.name == "updates"));
+                if top_level && !list.iter().any(|c| c.name == "updates") {
+                    list.push(c6_api::CommandInfo {
+                        name: "updates".into(),
+                        description: "Set or turn off periodic session updates".into(),
+                        argument_hint: "<minutes|off>".into(),
+                        source: "built-in".into(),
+                    });
+                }
                 list
             }
         }
@@ -7602,6 +7617,34 @@ fn Composer(
     let (mention, command, suggest_pop) = (completion.mention, completion.command, completion.pop);
     let update_mention = move || completion.update.run(());
     let add_files = move |ev: web_sys::Event| add_attachments(ev, attachments, error);
+    let updates_busy = RwSignal::new(false);
+    let set_updates = move |request: Option<c6_api::UpdatesSet>, submitted: Option<String>| {
+        if updates_busy.get_untracked() {
+            error.set(Some("An updates request is already in progress. Try again in a moment.".into()));
+            return;
+        }
+        updates_busy.set(true);
+        let session = id.get_value();
+        error.set(None);
+        spawn_local(async move {
+            let result = match request {
+                Some(request) => api::set_session_updates(session, request).await.map(|_| ()),
+                None => api::clear_session_updates(session).await,
+            };
+            match result {
+                Ok(()) => {
+                    if submitted.is_some() && text.try_get_untracked() == submitted {
+                        text.try_set(String::new());
+                        command.try_set(None);
+                    }
+                }
+                Err(e) => {
+                    error.try_set(Some(e));
+                }
+            }
+            updates_busy.try_set(false);
+        });
+    };
     let (col, ws) = (crate::workspace::use_column(), crate::workspace::use_workspace());
     // /clear and an accepted handover start the same place/work with the
     // composer's chosen model. Only the handover supplies a first message.
@@ -7713,6 +7756,21 @@ fn Composer(
         let custom = |n: &str| {
             commands.get_untracked().and_then(|l| l.into_iter().find(|c| c.name == n).map(|c| c.source == "custom")).unwrap_or(false)
         };
+        if top_level && !custom("updates") {
+            let arg = t.trim().strip_prefix("/updates").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace));
+            if let Some(arg) = arg.map(str::trim) {
+                let request = if arg == "off" {
+                    None
+                } else if let Some(every_minutes) = arg.parse().ok().filter(|n| (5..=720).contains(n)) {
+                    Some(c6_api::UpdatesSet { every_minutes })
+                } else {
+                    error.set(Some("Use /updates with 5–720 minutes (for example, /updates 30), or /updates off.".into()));
+                    return;
+                };
+                set_updates(request, Some(t));
+                return;
+            }
+        }
         // A goal it keeps going toward (docs/goals.md).
         let goal =
             t.trim().strip_prefix("/goal").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map(|r| r.trim().to_owned());
@@ -7908,7 +7966,10 @@ fn Composer(
             <div class=if inline { "space-y-2" } else { "w-full min-w-0 max-w-4xl space-y-2 px-2 py-1.5 focus-mode:max-w-7xl sm:px-3 sm:py-2" }>
                 // The goal it works toward (docs/goals.md), and what you noted
                 // to send once it's done (docs/capture.md §4).
-                {(!inline).then(|| view! { <crate::goal::GoalStrip session=id.get_value() /> })}
+                {(!inline).then(|| view! {
+                    <crate::goal::GoalStrip session=id.get_value() top_level updates_busy
+                        updates_off=Callback::new(move |()| set_updates(None, None)) />
+                })}
                 {(!inline && wake.is_none()).then(|| view! {
                     <Show when=move || !archived.get()><crate::goal::KeepGoingStrip session=id.get_value() /></Show>
                 })}

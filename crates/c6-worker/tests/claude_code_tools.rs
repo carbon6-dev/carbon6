@@ -115,7 +115,19 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     }
     assert_eq!(
         setting["core"],
-        json!(["Task", "SendMessage", "doc", "Work", "Carbon6", "Remember", "Forget", "TaskPropose", "TaskWithdraw", "wait_for"])
+        json!([
+            "Task",
+            "SendMessage",
+            "doc",
+            "Work",
+            "Carbon6",
+            "Remember",
+            "Forget",
+            "TaskPropose",
+            "TaskWithdraw",
+            "wait_for",
+            "Updates"
+        ])
     );
     let available: Vec<&str> = setting["available"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(available.contains(&"PublishFile") && !available.contains(&"Bash"), "{available:?}");

@@ -71,6 +71,7 @@ pub mod push;
 pub mod quotas;
 pub mod realms;
 pub mod recent;
+pub mod status_updates;
 pub mod throughput;
 pub mod topologies;
 /// Largest message either way on a worker link (a `Restore` carries a whole session log).

@@ -113,6 +113,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/colour", put(set_session_colour))
         .route("/api/v1/sessions/{id}/todos", post(add_session_todo))
         .route("/api/v1/sessions/{id}/goal", get(get_goal).put(set_goal).patch(patch_goal).delete(clear_goal))
+        .route("/api/v1/sessions/{id}/updates", get(get_session_updates).put(set_session_updates).delete(clear_session_updates))
         .route("/api/v1/sessions/{id}/keep-going", get(get_keep_going).put(set_keep_going))
         .route("/api/v1/sessions/{id}/followups", get(list_followups).post(add_followup))
         .route("/api/v1/sessions/{id}/followups/send", post(send_followups))
@@ -1212,6 +1213,7 @@ pub async fn sessions_snapshot(st: &HeadState, caller: &Caller) -> anyhow::Resul
     let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
     let followups = crate::followups::counts(st, &ids).await?;
     let goals = crate::goals::all(st).await?;
+    let updates = crate::status_updates::all(st).await?;
     let mut grouping = session_group_sources(st, &ids).await?;
     let mut sessions: Vec<_> = rows
         .into_iter()
@@ -1223,6 +1225,7 @@ pub async fn sessions_snapshot(st: &HeadState, caller: &Caller) -> anyhow::Resul
                 grouping: session_groups(r, tag, grouping.remove(&r.id).unwrap_or_default()),
                 followups: followups.get(&r.id).copied().unwrap_or(0),
                 goal: goals.get(&r.id).cloned(),
+                updates: updates.get(&r.id).cloned(),
                 ..crate::convert::session_with_activity(r, working.get(&r.id), st.assistant.head_id())
             }
         })
@@ -1884,6 +1887,7 @@ async fn get_session(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -
     };
     let queued = st.store.queued_inputs(&id).await?.iter().map(crate::convert::queued).collect();
     let mut session = crate::convert::session_with_activity(&row, working.get(&row.id), st.assistant.head_id());
+    session.updates = crate::status_updates::get(&st, &id).await?;
     project_session_health(&st, std::slice::from_mut(&mut session)).await?;
     let topology_roles = crate::sessions::topology_roles(&st, &row).await?;
     let has_topology = !topology_roles.is_empty() || crate::sessions::session_requires_topology(&st, &id).await?;
@@ -5697,6 +5701,36 @@ async fn clear_goal(
 ) -> ApiResult<StatusCode> {
     visible_session(&st, &caller, &id).await?;
     crate::goals::clear(&st, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_session_updates(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Option<api::SessionUpdates>>> {
+    let session = visible_session(&st, &caller, &id).await?;
+    crate::status_updates::top_level(&session)?;
+    Ok(Json(crate::status_updates::get(&st, &id).await?))
+}
+
+async fn set_session_updates(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(req): Json<api::UpdatesSet>,
+) -> ApiResult<Json<api::SessionUpdates>> {
+    visible_session(&st, &caller, &id).await?;
+    Ok(Json(crate::status_updates::set(&st, &id, req.every_minutes).await?))
+}
+
+async fn clear_session_updates(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    visible_session(&st, &caller, &id).await?;
+    crate::status_updates::clear(&st, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
