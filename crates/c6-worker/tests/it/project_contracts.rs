@@ -14,6 +14,9 @@ const LAUNCH: &str = "WIDGET-LAUNCH";
 const CHILD: &str = "WIDGET-CHILD-PROCEDURE";
 const STATUS: &str = "WIDGET-STATUS";
 const WAIT: &str = "WIDGET-WAIT";
+const REUSE_ACTIVE: &str = "WIDGET-REUSE-ACTIVE";
+const REUSE_SAVED: &str = "WIDGET-REUSE-SAVED";
+const RERUN: &str = "WIDGET-RERUN";
 const POLICY_V1: &str = "Keep the widget interface stable.";
 const POLICY_V2: &str = "Keep widget adapters separate.";
 const CI_CAPABILITY: &str = "check CI";
@@ -67,7 +70,7 @@ fn tool_result(events: &[Event]) -> Value {
             EventKind::ToolResult { tool, output, is_error, .. } if tool == "capability" => Some((output, *is_error)),
             _ => None,
         })
-        .expect("capability tool result");
+        .unwrap_or_else(|| panic!("missing capability tool result: {events:#?}"));
     assert!(!is_error, "{output}");
     serde_json::from_str(output).unwrap()
 }
@@ -99,6 +102,31 @@ fn contract_edit(expected_version: u64, rule: &str) -> Value {
 async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     let (head_dir, worker_dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let template_folder = tempfile::tempdir().unwrap();
+    // Only the caller has a repository. The external template's folder must
+    // not replace its provenance with the child's own workspace.
+    let git = |args: &[&str]| {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .current_dir(folder.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=Synthetic fixture", "-c", "user.email=fixture@example.test"])
+            .args(args);
+        command
+    };
+    for args in [
+        vec!["init", "--template=", "--initial-branch=feature/widget-context"],
+        vec!["remote", "add", "origin", "https://example.test/synthetic/caller-widget.git"],
+        vec!["commit", "--allow-empty", "--no-gpg-sign", "-m", "Synthetic caller checkout"],
+    ] {
+        let output = git(&args).output().await.unwrap();
+        assert!(output.status.success(), "synthetic git fixture: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    let output = git(&["rev-parse", "HEAD"]).output().await.unwrap();
+    assert!(output.status.success());
+    let caller_sha = String::from_utf8(output.stdout).unwrap().trim().to_owned();
     let head = c6_head::start(HeadConfig {
         data_dir: head_dir.path().to_owned(),
         bind: vec!["127.0.0.1".parse().unwrap()],
@@ -181,6 +209,11 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     write(&http, &api, Method::POST, &format!("projects/{pid}/sessions"), json!({"session": session.id})).await;
     let contract_path = format!("projects/{pid}/contract");
     let messages_path = format!("sessions/{}/messages", session.id);
+    let child_count = || {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE parent_id = ?")
+            .bind(&session.id)
+            .fetch_one(head.state.store.pool())
+    };
     let edit = write(&browser, &api, Method::PUT, &contract_path, contract_edit(0, POLICY_V1)).await;
     assert_eq!(edit["version"], 1);
 
@@ -237,7 +270,8 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
 
     let launch_scope = user_prompt_scope(LAUNCH);
     let caller_note = "Check the widget without rebuilding it.";
-    mock.push_about(&launch_scope, tool_reply(json!({"name": CI_CAPABILITY, "input": {"part": "widget-panel", "notes": caller_note}})));
+    let invocation = json!({"name": CI_CAPABILITY, "input": {"part": "widget-panel", "notes": caller_note}});
+    mock.push_about(&launch_scope, tool_reply(invocation.clone()));
     mock.push_about(&launch_scope, Reply::Text("The synthetic CI observation was queued.".into()));
     let terminal = json!({"status": "succeeded", "details": {"observation": "widget-panel-ready"}});
     // Match the real guard pattern but shadow gh with a shell function. This
@@ -253,9 +287,25 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     let child_id = started["details"]["sessions"][0].as_str().unwrap();
     assert_eq!(started["caller_context"]["session_id"], session.id);
     assert_eq!(started["caller_context"]["cwd"], json!(folder.path().canonicalize().unwrap()));
+    assert_eq!(started["caller_context"]["repository"], "example.test/synthetic/caller-widget");
+    assert_eq!(started["caller_context"]["origin"], "example.test/synthetic/caller-widget");
+    assert_eq!(started["caller_context"]["branch"], "feature/widget-context");
+    assert_eq!(started["caller_context"]["sha"], caller_sha);
+    assert_eq!(started["caller_context"]["project_id"], pid);
+    assert_eq!(started["caller_context"]["project_name"], "Widget");
     let v2 = system_for(&mock, LAUNCH);
     assert!(v2.contains(POLICY_V2) && !v2.contains(POLICY_V1));
     assert!(v2.contains(CI_CAPABILITY) && v2.contains(CI_COMMAND_PATTERN));
+
+    mock.push_about(REUSE_ACTIVE, tool_reply(invocation.clone()));
+    mock.push_about(REUSE_ACTIVE, Reply::Text("Reused the running observation.".into()));
+    write(&http, &api, Method::POST, &messages_path, json!({"text": REUSE_ACTIVE})).await;
+    let reused = tool_result(&completed_turn(&http, &api, &session.id, REUSE_ACTIVE, &mock).await);
+    assert_eq!(reused["run_id"], run_id);
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["status"], "running");
+    assert!((0..=600_000).contains(&reused["age_ms"].as_i64().unwrap()));
+    assert_eq!(child_count().await.unwrap(), 1);
 
     mock.push_about(
         WAIT,
@@ -277,6 +327,15 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     // parent happens to receive both in the same turn.
     mock.push_about(STATUS, tool_reply(json!({"run_id": run_id})));
     mock.push_about(STATUS, Reply::Text("Read the structured widget result.".into()));
+    // Queue explicit followups before optional report replies: a wait receipt
+    // and a child report may coalesce, leaving the latter scripted response
+    // unused while its marker remains in later conversation history.
+    mock.push_about(REUSE_SAVED, tool_reply(invocation.clone()));
+    mock.push_about(REUSE_SAVED, Reply::Text("Reused the stored observation.".into()));
+    let mut forced = invocation;
+    forced["input"]["rerun"] = json!(true);
+    mock.push_about(RERUN, tool_reply(forced));
+    mock.push_about(RERUN, Reply::Text("Queued a fresh observation.".into()));
     let finished = format!("capability:{run_id} reached finished");
     mock.push_about_all(&[&finished, "widget-panel-ready"], Reply::Text("Received the capability subscription result.".into()));
     mock.push_about_all(&["Subagent ", "widget-panel-ready"], Reply::Text("Received the widget report.".into()));
@@ -314,6 +373,22 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     assert!(child_request["messages"].to_string().contains("widget-panel"));
     assert!(child_request["messages"].to_string().contains(caller_note));
     assert!(child_request["messages"].to_string().contains(started["caller_context"]["cwd"].as_str().unwrap()));
+    let first_message = child_turn
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::User { text, .. } => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    for value in ["example.test/synthetic/caller-widget", "feature/widget-context", caller_sha.as_str(), caller_note] {
+        assert!(first_message.contains(value), "missing caller context {value}: {first_message}");
+    }
+    let persisted: String = sqlx::query_scalar("SELECT caller_context FROM project_capability_runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_one(head.state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), started["caller_context"]);
     let children: Vec<Session> =
         http.get(format!("{api}/sessions/{}/children", session.id)).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert!(children.iter().any(|child| child.id == child_id && child.parent_call_id.is_some()));
@@ -324,6 +399,34 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     assert_eq!(observed["details"], terminal["details"]);
     assert_eq!(observed["run_id"], run_id);
     assert_eq!(observed["caller_context"], started["caller_context"]);
+
+    write(&http, &api, Method::POST, &messages_path, json!({"text": REUSE_SAVED})).await;
+    let reused = tool_result(&completed_turn(&http, &api, &session.id, REUSE_SAVED, &mock).await);
+    assert_eq!(reused["run_id"], run_id);
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["status"], terminal["status"]);
+    assert_eq!(reused["details"], terminal["details"]);
+    assert!((0..=600_000).contains(&reused["age_ms"].as_i64().unwrap()));
+    assert_eq!(child_count().await.unwrap(), 1);
+
+    mock.push_about(&child_scope, Reply::Text(terminal.to_string()));
+    mock.push_about_all(&["Subagent ", "widget-panel-ready"], Reply::Text("Received the fresh widget report.".into()));
+    write(&http, &api, Method::POST, &messages_path, json!({"text": RERUN})).await;
+    let rerun = tool_result(&completed_turn(&http, &api, &session.id, RERUN, &mock).await);
+    assert_eq!(rerun["status"], "queued");
+    assert!(rerun.get("reused").is_none());
+    assert_ne!(rerun["run_id"], run_id);
+    let second_child = rerun["details"]["sessions"][0].as_str().unwrap();
+    assert_ne!(second_child, child_id);
+    let second_turn = completed_turn(&http, &api, second_child, CHILD, &mock).await;
+    assert!(second_turn.iter().any(|event| matches!(&event.kind, EventKind::Assistant { .. })));
+    assert_eq!(child_count().await.unwrap(), 2);
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_capability_runs WHERE parent_id = ?")
+        .bind(&session.id)
+        .fetch_one(head.state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(runs, 2, "rerun must persist and launch a second template child");
 
     stop.cancel();
     within("the contract test worker to stop", connection_task).await.unwrap().unwrap();
