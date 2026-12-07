@@ -263,12 +263,12 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
     let mut nonce = 0u64;
     let mut in_flight: HashMap<u64, Instant> = HashMap::new();
     let mut last_rtt_us = 0u32;
-    let mut deadline = Instant::now() + READ_TIMEOUT;
+    let mut deadline = tokio::time::Instant::now() + READ_TIMEOUT;
 
     loop {
         let (msg, data) = tokio::select! {
             _ = shutdown.cancelled() => return Ended::Shutdown,
-            _ = tokio::time::sleep_until(deadline.into()) => return Ended::Retry(anyhow::anyhow!("head unresponsive")),
+            _ = tokio::time::sleep_until(deadline) => return Ended::Retry(anyhow::anyhow!("head unresponsive")),
             _ = look_for_kits.tick(), if offers_kits && !kits => {
                 if c6_tools::kits::runtime().await.is_some() {
                     return Ended::Retry(anyhow::anyhow!("a container runtime is here now: attaching again to say so"));
@@ -303,7 +303,7 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
         };
         let (m, len) = match msg {
             Ok(Some(HeadMsg { msg: None })) => {
-                deadline = Instant::now() + READ_TIMEOUT; // newer head
+                deadline = tokio::time::Instant::now() + READ_TIMEOUT; // newer head
                 continue;
             }
             Ok(Some(hm)) => {
@@ -316,7 +316,7 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
             Ok(None) => return Ended::Retry(anyhow::anyhow!("head closed the connection")),
             Err(s) => return classify(s),
         };
-        deadline = Instant::now() + READ_TIMEOUT;
+        deadline = tokio::time::Instant::now() + READ_TIMEOUT;
         if data && data_plane && len > 0 {
             // Credit for what the head sent on the data stream (§4.3).
             received += len;

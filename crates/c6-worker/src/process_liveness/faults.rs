@@ -348,3 +348,72 @@ fn wait_budget_uses_twice_the_completion_p95_for_the_command_class() {
     assert_eq!(incident.stalled_since_ms, START + wait_start + budget as i64);
     assert!(incident.evidence.contains("Command class: tool; base budget: 24000 ms; history: 2 completions; p95: 12000 ms"));
 }
+
+/// Run on a real Linux kernel (also as an unprivileged UID): these are the
+/// production held launcher, inherited marker, /proc sampler and adoption path.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_real_missing_follower_is_hung_before_and_after_adoption() {
+    use c6_tools::{SessionTools, process_progress::SystemSampler};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct Stop(Arc<SessionTools>, String);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.background.kill_by_user(&self.1);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let held = dir.path().join(ALPHA);
+    let original = Arc::new(SessionTools::new(dir.path().to_owned()));
+    original.background.set_held_dir(held.clone());
+    let task =
+        original.background.spawn("exec tail -F /synthetic-c6-nonexistent", dir.path(), true, &CancellationToken::new()).await.unwrap();
+    let _stop = Stop(original.clone(), task.clone());
+    let adopted = Arc::new(SessionTools::new(dir.path().to_owned()));
+    adopted.background.set_held_dir(held);
+    for tools in [original, adopted.clone()] {
+        if Arc::ptr_eq(&tools, &adopted) {
+            assert!(tools.background.adopt(&task));
+        }
+        let targets = tools.background.process_targets(ALPHA);
+        assert_eq!(targets.len(), 1);
+        let tree = c6_testkit::eventually("real sleeping follower and complete FD facts", async || {
+            let snapshot = SystemSampler.sample(&targets);
+            let tree = snapshot.trees.get(&key(ALPHA))?;
+            (super::all_sleeping(tree) == Some(true) && tree.processes.iter().any(|p| p.missing_follow.is_some() && p.fds.is_some()))
+                .then(|| tree.clone())
+        })
+        .await;
+        // The held wrapper is our same-UID child even after adoption. Reading
+        // its wait syscall is subject to the same ptrace permissions as pipe
+        // and zombie classification; do not silently accept EACCES here.
+        assert!(tree.processes.iter().any(|p| {
+            std::fs::read_to_string(format!("/proc/{}/syscall", p.pid))
+                .is_ok_and(|s| s.split_whitespace().next().is_some_and(|n| n.parse::<i64>().is_ok()))
+        }));
+        tools.background.subscriptions().subscribe(&task, "finished", std::time::Duration::from_secs(86400)).unwrap();
+        let owners = HashMap::from([(
+            ALPHA.into(),
+            super::Owner { tools: tools.clone(), policy: Policy { sample_ms: 1, min_budget_ms: 600_000 }, ready: true },
+        )]);
+        let mut monitor = Monitor::default();
+        assert!(monitor.observe(START, &owners, &SystemSampler).is_empty());
+        let reports = c6_testkit::eventually("two real sleeping snapshots classify the follower", async || {
+            let reports = monitor.observe(START + 1000, &owners, &SystemSampler);
+            reports.get(ALPHA).is_some_and(|r| r.iter().any(|(_, p)| p.kind == "hung")).then_some(reports)
+        })
+        .await;
+        let entries = &reports[ALPHA];
+        assert_eq!(entries.len(), 1);
+        let (marker, report) = &entries[0];
+        assert_eq!(marker, &targets[0].marker);
+        assert_eq!(report.task_id, task);
+        assert_eq!(report.kind, "hung");
+        assert!(report.evidence.contains("/synthetic-c6-nonexistent"));
+        assert!(!report.wait_command_id.is_empty());
+    }
+}

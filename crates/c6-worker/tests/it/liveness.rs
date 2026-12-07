@@ -1,6 +1,9 @@
 //! Liveness fault injection. Gates establish the fault; explicit observation
 //! times, not elapsed wall time, cross the liveness thresholds.
 
+#[path = "background_liveness.rs"]
+mod background_liveness;
+
 use super::{Env, run_worker};
 use c6_api::{DEFAULT_LIVENESS_MODEL_SILENCE_SECONDS, DEFAULT_LIVENESS_TREE_SILENCE_SECONDS, DEFAULT_LIVENESS_WORKER_GRACE_SECONDS};
 use c6_api::{DEFAULT_SESSION_RECOVERY_SECONDS, EventKind, SessionStatus, TurnEndReason};

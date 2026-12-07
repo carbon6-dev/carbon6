@@ -3679,3 +3679,14 @@ sampler seam with an injected clock. Assert the incident kind and owning
 session, timing bounds, deduplication and a working or unknown negative control.
 Keep the shell cleanup regression in `c6-tools`: synchronize on the child's exec
 instead of sleeping. Head coverage checks editable prompt routing and wake gating.
+
+`c6-worker/tests/it/background_liveness.rs` also runs these faults through the
+real Env head/worker, counted held shell, explicit wait, heartbeat and durable
+notice path with an instance-local sampler and a paused Tokio clock. It includes
+foreground cleanup, orphan, self-deadlock, missing follower, dead pipe, zombie,
+pure sleeper, budgets with/without restored history, and runnable/socket negative
+controls. The worker's stale-notice regression checks that old hung/budget
+receipts cannot settle a replacement wait. On Linux, the real sampler regression
+launches a counted missing-file follower, verifies FD/syscall visibility and
+classifies it before and after held-process adoption; run it as an ordinary UID
+as well as in the build container. Unavailable kernel facts remain unknown.

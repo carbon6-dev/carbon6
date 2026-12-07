@@ -22,6 +22,12 @@ pub(crate) struct Policy {
     min_budget_ms: u64,
 }
 
+impl Default for Policy {
+    fn default() -> Self {
+        Self::of(&c6_proto::CreateSession::default())
+    }
+}
+
 impl Policy {
     pub(crate) fn of(spec: &c6_proto::CreateSession) -> Self {
         Self {

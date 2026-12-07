@@ -150,18 +150,18 @@ impl WorkerHub for HubSvc {
         let stream = offer.rx.clone().control_stream(offer.rx.bind_control());
         let reader = done.clone();
         tokio::spawn(async move {
-            let mut deadline = Instant::now() + IDLE_TIMEOUT;
+            let mut deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
             loop {
                 tokio::select! {
                     _ = offer.cancel.cancelled() => break,
                     _ = reader.cancelled() => break,
-                    _ = tokio::time::sleep_until(deadline.into()) => {
+                    _ = tokio::time::sleep_until(deadline) => {
                         warn!(worker = %worker_id, "control connection silent; control goes back over the attach");
                         break;
                     }
                     m = inbound.message() => match m {
                         Ok(Some(msg)) => {
-                            deadline = Instant::now() + IDLE_TIMEOUT;
+                            deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
                             if offer.inbox.send(msg).is_err() {
                                 break;
                             }
@@ -360,14 +360,14 @@ async fn serve_worker(
     let mut reassembler = c6_link::Reassembler::new(4 * crate::MAX_WORKER_MESSAGE);
     let mut received = 0u64;
     let mut liveness_book = LivenessBook::default();
-    let mut deadline = Instant::now() + IDLE_TIMEOUT;
+    let mut deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
     loop {
         let (msg, data) = tokio::select! {
             _ = guard.cancel.cancelled() => {
                 let _ = tx.push(Err(Status::aborted("connection replaced or revoked")));
                 return "cancelled".into();
             }
-            _ = tokio::time::sleep_until(deadline.into()) => return "idle timeout".into(),
+            _ = tokio::time::sleep_until(deadline) => return "idle timeout".into(),
             _ = tx.closed() => return "response stream closed".into(),
             r = &mut lane => return ordered_work_ended(tx, r),
             r = credentials.join_next(), if !credentials.is_empty() => {
@@ -381,7 +381,7 @@ async fn serve_worker(
             // The control connection's messages, when the worker has one.
             Some(m) = control_inbox.recv() => (Ok(Some(m)), false),
         };
-        deadline = Instant::now() + IDLE_TIMEOUT;
+        deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
         let (m, len) = match msg {
             Err(e) => return format!("stream error: {}", e.message()),
             Ok(None) => return "closed by worker".into(),

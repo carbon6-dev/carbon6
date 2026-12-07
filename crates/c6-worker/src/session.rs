@@ -66,6 +66,7 @@ pub struct SessionManager {
     /// What the last ping's liveness said, for sending only changes.
     liveness_sent: Arc<Mutex<LivenessSent>>,
     process_reports: Arc<Mutex<Option<crate::process_liveness::Reports>>>,
+    process_sampler: Arc<Mutex<Arc<dyn c6_tools::process_progress::ProcessSampler>>>,
 }
 
 /// liveness_delta_v1 (docs/control-plane.md §6.2).
@@ -918,7 +919,15 @@ impl SessionManager {
             pulls: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_PULLS)),
             liveness_sent: Arc::default(),
             process_reports: Arc::default(),
+            process_sampler: Arc::new(Mutex::new(Arc::new(c6_tools::process_progress::SystemSampler))),
         }
+    }
+
+    /// Inject process snapshots in an in-process worker test, without inspecting
+    /// unrelated host processes or changing any other worker's sampler.
+    #[doc(hidden)]
+    pub fn set_process_sampler(&self, sampler: Arc<dyn c6_tools::process_progress::ProcessSampler>) {
+        *self.process_sampler.lock().unwrap() = sampler;
     }
 
     pub(crate) fn start_process_monitor(worker: &Arc<crate::Worker>) {
@@ -954,10 +963,11 @@ impl SessionManager {
                     })
                     .collect();
                 let reports = worker.sessions.process_reports.clone();
+                let sampler = worker.sessions.process_sampler.lock().unwrap().clone();
                 drop(worker);
                 let now = wall_start.saturating_add(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
                 let Ok(next) = tokio::task::spawn_blocking(move || {
-                    let observed = monitor.observe(now, &owners, &c6_tools::process_progress::SystemSampler);
+                    let observed = monitor.observe(now, &owners, sampler.as_ref());
                     *reports.lock().unwrap() = Some(observed);
                     monitor
                 })
@@ -1229,7 +1239,8 @@ impl SessionManager {
         self.liveness_sent.lock().unwrap().full_next = true;
     }
 
-    pub(crate) fn liveness_report(&self) -> c6_proto::SessionLivenessReport {
+    #[doc(hidden)]
+    pub fn liveness_report(&self) -> c6_proto::SessionLivenessReport {
         use c6_proto::{SessionActorState, SessionLiveness};
 
         let actors = self.actors.lock().unwrap().clone();
@@ -6442,11 +6453,9 @@ impl Actor {
     /// notice, which wakes the session if a call had waited. The log then
     /// says it came, so the head stops sending it.
     async fn remote_report(&mut self, command_id: String, ended: c6_proto::DelegationEnded, busy: bool) -> anyhow::Result<()> {
-        if ended
-            .task_notice
-            .as_ref()
-            .is_some_and(|n| n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "escalate"))
-        {
+        if ended.task_notice.as_ref().is_some_and(|n| {
+            n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "orphan" | "hung" | "budget" | "escalate")
+        }) {
             let reported = c6_proto::SubagentReported {
                 command_id: command_id.clone(),
                 child_session_id: ended.child_session_id,
@@ -14347,6 +14356,79 @@ mod notice_tests {
         assert_eq!(report.status, "progress");
         assert!(report.call_id.is_empty());
         assert!(matches!(waiter.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn stale_hung_and_budget_notices_cannot_end_a_new_wait() {
+        let (_dir, manager, _mock) = idle_session().await;
+        let _clock = pause_clock();
+        manager.actor("held").await.unwrap().unwrap();
+        let tools = manager.actors.lock().unwrap()["held"].tools.clone();
+        tools.background.observe_capability_result("fixture", "Fixture work", "running", "");
+        let subscriptions = tools.background.subscriptions();
+        let target = "capability:fixture";
+        subscriptions.subscribe(target, "finished", Duration::from_secs(28_000)).unwrap();
+        let old = subscriptions.wait_command_for_liveness(Some(target)).unwrap();
+        subscriptions.subscribe(target, "progress", Duration::from_secs(28_000)).unwrap();
+        let current = subscriptions.wait_command_for_liveness(Some(target)).unwrap();
+        assert_ne!(old, current);
+        for (i, status, wait) in [(0, "hung", old.as_str()), (1, "budget", old.as_str()), (2, "hung", "")] {
+            manager
+                .handle(SessionCommand {
+                    command_id: format!("stale-process-{i}"),
+                    session_id: "held".into(),
+                    kind: Some(session_command::Kind::DelegationEnded(c6_proto::DelegationEnded {
+                        child_session_id: "fixture".into(),
+                        report: "Old process observation".into(),
+                        wake: true,
+                        task_notice: Some(c6_proto::TaskNotice {
+                            kind: "liveness".into(),
+                            status: status.into(),
+                            task_id: target.into(),
+                            wait_command_id: wait.into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(subscriptions.wait_command_for_liveness(Some(target)).as_deref(), Some(current.as_str()));
+        }
+        let events = manager.journal.events_after("held", 0, u32::MAX).await.unwrap();
+        let stale: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Some(session_event::Kind::NoticeQueued(n)) if n.command_id.starts_with("stale-process-") => Some(n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stale.len(), 3);
+        assert!(stale.iter().all(|n| !n.wake && n.task_notice.as_ref().is_some_and(|t| t.wait_command_id.is_empty())));
+        manager
+            .handle(SessionCommand {
+                command_id: "current-process-budget".into(),
+                session_id: "held".into(),
+                kind: Some(session_command::Kind::DelegationEnded(c6_proto::DelegationEnded {
+                    child_session_id: "fixture".into(),
+                    report: "Current wait budget".into(),
+                    wake: true,
+                    task_notice: Some(c6_proto::TaskNotice {
+                        kind: "liveness".into(),
+                        status: "budget".into(),
+                        task_id: target.into(),
+                        wait_command_id: current.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!subscriptions.waiting());
+        assert!(tools.background.list().iter().any(|task| task.id == target && task.running));
     }
 
     #[tokio::test]

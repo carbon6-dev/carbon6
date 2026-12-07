@@ -716,9 +716,9 @@ mod tests {
             .call(
                 &ctx,
                 json!({"command": r#"
-            sleep 30 &
+            /bin/sleep 30 &
             child=$!
-            until name=$(ps -p "$child" -o comm=) && [ "${name##*/}" = sleep ]; do
+            until name=$(ps -p "$child" -o comm=) && [ "${name##*/}" = "sleep" ]; do
                 kill -0 "$child" 2>/dev/null || exit 1
             done
             echo "$child"

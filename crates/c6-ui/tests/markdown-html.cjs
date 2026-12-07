@@ -104,6 +104,10 @@ async function checkSummarizedUpdates(browser, origin, engine, theme, width, sho
     { seq: 74, ts: 74, type: 'tool_result', call_id: 'summary-tool', tool: 'Bash', output: 'summary-fixture', is_error: false,
       truncated: false, duration_ms: 1 },
     { seq: 75, ts: 75, type: 'assistant', turn: 71, blocks: [{ type: 'text', text: 'Historical update stored as plain Text.' }], stop_reason: 'end_turn' },
+    { seq: 76, ts: 76, type: 'assistant', turn: 72, blocks: [
+      { type: 'narration', text: 'Quiet context alongside an actual reply.' },
+      { type: 'text', text: 'The mixed event has an ordinary answer.' },
+    ], stop_reason: 'end_turn' },
   ];
   let f;
   try {
@@ -121,11 +125,11 @@ async function checkSummarizedUpdates(browser, origin, engine, theme, width, sho
     const { page } = f;
     const items = page.locator('[data-summarized-update]');
     await items.nth(1).waitFor();
-    assert.equal(await items.count(), 2, 'each narration block retains its own item');
-    assert.equal(await items.getByText('Summarized update', { exact: true }).count(), 2);
+    assert.equal(await items.count(), 3, 'each narration block retains its own item');
+    assert.equal(await items.getByText('Summarized update', { exact: true }).count(), 3);
     assert.equal(await items.first().locator('strong').textContent(), 'First summary', 'keep summary Markdown');
     assert.equal(await items.locator('details, summary').count(), 0, 'visible summaries, not a Thinking disclosure');
-    assert.deepEqual(await items.locator('button').evaluateAll(buttons => buttons.map(button => ({
+    assert.deepEqual(await page.locator('#parent-e71 [data-summarized-update] button').evaluateAll(buttons => buttons.map(button => ({
       label: button.getAttribute('aria-label'), text: JSON.parse(button.getAttribute('data-copy-json')),
     }))), events[1].blocks.map(block => ({ label: 'Copy summarized update', text: block.text })),
     'only source-exact Copy actions, not an unbuilt full-text action');
@@ -137,9 +141,13 @@ async function checkSummarizedUpdates(browser, origin, engine, theme, width, sho
     const sizes = await page.evaluate(() => ({
       reply: parseFloat(getComputedStyle(document.querySelector('#parent-e70 .md')).fontSize),
       summary: parseFloat(getComputedStyle(document.querySelector('[data-summarized-update] .md')).fontSize),
+      mixed: parseFloat(getComputedStyle(document.querySelector('#parent-e76 [data-summarized-update] .md')).fontSize),
       overflow: document.documentElement.scrollWidth > innerWidth,
     }));
-    assert(sizes.summary < sizes.reply, `summaries are quieter than replies: ${JSON.stringify(sizes)}`);
+    assert.equal(sizes.summary, sizes.reply, 'narration-only event is a full-size reply');
+    assert(sizes.mixed < sizes.reply, `mixed narration stays quiet: ${JSON.stringify(sizes)}`);
+    assert.equal(await page.locator('#parent-e71 .summarized-reply').count(), 2);
+    assert.equal(await page.locator('#parent-e76 .summarized-reply').count(), 0);
     assert.equal(sizes.overflow, false, 'summary wraps on phones');
     const icons = await page.locator('#parent-e73 svg').count();
     assert(icons > 0, 'the neighboring tool retains its icon');
@@ -154,7 +162,7 @@ async function checkSummarizedUpdates(browser, origin, engine, theme, width, sho
     if (showThinking) await page.getByText('Transient unclassified thinking.', { exact: true }).waitFor();
     const live = append({ type: 'assistant', turn: 101, blocks: [{ type: 'narration', text: 'Live classified summary.' }], stop_reason: 'tool_use' });
     await page.locator(`#parent-e${live} [data-summarized-update]`).waitFor();
-    assert.equal(await items.count(), 3);
+    assert.equal(await items.count(), 4);
     assert.equal(await page.getByText('Transient unclassified thinking.', { exact: true }).count(), 0, 'durable narration replaces provisional thinking');
     append({ type: 'assistant', turn: 101, blocks: [{ type: 'text', text: 'Actual answer after the summary.' }], stop_reason: 'end_turn' });
     append({ type: 'turn_ended', turn: 101, reason: 'completed' });
@@ -162,15 +170,17 @@ async function checkSummarizedUpdates(browser, origin, engine, theme, width, sho
 
     await f.reload({ waitUntil: 'domcontentloaded' });
     await page.locator(`#parent-e${live} [data-summarized-update]`).waitFor();
-    assert.equal(await items.count(), 3, 'replay retains summary provenance');
-    assert.equal(await items.getByText('Summarized update', { exact: true }).count(), 3);
+    assert.equal(await items.count(), 4, 'replay retains summary provenance');
+    assert.equal(await items.getByText('Summarized update', { exact: true }).count(), 4);
+    assert.equal(await page.locator('#parent-e71 .summarized-reply').count(), 2);
+    assert.equal(await page.locator('#parent-e76 .summarized-reply').count(), 0);
     assert.equal(await page.locator('#parent-e73 svg').count(), icons, 'tool icons survive replay unchanged');
     assert.equal(await page.locator('#parent-e75 [data-summarized-update]').count(), 0, 'historical Text stays unchanged on replay');
     await page.waitForFunction(show => document.body.textContent.includes('Genuine private reasoning.') === show, showThinking);
     assert.equal(await page.getByText('Ask for the full text', { exact: true }).count(), 0);
     assert.deepEqual(f.errors, []);
     await page.screenshot({ path: path.join(shots, `${label}.png`) });
-    console.log(`PASS ${label}: separate quiet labeled summaries, live/replay, old Text, thinking preference, Markdown, wrapping and tool icons`);
+    console.log(`PASS ${label}: full-size narration replies, quiet mixed narration, live/replay, old Text, thinking preference, Markdown, wrapping and tool icons`);
   } finally { await f?.context.close(); }
 }
 
