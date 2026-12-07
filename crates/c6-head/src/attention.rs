@@ -194,9 +194,7 @@ async fn waiting(st: &HeadState, realm: Option<&str>) -> anyhow::Result<Vec<api:
 /// and decisions/approvals/questions in its subagents at any depth. Side chats are
 /// independent conversations, not subagents. Don't use the live session
 /// list here: it deliberately contains only top-level sessions.
-pub async fn of_session(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Result<Vec<api::AttentionItem>> {
-    let rows = sqlx::query(
-        "WITH RECURSIVE agents(id) AS (\
+const OF_SESSION_SQL: &str = "WITH RECURSIVE agents(id) AS (\
              SELECT id FROM sessions WHERE parent_id = ?1 AND parent_call_id IS NOT NULL \
                  AND +realm = (SELECT realm FROM sessions WHERE id = ?1) \
              UNION SELECT s.id FROM sessions s JOIN agents a ON s.parent_id = a.id WHERE s.parent_call_id IS NOT NULL \
@@ -206,13 +204,10 @@ pub async fn of_session(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Re
          AND (json_extract(context, '$.session') = ?1 \
               OR EXISTS (SELECT 1 FROM json_each(decisions.sessions) WHERE value = ?1) \
               OR json_extract(context, '$.session') IN (SELECT id FROM agents)) \
-         ORDER BY updated_at, id",
-    )
-    .bind(id)
-    .bind(now_ms())
-    .bind(caller.listing_realm())
-    .fetch_all(&st.store.pool)
-    .await?;
+         ORDER BY updated_at, id";
+
+pub async fn of_session(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Result<Vec<api::AttentionItem>> {
+    let rows = sqlx::query(OF_SESSION_SQL).bind(id).bind(now_ms()).bind(caller.listing_realm()).fetch_all(&st.store.pool).await?;
     waiting_items(st, rows).await
 }
 
@@ -540,6 +535,11 @@ pub async fn seen(st: &HeadState, caller: &Caller, keys: &[String]) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn of_session_walk_uses_parent_index() {
+        crate::store::tests::assert_parent_walk_plan(OF_SESSION_SQL, &[Some("fixture"), Some("0"), Some("home")]).await;
+    }
 
     async fn test_head() -> (tempfile::TempDir, crate::Head) {
         let dir = tempfile::tempdir().unwrap();

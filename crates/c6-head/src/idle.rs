@@ -78,9 +78,7 @@ pub async fn set(st: &HeadState, id: &str, enabled: bool) -> anyhow::Result<api:
 
 /// The wait behind a settled turn. A pending decision on a child belongs to
 /// the same tree; side chats (forks with no parent call) do not.
-async fn blockers(db: &mut SqliteConnection, id: &str) -> anyhow::Result<(bool, bool)> {
-    Ok(sqlx::query_as(
-        "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id \
+const BLOCKERS_SQL: &str = "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id \
          WHERE s.parent_call_id IS NOT NULL AND +s.realm = (SELECT realm FROM sessions WHERE id = ?1)) \
          SELECT EXISTS(SELECT 1 FROM sessions s JOIN tree t ON t.id = s.id WHERE s.archived = 0 AND \
            (s.notices_proceeding OR (s.id != ?1 AND s.status IN ('running', 'waiting', 'starting')))) \
@@ -89,11 +87,10 @@ async fn blockers(db: &mut SqliteConnection, id: &str) -> anyhow::Result<(bool, 
          OR EXISTS(SELECT 1 FROM commands WHERE session_id IN tree AND state IN ('pending', 'held') AND text IS NOT NULL), \
          EXISTS(SELECT 1 FROM decisions d WHERE d.realm = (SELECT realm FROM sessions WHERE id = ?1) \
            AND d.state IN ('open', 'snoozed') AND d.ref NOT LIKE 'watch:%' AND d.kind != 'task' \
-           AND (json_extract(d.context, '$.session') IN tree OR EXISTS(SELECT 1 FROM json_each(d.sessions) WHERE value IN tree)))",
-    )
-    .bind(id)
-    .fetch_one(db)
-    .await?)
+           AND (json_extract(d.context, '$.session') IN tree OR EXISTS(SELECT 1 FROM json_each(d.sessions) WHERE value IN tree)))";
+
+async fn blockers(db: &mut SqliteConnection, id: &str) -> anyhow::Result<(bool, bool)> {
+    Ok(sqlx::query_as(BLOCKERS_SQL).bind(id).fetch_one(db).await?)
 }
 
 fn subscribed(events: &[SessionEvent]) -> bool {
@@ -579,6 +576,11 @@ pub(crate) async fn metrics(st: &HeadState, session: Option<&str>) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blocker_walk_uses_parent_index() {
+        crate::store::tests::assert_parent_walk_plan(BLOCKERS_SQL, &[Some("fixture")]).await;
+    }
 
     #[test]
     fn process_receipt_settles_only_its_own_subscription() {

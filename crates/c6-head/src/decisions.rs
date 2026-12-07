@@ -485,8 +485,8 @@ pub async fn list(st: &HeadState, state: &str, caller: &Caller) -> anyhow::Resul
 /// A session's and its delegated descendants' open decisions, to answer
 /// without opening nested threads. Tool approvals and questions remain in
 /// their source logs and the waiting list. Side chats are independent.
-pub async fn of_session(st: &HeadState, session_id: &str, caller: &Caller) -> anyhow::Result<Vec<api::Decision>> {
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+fn of_session_sql() -> String {
+    format!(
         "WITH RECURSIVE agents(id) AS (\
              SELECT id FROM sessions WHERE id = ?1 \
              UNION SELECT s.id FROM sessions s JOIN agents a ON s.parent_id = a.id \
@@ -494,12 +494,16 @@ pub async fn of_session(st: &HeadState, session_id: &str, caller: &Caller) -> an
          ) {SELECT_DECISION} WHERE (d.state = 'open' OR (d.state = 'snoozed' AND d.snooze_until <= ?2)) AND (?3 IS NULL OR d.realm = ?3) \
          AND (json_extract(d.context, '$.session') IN (SELECT id FROM agents) OR EXISTS (SELECT 1 FROM json_each(d.sessions) WHERE value = ?1)) \
          AND d.ref NOT LIKE 'approval:%' AND d.ref NOT LIKE 'question:%' ORDER BY d.created_at, d.id",
-    )))
-    .bind(session_id)
-    .bind(now_ms())
-    .bind(caller.listing_realm())
-    .fetch_all(&st.store.pool)
-    .await?;
+    )
+}
+
+pub async fn of_session(st: &HeadState, session_id: &str, caller: &Caller) -> anyhow::Result<Vec<api::Decision>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(of_session_sql()))
+        .bind(session_id)
+        .bind(now_ms())
+        .bind(caller.listing_realm())
+        .fetch_all(&st.store.pool)
+        .await?;
     Ok(rows.iter().map(decision_of).collect())
 }
 
@@ -1489,6 +1493,15 @@ pub async fn from_session(st: &HeadState, session_id: &str, what: &str, params: 
     }
 }
 
+const PUSH_TREE_DECISIONS_SQL: &str = "WITH RECURSIVE tree(id) AS (
+    SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id WHERE +s.realm = ?2
+  )
+  SELECT d.*, t.id AS source_session, json_extract(d.answer, '$._browser_note') AS browser_note FROM decisions d JOIN tree t
+    ON d.source = 'session:' || t.id AND instr(d.ref, 'session:' || t.id || ':') = 1
+  WHERE d.realm = ?2 AND d.state = 'answered' AND json_type(d.answer, '$._browser_note') = 'text'
+    AND (instr(lower(d.title), ?3) > 0 OR instr(lower(d.document), ?3) > 0)
+  ORDER BY d.answered_at DESC, d.id DESC";
+
 /// Read evidence from the existing conversation and decisions; the agent
 /// must still interpret the user's words or selected option in context.
 pub(crate) async fn push_approval(st: &HeadState, session: &crate::store::SessionRow, p: &Value) -> anyhow::Result<Value> {
@@ -1557,21 +1570,7 @@ pub(crate) async fn push_approval(st: &HeadState, session: &crate::store::Sessio
         }
         // `source` and context on generic HTTP-created cards are caller
         // supplied. The reference is assigned only by the session route.
-        let rows = sqlx::query(
-            "WITH RECURSIVE tree(id) AS (
-               SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id WHERE +s.realm = ?2
-             )
-             SELECT d.*, t.id AS source_session, json_extract(d.answer, '$._browser_note') AS browser_note FROM decisions d JOIN tree t
-               ON d.source = 'session:' || t.id AND instr(d.ref, 'session:' || t.id || ':') = 1
-             WHERE d.realm = ?2 AND d.state = 'answered' AND json_type(d.answer, '$._browser_note') = 'text'
-               AND (instr(lower(d.title), ?3) > 0 OR instr(lower(d.document), ?3) > 0)
-             ORDER BY d.answered_at DESC, d.id DESC",
-        )
-        .bind(root)
-        .bind(&session.realm)
-        .bind(&sha)
-        .fetch_all(&st.store.pool)
-        .await?;
+        let rows = sqlx::query(PUSH_TREE_DECISIONS_SQL).bind(root).bind(&session.realm).bind(&sha).fetch_all(&st.store.pool).await?;
         for row in rows {
             let d = decision_of(&row);
             if (exact_branch(&d.title, branch) || exact_branch(&d.document, branch))
@@ -1955,6 +1954,16 @@ async fn start_task_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn of_session_walk_uses_parent_index() {
+        crate::store::tests::assert_parent_walk_plan(&of_session_sql(), &[Some("fixture"), Some("0"), Some("home")]).await;
+    }
+
+    #[tokio::test]
+    async fn push_approval_walk_uses_parent_index() {
+        crate::store::tests::assert_parent_walk_plan(PUSH_TREE_DECISIONS_SQL, &[Some("fixture"), Some("home"), Some("fixture-sha")]).await;
+    }
 
     #[test]
     fn delivered_answer_heading_preserves_verified_origin() {

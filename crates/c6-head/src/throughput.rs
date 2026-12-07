@@ -100,23 +100,20 @@ impl RoleActivity {
     }
 }
 
+const ROLE_ACTIVITY_SQL: &str = "WITH RECURSIVE roles(id) AS (
+             SELECT ?1 UNION
+             SELECT s.id FROM sessions s JOIN roles r ON s.parent_id=r.id
+             WHERE +s.realm=?2 AND s.observed=0
+         ) SELECT s.id,s.status,e.data FROM roles r JOIN sessions s ON s.id=r.id
+           JOIN events e ON e.session_id=s.id AND e.seq=1
+           WHERE s.id<>?1 AND s.parent_call_id IS NOT NULL AND s.archived=0 AND s.status IN ('running','idle') ORDER BY s.id";
+
 async fn role_activity(st: &HeadState, lead: &SessionRow, topology: &Topology) -> anyhow::Result<RoleActivity> {
     // Find candidate descendants even when the lead is nested, then use the
     // same ownership check as the board to exclude independent nested leads.
     let mut conn = st.store.pool.acquire().await?;
-    let rows: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
-        "WITH RECURSIVE roles(id) AS (
-             SELECT ?1 UNION
-             SELECT s.id FROM sessions s JOIN roles r ON s.parent_id=r.id
-             WHERE s.realm=?2 AND s.observed=0
-         ) SELECT s.id,s.status,e.data FROM roles r JOIN sessions s ON s.id=r.id
-           JOIN events e ON e.session_id=s.id AND e.seq=1
-           WHERE s.id<>?1 AND s.parent_call_id IS NOT NULL AND s.archived=0 AND s.status IN ('running','idle') ORDER BY s.id",
-    )
-    .bind(&lead.id)
-    .bind(&lead.realm)
-    .fetch_all(&mut *conn)
-    .await?;
+    let rows: Vec<(String, String, Vec<u8>)> =
+        sqlx::query_as(ROLE_ACTIVITY_SQL).bind(&lead.id).bind(&lead.realm).fetch_all(&mut *conn).await?;
     let mut activity = RoleActivity { implementer_default: topology.role("implementer").map_or(0, |r| r.count), ..Default::default() };
     for (id, status, started) in rows {
         let Some(row) = sqlx::query_as("SELECT * FROM sessions WHERE id=?").bind(&id).fetch_optional(&mut *conn).await? else {
@@ -739,6 +736,11 @@ mod tests {
     use crate::realms::HOME;
     use c6_api::topology::{BatchChange, CycleBuild, Role, RoleCapabilities};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn role_activity_walk_uses_parent_index() {
+        crate::store::tests::assert_parent_walk_plan(ROLE_ACTIVITY_SQL, &[Some("fixture"), Some("home")]).await;
+    }
 
     fn topology() -> Topology {
         Topology {

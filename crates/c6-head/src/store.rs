@@ -16,10 +16,11 @@ macro_rules! user_session_sql {
 pub(crate) use user_session_sql;
 
 /// Walk a conversation tree without crossing a corrupt legacy realm link.
+// Unary + keeps realm equality but excludes sessions_realm from index selection.
 macro_rules! same_realm_tree_sql {
     () => {
         "WITH RECURSIVE tree(id, realm) AS (SELECT id, realm FROM sessions WHERE id = ? \
-             UNION SELECT s.id, s.realm FROM sessions s JOIN tree ON s.parent_id = tree.id AND s.realm = tree.realm) "
+             UNION SELECT s.id, s.realm FROM sessions s JOIN tree ON s.parent_id = tree.id AND +s.realm = tree.realm) "
     };
 }
 
@@ -2710,6 +2711,36 @@ async fn input_recorded_on(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) async fn assert_parent_walk_plan(sql: &str, bindings: &[Option<&str>]) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        // Only production SQL from the tests below; values remain bound.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+        for value in bindings {
+            query = query.bind(*value);
+        }
+        let rows = query.fetch_all(&store.pool).await.unwrap();
+        let plan: Vec<(i64, i64, String)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(3))).collect();
+        store.pool.close().await;
+        let recursive = |mut parent: i64| {
+            while let Some((_, next, detail)) = plan.iter().find(|(id, _, _)| *id == parent) {
+                if detail == "RECURSIVE STEP" {
+                    return true;
+                }
+                parent = *next;
+            }
+            false
+        };
+        let steps: Vec<_> = plan.iter().filter(|(_, parent, _)| recursive(*parent)).map(|(_, _, detail)| detail).collect();
+        assert!(steps.iter().any(|s| s.contains("sessions_by_parent") && s.contains("parent_id=?")), "{plan:#?}");
+        assert!(!steps.iter().any(|s| s.contains("sessions_realm")), "{plan:#?}");
+    }
+
+    #[tokio::test]
+    async fn same_realm_tree_walk_uses_parent_index() {
+        assert_parent_walk_plan(concat!(same_realm_tree_sql!(), "SELECT id FROM tree"), &[Some("fixture")]).await;
+    }
 
     #[tokio::test]
     async fn topology_assignment_marks_a_roleless_native_task_as_worker_managed() {

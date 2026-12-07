@@ -84,7 +84,7 @@ async function check(browser, origin, width) {
   } finally { await f.context.close(); }
 }
 
-async function checkGroupingKeys(browser, origin) {
+async function checkGroupingKeys(browser, origin, width) {
   const topology = { id: 'sample-topology', name: 'Sample topology', kind: 'research', playbook: 'Review the fixture.',
     roles: [{ name: 'lead', count: 1, prompt: 'Review the sample.', capabilities: {} }] };
   const template = { name: 'sample-template', enabled: true, connection: 'test', model: 'test',
@@ -112,15 +112,29 @@ async function checkGroupingKeys(browser, origin) {
     },
     auto_labels: ['repo:github.com/sample/group-fixture'], labels: ['client:first', 'client:second'] };
   const settings = ['template', 'topology', 'connection', 'model'];
-  const levels = [...settings, 'work', 'project', 'realm', 'repo', 'client'];
-  const f = await fixture(browser, origin, { width: 1440, height: 1000 }, 'light', motion, () => {}, {}, {
+  // Exercise all grouping properties on desktop; keep the phone fixture's
+  // launch controls usable rather than nesting its row nine levels deep.
+  const levels = width === 390 ? settings : [...settings, 'work', 'project', 'realm', 'repo', 'client'];
+  let holdChecks = false, releaseChecks, allChecksStarted;
+  const gate = new Promise(resolve => { releaseChecks = resolve; });
+  const checksReady = new Promise(resolve => { allChecksStarted = resolve; });
+  const checks = new Set();
+  const checked = async (name, route, json) => {
+    if (holdChecks) {
+      checks.add(name);
+      if (checks.size === 2) allChecksStarted();
+      await gate;
+    }
+    return route.fulfill({ json });
+  };
+  const f = await fixture(browser, origin, { width, height: width === 390 ? 844 : 1000 }, 'light', motion, () => {}, {}, {
     layout, path: '/sessions', ready: '[data-tile-surface] [data-session-group]', sessions: [record],
     setup: async ({ context }) => {
       await context.route(groupingSetting, route => route.fulfill({ json: { levels } }));
       await context.route('**/api/v1/templates', route => route.fulfill({ json: [{ realm: 'home', ...template }] }));
-      await context.route(/\/api\/v1\/topologies(?:\?|$)/, route => route.fulfill({ json: [topology] }));
+      await context.route(/\/api\/v1\/topologies(?:\?|$)/, route => checked('topologies', route, [topology]));
       await context.route('**/api/v1/connections', route => route.fulfill({ json: connections }));
-      await context.route(`**/api/v1/connections/${connection.id}/models`, route => route.fulfill({ json: [connection.default_model, model] }));
+      await context.route(`**/api/v1/connections/${connection.id}/models`, route => checked('models', route, [connection.default_model, model]));
     },
   });
   try {
@@ -130,19 +144,28 @@ async function checkGroupingKeys(browser, origin) {
     const topologyHeader = propertyGroup(propertyGroup(tile, 'template'), 'topology');
     const modelGroup = settings.reduce(propertyGroup, tile);
     const realmGroup = ['work', 'project', 'realm'].reduce(propertyGroup, modelGroup);
-    const leaf = group(group(realmGroup, 'repo:github.com/sample/group-fixture'), 'client:first');
+    const leaf = width === 390 ? modelGroup : group(group(realmGroup, 'repo:github.com/sample/group-fixture'), 'client:first');
     const title = root => root.getByText(record.title, { exact: true });
     await title(leaf).waitFor();
     await topologyHeader.getByText(record.grouping.topology.title, { exact: true }).waitFor();
 
-    await tile.getByRole('button', { name: /^Group:/ }).click();
-    await page.getByRole('radio', { name: 'Property / label', exact: true }).waitFor();
-    const keys = page.getByRole('radiogroup', { name: 'Group by which label' });
-    for (const key of levels) await keys.getByRole('radio', { name: key, exact: true }).waitFor();
-    await page.keyboard.press('Escape');
+    if (width !== 390) {
+      await tile.getByRole('button', { name: /^Group:/ }).click();
+      await page.getByRole('radio', { name: 'Property / label', exact: true }).waitFor();
+      const keys = page.getByRole('radiogroup', { name: 'Group by which label' });
+      for (const key of levels) await keys.getByRole('radio', { name: key, exact: true }).waitFor();
+      await page.keyboard.press('Escape');
+    }
 
     const launch = modelGroup.locator(':scope > div').first().getByRole('button', { name: 'New session here', exact: true });
+    holdChecks = true;
     await launch.click();
+    // Neither response is released until both independent validations arrive.
+    // This fails for a serial lookup chain without relying on elapsed time.
+    await checksReady;
+    assert.deepEqual([...checks].sort(), ['models', 'topologies']);
+    holdChecks = false;
+    releaseChecks();
     const cancel = page.getByRole('button', { name: 'Cancel', exact: true });
     await cancel.waitFor();
     const form = page.locator('section').filter({ has: cancel });
@@ -168,13 +191,15 @@ async function checkGroupingKeys(browser, origin) {
     await cancel.click();
     await cancel.waitFor({ state: 'detached' });
 
-    const search = tile.getByPlaceholder('Search titles, labels, workers, folders');
-    await search.fill('client:second');
-    await title(leaf).waitFor();
-    await search.fill(`work:${record.work.id}`);
-    await tile.getByText('No sessions match.', { exact: true }).waitFor();
+    if (width !== 390) {
+      const search = tile.getByPlaceholder('Search titles, labels, workers, folders');
+      await search.fill('client:second');
+      await title(leaf).waitFor();
+      await search.fill(`work:${record.work.id}`);
+      await tile.getByText('No sessions match.', { exact: true }).waitFor();
+    }
     assert.deepEqual(f.errors, []);
-  } finally { await f.context.close(); }
+  } finally { releaseChecks(); await f.context.close(); }
 }
 
 (async () => {
@@ -184,7 +209,7 @@ async function checkGroupingKeys(browser, origin) {
     const browser = await launchBrowser(playwright, engine);
     try {
       for (const width of [1440, 390]) await within(`${engine} group-launch ${width}`, () => check(browser, origin, width));
-      await within(`${engine} grouping keys`, () => checkGroupingKeys(browser, origin));
+      for (const width of [1440, 390]) await within(`${engine} grouping keys ${width}`, () => checkGroupingKeys(browser, origin, width));
     } finally { await browser.close(); }
   } finally { await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
