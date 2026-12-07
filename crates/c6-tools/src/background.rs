@@ -12,9 +12,10 @@ use std::io::Read as _;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use c6_llm::ToolSpec;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -143,6 +144,35 @@ pub struct TaskStream {
     pub note: String,
 }
 
+/// Launch identity and outcome for a counted local shell, retained even when
+/// it completes before the process monitor's first sample.
+#[derive(Clone, Debug)]
+pub struct ProcessRecord {
+    pub id: String,
+    pub marker: String,
+    pub command: String,
+    pub live: bool,
+    pub completed_ms: Option<u64>,
+    pub completed_at: Option<Instant>,
+}
+
+/// Snapshot of an exact, unexpired `wait_for` on a counted local shell.
+#[derive(Clone, Debug)]
+pub struct ProcessWaitRegistration {
+    pub id: String,
+    pub command_id: String,
+    pub task_id: String,
+    pub marker: String,
+    /// Age and time left, both from the same monotonic clock reading. A
+    /// monitor can subtract/add these to its own injected timestamp.
+    pub elapsed_ms: u64,
+    pub remaining_ms: u64,
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    duration.as_millis().min(u64::MAX as u128) as u64
+}
+
 pub struct BackgroundProc {
     pub command: String,
     pub kind: TaskKind,
@@ -220,6 +250,11 @@ impl BackgroundProc {
             remote: None,
             progress: Mutex::default(),
         }
+    }
+
+    fn counted_local_marker(&self) -> Option<&str> {
+        (self.kind == TaskKind::Shell && self.notify && self.remote.is_none()).then_some(())?;
+        self.inspection_marker.as_deref()
     }
 
     fn push_output(&self, bytes: &[u8], stderr: bool) {
@@ -306,6 +341,8 @@ struct HeldMeta {
     cwd: Option<std::path::PathBuf>,
     #[serde(default)]
     inspection_marker: Option<String>,
+    #[serde(default)]
+    started_wall: Option<SystemTime>,
 }
 
 /// New wrappers rename a complete marker into place. The newline check also
@@ -399,6 +436,7 @@ async fn finish_shell(
     sink: &Arc<crate::subscriptions::Subscriptions>,
     secrets: &crate::Secrets,
     id: &str,
+    completed_elapsed: Option<Duration>,
 ) {
     proc.wait_for_readers().await;
     if proc.output_incomplete.load(Ordering::Acquire) {
@@ -406,7 +444,7 @@ async fn finish_shell(
         // clipping and is also visible to read_new and inspection clients.
         proc.push_output(crate::bash::INCOMPLETE_OUTPUT.as_bytes(), true);
     }
-    *proc.finished_elapsed.lock().unwrap() = Some(proc.started.elapsed());
+    *proc.finished_elapsed.lock().unwrap() = Some(completed_elapsed.unwrap_or_else(|| proc.started.elapsed()));
     *proc.status.lock().unwrap() = Some(code);
     let state = proc.stopped.lock().unwrap().unwrap_or(TaskState::Finished);
     emit(sink, secrets, id, proc, state);
@@ -468,7 +506,7 @@ fn proc_event(secrets: &crate::Secrets, id: &str, p: &BackgroundProc, state: Tas
         state,
         notify: p.notify,
         exit_code: *p.status.lock().unwrap(),
-        elapsed: p.started.elapsed(),
+        elapsed: p.finished_elapsed.lock().unwrap().unwrap_or_else(|| p.started.elapsed()),
         output,
         pgid: p.pgid.map(|g| g.as_raw()),
         native_type: String::new(),
@@ -514,6 +552,12 @@ impl Background {
         };
         let pgid = (meta.pgid > 0).then(|| Pid::from_raw(meta.pgid));
         let mut proc = BackgroundProc::new(&meta.command, TaskKind::Shell, meta.notify, pgid, None);
+        if let Some(started_wall) = meta.started_wall
+            && let Ok(elapsed) = started_wall.elapsed()
+            && let Some(started) = proc.started.checked_sub(elapsed)
+        {
+            proc.started = started;
+        }
         proc.cwd = meta.cwd;
         proc.inspection_marker = meta.inspection_marker;
         let proc = Arc::new(proc);
@@ -536,8 +580,14 @@ impl Background {
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             };
+            // If the wrapper ended while no worker was following it, don't
+            // count downtime after its atomic exit code was published.
+            let completed_elapsed = meta.started_wall.and_then(|started| {
+                held_exit(&code)?;
+                std::fs::metadata(&code).ok()?.modified().ok()?.duration_since(started).ok()
+            });
             proc.stop_held_descendants();
-            finish_shell(&proc, exit, &sink, &secrets, &task_id).await;
+            finish_shell(&proc, exit, &sink, &secrets, &task_id, completed_elapsed).await;
             let _ = std::fs::remove_dir_all(dir);
         });
         true
@@ -993,10 +1043,23 @@ impl Background {
         format!("bg{}", self.next.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
-    fn inspection_marker(&self, id: &str) -> String {
+    fn inspection_marker(id: &str, held: Option<&std::path::Path>) -> String {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        format!("{}-{now}-{}-{id}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let nonce = format!("{}-{now}-{}-{id}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        // The worker configures STATE/held/SESSION. Encode the directory
+        // name so the marker is safe in an environment value and a comment.
+        match held.and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str) {
+            Some(owner) => format!("v1:{}:{nonce}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(owner)),
+            None => nonce,
+        }
+    }
+
+    /// Owner embedded by new held launches. Legacy markers stay opaque;
+    /// never change a marker inherited by an already running process.
+    pub fn process_marker_owner(marker: &str) -> Option<String> {
+        let (owner, _) = marker.strip_prefix("v1:")?.split_once(':')?;
+        String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(owner).ok()?).ok()
     }
 
     /// Starts a shell command in the background; `notify`: tell the agent
@@ -1014,7 +1077,7 @@ impl Background {
         let stdout = crate::bash::async_pipe(stdout)?;
         let stderr = crate::bash::async_pipe(stderr)?;
         let id = self.new_id();
-        let inspection_marker = self.inspection_marker(&id);
+        let inspection_marker = Self::inspection_marker(&id, None);
         let owner = self.shell_owner.lock().unwrap().clone();
         let reservation = match &owner {
             Some(owner) => Some(owner.reserve(&id).await?),
@@ -1108,7 +1171,7 @@ impl Background {
                 let _ = killpg(pg, Signal::SIGKILL);
             }
             exited.cancel();
-            finish_shell(&proc, code, &sink, &secrets, &task_id).await;
+            finish_shell(&proc, code, &sink, &secrets, &task_id, None).await;
         });
         Ok(id)
     }
@@ -1126,7 +1189,7 @@ impl Background {
     ) -> std::io::Result<String> {
         let id = self.new_id();
         let dir = held.join(&id);
-        let inspection_marker = self.inspection_marker(&id);
+        let inspection_marker = Self::inspection_marker(&id, Some(held));
         std::fs::create_dir_all(&dir)?;
         let (out, err, code) = (dir.join("out"), dir.join("err"), dir.join("code"));
         // Finish fallible file setup before reserving. After the reservation,
@@ -1146,6 +1209,7 @@ impl Background {
         }
         // Publish a complete exit marker atomically: adoption must not kill
         // this wrapper between creating an empty marker and writing its code.
+        let (started, started_wall) = (Instant::now(), SystemTime::now());
         let spawned = crate::process::session_command("/bin/sh")
             .arg("-c")
             .arg(format!(
@@ -1188,9 +1252,11 @@ impl Background {
             pgid: pgid.map_or(0, |p| p.as_raw()),
             cwd: Some(cwd.to_owned()),
             inspection_marker: Some(inspection_marker.clone()),
+            started_wall: Some(started_wall),
         };
         std::fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap_or_default())?;
         let mut proc = BackgroundProc::new(command, TaskKind::Shell, notify, pgid, None);
+        proc.started = started;
         proc.cwd = Some(cwd.to_owned());
         proc.inspection_marker = Some(inspection_marker);
         let proc = Arc::new(proc);
@@ -1204,7 +1270,7 @@ impl Background {
             let _ = child.wait().await;
             proc.stop_held_descendants();
             let exit = held_exit(&code).unwrap_or(-1);
-            finish_shell(&proc, exit, &sink, &secrets, &task_id).await;
+            finish_shell(&proc, exit, &sink, &secrets, &task_id, None).await;
             let _ = std::fs::remove_dir_all(dir);
         });
         Ok(id)
@@ -1411,21 +1477,75 @@ impl Background {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, p)| p.kind == TaskKind::Shell && p.notify && p.remote.is_none() && p.status.lock().unwrap().is_none())
             .filter_map(|(id, p)| {
+                let marker = p.counted_local_marker()?;
+                if p.status.lock().unwrap().is_some() {
+                    return None;
+                }
                 Some(progress::ProcessTarget {
                     owner: owner.into(),
                     id: id.clone(),
                     command: self.secrets.redact(&p.command),
                     pgid: p.pgid?.as_raw(),
-                    marker: p.inspection_marker.clone()?,
+                    marker: marker.to_owned(),
                     output: held.as_ref().map(|d| d.join(id).join("out")),
                 })
             })
             .collect()
     }
 
+    /// Snapshot all local shell launches still known to this session,
+    /// independently of whether the process table has ever sampled them.
+    pub fn process_records(&self) -> Vec<ProcessRecord> {
+        self.procs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, p)| {
+                if p.kind != TaskKind::Shell || p.remote.is_some() {
+                    return None;
+                }
+                let marker = p.inspection_marker.clone()?;
+                let live = p.status.lock().unwrap().is_none();
+                // Finish sets elapsed before publishing terminal status.
+                let elapsed = if live { None } else { *p.finished_elapsed.lock().unwrap() };
+                Some(ProcessRecord {
+                    id: id.clone(),
+                    marker,
+                    command: self.secrets.redact(&p.command),
+                    live,
+                    completed_ms: elapsed.map(duration_ms),
+                    completed_at: elapsed.and_then(|e| p.started.checked_add(e)),
+                })
+            })
+            .collect()
+    }
+
+    /// Only explicit, active one-shot waits on live counted local shells.
+    /// Status reads, implicit turn blocking and waits on other task kinds
+    /// do not create a registration here.
+    pub fn process_waits(&self) -> Vec<ProcessWaitRegistration> {
+        let Some(wait) = self.sink.active_wait() else { return Vec::new() };
+        let Some(p) = self.get(&wait.task_id) else { return Vec::new() };
+        let Some(marker) = p.counted_local_marker() else { return Vec::new() };
+        if p.status.lock().unwrap().is_some() {
+            return Vec::new();
+        }
+        vec![ProcessWaitRegistration {
+            id: wait.id,
+            command_id: wait.command_id,
+            task_id: wait.task_id,
+            marker: marker.to_owned(),
+            elapsed_ms: duration_ms(wait.elapsed),
+            remaining_ms: duration_ms(wait.remaining),
+        }]
+    }
+
     pub fn is_process_target(&self, id: &str, marker: &str) -> bool {
+        self.get(id).is_some_and(|p| p.counted_local_marker() == Some(marker) && p.status.lock().unwrap().is_none())
+    }
+
+    pub fn is_live_process_marker(&self, id: &str, marker: &str) -> bool {
         self.get(id).is_some_and(|p| p.inspection_marker.as_deref() == Some(marker) && p.status.lock().unwrap().is_none())
     }
 }
@@ -1693,7 +1813,7 @@ mod tests {
         let ready = entered.clone();
         let done = tokio::spawn(async move {
             ready.notify_one();
-            finish_shell(&p, 0, &finishing.sink, &finishing.secrets, "gated").await;
+            finish_shell(&p, 0, &finishing.sink, &finishing.secrets, "gated", None).await;
         });
         entered.notified().await;
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -1774,7 +1894,7 @@ mod tests {
             tokio::spawn(capture_pipe(crate::bash::async_pipe(reader).unwrap(), proc.clone(), is_stderr, exited.clone()));
         }
         // The retained writer represents a child that escaped the task group.
-        finish_shell(&proc, 0, &bg.sink, &bg.secrets, "detached").await;
+        finish_shell(&proc, 0, &bg.sink, &bg.secrets, "detached", None).await;
         let event = rx.recv().await.unwrap();
         assert!(event.output.contains("final unterminated output"));
         assert!(event.output.contains("output may be incomplete"));

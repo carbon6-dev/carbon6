@@ -101,7 +101,6 @@ fn notice_limits_of(spec: &CreateSession) -> c6_proto::NoticeLimits {
         background_progress_json: spec.background_progress_json.clone(),
         liveness_process_sample_seconds: spec.liveness_process_sample_seconds,
         liveness_process_stall_seconds: spec.liveness_process_stall_seconds,
-        liveness_process_cpu_progress_permille: spec.liveness_process_cpu_progress_permille,
     }
 }
 
@@ -943,7 +942,16 @@ impl SessionManager {
                     .unwrap()
                     .iter()
                     .filter(|(_, a)| !a.tx.is_closed())
-                    .map(|(id, a)| (id.clone(), Owner { tools: a.tools.clone(), policy: *a.recovery.process_policy.lock().unwrap() }))
+                    .map(|(id, a)| {
+                        (
+                            id.clone(),
+                            Owner {
+                                tools: a.tools.clone(),
+                                policy: *a.recovery.process_policy.lock().unwrap(),
+                                ready: !a.recovery.active.load(Ordering::Acquire) && !a.recovery.adopting.load(Ordering::Acquire),
+                            },
+                        )
+                    })
                     .collect();
                 let reports = worker.sessions.process_reports.clone();
                 drop(worker);
@@ -1259,8 +1267,23 @@ impl SessionManager {
                     .and_then(|r| r.get(&session_id))
                     .into_iter()
                     .flatten()
-                    .filter(|(marker, episode)| a.tools.background.is_process_target(&episode.task_id, marker))
-                    .map(|(_, episode)| episode.clone())
+                    .filter(|(marker, episode)| {
+                        if episode.kind == "orphan" {
+                            !a.tools.background.is_live_process_marker(&episode.task_id, marker)
+                        } else {
+                            a.tools.background.is_process_target(&episode.task_id, marker)
+                        }
+                    })
+                    .map(|(_, episode)| {
+                        let mut episode = episode.clone();
+                        if !episode.wait_command_id.is_empty()
+                            && a.tools.background.subscriptions().wait_command_for_liveness(Some(&episode.task_id)).as_deref()
+                                != Some(episode.wait_command_id.as_str())
+                        {
+                            episode.wait_command_id.clear();
+                        }
+                        episode
+                    })
                     .collect();
                 SessionLiveness {
                     session_id,
@@ -1271,9 +1294,16 @@ impl SessionManager {
                     waiting_on_subagents,
                     running_background_tasks,
                     running_background_processes,
-                    non_stalled_background_processes: process_reports
-                        .as_ref()
-                        .map(|_| running_background_processes.saturating_sub(process_incidents.len() as u32)),
+                    non_stalled_background_processes: process_reports.as_ref().map(|_| {
+                        running_background_processes.saturating_sub(
+                            process_incidents
+                                .iter()
+                                .filter(|episode| episode.kind != "orphan")
+                                .map(|episode| episode.task_id.as_str())
+                                .collect::<std::collections::HashSet<_>>()
+                                .len() as u32,
+                        )
+                    }),
                     process_incidents,
                     waiting_on_background: a.tools.background.subscriptions().waiting_on_background(),
                     held_process: held_process.unwrap_or_default() as i32,
@@ -5595,7 +5625,6 @@ impl Actor {
                                     "keep_warm_json": limits.keep_warm_json,
                                     "liveness_process_sample_seconds": limits.liveness_process_sample_seconds,
                                     "liveness_process_stall_seconds": limits.liveness_process_stall_seconds,
-                                    "liveness_process_cpu_progress_permille": limits.liveness_process_cpu_progress_permille,
                                 }).to_string(),
                                 priority: "low".into(),
                                 quiet: true,
@@ -7043,16 +7072,24 @@ impl Actor {
         if !self.noticed.insert(input.command_id.clone()) {
             return Ok(());
         }
-        let liveness =
-            input.task_notice.as_mut().filter(|n| n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "escalate"));
+        let liveness = input.task_notice.as_mut().filter(|n| n.kind == "liveness");
+        let mut obsolete_wait = false;
         if let Some(n) = liveness {
             let target = (n.status != "escalate").then_some(n.task_id.as_str());
-            n.wait_command_id = self.session_tools.background.subscriptions().wait_command_for_liveness(target).unwrap_or_default();
+            let active = self.session_tools.background.subscriptions().wait_command_for_liveness(target).unwrap_or_default();
+            if matches!(n.status.as_str(), "hung" | "budget") {
+                obsolete_wait = n.wait_command_id.is_empty() || n.wait_command_id != active;
+                if obsolete_wait {
+                    n.wait_command_id.clear();
+                }
+            } else if matches!(n.status.as_str(), "stall" | "deadlock" | "escalate") {
+                n.wait_command_id = active;
+            }
         }
         // The first durable receipt precedes scheduling. Do not briefly mark
         // an automatic input as needing the user while its snapshot catches up.
         let progress = progress_child(&input).is_some();
-        let wake = wake && !progress;
+        let wake = wake && !progress && !obsolete_wait;
         if progress && !substantive_progress(&input) {
             input.text.clear();
         }

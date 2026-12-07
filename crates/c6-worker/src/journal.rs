@@ -1733,7 +1733,6 @@ pub(crate) fn apply_notice_settings_snapshot(spec: &mut CreateSession, event: &S
         keep_warm_json: Option<String>,
         liveness_process_sample_seconds: Option<u32>,
         liveness_process_stall_seconds: Option<u32>,
-        liveness_process_cpu_progress_permille: Option<u32>,
     }
     let Some(session_event::Kind::Notice(notice)) = &event.kind else { return };
     if !notice.quiet || (notice.title != crate::notice_guard::CONTINUED_TITLE && notice.title != "Notice settings refreshed") {
@@ -1748,9 +1747,6 @@ pub(crate) fn apply_notice_settings_snapshot(spec: &mut CreateSession, event: &S
     }
     if snapshot.liveness_process_stall_seconds.is_some() {
         spec.liveness_process_stall_seconds = snapshot.liveness_process_stall_seconds;
-    }
-    if snapshot.liveness_process_cpu_progress_permille.is_some() {
-        spec.liveness_process_cpu_progress_permille = snapshot.liveness_process_cpu_progress_permille;
     }
     let limits = snapshot.notice;
     if let Some(depth) = snapshot.max_subagent_depth {

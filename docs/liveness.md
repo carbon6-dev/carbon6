@@ -114,8 +114,7 @@ The realm's subagent settings expose these bounds:
 | `session_recovery_seconds` (existing worker recovery bound) | 180 s |
 | `liveness_tree_silence_seconds` | 1800 s |
 | `liveness_process_sample_seconds` | 30 s |
-| `liveness_process_stall_seconds` | 600 s |
-| `liveness_process_cpu_progress_permille` | 5 (0.5% of one core) |
+| `liveness_process_stall_seconds` (minimum wait budget; `liveness_process_min_budget_seconds` is an input alias) | 600 s |
 | `liveness_escalate_seconds` | 900 s |
 
 Reports and worker-link changes also trigger sweeps. Thus disconnection and
@@ -196,40 +195,48 @@ worker-link fields; upgrade workers for background-process tree coverage.
 
 ## Progress of background work
 
-The worker samples counted local shell tasks, whether or not the owner has
-called `wait_for`. Any growth in observed output or change in the set of live
-PIDs counts as progress. CPU and storage I/O accumulate from the last progress
-point, not just the previous sample. CPU must reach both 30 ms and the configured
-share of elapsed wall time (`liveness_process_cpu_progress_permille`, 1–1000);
-I/O must reach 4 KiB. This keeps small polling ticks and reads from continually
-resetting the stall clock. Linux uses `/proc`;
-macOS samples what libproc can see. Unobservable tasks, including remote or
-opaque native tasks, are unknown, not stalled. Unknown work keeps its previous
-tree-silence exemption; a known stall or deadlock does not. A `wait_for` tool
-waiting on background work is not independent live work.
+1. **Ownership and exact completion.** A task exit, subagent turn end, or
+   answered decision resolves its corresponding wait; a liveness notice does
+   not fabricate a terminal event. Linux surveys worker-owned processes for
+   inherited `C6_TASK_INSPECTION` markers. A live process with a marker whose
+   owning task is no longer live generates an `orphan` incident for that
+   session, with the PID, command, start time and task ID. A local foreground
+   shell also reports marked processes that escaped its group rather than
+   claiming it stopped them. Unknown ownership isn't an orphan observation.
+2. **Structural hangs.** A counted local shell with an active `wait_for` is
+   `hung` only after every live process is observed in `S` twice in succession
+   and the snapshot shows a lock self-deadlock or cycle, a blocked pipe read
+   with no observable live writer, a wait on an unreaped zombie, a follower on
+   a missing file, or only sleeping leaves and waiting parents without sockets
+   or writable regular files other than inherited stdout/stderr capture files.
+   Linux uses `/proc` (not kernel stacks); where
+   facts cannot be verified they do not imply a hang. CPU, I/O, and output
+   counters are evidence only. A running process or a network wait is not by
+   itself a hang. macOS may report structural and orphan observations as
+   unknown. Remote and opaque native jobs aren't sampled as local process trees.
+3. **Wait budgets.** A counted local shell wait gets the larger of the realm's
+   minimum budget and twice the nearest-rank p95 of the last 20 completed local
+   tasks of the same command class on this worker. Without history it gets the
+   minimum. Common launch wrappers and leading environment assignments don't
+   enter the class. Expiry produces a `budget` incident with elapsed time,
+   budget, sample count, p95 (if known), and the available tree. This doesn't
+   stop the task. Repeated budget wakes are spaced by at least twice the base
+   budget and require an active wait.
 
-On Linux, a blocked lock request whose holder is in the same task, or a cycle
-among counted tasks on the worker, is reported on observation without waiting
-for the stall window. A one-way wait on another task inherits progress only
-while that holder is making progress. An incident includes the task ID and
-command, since time, process tree, available states and wait channels, and an
-output tail. If a `tail` process is following a missing file, the worker includes
-that path when it can determine it. Lock evidence names the holder and the file
-path when it can be resolved, or the device and inode otherwise.
-
-`session.liveness_stall` and `session.liveness_deadlock` are editable waking
-notices. A notice for the awaited task ends the wait without stopping the
-process. Ordinary subagent progress remains quiet. One notice is issued per
-episode; new progress rearms detection. Repeated reports use the adaptive
-notice guard. If the incident remains open for one escalation interval after
-the wake is queued, `session.liveness_escalate` wakes the owner's parent. It
-moves up one ancestor per interval, then notifies the user one interval after
-the root wake. These wakes are not task results. Ending the task or observing
-recovery stops escalation.
+The waking notices `session.liveness_orphan`, `session.liveness_hung`, and
+`session.liveness_budget` are editable. An orphan wakes its owner; a hang or
+budget notice can end the matching wait. One notice is issued per episode. If
+an incident remains open one escalation interval after the wake is queued,
+`session.liveness_escalate` wakes the owner's parent, then one ancestor per
+interval, then the user. A terminal event or verified recovery ends escalation.
+Known incidents don't count as healthy work for tree-silence accounting;
+an unobservable task isn't a hang. A `wait_for` call isn't independent live work.
 
 The worker link and `GET /api/v1/liveness` include active process incidents.
 Incident and wake IDs are stable across head retries; workers checkpoint active
-episodes so a surviving held task can retain its incident after a restart.
+episodes, marker ownership and duration history in `process-liveness.json`.
+The [liveness fault suite](testing.md#process-liveness-faults) supplies synthetic
+process snapshots and an injected clock.
 
 ## Visibility and tests
 

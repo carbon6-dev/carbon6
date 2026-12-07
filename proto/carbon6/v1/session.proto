@@ -721,7 +721,6 @@ message NoticeLimits {
   optional string background_progress_json = 15;
   optional uint32 liveness_process_sample_seconds = 16;
   optional uint32 liveness_process_stall_seconds = 17;
-  optional uint32 liveness_process_cpu_progress_permille = 18;
 }
 
 // Sets the session's default for its subagents (unset `model`: the
@@ -904,7 +903,6 @@ message CreateSession {
   repeated string running_capabilities = 64;
   optional uint32 liveness_process_sample_seconds = 65;
   optional uint32 liveness_process_stall_seconds = 66;
-  optional uint32 liveness_process_cpu_progress_permille = 67;
 }
 
 // How a new git worktree is made: the branch ({{id}} is the session's

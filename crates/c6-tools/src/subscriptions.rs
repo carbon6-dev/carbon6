@@ -1,7 +1,8 @@
 //! Event-driven background observations and one-shot waits. No model calls.
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use c6_llm::ToolSpec;
@@ -59,13 +60,28 @@ struct Observation {
 }
 
 struct Wait {
-    id: u64,
+    id: String,
     command_id: String,
     target: String,
     until: String,
     progress_generation: u64,
+    started: Instant,
     deadline: Instant,
     cancelled: tokio_util::sync::CancellationToken,
+}
+
+pub(crate) struct ActiveWait {
+    pub id: String,
+    pub command_id: String,
+    pub task_id: String,
+    pub elapsed: Duration,
+    pub remaining: Duration,
+}
+
+fn registration_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{}-{now}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 impl Drop for Wait {
@@ -215,6 +231,21 @@ impl Subscriptions {
         let state = self.state.lock().unwrap();
         state.wait.as_ref().is_some_and(|w| {
             w.deadline > Instant::now() && state.tasks.get(&w.target).is_some_and(|t| t.event.kind != crate::TaskKind::Agent)
+        })
+    }
+
+    /// Read the actual one-shot registration, not the turn's yield flag or
+    /// tool history. Do not settle an overdue wait from this observation.
+    pub(crate) fn active_wait(&self) -> Option<ActiveWait> {
+        let state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let wait = state.wait.as_ref().filter(|w| w.deadline > now)?;
+        Some(ActiveWait {
+            id: wait.id.clone(),
+            command_id: wait.command_id.clone(),
+            task_id: wait.target.clone(),
+            elapsed: now.duration_since(wait.started),
+            remaining: wait.deadline.duration_since(now),
         })
     }
 
@@ -451,16 +482,18 @@ impl Subscriptions {
             None => Registration::New,
         };
         state.next += 1;
-        let id = state.next;
-        let command_id = call_id.map(|id| format!("subscription:{id}")).unwrap_or_else(|| format!("wait-{id}"));
-        let deadline = Instant::now() + timeout.min(Duration::from_secs(86400));
+        let command_id = call_id.map(|id| format!("subscription:{id}")).unwrap_or_else(|| format!("wait-{}", state.next));
+        let id = registration_id();
+        let started = Instant::now();
+        let deadline = started + timeout.min(Duration::from_secs(86400));
         let cancelled = tokio_util::sync::CancellationToken::new();
         state.wait = Some(Wait {
-            id,
+            id: id.clone(),
             command_id,
             target: target.into(),
             until: until.into(),
             progress_generation,
+            started,
             deadline,
             cancelled: cancelled.clone(),
         });

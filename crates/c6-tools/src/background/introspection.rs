@@ -1,5 +1,5 @@
-//! Opt-in, local-only task inspection. Callers supply the live, owned PGID
-//! and original command/cwd, never an arbitrary PID or a remote command.
+//! Local-only task inspection. Callers supply their task's PGID or launch
+//! marker and original command/cwd, never an arbitrary PID or a remote command.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
@@ -24,6 +24,8 @@ const MAX_SCRIPTS: usize = 8;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_PROC_ARGS: usize = 256 * 1024;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_SCAN_PIDS: usize = 65536;
 const MARKER_PREFIX: &str = "C6_TASK_INSPECTION=";
 const MARKER_COMMENT: &str = "# C6_TASK_INSPECTION=";
 
@@ -139,6 +141,9 @@ trait Backend {
     fn members(&self, group: i32, limit: usize) -> Vec<Process>;
     fn command(&self, process: &Process) -> Option<String>;
     fn writable_files(&self, process: &Process) -> Vec<(PathBuf, Identity)>;
+    fn escaped(&self, _: i32, _: &str) -> Vec<Process> {
+        Vec::new()
+    }
     fn missing_follow(&self, _: &Process) -> Option<PathBuf> {
         None
     }
@@ -149,7 +154,21 @@ trait Backend {
 pub(crate) fn surviving_group(group: i32, secrets: &crate::Secrets) -> (usize, Vec<(i32, String)>) {
     let backend = platform::Native;
     let members = backend.members(group, 65536);
-    let live = members.iter().filter(|p| p.live);
+    summarize_live(&backend, &members, secrets)
+}
+
+/// Report only; a marker inherited across setpgid/setsid doesn't give us
+/// ownership of a new process group. Unreadable or cleared environments are
+/// not evidence, and the scan can miss very late detaches.
+pub(crate) fn escaped_foreground(group: i32, marker: &str, secrets: &crate::Secrets) -> (usize, Vec<(i32, String)>) {
+    let backend = platform::Native;
+    let mut escaped = backend.escaped(group, marker);
+    escaped.sort_unstable_by_key(|p| p.pid);
+    summarize_live(&backend, &escaped, secrets)
+}
+
+fn summarize_live(backend: &impl Backend, processes: &[Process], secrets: &crate::Secrets) -> (usize, Vec<(i32, String)>) {
+    let live = processes.iter().filter(|p| p.live);
     let count = live.clone().count();
     let has_secrets = secrets.0.lock().unwrap().iter().any(|(_, value)| value.len() >= 4);
     let examples = live
@@ -923,6 +942,21 @@ mod platform {
             Some(args.join(" "))
         }
 
+        fn escaped(&self, group: i32, marker: &str) -> Vec<Process> {
+            let Ok(entries) = fs::read_dir("/proc") else { return Vec::new() };
+            entries
+                .flatten()
+                .filter_map(|e| number(&e.file_name()))
+                .filter(|&pid| pid > 0)
+                .take(MAX_SCAN_PIDS)
+                .filter_map(|pid| {
+                    let p = stat(pid, 0, 1, 0).filter(|p| p.live && p.group != group)?;
+                    let env = bounded(&proc_path(pid).join("environ"), MAX_PROC_ARGS)?;
+                    (env_owns(&env, marker) && stat(pid, 0, 1, 0).is_some_and(|now| now.live && p.still_matches(&now))).then_some(p)
+                })
+                .collect()
+        }
+
         fn missing_follow(&self, process: &Process) -> Option<PathBuf> {
             let proc = proc_path(process.pid);
             let bytes = bounded(&proc.join("cmdline"), MAX_COMMAND_BYTES)?;
@@ -1041,6 +1075,46 @@ mod tests {
         assert_eq!(check(&[b"other", b"-F", b"build output.log"]), None);
         fs::write(cwd.path().join(missing), "data").unwrap();
         assert_eq!(check(argv), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finds_only_exactly_marked_live_processes_outside_the_original_group() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = format!("fg-fixture-{}-{}", std::process::id(), dir.path().display());
+        let spawn = |marker: &str| {
+            Fixture(
+                Command::new("/bin/cat")
+                    .arg0("cat example-sensitive-value")
+                    .env("C6_TASK_INSPECTION", marker)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        // Independently created groups model the original group, an escapee,
+        // and a same-UID unrelated process. Open stdin keeps each one live.
+        let original = spawn(&marker);
+        let escaped = spawn(&marker);
+        let _unrelated = spawn(&format!("{marker}-different"));
+        let secrets = crate::Secrets::default();
+        secrets.0.lock().unwrap().push(("FIXTURE".into(), "example-sensitive-value".into()));
+        let (count, examples) = escaped_foreground(original.0.id() as i32, &marker, &secrets);
+        assert_eq!(count, 1);
+        assert_eq!(examples, vec![(escaped.0.id() as i32, "cat [secret:FIXTURE]".into())]);
     }
 
     fn labeled(path: &Path) -> String {
@@ -1324,9 +1398,10 @@ mod platform {
 
     pub(super) struct Native;
 
-    // These two SDK constants and the prefix of vnode_fdinfowithpath are
+    // These SDK constants and the prefix of vnode_fdinfowithpath are
     // not currently exposed by libc. The nested vnode layout is from libc.
     const PROC_PGRP_ONLY: u32 = 2;
+    const PROC_UID_ONLY: u32 = 4;
     const PROC_PIDFDVNODEPATHINFO: i32 = 2;
     #[repr(C)]
     struct ProcFileInfo {
@@ -1402,6 +1477,17 @@ mod platform {
         Some(bytes)
     }
 
+    fn listed_pids(kind: u32, filter: u32, limit: usize) -> Vec<i32> {
+        let mut pids = vec![0i32; limit];
+        let size = size_of_val(pids.as_slice()) as i32;
+        let count = unsafe { libc::proc_listpids(kind, filter, pids.as_mut_ptr().cast(), size) };
+        pids.truncate(count.clamp(0, size) as usize / size_of::<i32>());
+        pids.retain(|&pid| pid > 0);
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
     fn writable_vnode(pid: i32, fd: i32) -> Option<(PathBuf, Identity)> {
         let mut data = MaybeUninit::<VnodeFdInfoWithPath>::zeroed();
         let size = size_of::<VnodeFdInfoWithPath>() as i32;
@@ -1433,17 +1519,29 @@ mod platform {
         }
 
         fn members(&self, group: i32, limit: usize) -> Vec<Process> {
-            let mut pids = vec![0i32; limit.saturating_mul(4).min(65536)];
-            let size = size_of_val(pids.as_slice()) as i32;
-            let count = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group as u32, pids.as_mut_ptr().cast(), size) };
-            let count = count.clamp(0, size) as usize / size_of::<i32>();
-            pids[..count].sort_unstable();
-            pids[..count].iter().copied().filter(|&p| p > 0).filter_map(snapshot).filter(|p| p.group == group).take(limit).collect()
+            listed_pids(PROC_PGRP_ONLY, group as u32, limit.saturating_mul(4).min(MAX_SCAN_PIDS))
+                .into_iter()
+                .filter_map(snapshot)
+                .filter(|p| p.group == group)
+                .take(limit)
+                .collect()
         }
 
         fn command(&self, process: &Process) -> Option<String> {
             let bytes = procargs(process.pid)?;
             if matches(process) { mac_argv(&bytes) } else { None }
+        }
+
+        fn escaped(&self, group: i32, marker: &str) -> Vec<Process> {
+            listed_pids(PROC_UID_ONLY, unsafe { libc::geteuid() }, MAX_SCAN_PIDS)
+                .into_iter()
+                .filter_map(|pid| {
+                    let p = snapshot(pid).filter(|p| p.live && p.group != group)?;
+                    let bytes = procargs(pid)?;
+                    let (_, env) = mac_procargs(&bytes)?;
+                    (env_owns(env, marker) && snapshot(pid).is_some_and(|now| now.live && p.still_matches(&now))).then_some(p)
+                })
+                .collect()
         }
 
         fn missing_follow(&self, process: &Process) -> Option<PathBuf> {

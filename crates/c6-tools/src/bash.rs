@@ -103,7 +103,11 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
         return run_remote(ctx, &host, command, timeout).await;
     }
     let cwd = ctx.session.cwd();
-    let cwd_file = std::env::temp_dir().join(format!("c6-cwd-{}-{}", std::process::id(), unique()));
+    let call = unique();
+    let pid = std::process::id();
+    let cwd_file = std::env::temp_dir().join(format!("c6-cwd-{pid}-{call}"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let marker = format!("fg-{pid}-{now}-{call}");
     // The EXIT trap records the final directory even if the command calls `exit`.
     let script = format!("trap 'pwd -P > \"$__C6_CWD_FILE\" 2>/dev/null' EXIT\n{command}\n");
     let shell = if std::path::Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
@@ -121,6 +125,7 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("NO_COLOR", "1")
         .envs(ctx.session.command_env())
+        .env("C6_TASK_INSPECTION", &marker)
         .stdin(Stdio::null())
         .stdout(Stdio::from(writer.try_clone()?))
         .stderr(Stdio::from(writer))
@@ -202,6 +207,21 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
         let note = format!("\n[carbon6 stopped {count} {noun} {STOPPED_DESCENDANTS}: {processes}{more}. {BACKGROUND_REMINDER}]\n");
         (ctx.output)(&note);
         text.push_str(&note);
+    }
+    if matches!(end, End::Exited(_))
+        && let Some(pgid) = pgid
+    {
+        // Check even with a clean pipe EOF: a detached process can close or
+        // redirect both streams and still outlive this call.
+        let (count, examples) = crate::background::introspection::escaped_foreground(pgid.as_raw(), &marker, ctx.session.secrets());
+        if count > 0 {
+            let processes = examples.iter().map(|(pid, command)| format!("{pid} {command}")).collect::<Vec<_>>().join("; ");
+            let subject = if count == 1 { "process is" } else { "processes are" };
+            let more = if count > examples.len() { "; …" } else { "" };
+            let note = format!("\n[{count} {subject} still running outside carbon6's control: {processes}{more}. {BACKGROUND_REMINDER}]\n");
+            (ctx.output)(&note);
+            text.push_str(&note);
+        }
     }
     let exit_code = match &end {
         End::Exited(s) => s.code(),
@@ -711,6 +731,22 @@ mod tests {
         let command = r.content.split_once(&format!(": {pid} ")).and_then(|(_, rest)| rest.split_whitespace().next());
         assert!(command.is_some_and(|name| std::path::Path::new(name).file_name().is_some_and(|base| base == "sleep")), "{r:?}");
         assert!(r.content.contains("run_in_background"), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn local_foreground_launch_assigns_a_fresh_marker_over_command_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), Default::default());
+        ctx.session.set_command_env(vec![("C6_TASK_INSPECTION".into(), "wrong-marker".into())]);
+        let command = "printf '%s\\n' \"$C6_TASK_INSPECTION\"";
+        let first = run(&ctx, command, Duration::from_secs(10)).await.unwrap();
+        let second = run(&ctx, command, Duration::from_secs(10)).await.unwrap();
+        for output in [&first, &second] {
+            assert!(!output.is_error && output.content.starts_with("fg-"), "{output:?}");
+            assert!(!output.content.contains("wrong-marker"), "{output:?}");
+            assert!(!output.content.contains("still running outside carbon6's control"), "{output:?}");
+        }
+        assert_ne!(first.content.lines().next(), second.content.lines().next());
     }
 
     #[tokio::test]

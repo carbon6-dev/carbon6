@@ -3669,3 +3669,13 @@ journal, faults before its metadata acknowledgement, then reattaches to the
 same held process and verifies that recovery appends neither a second charge
 nor another maintenance input. `status-row.cjs` checks waiting/warm deadlines
 and schedule status across desktop, narrow and phone layouts.
+
+## Process liveness faults
+
+Every new process liveness incident needs a case in the fault suite alongside
+the worker monitor (`c6-worker/src/process_liveness/faults.rs`). Feed synthetic
+process snapshots, task ownership and wait registrations through the monitor's
+sampler seam with an injected clock. Assert the incident kind and owning
+session, timing bounds, deduplication and a working or unknown negative control.
+Keep the shell cleanup regression in `c6-tools`: synchronize on the child's exec
+instead of sleeping. Head coverage checks editable prompt routing and wake gating.

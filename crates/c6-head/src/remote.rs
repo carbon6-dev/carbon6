@@ -848,7 +848,7 @@ pub(crate) async fn queue_process_notice(
     tx: &mut sqlx::SqliteConnection,
     recipient: &SessionRow,
     id: &str,
-    task: &str,
+    (task, wait): (&str, &str),
     status: &str,
     text: String,
 ) -> anyhow::Result<WorkerId> {
@@ -865,6 +865,7 @@ pub(crate) async fn queue_process_notice(
                 kind: "liveness".into(),
                 title: "Background process liveness".into(),
                 status: status.to_owned(),
+                wait_command_id: wait.to_owned(),
                 markdown: text.clone(),
                 ..Default::default()
             }),

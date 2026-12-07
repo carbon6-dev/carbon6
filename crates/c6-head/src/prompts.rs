@@ -194,6 +194,21 @@ pub const DEFAULTS: &[Prompt] = &[
         default: "Background task {{task}} appears deadlocked (since {{since}}). Evidence: {{evidence}}\nThe process has not been stopped. Inspect the lock dependency and decide whether to keep the process for inspection or stop it. This is not a task result.",
     },
     Prompt {
+        name: "session.liveness_hung",
+        description: "Wake when an awaited background process appears hung. Substitutions: {{child}}, {{task}}, {{kind}}, {{since}}, {{evidence}}.",
+        default: "The background task you were waiting for, {{task}}, appears hung (since {{since}}). Evidence: {{evidence}}\nThis is not a task result and does not stop the process. Check what is blocking it before deciding whether to leave it running or stop it. Do not poll or start duplicate work.",
+    },
+    Prompt {
+        name: "session.liveness_budget",
+        description: "Wake when an awaited background process exceeds its time budget. Substitutions: {{child}}, {{task}}, {{kind}}, {{since}}, {{evidence}}.",
+        default: "The background task you were waiting for, {{task}}, exceeded its time budget (observed at {{since}}). Evidence: {{evidence}}\nIt may still be making progress. This is not a task result and does not stop the process. Decide whether to leave it running or stop it; do not poll or start duplicate work.",
+    },
+    Prompt {
+        name: "session.liveness_orphan",
+        description: "Wake to the owner of an orphaned background process, even when no one is waiting on it. Substitutions: {{child}}, {{task}}, {{kind}}, {{since}}, {{evidence}}.",
+        default: "An orphaned process was detected for background task {{task}} (since {{since}}). Evidence: {{evidence}}\nThis is not a task result and does not stop the process. Check whether the surviving work is still needed before deciding to leave it running or stop it. Do not start duplicate work.",
+    },
+    Prompt {
         name: "session.liveness_escalate",
         description: "Wake to an ancestor about an ongoing process incident. Substitutions: {{child}}, {{task}}, {{kind}}, {{since}}, {{evidence}}.",
         default: "Session {{child}} still has a background process incident ({{kind}}) on task {{task}} since {{since}}. Evidence: {{evidence}}\nThe process is still running. Check with the session that owns it; this is not a completion or permission to stop, restart, or duplicate it.",

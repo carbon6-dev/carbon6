@@ -20,6 +20,8 @@ its pipes are empty: a descendant may still own a writer. On exit, carbon6
 kills remaining members of the command's local process group, then drains the
 pipes. On Linux and macOS, a local foreground Bash result reports the observed
 survivors when cleanup kills the group, listing up to five PIDs and commands.
+If it finds descendants carrying the launch marker outside the group, it
+reports them separately as still running outside carbon6's control.
 Launch long-running work with `run_in_background` rather than leaving it behind
 with shell `&`, so carbon6 can track it.
 

@@ -2398,7 +2398,7 @@ async fn put_subagent_limits(State(st): State<Arc<HeadState>>, Json(l): Json<api
         (l.liveness_model_silence_seconds, "the model silence limit", 86400),
         (l.liveness_tree_silence_seconds, "the session tree silence limit", 86400),
         (l.liveness_process_sample_seconds, "the background process observation interval", 3600),
-        (l.liveness_process_stall_seconds, "the background process stall limit", 86400),
+        (l.liveness_process_stall_seconds, "the minimum background wait budget", 86400),
         (l.liveness_escalate_seconds, "the background incident escalation interval", 86400),
         (l.idle_check_timeout_seconds, "the Keep going idle check timeout", 3600),
     ] {
@@ -2408,9 +2408,6 @@ async fn put_subagent_limits(State(st): State<Arc<HeadState>>, Json(l): Json<api
     }
     if !(1..=1000).contains(&l.idle_check_max_turns) {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "the Keep going turn limit is 1 to 1000 turns".into()));
-    }
-    if !(1..=1000).contains(&l.liveness_process_cpu_progress_permille) {
-        return Err(ApiErr(StatusCode::BAD_REQUEST, "the background process CPU progress threshold is 1 to 1000 permille".into()));
     }
     if !(1..=1000).contains(&l.max_message_hops) {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "a chain of session messages is 1 to 1000 long".into()));

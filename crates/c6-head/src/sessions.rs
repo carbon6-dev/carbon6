@@ -574,7 +574,6 @@ async fn create_assistant_with_origin(
         background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
         liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
         liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
-        liveness_process_cpu_progress_permille: Some(limits.liveness_process_cpu_progress_permille),
         labels,
         notice_quiet_seconds: limits.notice_quiet_seconds,
         notice_max_wait_seconds: limits.notice_max_wait_seconds,
@@ -968,7 +967,6 @@ async fn session_config(
         background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
         liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
         liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
-        liveness_process_cpu_progress_permille: Some(limits.liveness_process_cpu_progress_permille),
         session_recovery_seconds: limits.session_recovery_seconds,
         disk_recovery_initial_seconds: limits.disk_recovery_initial_seconds,
         disk_recovery_max_seconds: limits.disk_recovery_max_seconds,
@@ -2650,7 +2648,6 @@ pub async fn refresh_notice_limits(st: &HeadState, worker: Option<WorkerId>) -> 
                 background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
                 liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
                 liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
-                liveness_process_cpu_progress_permille: Some(limits.liveness_process_cpu_progress_permille),
             })),
         };
         // Offline sessions receive the latest settings when restored. Do not
@@ -3484,7 +3481,6 @@ pub async fn release_notices(st: &HeadState, session_id: &str) -> anyhow::Result
                 background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
                 liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
                 liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
-                liveness_process_cpu_progress_permille: Some(limits.liveness_process_cpu_progress_permille),
             }),
         })),
     };

@@ -478,5 +478,3 @@ carbon6.v1.NoticeLimits 16 optional:uint32 liveness_process_sample_seconds
 carbon6.v1.NoticeLimits 17 optional:uint32 liveness_process_stall_seconds
 carbon6.v1.TaskNotice 6 string task_id
 carbon6.v1.TaskNotice 7 string wait_command_id
-carbon6.v1.CreateSession 67 optional:uint32 liveness_process_cpu_progress_permille
-carbon6.v1.NoticeLimits 18 optional:uint32 liveness_process_cpu_progress_permille

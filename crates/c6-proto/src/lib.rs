@@ -91,7 +91,6 @@ impl CreateSession {
             background_progress_json,
             liveness_process_sample_seconds,
             liveness_process_stall_seconds,
-            liveness_process_cpu_progress_permille,
         );
         // Old creation specs can carry a model-only explicit choice without
         // the newer provenance bit or a subsequent choice event.

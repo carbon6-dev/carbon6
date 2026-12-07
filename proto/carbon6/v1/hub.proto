@@ -278,6 +278,8 @@ message ProcessLivenessIncident {
   string kind = 3;
   int64 stalled_since_ms = 4;
   string evidence = 5;
+  // Only populated while the registration that triggered this incident is active.
+  string wait_command_id = 6;
 }
 
 enum SessionActorState {

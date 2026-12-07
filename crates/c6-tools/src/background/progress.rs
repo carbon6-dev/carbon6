@@ -39,6 +39,12 @@ pub type TaskKey = (String, String);
 
 pub trait ProcessSampler: Send + Sync {
     fn sample(&self, tasks: &[ProcessTarget]) -> Observation;
+
+    /// Additional known launch markers, including launches without a current
+    /// process target. Keep attribution of those markers in the caller.
+    fn sample_with_markers(&self, tasks: &[ProcessTarget], _markers: &BTreeSet<String>) -> Observation {
+        self.sample(tasks)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,6 +52,13 @@ pub struct SystemSampler;
 
 impl ProcessSampler for SystemSampler {
     fn sample(&self, tasks: &[ProcessTarget]) -> Observation {
+        self.sample_with_markers(tasks, &BTreeSet::new())
+    }
+
+    fn sample_with_markers(&self, tasks: &[ProcessTarget], _markers: &BTreeSet<String>) -> Observation {
+        #[cfg(target_os = "linux")]
+        return platform::sample(tasks, _markers);
+        #[cfg(not(target_os = "linux"))]
         platform::sample(tasks)
     }
 }
@@ -54,6 +67,11 @@ impl ProcessSampler for SystemSampler {
 pub struct Observation {
     /// Missing or default entries mean unknown, not that a process exited.
     pub tasks: BTreeMap<TaskKey, TaskObservation>,
+    pub trees: BTreeMap<TaskKey, TreeSnapshot>,
+    /// Positive matches for known markers and well-formed held markers from
+    /// the worker-UID survey. Only the caller can attribute an unknown held
+    /// marker. `None` means no survey; absence does not prove exit.
+    pub marked: Option<Vec<MarkedProcess>>,
     /// Direct observed lock dependencies between supplied task groups.
     pub blockers: Vec<LockBlocker>,
     /// An empty lock graph is conclusive only if the kernel table was read.
@@ -61,6 +79,53 @@ pub struct Observation {
     /// Tasks in a cycle of attributed lock dependencies, including self edges.
     /// This is task-level evidence, not a guarantee about all threads of a task.
     pub deadlocked_tasks: BTreeSet<TaskKey>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreeSnapshot {
+    pub processes: Vec<ProcessFact>,
+}
+
+/// Raw structural evidence, deliberately independent of alert policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessFact {
+    pub pid: i32,
+    pub ppid: i32,
+    /// Linux `/proc/PID/stat` start ticks (boot-relative PID identity).
+    pub start_id: u64,
+    pub state: char,
+    pub wchan: Option<String>,
+    pub command: String,
+    /// Anonymous pipe inode; a blocked single-threaded reader retains a writer
+    /// itself and no peer in the observed task tree owns a writer.
+    pub dead_pipe: Option<u64>,
+    pub zombie_child: Option<i32>,
+    pub missing_follow: Option<String>,
+    /// All observed direct children were accounted for in this tree.
+    pub children_complete: bool,
+    /// `None` means the descriptor inventory could not be verified.
+    pub fds: Option<FdFacts>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FdFacts {
+    pub has_socket: bool,
+    pub has_writable_regular: bool,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MarkedProcess {
+    pub marker: String,
+    pub pid: i32,
+    pub start_time_ms: i64,
+    pub start_id: u64,
+    pub command: String,
+}
+
+impl fmt::Debug for MarkedProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MarkedProcess").field("pid", &self.pid).field("start_id", &self.start_id).finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -402,9 +467,11 @@ mod linux_format {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Stat {
         pub pid: i32,
+        pub ppid: i32,
         pub group: i32,
         pub started: u64,
         pub state: char,
+        pub threads: usize,
         pub cpu_ticks: u64,
     }
 
@@ -426,11 +493,13 @@ mod linux_format {
         }
         let mut fields = fields.split_ascii_whitespace();
         let state = fields.next()?.parse().ok()?;
-        let group = fields.nth(1)?.parse().ok()?; // field 5
+        let ppid = fields.next()?.parse().ok()?;
+        let group = fields.next()?.parse().ok()?; // field 5
         let user = fields.nth(8)?.parse::<u64>().ok()?; // field 14
         let system = fields.next()?.parse::<u64>().ok()?;
-        let started = fields.nth(6)?.parse().ok()?; // field 22
-        Some(Stat { pid, group, started, state, cpu_ticks: user.saturating_add(system) })
+        let threads = fields.nth(4)?.parse().ok()?; // field 20
+        let started = fields.nth(1)?.parse().ok()?; // field 22
+        Some(Stat { pid, ppid, group, started, state, threads, cpu_ticks: user.saturating_add(system) })
     }
 
     pub(super) fn io_bytes(text: &str) -> Option<u64> {
@@ -650,10 +719,13 @@ mod platform {
     use super::linux_format::{self, Stat};
     use super::*;
     use nix::libc;
+    use std::ffi::OsStr;
     use std::fs::{self, File, Metadata};
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
+    use std::io::{self, Read};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const MAX_FDS: usize = 256;
 
@@ -704,85 +776,471 @@ mod platform {
         (meta.dev(), meta.ino())
     }
 
-    fn writable_files(pid: i32) -> Option<FileSizes> {
-        let mut files = FileSizes::new();
-        let base = proc_path(pid);
-        for fd in fds(pid)? {
-            let fd = fd.to_string();
-            let path = base.join("fd").join(&fd);
-            let Ok(meta) = fs::metadata(&path) else { continue };
-            if !meta.is_file() || meta.nlink() == 0 {
-                continue;
-            }
-            let Some(info) = bounded(&base.join("fdinfo").join(fd), 4096) else { continue };
-            let info = String::from_utf8_lossy(&info);
-            let flags = info.lines().find_map(|line| line.strip_prefix("flags:")).and_then(|f| u32::from_str_radix(f.trim(), 8).ok());
-            let inode = info.lines().find_map(|line| line.strip_prefix("ino:")).and_then(|n| n.trim().parse::<u64>().ok());
-            if matches!(flags.map(|f| f & 0o3), Some(1 | 2))
-                && inode == Some(meta.ino())
-                && fs::metadata(path).is_ok_and(|now| identity(&now) == identity(&meta))
-            {
-                files.insert(identity(&meta), meta.len());
+    fn fd_numbers(pid: i32) -> Option<BTreeSet<i32>> {
+        let mut result = BTreeSet::new();
+        for entry in fs::read_dir(proc_path(pid).join("fd")).ok()? {
+            let n = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            result.insert(n);
+            if result.len() > MAX_FDS {
+                return None;
             }
         }
-        Some(files)
+        Some(result)
     }
 
-    pub(super) fn sample(targets: &[ProcessTarget]) -> Observation {
+    #[derive(Default)]
+    struct Inventory {
+        facts: FdFacts,
+        files: FileSizes,
+        regular_input: bool,
+        pipes: BTreeMap<i32, ((u64, u64), u32)>,
+    }
+
+    fn inventory(pid: i32, capture: &BTreeSet<(u64, u64)>) -> Option<Inventory> {
+        let mut result = Inventory::default();
+        let base = proc_path(pid);
+        let numbers = fd_numbers(pid)?;
+        for &fd in &numbers {
+            let name = fd.to_string();
+            let path = base.join("fd").join(&name);
+            let meta = fs::metadata(&path).ok()?;
+            let kind = meta.file_type();
+            result.facts.has_socket |= kind.is_socket();
+            if !meta.is_file() && !kind.is_fifo() {
+                continue;
+            }
+            let info = bounded(&base.join("fdinfo").join(name), 4096)?;
+            let info = std::str::from_utf8(&info).ok()?;
+            let flags = info.lines().find_map(|line| line.strip_prefix("flags:")).and_then(|f| u32::from_str_radix(f.trim(), 8).ok())?;
+            let inode = info.lines().find_map(|line| line.strip_prefix("ino:")).and_then(|n| n.trim().parse::<u64>().ok())?;
+            if inode != meta.ino() || identity(&fs::metadata(&path).ok()?) != identity(&meta) {
+                return None;
+            }
+            if flags & libc::O_PATH as u32 != 0 {
+                continue;
+            }
+            let access = flags & libc::O_ACCMODE as u32;
+            if meta.is_file() {
+                result.regular_input |= access != libc::O_WRONLY as u32;
+                if matches!(access, 1 | 2) {
+                    // Held tasks inherit harness-owned stdout/stderr files.
+                    // Those transport FDs alone aren't evidence of work.
+                    result.facts.has_writable_regular |= !(matches!(fd, 1 | 2) && capture.contains(&identity(&meta)));
+                    if meta.nlink() != 0 {
+                        result.files.insert(identity(&meta), meta.len());
+                    }
+                }
+            } else if fs::read_link(path).ok()?.as_os_str().as_bytes().starts_with(b"pipe:[") {
+                // Only anonymous pipes. A named FIFO can acquire a new writer.
+                result.pipes.insert(fd, (identity(&meta), access));
+            }
+        }
+        (fd_numbers(pid)? == numbers).then_some(result)
+    }
+
+    fn wchan(pid: i32) -> Option<String> {
+        let bytes = bounded(&proc_path(pid).join("wchan"), 256)?;
+        let value = std::str::from_utf8(&bytes).ok()?.trim();
+        (value != "0" && !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')))
+            .then(|| value.to_owned())
+    }
+
+    fn cmdline(pid: i32) -> Option<Vec<u8>> {
+        let mut bytes = bounded(&proc_path(pid).join("cmdline"), 64 * 1024)?;
+        (bytes.pop()? == 0 && !bytes.is_empty()).then_some(bytes)
+    }
+
+    fn display_command(bytes: Option<&[u8]>) -> String {
+        let Some(bytes) = bytes else { return "[command unavailable]".into() };
+        bytes
+            .split(|&b| b == 0)
+            .map(|arg| {
+                if arg.starts_with(b"# C6_TASK_INSPECTION=") {
+                    arg.iter().position(|&byte| byte == b'\n').map_or(&[][..], |end| &arg[end + 1..])
+                } else {
+                    arg
+                }
+            })
+            .map(String::from_utf8_lossy)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn missing_follow(pid: i32, argv: &[u8]) -> Option<String> {
+        let proc = proc_path(pid);
+        if fs::read_link(proc.join("exe")).ok()?.file_name()? != "tail" {
+            return None;
+        }
+        let same_location = |a: &Path, b: &Path| identity(&fs::metadata(a).ok()?).eq(&identity(&fs::metadata(b).ok()?)).then_some(());
+        same_location(&proc.join("ns/mnt"), Path::new("/proc/self/ns/mnt"))?;
+        same_location(&proc.join("root"), Path::new("/"))?;
+        let (mut options, mut follow, mut operand) = (true, false, None);
+        let mut args = argv.split(|&b| b == 0).skip(1);
+        let count = |arg: &[u8]| {
+            let value = arg.strip_prefix(b"+").or_else(|| arg.strip_prefix(b"-")).unwrap_or(arg);
+            !value.is_empty() && value.iter().all(u8::is_ascii_digit)
+        };
+        while let Some(arg) = args.next() {
+            match arg {
+                b"--" if options => options = false,
+                b"-f" | b"-F" | b"--follow" | b"--follow=name" | b"--follow=descriptor" if options => follow = true,
+                b"--retry" | b"-q" | b"-v" if options => {}
+                b"-n" | b"-c" | b"--lines" | b"--bytes" if options => {
+                    if !count(args.next()?) {
+                        return None;
+                    }
+                }
+                _ if options
+                    && [b"-n".as_slice(), b"-c", b"--lines=", b"--bytes="]
+                        .iter()
+                        .any(|prefix| arg.strip_prefix(*prefix).is_some_and(count)) => {}
+                _ if options && arg.starts_with(b"-") => return None,
+                _ if operand.is_none() && !arg.is_empty() && arg != b"-" => operand = Some(arg),
+                _ => return None,
+            }
+        }
+        let path = Path::new(OsStr::from_bytes(operand.filter(|_| follow)?));
+        let lookup = if path.is_absolute() { proc.join("root").join(path.strip_prefix("/").ok()?) } else { proc.join("cwd").join(path) };
+        // A dangling procfs root/cwd link isn't evidence about the operand.
+        let base = if path.is_absolute() { "root" } else { "cwd" };
+        if !fs::metadata(proc.join(base)).ok()?.is_dir() {
+            return None;
+        }
+        fs::metadata(lookup).is_err_and(|e| e.kind() == io::ErrorKind::NotFound).then(|| path.to_string_lossy().into_owned())
+    }
+
+    fn child_ids(p: Stat) -> Option<BTreeSet<i32>> {
+        // For a multithreaded process the leader's children file is not the
+        // entire set. Never infer absence of children from that partial view.
+        if p.threads != 1 {
+            return None;
+        }
+        let bytes = bounded(&proc_path(p.pid).join("task").join(p.pid.to_string()).join("children"), 64 * 1024)?;
+        std::str::from_utf8(&bytes).ok()?.split_ascii_whitespace().map(|pid| pid.parse().ok()).collect()
+    }
+
+    fn syscall<const N: usize>(pid: i32) -> Option<(i64, [u64; N])> {
+        let bytes = bounded(&proc_path(pid).join("syscall"), 512)?;
+        let mut words = std::str::from_utf8(&bytes).ok()?.split_ascii_whitespace();
+        let call = words.next()?.parse().ok()?;
+        let mut args = [0; N];
+        for arg in &mut args {
+            *arg = u64::from_str_radix(words.next()?.strip_prefix("0x")?, 16).ok()?;
+        }
+        Some((call, args))
+    }
+
+    fn blocked_pipe(pid: i32, fds: &Inventory) -> Option<((u64, u64), bool)> {
+        let (call, [read_fd]) = syscall::<1>(pid)?;
+        if call != libc::SYS_read as i64 && call != libc::SYS_readv as i64 {
+            return None;
+        }
+        let &(pipe, mode) = fds.pipes.get(&i32::try_from(read_fd).ok()?)?;
+        if mode == libc::O_WRONLY as u32 {
+            return None;
+        }
+        let keeps_writer = fds.pipes.values().any(|&(id, access)| id == pipe && matches!(access, 1 | 2));
+        Some((pipe, keeps_writer))
+    }
+
+    // None for selectors whose matching child we can't establish (including
+    // process-group and pidfd selectors); Some(None) means any child.
+    fn wait_target(pid: i32) -> Option<Option<i32>> {
+        let (call, [first, second]) = syscall::<2>(pid)?;
+        if call == libc::SYS_wait4 as i64 {
+            return match first as i32 {
+                -1 => Some(None),
+                pid if pid > 0 => Some(Some(pid)),
+                _ => None,
+            };
+        }
+        if call == libc::SYS_waitid as i64 {
+            return match first {
+                0 => Some(None),                                                  // P_ALL
+                1 => i32::try_from(second).ok().filter(|&pid| pid > 0).map(Some), // P_PID
+                _ => None,
+            };
+        }
+        None
+    }
+
+    fn boot_ms() -> Option<i64> {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
+            return None;
+        }
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()?;
+        Some(now.saturating_sub((time.tv_sec as i64).saturating_mul(1000).saturating_add(time.tv_nsec as i64 / 1_000_000)))
+    }
+
+    fn held_marker(marker: &str) -> Option<()> {
+        let (_, suffix) = marker.strip_prefix("v1:")?.split_once(':')?;
+        let mut parts = suffix.split('-');
+        let pid = parts.next()?;
+        let nonce = parts.next()?;
+        let sequence = parts.next()?;
+        let task = parts.next()?.strip_prefix("bg")?;
+        if parts.next().is_some() || [pid, nonce, sequence, task].iter().any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        let valid = pid.parse::<u32>().ok()? != 0
+            && nonce.parse::<u128>().is_ok()
+            && sequence.parse::<usize>().is_ok()
+            && task.parse::<u64>().ok()? != 0;
+        (valid && Background::process_marker_owner(marker).is_some_and(|owner| !owner.is_empty())).then_some(())
+    }
+
+    fn sample_marker(pid: i32, known: &BTreeSet<&str>) -> Option<String> {
+        let env = bounded(&proc_path(pid).join("environ"), 256 * 1024)?;
+        let mut values = env.split_inclusive(|&b| b == 0).filter_map(|entry| entry.strip_prefix(b"C6_TASK_INSPECTION="));
+        let marker = std::str::from_utf8(values.next()?.strip_suffix(&[0])?).ok()?;
+        (values.next().is_none() && (known.contains(marker) || held_marker(marker).is_some())).then(|| marker.to_owned())
+    }
+
+    pub(super) fn sample(targets: &[ProcessTarget], markers: &BTreeSet<String>) -> Observation {
         let mut observation = Observation::default();
-        let mut groups = BTreeMap::new();
-        for target in targets {
-            if let Some(leader) = leader(target.pgid, &target.marker) {
-                // Ambiguous attribution must not connect tasks through a PID.
-                groups.entry(target.pgid).and_modify(|entry| *entry = None).or_insert(Some((target, leader, Vec::new())));
-            }
-        }
-        if groups.is_empty() {
-            return observation;
-        }
+        let known: BTreeSet<_> =
+            targets.iter().map(|t| t.marker.as_str()).chain(markers.iter().map(String::as_str)).filter(|m| !m.is_empty()).collect();
         let Ok(proc) = fs::read_dir("/proc") else { return observation };
-        for entry in proc.flatten() {
+        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|&hz| hz != 0);
+        let start_clock = boot_ms().zip(hz);
+        let mut surveyed = Vec::new();
+        let mut survey_read = true;
+        let mut processes = BTreeMap::new();
+        let mut children = BTreeMap::<i32, BTreeSet<i32>>::new();
+        let mut marks = BTreeMap::new();
+        for entry in proc {
+            let Ok(entry) = entry else {
+                survey_read = false;
+                continue;
+            };
             let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else { continue };
-            let Some(p) = stat(pid).filter(|p| p.live()) else { continue };
-            if let Some(Some((_, _, members))) = groups.get_mut(&p.group) {
-                members.push(p);
+            let Some(p) = stat(pid) else { continue };
+            if p.live()
+                && let Some(marker) = sample_marker(pid, &known)
+            {
+                let command = display_command(cmdline(pid).as_deref());
+                if !current(p) {
+                    continue;
+                }
+                if let Some((boot, hz)) = start_clock {
+                    let since_boot = (u128::from(p.started) * 1000 / u128::from(hz)).min(i64::MAX as u128) as i64;
+                    surveyed.push(MarkedProcess {
+                        marker: marker.clone(),
+                        pid,
+                        start_time_ms: boot.saturating_add(since_boot),
+                        start_id: p.started,
+                        command,
+                    });
+                }
+                marks.insert(pid, marker);
+            }
+            children.entry(p.ppid).or_default().insert(pid);
+            processes.insert(pid, p);
+        }
+        if survey_read && start_clock.is_some() {
+            surveyed.sort_unstable_by_key(|p| p.pid);
+            observation.marked = Some(surveyed);
+        }
+
+        let mut groups = BTreeMap::new();
+        let mut by_marker = BTreeMap::new();
+        for (index, target) in targets.iter().enumerate() {
+            by_marker.entry(target.marker.as_str()).and_modify(|entry| *entry = None).or_insert(Some(index));
+            if let Some(original) = processes
+                .get(&target.pgid)
+                .copied()
+                .filter(|leader| leader.group == target.pgid && marks.get(&leader.pid) == Some(&target.marker))
+            {
+                groups.entry(target.pgid).and_modify(|entry| *entry = None).or_insert(Some((index, original)));
             }
         }
-        let locks = bounded(Path::new("/proc/locks"), 4 * 1024 * 1024);
-        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|&hz| hz != 0);
+        let mut assigned = BTreeMap::new();
+        for p in processes.values() {
+            let owner = match marks.get(&p.pid) {
+                Some(marker) => by_marker.get(marker.as_str()).copied().flatten(),
+                None => groups.get(&p.group).copied().flatten().and_then(|(index, leader)| (p.started >= leader.started).then_some(index)),
+            };
+            if let Some(owner) = owner {
+                assigned.insert(p.pid, owner);
+            }
+        }
+        let mut todo: Vec<_> = assigned.keys().copied().collect();
+        while let Some(parent) = todo.pop() {
+            let owner = assigned[&parent];
+            for &pid in children.get(&parent).into_iter().flatten() {
+                // A known marker is a stronger anchor than ancestry. Never
+                // appropriate another launch's process, even if nested.
+                if !marks.contains_key(&pid)
+                    && processes[&pid].started >= processes[&parent].started
+                    && let std::collections::btree_map::Entry::Vacant(entry) = assigned.entry(pid)
+                {
+                    entry.insert(owner);
+                    todo.push(pid);
+                }
+            }
+        }
+        let mut members = BTreeMap::<usize, Vec<Stat>>::new();
+        for (pid, owner) in assigned {
+            members.entry(owner).or_default().push(processes[&pid]);
+        }
         let mut owners = BTreeMap::new();
-        for (target, original, mut members) in groups.into_values().flatten() {
+        // Share the worker-UID descriptor census across blocked pipe reads.
+        let mut writer_inventory = BTreeMap::new();
+        for (index, members) in members {
+            let target = &targets[index];
+            let mut facts = BTreeMap::new();
+            let mut child_ids_by_pid = BTreeMap::new();
+            let mut waits = BTreeMap::new();
+            let mut pipe_reads = BTreeMap::new();
             let mut pids = Vec::new();
             let mut ticks = 0u64;
             let mut io = None;
             let mut files = FileSizes::new();
             let mut read_files = false;
+            let capture: BTreeSet<_> = target
+                .output
+                .as_ref()
+                .into_iter()
+                .flat_map(|out| [out.clone(), out.with_file_name("err")])
+                .filter_map(|path| fs::metadata(path).ok())
+                .filter(|m| m.is_file())
+                .map(|m| identity(&m))
+                .collect();
             if let Some((id, len)) = known_output(target) {
                 files.insert(id, len);
                 read_files = true;
             }
-            members.sort_unstable_by_key(|p| p.pid);
             for p in members {
-                let bytes = bounded(&proc_path(p.pid).join("io"), 4096).and_then(|b| linux_format::io_bytes(&String::from_utf8_lossy(&b)));
-                let outputs = writable_files(p.pid);
-                if !current(p) {
+                let base = proc_path(p.pid);
+                let bytes = p
+                    .live()
+                    .then(|| bounded(&base.join("io"), 4096).and_then(|b| linux_format::io_bytes(&String::from_utf8_lossy(&b))))
+                    .flatten();
+                let inventory = p.live().then(|| inventory(p.pid, &capture)).flatten();
+                let command = cmdline(p.pid);
+                let wait = (p.state == 'S').then(|| wchan(p.pid)).flatten();
+                let follow = inventory.as_ref().filter(|fds| !fds.regular_input).and_then(|_| missing_follow(p.pid, command.as_deref()?));
+                let ids = (p.state == 'S').then(|| child_ids(p)).flatten();
+                let pipe =
+                    (p.threads == 1 && wait.as_deref() == Some("pipe_read")).then(|| blocked_pipe(p.pid, inventory.as_ref()?)).flatten();
+                let target_pid = (p.threads == 1 && wait.as_deref() == Some("do_wait")).then(|| wait_target(p.pid)).flatten();
+                let Some(now) = stat(p.pid).filter(|now| now.same_process(p) && now.ppid == p.ppid) else {
+                    facts.insert(p.pid, ProcessFact { pid: p.pid, ppid: p.ppid, start_id: p.started, state: '?', ..Default::default() });
+                    continue;
+                };
+                if now.state != p.state
+                    || now.threads != p.threads
+                    || (p.state == 'S' && !wait.as_ref().is_some_and(|wait| wchan(p.pid).as_ref() == Some(wait)))
+                {
+                    facts.insert(
+                        p.pid,
+                        ProcessFact {
+                            pid: p.pid,
+                            ppid: p.ppid,
+                            start_id: p.started,
+                            state: now.state,
+                            command: display_command(command.as_deref()),
+                            ..ProcessFact::default()
+                        },
+                    );
+                } else {
+                    if let Some(ids) = ids.filter(|ids| child_ids(now).as_ref() == Some(ids)) {
+                        child_ids_by_pid.insert(p.pid, ids);
+                    }
+                    if let Some(pid) = target_pid.filter(|pid| wait_target(p.pid).as_ref() == Some(pid)) {
+                        waits.insert(p.pid, pid);
+                    }
+                    if let Some(pipe) =
+                        pipe.filter(|pipe| inventory.as_ref().is_some_and(|fds| blocked_pipe(p.pid, fds).as_ref() == Some(pipe)))
+                    {
+                        pipe_reads.insert(p.pid, pipe);
+                    }
+                    facts.insert(
+                        p.pid,
+                        ProcessFact {
+                            pid: p.pid,
+                            ppid: p.ppid,
+                            start_id: p.started,
+                            state: p.state,
+                            wchan: wait,
+                            command: display_command(command.as_deref()),
+                            missing_follow: follow,
+                            fds: inventory.as_ref().map(|fd| fd.facts),
+                            ..ProcessFact::default()
+                        },
+                    );
+                }
+                if !now.live() {
                     continue;
                 }
                 pids.push(p.pid);
-                ticks = ticks.saturating_add(p.cpu_ticks);
+                ticks = ticks.saturating_add(now.cpu_ticks);
                 if let Some(bytes) = bytes {
                     io = Some(io.unwrap_or(0u64).saturating_add(bytes));
                 }
-                if let Some(outputs) = outputs {
+                if let Some(fd) = inventory {
                     read_files = true;
-                    files.extend(outputs);
+                    files.extend(fd.files.iter().map(|(&id, &len)| (id, len)));
                 }
             }
-            if !pids.contains(&original.pid) || !leader(target.pgid, &target.marker).is_some_and(|now| now.same_process(original)) {
+            let still_owned = if let Some((_, original)) = groups.get(&target.pgid).copied().flatten() {
+                leader(target.pgid, &target.marker).is_some_and(|now| now.same_process(original))
+            } else {
+                pids.iter().any(|pid| {
+                    marks.get(pid) == Some(&target.marker)
+                        && sample_marker(*pid, &known).as_ref() == Some(&target.marker)
+                        && current(processes[pid])
+                })
+            };
+            if !still_owned || facts.is_empty() {
                 continue;
             }
+            for (pid, ids) in child_ids_by_pid {
+                let accounted = ids.iter().all(|child| facts.get(child).is_some_and(|p| p.ppid == pid))
+                    && children.get(&pid).is_none_or(|seen| seen.is_subset(&ids));
+                let zombie = waits.get(&pid).and_then(|selector| {
+                    if let Some(child) = selector {
+                        (ids.contains(child) && facts.get(child).is_some_and(|p| p.ppid == pid && p.state == 'Z')).then_some(*child)
+                    } else if accounted && ids.iter().all(|child| facts[child].state == 'Z') {
+                        ids.first().copied()
+                    } else {
+                        None
+                    }
+                });
+                let fact = facts.get_mut(&pid).expect("recorded child set has a process fact");
+                fact.children_complete = accounted;
+                fact.zombie_child = zombie;
+            }
+            for (pid, (pipe, _)) in pipe_reads {
+                // A blocked single-threaded reader cannot itself write, but
+                // an inherited self-held writer can prevent EOF. Any other
+                // live writer, or an unreadable descriptor table, is unknown.
+                if survey_read
+                    && processes.values().filter(|p| p.pid != pid && p.live()).all(|p| {
+                        writer_inventory
+                            .entry(p.pid)
+                            .or_insert_with(|| {
+                                let fd = inventory(p.pid, &BTreeSet::new())?;
+                                current(*p).then(|| {
+                                    fd.pipes
+                                        .into_values()
+                                        .filter_map(|(id, mode)| matches!(mode, 1 | 2).then_some(id))
+                                        .collect::<BTreeSet<_>>()
+                                })
+                            })
+                            .as_ref()
+                            .is_some_and(|writers| !writers.contains(&pipe))
+                    })
+                    && current(processes[&pid])
+                    && wchan(pid).as_deref() == Some("pipe_read")
+                {
+                    facts.get_mut(&pid).expect("recorded pipe has a process fact").dead_pipe = Some(pipe.1);
+                }
+            }
             let key = target.key();
-            owners.extend(pids.iter().map(|&pid| (pid, key.clone())));
+            owners.extend(pids.iter().map(|&pid| (pid, (key.clone(), processes[&pid]))));
+            observation.trees.insert(key.clone(), TreeSnapshot { processes: facts.into_values().collect() });
             observation.tasks.insert(
                 key,
                 TaskObservation {
@@ -793,7 +1251,8 @@ mod platform {
                 },
             );
         }
-        if let Some(locks) = locks {
+        if let Some(locks) = bounded(Path::new("/proc/locks"), 4 * 1024 * 1024) {
+            let owners = owners.into_iter().filter_map(|(pid, (key, old))| current(old).then_some((pid, key))).collect();
             observation.locks_observed = true;
             observation.blockers = linux_format::blockers(&String::from_utf8_lossy(&locks), &owners);
             observation.deadlocked_tasks = linux_format::cycles(&observation.blockers);
@@ -806,12 +1265,7 @@ mod platform {
         let mut waits = Vec::new();
         for &pid in pids {
             let Some(p) = stat(pid).filter(|p| p.group == group && p.live()) else { continue };
-            let wchan = bounded(&proc_path(pid).join("wchan"), 256).and_then(|b| {
-                let value = std::str::from_utf8(&b).ok()?.trim();
-                // Return kernel symbols only; zero means unavailable/running.
-                (value != "0" && !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')))
-                    .then(|| value.to_owned())
-            });
+            let wchan = wchan(pid);
             if current(p) {
                 waits.push(ProcessWait { pid, state: p.state, wchan });
             }
