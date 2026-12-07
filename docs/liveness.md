@@ -104,18 +104,19 @@ unsent while ownership is uncertain, the first failure is recorded visibly,
 and bounded retries do not need another mailbox event. Exhaustion exposes the
 existing Retry/Restart recovery controls without bypassing ownership checks.
 
-The realm's subagent settings expose these bounds (in seconds):
+The realm's subagent settings expose these bounds:
 
 | Setting | Default |
 | --- | ---: |
-| `liveness_sweep_seconds` | 30 |
-| `liveness_worker_grace_seconds` | 30 |
-| `liveness_model_silence_seconds` | 600 |
-| `session_recovery_seconds` (existing worker recovery bound) | 180 |
-| `liveness_tree_silence_seconds` | 1800 |
-| `liveness_process_sample_seconds` | 30 |
-| `liveness_process_stall_seconds` | 600 |
-| `liveness_escalate_seconds` | 900 |
+| `liveness_sweep_seconds` | 30 s |
+| `liveness_worker_grace_seconds` | 30 s |
+| `liveness_model_silence_seconds` | 600 s |
+| `session_recovery_seconds` (existing worker recovery bound) | 180 s |
+| `liveness_tree_silence_seconds` | 1800 s |
+| `liveness_process_sample_seconds` | 30 s |
+| `liveness_process_stall_seconds` | 600 s |
+| `liveness_process_cpu_progress_permille` | 5 (0.5% of one core) |
+| `liveness_escalate_seconds` | 900 s |
 
 Reports and worker-link changes also trigger sweeps. Thus disconnection and
 affirmative actor death normally become visible within a minute; model and
@@ -196,8 +197,12 @@ worker-link fields; upgrade workers for background-process tree coverage.
 ## Progress of background work
 
 The worker samples counted local shell tasks, whether or not the owner has
-called `wait_for`. A rise in process-group CPU time, I/O bytes or output size,
-or a change in the set of live PIDs, counts as progress. Linux uses `/proc`;
+called `wait_for`. Any growth in observed output or change in the set of live
+PIDs counts as progress. CPU and storage I/O accumulate from the last progress
+point, not just the previous sample. CPU must reach both 30 ms and the configured
+share of elapsed wall time (`liveness_process_cpu_progress_permille`, 1–1000);
+I/O must reach 4 KiB. This keeps small polling ticks and reads from continually
+resetting the stall clock. Linux uses `/proc`;
 macOS samples what libproc can see. Unobservable tasks, including remote or
 opaque native tasks, are unknown, not stalled. Unknown work keeps its previous
 tree-silence exemption; a known stall or deadlock does not. A `wait_for` tool
@@ -208,8 +213,9 @@ among counted tasks on the worker, is reported on observation without waiting
 for the stall window. A one-way wait on another task inherits progress only
 while that holder is making progress. An incident includes the task ID and
 command, since time, process tree, available states and wait channels, and an
-output tail. Lock evidence names the holder and the file path when it can be
-resolved, or the device and inode otherwise.
+output tail. If a `tail` process is following a missing file, the worker includes
+that path when it can determine it. Lock evidence names the holder and the file
+path when it can be resolved, or the device and inode otherwise.
 
 `session.liveness_stall` and `session.liveness_deadlock` are editable waking
 notices. A notice for the awaited task ends the wait without stopping the

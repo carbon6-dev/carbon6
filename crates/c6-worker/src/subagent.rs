@@ -51,6 +51,7 @@ impl LaunchLimits {
                 background_progress_json: spec.background_progress_json.clone(),
                 liveness_process_sample_seconds: spec.liveness_process_sample_seconds,
                 liveness_process_stall_seconds: spec.liveness_process_stall_seconds,
+                liveness_process_cpu_progress_permille: spec.liveness_process_cpu_progress_permille,
             },
         }
     }
@@ -82,6 +83,9 @@ impl LaunchLimits {
         }
         if limits.liveness_process_stall_seconds.is_some() {
             spec.liveness_process_stall_seconds = limits.liveness_process_stall_seconds;
+        }
+        if limits.liveness_process_cpu_progress_permille.is_some() {
+            spec.liveness_process_cpu_progress_permille = limits.liveness_process_cpu_progress_permille;
         }
         if let Some(depth) = limits.max_subagent_depth {
             spec.max_subagent_depth = depth;

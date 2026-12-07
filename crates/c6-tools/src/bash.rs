@@ -166,9 +166,14 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
         let _ = child.wait().await;
     }
     // A surviving descendant must not keep a completed tool's pipes open.
-    if let Some(pgid) = pgid {
-        let _ = killpg(pgid, Signal::SIGKILL);
-    }
+    let stopped = pgid.and_then(|pgid| {
+        // Skip the process-table scan when the group is already gone. Capture
+        // names before SIGKILL makes them unavailable, not after pipe drain.
+        let survivors = (matches!(end, End::Exited(_)) && killpg(pgid, None).is_ok())
+            .then(|| crate::background::introspection::surviving_group(pgid.as_raw(), ctx.session.secrets()));
+        let killed = killpg(pgid, Signal::SIGKILL).is_ok();
+        survivors.filter(|(count, _)| killed && *count > 0)
+    });
     group.0 = None;
     let complete = drain_pipe(&mut reader, |chunk| on_chunk(chunk, &mut captured)).await?;
     if !complete {
@@ -189,6 +194,14 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
     }
     if !complete {
         text.push_str(INCOMPLETE_OUTPUT);
+    }
+    if let Some((count, examples)) = stopped {
+        let processes = examples.iter().map(|(pid, command)| format!("{pid} {command}")).collect::<Vec<_>>().join("; ");
+        let noun = if count == 1 { "process" } else { "processes" };
+        let more = if count > examples.len() { "; …" } else { "" };
+        let note = format!("\n[carbon6 stopped {count} {noun} {STOPPED_DESCENDANTS}: {processes}{more}. {BACKGROUND_REMINDER}]\n");
+        (ctx.output)(&note);
+        text.push_str(&note);
     }
     let exit_code = match &end {
         End::Exited(s) => s.code(),
@@ -357,6 +370,8 @@ pub(crate) async fn read_pipe(reader: &mut AsyncFd<std::io::PipeReader>, buf: &m
 }
 
 pub(crate) const INCOMPLETE_OUTPUT: &str = "\n[output may be incomplete: output may continue from a detached child]\n";
+const STOPPED_DESCENDANTS: &str = "this command left running when it finished";
+const BACKGROUND_REMINDER: &str = "Start long-running work with run_in_background so carbon6 can track it.";
 
 fn pipe_closed(reader: &AsyncFd<std::io::PipeReader>) -> std::io::Result<bool> {
     loop {
@@ -670,14 +685,32 @@ mod tests {
         assert!(r.content.contains("exited"), "{r:?}");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn background_child_does_not_hang() {
+    async fn foreground_exit_reports_the_background_child_it_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path(), Default::default());
-        let started = Instant::now();
-        let r = Bash.call(&ctx, json!({"command": "(sleep 5 &) ; echo started"})).await;
-        assert_eq!(r.content, "started\n");
-        assert!(started.elapsed() < Duration::from_secs(3));
+        // Wait for exec, not just fork: otherwise the cleanup can correctly
+        // observe a Bash child that hasn't yet become sleep.
+        let r = Bash
+            .call(
+                &ctx,
+                json!({"command": r#"
+            sleep 30 &
+            child=$!
+            until name=$(ps -p "$child" -o comm=) && [ "${name##*/}" = sleep ]; do
+                kill -0 "$child" 2>/dev/null || exit 1
+            done
+            echo "$child"
+        "#}),
+            )
+            .await;
+        assert!(!r.is_error, "{r:?}");
+        let pid = r.content.lines().next().unwrap().parse::<i32>().unwrap();
+        assert!(r.content.contains("carbon6 stopped 1 process this command left running"), "{r:?}");
+        let command = r.content.split_once(&format!(": {pid} ")).and_then(|(_, rest)| rest.split_whitespace().next());
+        assert!(command.is_some_and(|name| std::path::Path::new(name).file_name().is_some_and(|base| base == "sleep")), "{r:?}");
+        assert!(r.content.contains("run_in_background"), "{r:?}");
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct Policy {
     pub sample_ms: i64,
     pub stall_ms: i64,
+    cpu_progress_permille: u32,
 }
 
 impl Policy {
@@ -22,6 +23,10 @@ impl Policy {
                 * 1000,
             stall_ms: i64::from(spec.liveness_process_stall_seconds.unwrap_or(c6_api::DEFAULT_LIVENESS_PROCESS_STALL_SECONDS).max(1))
                 * 1000,
+            cpu_progress_permille: spec
+                .liveness_process_cpu_progress_permille
+                .unwrap_or(c6_api::DEFAULT_LIVENESS_PROCESS_CPU_PROGRESS_PERMILLE)
+                .clamp(1, 1000),
         }
     }
 }
@@ -49,6 +54,8 @@ struct Episode {
 struct Track {
     marker: String,
     sample: Option<TaskObservation>,
+    #[serde(default)]
+    counters: Counters,
     last_progress: i64,
     episode: Option<Episode>,
     // Never restore a scheduling deadline from another runtime's clock.
@@ -69,9 +76,39 @@ fn increase(before: Option<u64>, after: Option<u64>) -> bool {
     matches!((before, after), (Some(before), Some(after)) if after > before)
 }
 
-fn progressed(before: &TaskObservation, after: &TaskObservation) -> bool {
-    increase(before.cpu_ns, after.cpu_ns)
-        || increase(before.io_bytes, after.io_bytes)
+// Ignore a handful of CPU ticks, and small metadata/polling I/O, even on a short interval.
+const MIN_CPU_PROGRESS_NS: u64 = 30_000_000;
+const MIN_IO_PROGRESS_BYTES: u64 = 4096;
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+struct Counters {
+    cpu_ns: Option<u64>,
+    io_bytes: Option<u64>,
+}
+
+impl Counters {
+    fn observe(&mut self, before: Option<&TaskObservation>, after: Option<&TaskObservation>, reset: bool) {
+        // A missing or reset counter cannot bridge a gap in observation.
+        fn baseline(base: Option<u64>, before: Option<u64>, after: Option<u64>, reset: bool) -> Option<u64> {
+            if !reset && matches!((before, after), (Some(a), Some(b)) if b >= a) { base.or(before) } else { after }
+        }
+        self.cpu_ns = baseline(self.cpu_ns, before.and_then(|s| s.cpu_ns), after.and_then(|s| s.cpu_ns), reset);
+        self.io_bytes = baseline(self.io_bytes, before.and_then(|s| s.io_bytes), after.and_then(|s| s.io_bytes), reset);
+    }
+}
+
+fn progressed(track: &Track, after: &TaskObservation, now: i64, policy: Policy) -> bool {
+    let Some(before) = &track.sample else { return false };
+    let elapsed_ms = now.saturating_sub(track.last_progress).max(0) as u128;
+    let cpu_threshold_ns = (elapsed_ms * 1000 * u128::from(policy.cpu_progress_permille)).max(u128::from(MIN_CPU_PROGRESS_NS));
+    fn delta(base: Option<u64>, before: Option<u64>, after: Option<u64>) -> u64 {
+        match (before, after) {
+            (Some(a), Some(b)) if b >= a => b.saturating_sub(base.unwrap_or(a)),
+            _ => 0,
+        }
+    }
+    u128::from(delta(track.counters.cpu_ns, before.cpu_ns, after.cpu_ns)) >= cpu_threshold_ns
+        || delta(track.counters.io_bytes, before.io_bytes, after.io_bytes) >= MIN_IO_PROGRESS_BYTES
         || increase(before.output_bytes, after.output_bytes)
         || matches!((&before.live_pids, &after.live_pids), (Some(before), Some(after)) if before != after)
 }
@@ -150,13 +187,14 @@ impl Monitor {
         // snapshots could create a cycle that did not actually coexist.
         let observed = sampler.sample(targets);
         let mut advancing: BTreeSet<_> = targets_by_key
-            .keys()
-            .filter(|key| {
+            .iter()
+            .filter(|(key, target)| {
                 let sample = observed.tasks.get(*key).filter(|s| known(s));
-                let old = self.tracks.get(*key).and_then(|t| t.sample.as_ref());
-                !observed.deadlocked_tasks.contains(*key) && matches!((old, sample), (Some(a), Some(b)) if progressed(a, b))
+                let old = self.tracks.get(*key);
+                !observed.deadlocked_tasks.contains(*key)
+                    && matches!((old, sample), (Some(a), Some(b)) if progressed(a, b, now, policy(&target.owner)))
             })
-            .cloned()
+            .map(|(key, _)| key.clone())
             .collect();
         // A chain of waiters inherits movement from its active end, but a
         // waiter on a stationary or cyclic holder earns no such credit.
@@ -186,18 +224,21 @@ impl Monitor {
                 // Do not accumulate a stall window while blind. Preserve an
                 // already issued episode, but do not open one on missing data.
                 if track.episode.is_none() {
-                    track.sample = None;
                     track.last_progress = now;
                 }
+                track.sample = None;
+                track.counters = Counters::default();
                 continue;
             }
-            if !deadlock && (advancing.contains(&key) || track.episode.as_ref().is_some_and(|e| e.deadlock)) {
+            let recovered = !deadlock && (advancing.contains(&key) || track.episode.as_ref().is_some_and(|e| e.deadlock));
+            if recovered {
                 track.episode = None;
                 track.last_progress = now;
             }
             if track.sample.is_none() && track.episode.is_none() {
                 track.last_progress = now;
             }
+            track.counters.observe(track.sample.as_ref(), sample, recovered);
             track.sample = sample.cloned();
             let stall = due.contains(&key) && now.saturating_sub(track.last_progress) >= policy(&target.owner).stall_ms;
             if (deadlock || stall) && track.episode.as_ref().is_none_or(|e| deadlock && !e.deadlock) {
@@ -262,6 +303,9 @@ fn format_evidence(target: &ProcessTarget, blockers: &[&LockBlocker], owners: &H
     if !todo.is_empty() {
         text.push_str("\n…");
     }
+    for (pid, path) in evidence.missing_follow_paths.iter().take(5) {
+        let _ = write!(text, "\nPID {pid} follows {path}, which does not exist");
+    }
     for edge in blockers.iter().take(40) {
         let mut lock = owners.get(&edge.holder.0).map_or_else(
             || edge.lock.to_string(),
@@ -311,7 +355,13 @@ mod tests {
     }
 
     fn tick(monitor: &mut Monitor, now: i64, targets: &[ProcessTarget], observation: &Fake) {
-        monitor.update(now, targets, |_| Policy { sample_ms: 10, stall_ms: 100 }, observation, |_, edges| format!("{} locks", edges.len()));
+        monitor.update(
+            now,
+            targets,
+            |_| Policy { sample_ms: 10, stall_ms: 100, ..Policy::default() },
+            observation,
+            |_, edges| format!("{} locks", edges.len()),
+        );
     }
 
     fn monitor() -> Monitor {
@@ -319,14 +369,77 @@ mod tests {
     }
 
     #[test]
-    fn progress_counts_each_signal_but_not_a_missing_counter() {
+    fn progress_counts_meaningful_signals_but_not_a_missing_counter() {
         let before = sample(10);
-        assert!(!progressed(&before, &before));
-        assert!(progressed(&before, &sample(11)));
-        assert!(progressed(&before, &TaskObservation { io_bytes: Some(21), ..before.clone() }));
-        assert!(progressed(&before, &TaskObservation { output_bytes: Some(31), ..before.clone() }));
-        assert!(progressed(&before, &TaskObservation { live_pids: Some(vec![17]), ..before.clone() }));
-        assert!(!progressed(&before, &TaskObservation { io_bytes: None, ..before.clone() }));
+        let track = Track { sample: Some(before.clone()), ..Track::default() };
+        let moves = |after: &TaskObservation| progressed(&track, after, 30_000, Policy::default());
+        assert!(!moves(&before));
+        assert!(!moves(&sample(10 + 149_999_999)));
+        assert!(moves(&sample(10 + 150_000_000)));
+        assert!(!moves(&TaskObservation { io_bytes: Some(21), ..before.clone() }));
+        assert!(moves(&TaskObservation { io_bytes: Some(20 + 4096), ..before.clone() }));
+        assert!(moves(&TaskObservation { output_bytes: Some(31), ..before.clone() }));
+        assert!(moves(&TaskObservation { live_pids: Some(vec![17]), ..before.clone() }));
+        assert!(!moves(&TaskObservation { io_bytes: None, ..before.clone() }));
+        let policy = Policy::of(&c6_proto::CreateSession { liveness_process_cpu_progress_permille: Some(20), ..Default::default() });
+        assert!(!progressed(&track, &sample(10 + 150_000_000), 30_000, policy));
+        assert!(progressed(&track, &sample(10 + 600_000_000), 30_000, policy));
+    }
+
+    #[test]
+    fn sparse_waiter_ticks_and_metadata_io_do_not_prevent_a_stall() {
+        let target = target("waiter");
+        let key = key(&target);
+        let mut monitor = monitor();
+        let mut fake = Fake(Observation::default());
+        for i in 0..=20 {
+            fake.0
+                .tasks
+                .insert(key.clone(), TaskObservation { io_bytes: Some(i / 4 * 128), output_bytes: Some(0), ..sample(i / 4 * 10_000_000) });
+            monitor.update(i as i64 * 30_000, std::slice::from_ref(&target), |_| Policy::default(), &fake, |_, _| String::new());
+            assert_eq!(monitor.tracks[&key].episode.is_some(), i == 20);
+        }
+    }
+
+    #[test]
+    fn compile_like_cpu_keeps_the_task_live() {
+        let target = target("compiler");
+        let key = key(&target);
+        let mut monitor = monitor();
+        let mut fake = Fake(Observation::default());
+        for i in 0..=40 {
+            fake.0.tasks.insert(key.clone(), sample(i * 20_000_000_000));
+            let now = i as i64 * 30_000;
+            monitor.update(now, std::slice::from_ref(&target), |_| Policy::default(), &fake, |_, _| String::new());
+            assert_eq!(monitor.tracks[&key].last_progress, now);
+            assert!(monitor.tracks[&key].episode.is_none());
+        }
+    }
+
+    #[test]
+    fn slow_but_meaningful_cpu_or_io_accumulates_between_samples() {
+        let target = target("trickle");
+        let key = key(&target);
+        for use_cpu in [true, false] {
+            let mut monitor = monitor();
+            let mut fake = Fake(Observation::default());
+            let policy = Policy { sample_ms: 1_000, stall_ms: 6_000, ..Policy::default() };
+            for i in 0..=18 {
+                fake.0.tasks.insert(
+                    key.clone(),
+                    if use_cpu {
+                        sample(i * 6_000_000) // 0.6% of a core; needs five samples to clear the CPU floor.
+                    } else {
+                        TaskObservation { io_bytes: Some(i * 1024), ..sample(0) }
+                    },
+                );
+                let now = i as i64 * 1_000;
+                monitor.update(now, std::slice::from_ref(&target), |_| policy, &fake, |_, _| String::new());
+                let progress_interval = if use_cpu { 5_000 } else { 4_000 };
+                assert_eq!(monitor.tracks[&key].last_progress, now - now % progress_interval);
+                assert!(monitor.tracks[&key].episode.is_none());
+            }
+        }
     }
 
     #[test]
@@ -348,7 +461,7 @@ mod tests {
         assert_eq!(first.since, 400);
         tick(&mut monitor, 600, &targets, &fake);
         assert_eq!(monitor.tracks[&key].episode.as_ref(), Some(&first));
-        fake.0.tasks.insert(key.clone(), sample(2));
+        fake.0.tasks.insert(key.clone(), sample(1 + MIN_CPU_PROGRESS_NS));
         tick(&mut monitor, 610, &targets, &fake);
         assert!(monitor.tracks[&key].episode.is_none());
         tick(&mut monitor, 710, &targets, &fake);
@@ -391,7 +504,7 @@ mod tests {
             ..Default::default()
         });
         tick(&mut monitor, 0, &targets, &fake);
-        fake.0.tasks.insert(holder.clone(), sample(1));
+        fake.0.tasks.insert(holder.clone(), sample(MIN_CPU_PROGRESS_NS));
         tick(&mut monitor, 100, &targets, &fake);
         assert!(monitor.tracks[&waiter].episode.is_none());
         tick(&mut monitor, 200, &targets, &fake);

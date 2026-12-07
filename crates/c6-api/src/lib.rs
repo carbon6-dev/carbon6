@@ -2529,6 +2529,8 @@ pub struct SubagentLimits {
     pub liveness_process_sample_seconds: u32,
     #[serde(default = "default_liveness_process_stall_seconds")]
     pub liveness_process_stall_seconds: u32,
+    #[serde(default = "default_liveness_process_cpu_progress_permille")]
+    pub liveness_process_cpu_progress_permille: u32,
     #[serde(default = "default_liveness_escalate_seconds")]
     pub liveness_escalate_seconds: u32,
     /// Maximum number of automatic continuation turns for Keep going.
@@ -2564,6 +2566,7 @@ pub const DEFAULT_LIVENESS_MODEL_SILENCE_SECONDS: u32 = 600;
 pub const DEFAULT_LIVENESS_TREE_SILENCE_SECONDS: u32 = 1800;
 pub const DEFAULT_LIVENESS_PROCESS_SAMPLE_SECONDS: u32 = 30;
 pub const DEFAULT_LIVENESS_PROCESS_STALL_SECONDS: u32 = 600;
+pub const DEFAULT_LIVENESS_PROCESS_CPU_PROGRESS_PERMILLE: u32 = 5;
 pub const DEFAULT_LIVENESS_ESCALATE_SECONDS: u32 = 900;
 pub const DEFAULT_IDLE_CHECK_MAX_TURNS: u32 = 12;
 pub const DEFAULT_IDLE_CHECK_TIMEOUT_SECONDS: u32 = 90;
@@ -2692,6 +2695,10 @@ fn default_liveness_process_stall_seconds() -> u32 {
     DEFAULT_LIVENESS_PROCESS_STALL_SECONDS
 }
 
+fn default_liveness_process_cpu_progress_permille() -> u32 {
+    DEFAULT_LIVENESS_PROCESS_CPU_PROGRESS_PERMILLE
+}
+
 fn default_liveness_escalate_seconds() -> u32 {
     DEFAULT_LIVENESS_ESCALATE_SECONDS
 }
@@ -2740,6 +2747,7 @@ impl Default for SubagentLimits {
             liveness_tree_silence_seconds: DEFAULT_LIVENESS_TREE_SILENCE_SECONDS,
             liveness_process_sample_seconds: DEFAULT_LIVENESS_PROCESS_SAMPLE_SECONDS,
             liveness_process_stall_seconds: DEFAULT_LIVENESS_PROCESS_STALL_SECONDS,
+            liveness_process_cpu_progress_permille: DEFAULT_LIVENESS_PROCESS_CPU_PROGRESS_PERMILLE,
             liveness_escalate_seconds: DEFAULT_LIVENESS_ESCALATE_SECONDS,
             idle_check_max_turns: DEFAULT_IDLE_CHECK_MAX_TURNS,
             idle_check_timeout_seconds: DEFAULT_IDLE_CHECK_TIMEOUT_SECONDS,
@@ -2831,6 +2839,7 @@ mod notice_settings_tests {
         assert_eq!(json["liveness_tree_silence_seconds"], 1800);
         assert_eq!(json["liveness_process_sample_seconds"], 30);
         assert_eq!(json["liveness_process_stall_seconds"], 600);
+        assert_eq!(json["liveness_process_cpu_progress_permille"], 5);
         assert_eq!(json["liveness_escalate_seconds"], 900);
         json["notice_tokens_per_hour"] = 10_000_000_000u64.into();
         assert_eq!(serde_json::from_value::<SubagentLimits>(json).unwrap().notice_tokens_per_hour, 10_000_000_000);

@@ -18,8 +18,10 @@ stdout and stderr readers have stored their final bytes. Foreground Bash and
 SSH shells use the same EOF drain. A command exiting is not itself proof that
 its pipes are empty: a descendant may still own a writer. On exit, carbon6
 kills remaining members of the command's local process group, then drains the
-pipes. Commands intended to outlive their shell should instead be launched as
-explicit background tasks, not as unattended grandchildren.
+pipes. On Linux and macOS, a local foreground Bash result reports the observed
+survivors when cleanup kills the group, listing up to five PIDs and commands.
+Launch long-running work with `run_in_background` rather than leaving it behind
+with shell `&`, so carbon6 can track it.
 
 There is no scheduling grace period for normal output. Pipe hangup proves all
 writers are closed even when unread bytes remain; draining those bytes has no

@@ -101,6 +101,7 @@ fn notice_limits_of(spec: &CreateSession) -> c6_proto::NoticeLimits {
         background_progress_json: spec.background_progress_json.clone(),
         liveness_process_sample_seconds: spec.liveness_process_sample_seconds,
         liveness_process_stall_seconds: spec.liveness_process_stall_seconds,
+        liveness_process_cpu_progress_permille: spec.liveness_process_cpu_progress_permille,
     }
 }
 
@@ -5594,6 +5595,7 @@ impl Actor {
                                     "keep_warm_json": limits.keep_warm_json,
                                     "liveness_process_sample_seconds": limits.liveness_process_sample_seconds,
                                     "liveness_process_stall_seconds": limits.liveness_process_stall_seconds,
+                                    "liveness_process_cpu_progress_permille": limits.liveness_process_cpu_progress_permille,
                                 }).to_string(),
                                 priority: "low".into(),
                                 quiet: true,

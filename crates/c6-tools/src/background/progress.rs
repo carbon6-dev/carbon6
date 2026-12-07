@@ -315,6 +315,7 @@ mod platform {
 pub struct EpisodeEvidence {
     pub processes: Vec<TaskProcess>,
     pub waits: Vec<ProcessWait>,
+    pub missing_follow_paths: Vec<(i32, String)>,
     pub files: Vec<TaskFile>,
     pub output_tail: Option<TaskTail>,
     pub captured_tail: String,
@@ -354,6 +355,7 @@ pub fn collect_evidence(background: &Background, id: &str) -> EpisodeEvidence {
             todo.extend(&process.children);
         }
         evidence.waits = platform::waits(pgid.as_raw(), marker, &pids);
+        evidence.missing_follow_paths = super::introspection::missing_follow_paths(pgid.as_raw(), marker, &background.secrets);
     }
     evidence
 }

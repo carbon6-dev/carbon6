@@ -120,6 +120,7 @@ struct Process {
     pid: i32,
     ppid: i32,
     group: i32,
+    live: bool,
     started: u64, // OS-specific identity token, stable throughout process life
     elapsed_ms: u64,
     cpu_ms: f64,
@@ -135,9 +136,69 @@ impl Process {
 
 trait Backend {
     fn group_owner(&self, group: i32, marker: &str) -> Option<Process>;
-    fn members(&self, group: i32) -> Vec<Process>;
+    fn members(&self, group: i32, limit: usize) -> Vec<Process>;
     fn command(&self, process: &Process) -> Option<String>;
     fn writable_files(&self, process: &Process) -> Vec<(PathBuf, Identity)>;
+    fn missing_follow(&self, _: &Process) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// Foreground callers own a freshly created group, even after reaping its leader.
+/// Unlike background inspection, this snapshot isn't used for acting on a PID.
+pub(crate) fn surviving_group(group: i32, secrets: &crate::Secrets) -> (usize, Vec<(i32, String)>) {
+    let backend = platform::Native;
+    let members = backend.members(group, 65536);
+    let live = members.iter().filter(|p| p.live);
+    let count = live.clone().count();
+    let has_secrets = secrets.0.lock().unwrap().iter().any(|(_, value)| value.len() >= 4);
+    let examples = live
+        .take(5)
+        .map(|p| {
+            let command = backend
+                .command(p)
+                .unwrap_or_else(|| if has_secrets || p.name.is_empty() { "[command unavailable]".into() } else { p.name.clone() });
+            let command = secrets.redact(&command).chars().take(100).map(|c| if c.is_control() { ' ' } else { c }).collect();
+            (p.pid, command)
+        })
+        .collect();
+    (count, examples)
+}
+
+pub(super) fn missing_follow_paths(group: i32, marker: &str, secrets: &crate::Secrets) -> Vec<(i32, String)> {
+    let backend = platform::Native;
+    let Some(owner) = backend.group_owner(group, marker) else { return Vec::new() };
+    let paths = backend
+        .members(group, MAX_PROCESSES)
+        .iter()
+        .filter(|p| p.live)
+        .filter_map(|p| {
+            let path = backend.missing_follow(p)?;
+            Some((p.pid, bounded_command(secrets.redact(&path.to_string_lossy())).replace(['\n', '\r'], " ")))
+        })
+        .collect();
+    if backend.group_owner(group, marker).is_some_and(|now| owner.still_matches(&now)) { paths } else { Vec::new() }
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn missing_tail_path<'a>(mut argv: impl Iterator<Item = &'a [u8]>, cwd: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if Path::new(OsStr::from_bytes(argv.next()?)).file_name()? != "tail" {
+        return None;
+    }
+    let (mut options, mut follows, mut path) = (true, false, None);
+    for arg in argv {
+        if options && arg == b"--" {
+            options = false;
+        } else if options && arg.starts_with(b"-") && arg != b"-" {
+            follows |= matches!(arg, b"-F" | b"-f" | b"--follow") || arg.starts_with(b"--follow=");
+        } else {
+            path = Some(arg);
+        }
+    }
+    let path = path.filter(|arg| follows && !arg.is_empty() && *arg != b"-")?;
+    let path = Path::new(OsStr::from_bytes(path));
+    let absolute = if path.is_absolute() { path.to_owned() } else { cwd()?.join(path) };
+    std::fs::metadata(absolute).is_err_and(|e| e.kind() == io::ErrorKind::NotFound).then(|| path.to_owned())
 }
 
 fn inspect_with(
@@ -160,7 +221,7 @@ fn inspect_with(
         .and_then(|(g, marker)| backend.group_owner(g, marker).map(|owner| (owner, marker)));
     let mut members = owner.as_ref().map_or_else(Vec::new, |(owner, _)| {
         let g = owner.group;
-        let mut members = backend.members(g);
+        let mut members = backend.members(g, MAX_PROCESSES);
         members.retain(|p| p.group == g && p.pid > 0);
         members.sort_by_key(|p| p.pid);
         members.dedup_by_key(|p| p.pid);
@@ -706,7 +767,7 @@ fn linux_stat(pid: i32, stat: &str, uptime_ms: u64, hz: u64, page_bytes: u64) ->
         return None;
     }
     let mut fields = rest.split_ascii_whitespace();
-    fields.next()?; // field 3: state
+    let live = !matches!(fields.next()?, "Z" | "X" | "x"); // field 3: state
     let ppid = fields.next()?.parse().ok()?;
     let group = fields.next()?.parse().ok()?;
     let user = fields.nth(8)?.parse::<u64>().ok()?; // field 14
@@ -717,6 +778,7 @@ fn linux_stat(pid: i32, stat: &str, uptime_ms: u64, hz: u64, page_bytes: u64) ->
         pid,
         ppid,
         group,
+        live,
         started,
         elapsed_ms: uptime_ms.saturating_sub(started.saturating_mul(1000) / hz),
         cpu_ms: (user as f64 + system as f64) * 1000.0 / hz as f64,
@@ -828,7 +890,7 @@ mod platform {
             (env_owns(&env, marker) && matches(&leader)).then_some(leader)
         }
 
-        fn members(&self, group: i32) -> Vec<Process> {
+        fn members(&self, group: i32, limit: usize) -> Vec<Process> {
             let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64;
             let uptime = bounded(Path::new("/proc/uptime"), 128)
@@ -844,7 +906,7 @@ mod platform {
             for pid in entries.flatten().filter_map(|e| number(&e.file_name())).filter(|&pid| pid > 0) {
                 if let Some(p) = stat(pid, uptime, hz, page).filter(|p| p.group == group) {
                     matched.insert(pid, p);
-                    if matched.len() > MAX_PROCESSES {
+                    if matched.len() > limit {
                         matched.pop_last();
                     }
                 }
@@ -859,6 +921,14 @@ mod platform {
             }
             let args = bytes[..bytes.len() - 1].split(|&b| b == 0).map(visible_arg).map(String::from_utf8_lossy).collect::<Vec<_>>();
             Some(args.join(" "))
+        }
+
+        fn missing_follow(&self, process: &Process) -> Option<PathBuf> {
+            let proc = proc_path(process.pid);
+            let bytes = bounded(&proc.join("cmdline"), MAX_COMMAND_BYTES)?;
+            let bytes = bytes.strip_suffix(&[0])?;
+            let path = missing_tail_path(bytes.split(|&b| b == 0), || fs::read_link(proc.join("cwd")).ok())?;
+            matches(process).then_some(path)
         }
 
         fn writable_files(&self, process: &Process) -> Vec<(PathBuf, Identity)> {
@@ -931,7 +1001,7 @@ mod tests {
             }
             Some(leader)
         }
-        fn members(&self, _: i32) -> Vec<Process> {
+        fn members(&self, _: i32, _: usize) -> Vec<Process> {
             self.scans.set(self.scans.get() + 1);
             self.members.clone()
         }
@@ -946,7 +1016,31 @@ mod tests {
     }
 
     fn process(pid: i32, parent: i32, group: i32) -> Process {
-        Process { pid, ppid: parent, group, started: 1230, elapsed_ms: 1000, cpu_ms: 100.0, rss_bytes: 4096, name: "worker".into() }
+        Process {
+            pid,
+            ppid: parent,
+            group,
+            live: true,
+            started: 1230,
+            elapsed_ms: 1000,
+            cpu_ms: 100.0,
+            rss_bytes: 4096,
+            name: "worker".into(),
+        }
+    }
+
+    #[test]
+    fn reports_a_missing_tail_follow_target_relative_to_the_process_cwd() {
+        let cwd = tempfile::tempdir().unwrap();
+        let missing = PathBuf::from("build output.log");
+        let argv: &[&[u8]] = &[b"/usr/bin/tail", b"-n", b"+1", b"--follow=name", b"--retry", b"build output.log"];
+        let check = |argv: &[&[u8]]| missing_tail_path(argv.iter().copied(), || Some(cwd.path().to_owned()));
+        assert_eq!(check(argv), Some(missing.clone()));
+        assert_eq!(check(&[b"tail", b"-F", b"--", b"-log"]), Some(PathBuf::from("-log")));
+        assert_eq!(check(&[b"tail", b"--", b"-F", b"build output.log"]), None);
+        assert_eq!(check(&[b"other", b"-F", b"build output.log"]), None);
+        fs::write(cwd.path().join(missing), "data").unwrap();
+        assert_eq!(check(argv), None);
     }
 
     fn labeled(path: &Path) -> String {
@@ -1281,6 +1375,7 @@ mod platform {
             pid,
             ppid: bsd.pbi_ppid as i32,
             group: bsd.pbi_pgid as i32,
+            live: bsd.pbi_status != 5, // SZOMB
             started,
             elapsed_ms,
             cpu_ms: (data.ptinfo.pti_total_user as f64 + data.ptinfo.pti_total_system as f64) / 1_000_000.0,
@@ -1337,18 +1432,35 @@ mod platform {
             ((marked_arg || env_owns(env, marker)) && matches(&leader)).then_some(leader)
         }
 
-        fn members(&self, group: i32) -> Vec<Process> {
-            let mut pids = [0i32; MAX_PROCESSES * 4];
-            let size = size_of_val(&pids) as i32;
+        fn members(&self, group: i32, limit: usize) -> Vec<Process> {
+            let mut pids = vec![0i32; limit.saturating_mul(4).min(65536)];
+            let size = size_of_val(pids.as_slice()) as i32;
             let count = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group as u32, pids.as_mut_ptr().cast(), size) };
             let count = count.clamp(0, size) as usize / size_of::<i32>();
             pids[..count].sort_unstable();
-            pids[..count].iter().copied().filter(|&p| p > 0).filter_map(snapshot).filter(|p| p.group == group).take(MAX_PROCESSES).collect()
+            pids[..count].iter().copied().filter(|&p| p > 0).filter_map(snapshot).filter(|p| p.group == group).take(limit).collect()
         }
 
         fn command(&self, process: &Process) -> Option<String> {
             let bytes = procargs(process.pid)?;
             if matches(process) { mac_argv(&bytes) } else { None }
+        }
+
+        fn missing_follow(&self, process: &Process) -> Option<PathBuf> {
+            let bytes = procargs(process.pid)?;
+            let (argv, _) = mac_procargs(&bytes)?;
+            let path = missing_tail_path(argv.into_iter(), || {
+                let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+                let size = size_of::<libc::proc_vnodepathinfo>() as i32;
+                if unsafe { libc::proc_pidinfo(process.pid, libc::PROC_PIDVNODEPATHINFO, 0, info.as_mut_ptr().cast(), size) } != size {
+                    return None;
+                }
+                let info = unsafe { info.assume_init() };
+                let bytes: Vec<u8> =
+                    info.pvi_cdir.vip_path.as_flattened().iter().copied().take_while(|&b| b != 0).map(|b| b as u8).collect();
+                (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(&bytes)))
+            })?;
+            matches(process).then_some(path)
         }
 
         fn writable_files(&self, process: &Process) -> Vec<(PathBuf, Identity)> {
@@ -1383,7 +1495,7 @@ mod platform {
         fn group_owner(&self, _: i32, _: &str) -> Option<Process> {
             None
         }
-        fn members(&self, _: i32) -> Vec<Process> {
+        fn members(&self, _: i32, _: usize) -> Vec<Process> {
             Vec::new()
         }
         fn command(&self, _: &Process) -> Option<String> {

@@ -2409,6 +2409,9 @@ async fn put_subagent_limits(State(st): State<Arc<HeadState>>, Json(l): Json<api
     if !(1..=1000).contains(&l.idle_check_max_turns) {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "the Keep going turn limit is 1 to 1000 turns".into()));
     }
+    if !(1..=1000).contains(&l.liveness_process_cpu_progress_permille) {
+        return Err(ApiErr(StatusCode::BAD_REQUEST, "the background process CPU progress threshold is 1 to 1000 permille".into()));
+    }
     if !(1..=1000).contains(&l.max_message_hops) {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "a chain of session messages is 1 to 1000 long".into()));
     }
