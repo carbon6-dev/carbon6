@@ -20,6 +20,7 @@ const RERUN: &str = "WIDGET-RERUN";
 const POLICY_V1: &str = "Keep the widget interface stable.";
 const POLICY_V2: &str = "Keep widget adapters separate.";
 const CI_CAPABILITY: &str = "check CI";
+const CI_DESCRIPTION: &str = "Observe CI for example-org/product.\nInspect the check named \"widget\" and leave `{{date}}` unchanged.";
 const OTHER_CAPABILITY: &str = "inspect widget";
 const CI_COMMAND_PATTERN: &str = "gh run view";
 
@@ -84,7 +85,7 @@ fn contract_edit(expected_version: u64, rule: &str) -> Value {
     json!({"expected_version": expected_version, "contract": {
         "architecture_rules": [{"value": rule}],
         "capabilities": [{"value": {
-            "name": CI_CAPABILITY, "description": "Observe synthetic CI",
+            "name": CI_CAPABILITY, "description": CI_DESCRIPTION,
             "location": {"kind": "template", "name": "ci-observer"},
             "command_patterns": [CI_COMMAND_PATTERN],
             "inputs": {"type": "object", "properties": {"part": {"type": "string"}}, "required": ["part"], "additionalProperties": false},
@@ -380,6 +381,7 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
             _ => None,
         })
         .unwrap();
+    assert!(first_message.contains(CI_DESCRIPTION), "missing verbatim procedure: {first_message}");
     for value in ["example.test/synthetic/caller-widget", "feature/widget-context", caller_sha.as_str(), caller_note] {
         assert!(first_message.contains(value), "missing caller context {value}: {first_message}");
     }

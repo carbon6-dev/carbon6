@@ -96,10 +96,11 @@ pub fn check(templates: &[api::Template]) -> anyhow::Result<()> {
 pub fn fill(prompt: &str, input: &str, target: &str) -> String {
     let now = chrono::Local::now();
     prompt
-        .replace("{{input}}", input)
         .replace("{{target}}", target)
         .replace("{{date}}", &now.format("%Y-%m-%d").to_string())
         .replace("{{time}}", &now.format("%H:%M").to_string())
+        // Input is opaque; a procedure may contain literal template tokens.
+        .replace("{{input}}", input)
 }
 
 /// Starts the template `name`: a session per target. `labels` are added to
@@ -135,6 +136,7 @@ pub async fn run_for_session(
     realm: &str,
     session: &crate::store::SessionRow,
 ) -> anyhow::Result<api::TemplateRun> {
+    crate::project_contract::guard_runner_template(st, session, realm, name).await?;
     start(st, name, input, labels, realm, None, Some(session)).await
 }
 
@@ -382,6 +384,9 @@ pub async fn start_subagent(
 ) -> anyhow::Result<(api::Session, api::RemoteSubagent)> {
     let name = req.template;
     let realm = parent.realm.clone();
+    if req.capability.is_none() {
+        crate::project_contract::guard_runner_template(st, parent, &realm, name).await?;
+    }
     let Some((t, layer)) = templates_in(st, &realm, None).await?.into_iter().find(|(t, _)| t.name == name) else {
         return Err(not_found(format!("no template named {name:?}; {}", agent_list(st, &realm).await)));
     };

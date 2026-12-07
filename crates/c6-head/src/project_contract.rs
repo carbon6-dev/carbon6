@@ -362,11 +362,13 @@ pub(crate) fn caller_context(session: &crate::store::SessionRow, project: &str, 
     let field = |name| worker[name].as_str().filter(|s| !s.is_empty());
     let origin = field("origin");
     let repo_label = Some(session.repo.as_str()).filter(|s| !s.is_empty());
+    // The worker normalizes origin even when the session has no repo label.
+    let repository = origin.or(repo_label);
     json!({
         "session_id":session.id,"session_title":session.title,
         "worker_id":session.worker_id,"worker":if session.worker_name.is_empty() { &session.worker_id } else { &session.worker_name },
         "cwd":field("cwd").unwrap_or(&session.cwd),
-        "repository":origin.or(repo_label),"repo_label":repo_label,"origin":origin,
+        "repository":repository,"repo_label":repo_label,"origin":origin,
         "branch":field("branch"),"sha":field("sha"),
         "project_id":project,"project_name":project_name,
     })
@@ -433,6 +435,39 @@ pub(crate) async fn running_capabilities(st: &HeadState, origin: &crate::store::
     Ok(names)
 }
 
+const RUNNER_RECURSION_ERROR: &str = "you are this capability's runner; perform the procedure here";
+
+pub(crate) async fn guard_runner_template(
+    st: &HeadState,
+    session: &crate::store::SessionRow,
+    realm: &str,
+    template: &str,
+) -> anyhow::Result<()> {
+    // Use the persisted delegation and run snapshot, not editable labels or
+    // the current contract. Worker/folder runs have a synthetic remote_template.
+    if !template.is_empty()
+        && session.realm == realm
+        && session.remote_template == template
+        && let Some(parent_id) = &session.parent_id
+    {
+        let run: Option<(String, String)> =
+            sqlx::query_as("SELECT capability, contract FROM project_capability_runs WHERE parent_id = ? AND child_id = ?")
+                .bind(parent_id)
+                .bind(&session.id)
+                .fetch_optional(&st.store.pool)
+                .await?;
+        if let Some((name, snapshot)) = run {
+            let contract: ProjectContract = serde_json::from_str(&snapshot)?;
+            if contract.content.capabilities.iter().any(|item| {
+                item.value.name == name && matches!(&item.value.location, CapabilityLocation::Template { name } if name == template)
+            }) {
+                return Err(bad_request(RUNNER_RECURSION_ERROR));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn filter_spec(st: &HeadState, realm: &str, spec: &mut c6_proto::CreateSession, snapshot: &str) -> anyhow::Result<()> {
     let mut contract: ProjectContract = serde_json::from_str(snapshot)?;
     contract.content.capabilities.retain(|c| !spec.running_capabilities.contains(&c.value.name));
@@ -475,7 +510,7 @@ pub(crate) async fn capability_at(
     }
     let name = p["name"].as_str().unwrap_or_default();
     if running.iter().any(|running| running == name) {
-        return Err(bad_request(format!("you are running the '{name}' capability; perform it directly")));
+        return Err(bad_request(RUNNER_RECURSION_ERROR));
     }
     let cap = contract.content.capabilities.iter().find(|c| c.value.name == name).ok_or_else(|| not_found("no such project capability"))?;
     let (input, notes, rerun) = invocation_inputs(&cap.value.inputs, p.get("input"))?;
@@ -512,16 +547,14 @@ pub(crate) async fn capability_at(
         CapabilityLocation::Template { name } => name.as_str(),
         _ => "project-capability",
     };
-    let input = json!({"capability":name,"input":input,
-        "result_schema":cap.value.result_schema,
-        "result_statuses":["queued","running","infrastructure-failed","product-failed","skipped","unknown","succeeded"]});
+    let invocation = runner_invocation(&cap.value, contract.version, &input);
     let run_id = uuid::Uuid::now_v7().to_string();
     let template_prompt = crate::prompts::get(st, "project.capability", &session.realm).await;
     let context_prompt = crate::prompts::get(st, "project.capability_caller_context", &session.realm).await;
     let runner_prompt = crate::prompts::get(st, "project.capability_runner", &session.realm).await;
     let prompt = format!(
         "{}\n\n{}\n\n{}",
-        c6_api::prompts::fill(&template_prompt, &[("invocation", &input.to_string())]),
+        c6_api::prompts::fill(&template_prompt, &[("invocation", &invocation)]),
         c6_api::prompts::fill(&context_prompt, &[("context", &context.to_string()), ("notes", &notes.to_string())]),
         c6_api::prompts::fill(&runner_prompt, &[("capability", name)]),
     );
@@ -565,6 +598,14 @@ pub(crate) async fn capability_at(
         Err(error) => Ok(json!({"status":CapabilityStatus::InfrastructureFailed,"caller_context":context,
             "details":{"error":error.to_string()}})),
     }
+}
+
+fn runner_invocation(cap: &Capability, version: u64, input: &Value) -> String {
+    let payload = json!({"capability":cap.name,"location":cap.location,"contract_version":version,"input":input,
+        "result_schema":cap.result_schema,
+        "result_statuses":["queued","running","infrastructure-failed","product-failed","skipped","unknown","succeeded"]});
+    // Keep the procedure verbatim (including newlines, quotes and code), not as an escaped JSON string.
+    format!("{payload}\n\n{}", cap.description)
 }
 
 async fn reuse_result(st: &HeadState, session: &crate::store::SessionRow, run: &str, age_ms: i64) -> anyhow::Result<Value> {
@@ -724,6 +765,32 @@ fn parse_result(text: &str, schema: &Value) -> CapabilityResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_opening_message_keeps_procedure_verbatim_with_invocation_metadata() {
+        let procedure = "Read CI for example-org/product.\nInspect \"widget\" and preserve `{{date}}`.";
+        let cap = Capability {
+            name: "check CI".into(),
+            description: procedure.into(),
+            location: CapabilityLocation::Template { name: "infra-tools".into() },
+            inputs: json!({"type":"object"}),
+            result_schema: json!({"type":"object"}),
+            trigger_phrases: vec![],
+            command_patterns: vec![],
+        };
+        let invocation = runner_invocation(&cap, 4, &json!({"branch":"main"}));
+        let message = crate::templates::subagent_prompt("Setup.\n\n{{input}}", &invocation, "example");
+        assert!(message.contains(procedure));
+        let payload: Value = serde_json::from_str(message.lines().nth(2).unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "capability":"check CI","location":{"kind":"template","name":"infra-tools"},"contract_version":4,
+                "input":{"branch":"main"},"result_schema":{"type":"object"},
+                "result_statuses":["queued","running","infrastructure-failed","product-failed","skipped","unknown","succeeded"]
+            })
+        );
+    }
 
     #[test]
     fn worker_projection_omits_topology_default_but_preserves_contract() {

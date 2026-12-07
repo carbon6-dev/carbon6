@@ -76,8 +76,8 @@ pub const DEFAULTS: &[Prompt] = &[
     },
     Prompt {
         name: "project.capability",
-        description: "A declared capability's task and structured result instructions. Substitution: {{invocation}}.",
-        default: "Run the project's declared capability with these inputs and result schema:\n{{invocation}}\n\nReturn your final result as a JSON object with status and details. Do not claim success without evidence.",
+        description: "A declared capability's procedure and structured result instructions. Substitution: {{invocation}} (JSON with capability, location, contract version, inputs, result schema and statuses, followed by the verbatim description).",
+        default: "You are this capability's runner in its declared location. The description after the invocation JSON is your procedure; perform it here directly.\n\n{{invocation}}\n\nReturn your final result as a JSON object with status and details. Do not claim success without evidence.",
     },
     Prompt {
         name: "project.capability_caller_context",

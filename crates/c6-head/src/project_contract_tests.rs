@@ -109,9 +109,12 @@ async fn capability_reuses_an_active_or_completed_run_only_for_matching_recent_i
     let (_dir, head, _mock, _work) = routing_fixture().await;
     let st = &head.state;
     let (project, _) = ci_run_fixture(st).await;
-    let parent = st.store.session("session").await.unwrap().unwrap();
+    let mut parent = st.store.session("session").await.unwrap().unwrap();
+    parent.repo.clear();
     let checkout = json!({"cwd":"/work/product","origin":"github.com/example-org/product","branch":"main","sha":"abc"});
     let context = contract::caller_context(&parent, &project, "Widget", &checkout);
+    assert_eq!(context["repository"], checkout["origin"]);
+    assert!(context["repo_label"].is_null());
     assert_eq!(context["repository"], "github.com/example-org/product");
     assert_eq!(context["session_id"], "session");
     assert_eq!(context["project_id"], project);
@@ -211,13 +214,46 @@ async fn capability_run_scope_hides_its_own_capability_and_rejects_reentry() {
             let err = contract::capability(st, &row, &json!({"name":CI_CAPABILITY,"input":{}})).await.unwrap_err();
             assert!(
                 matches!(err.downcast_ref::<UserError>(), Some(UserError::BadRequest(message))
-                    if message == "you are running the 'check CI' capability; perform it directly"),
+                    if message == "you are this capability's runner; perform the procedure here"),
                 "{id}: {err:#}"
             );
         }
     }
     assert_eq!((session_count().await.unwrap(), run_count().await.unwrap()), before);
     assert_eq!(contract::for_session(st, CI_CHILD).await.unwrap(), Some((project_id, accepted)));
+    head.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn capability_runner_cannot_relaunch_its_own_template_through_either_tool_route() {
+    let (_dir, head, _mock, _work) = routing_fixture().await;
+    let st = &head.state;
+    ci_run_fixture(st).await;
+    let worker = c6_core::WorkerId::new();
+    sqlx::query("UPDATE sessions SET worker_id = ? WHERE id = ?")
+        .bind(worker.to_string())
+        .bind(CI_CHILD)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+
+    // template_start and TemplateStart share the first RPC; Task(template=...)
+    // uses the second one. No model, online worker, or template is needed.
+    for method in ["session.template_start", "session.subagent_start"] {
+        for template in [CI_CHILD, "infra-tools"] {
+            let params = json!({"session_id":CI_CHILD,"template":template,"call_id":"ci-retry","prompt":"Check CI again"});
+            let error = crate::fabric::handle(st, worker, method, params).await.unwrap_err();
+            if template == CI_CHILD {
+                assert!(
+                    matches!(error.downcast_ref::<UserError>(), Some(UserError::BadRequest(message))
+                    if message == "you are this capability's runner; perform the procedure here"),
+                    "{method}: {error:#}"
+                );
+            } else {
+                assert!(error.to_string().contains("no template named"), "{method}: {error:#}");
+            }
+        }
+    }
     head.shutdown().await.unwrap();
 }
 

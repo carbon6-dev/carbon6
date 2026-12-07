@@ -10505,6 +10505,12 @@ const CAPABILITY_GIT_QUERIES: [&[&str]; 3] =
     [&["remote", "get-url", "origin"], &["symbolic-ref", "--quiet", "HEAD"], &["rev-parse", "--verify", "HEAD"]];
 const CAPABILITY_CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn capability_git_args(query: &'static [&'static str]) -> impl Iterator<Item = &'static str> {
+    // The worker can read checkouts owned by another account. Do not let
+    // their repository config run an fsmonitor hook during these probes.
+    ["-c", "safe.directory=*", "-c", "core.fsmonitor=false"].into_iter().chain(query.iter().copied())
+}
+
 async fn capability_caller_context(tools: Option<&SessionTools>) -> serde_json::Value {
     let cwd = tools.map(SessionTools::cwd);
     let mut git = [String::new(), String::new(), String::new()];
@@ -10513,8 +10519,9 @@ async fn capability_caller_context(tools: Option<&SessionTools>) -> serde_json::
             // Run all lookups in one SSH call; frame missing values as empty
             // fields. Never probe the worker's own filesystem as a fallback.
             let mut script = format!("cd {} && {{\n", c6_tools::remote::quote(&cwd.to_string_lossy()));
-            for args in CAPABILITY_GIT_QUERIES {
-                script.push_str(&format!("value=$(git {} 2>/dev/null) || value=; printf '%s\\000' \"$value\"\n", args.join(" ")));
+            for query in CAPABILITY_GIT_QUERIES {
+                let args = capability_git_args(query).map(c6_tools::remote::quote).collect::<Vec<_>>().join(" ");
+                script.push_str(&format!("value=$(git {args} 2>/dev/null) || value=; printf '%s\\000' \"$value\"\n"));
             }
             script.push('}');
             if let Ok((0, stdout, _)) = ssh.run(&script, b"", CAPABILITY_CONTEXT_TIMEOUT).await {
@@ -10530,7 +10537,7 @@ async fn capability_caller_context(tools: Option<&SessionTools>) -> serde_json::
             let read = |args: &'static [&'static str]| async move {
                 let out = c6_tools::process::session_command("git")
                     .current_dir(cwd)
-                    .args(args)
+                    .args(capability_git_args(args))
                     .stdin(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .kill_on_drop(true)
@@ -10594,6 +10601,59 @@ fn capability_origin(raw: &str) -> Option<String> {
 mod capability_context_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn read_only_git_probes_allow_other_owners_and_disable_fsmonitor() {
+        let actual = CAPABILITY_GIT_QUERIES.map(|query| capability_git_args(query).collect::<Vec<_>>());
+        assert_eq!(
+            actual,
+            [
+                vec!["-c", "safe.directory=*", "-c", "core.fsmonitor=false", "remote", "get-url", "origin"],
+                vec!["-c", "safe.directory=*", "-c", "core.fsmonitor=false", "symbolic-ref", "--quiet", "HEAD"],
+                vec!["-c", "safe.directory=*", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "HEAD"],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn git_probe_can_read_a_checkout_with_simulated_dubious_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("checkout");
+        let global = tmp.path().join("gitconfig");
+        std::fs::write(&global, "[safe]\n\tdirectory =\n").unwrap();
+        let git = || {
+            let mut command = c6_tools::process::session_command("git");
+            command
+                .current_dir(tmp.path())
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env_remove("GIT_TEST_ASSUME_DIFFERENT_OWNER")
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("LC_ALL", "C");
+            command
+        };
+        let output = git().args(["init", "--template=", "checkout"]).output().await.unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let origin = "https://example.test/example-org/product.git";
+        let output = git().current_dir(&repo).args(["remote", "add", "origin", origin]).output().await.unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+        let probe = || {
+            let mut command = git();
+            command.current_dir(&repo).env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+            command
+        };
+        let baseline = probe().args(["rev-parse", "--show-toplevel"]).output().await.unwrap();
+        if baseline.status.success() {
+            // Some Git versions ignore the simulation; the argv test still applies.
+            return;
+        }
+        assert!(String::from_utf8_lossy(&baseline.stderr).contains("dubious ownership"));
+        let trusted = probe().args(capability_git_args(CAPABILITY_GIT_QUERIES[0])).output().await.unwrap();
+        assert!(trusted.status.success(), "{}", String::from_utf8_lossy(&trusted.stderr));
+        assert_eq!(String::from_utf8_lossy(&trusted.stdout).trim(), origin);
+    }
 
     #[test]
     fn origin_strips_url_credentials_and_drops_ambiguous_transports() {
