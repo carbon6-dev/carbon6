@@ -720,6 +720,7 @@ mod tests {
             roles: Default::default(),
             checks: vec!["Synthetic queue wait".into()],
             lessons: vec![],
+            idle_liveness: None,
             project: None,
             contrast: None,
         }

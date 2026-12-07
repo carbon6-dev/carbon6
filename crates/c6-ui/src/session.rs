@@ -7907,7 +7907,9 @@ fn Composer(
                 // The goal it works toward (docs/goals.md), and what you noted
                 // to send once it's done (docs/capture.md §4).
                 {(!inline).then(|| view! { <crate::goal::GoalStrip session=id.get_value() /> })}
-                {(!inline).then(|| view! { <crate::goal::KeepGoingStrip session=id.get_value() /> })}
+                {(!inline && wake.is_none()).then(|| view! {
+                    <Show when=move || !archived.get()><crate::goal::KeepGoingStrip session=id.get_value() /></Show>
+                })}
                 {(!inline).then(|| view! { <crate::capture::UpNext session=id.get_value() running=running /> })}
                 {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
                 <For each=move || { shift_offer.get().flatten().into_iter().filter(|_| !disabled.get()).collect::<Vec<_>>() }

@@ -728,6 +728,7 @@ mod tests {
             roles: Default::default(),
             checks: vec!["Review queue".into()],
             lessons: vec![],
+            idle_liveness: None,
             project: None,
             contrast: None,
         };

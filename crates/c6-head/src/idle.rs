@@ -113,7 +113,7 @@ fn subscribed(events: &[SessionEvent]) -> bool {
     };
     let id = format!("subscription:{}", result.call_id);
     !events[i + 1..].iter().any(|event| match &event.kind {
-        Some(Kind::NoticeQueued(n)) => n.command_id == id,
+        Some(Kind::NoticeQueued(n)) => n.command_id == id || n.task_notice.as_ref().is_some_and(|notice| notice.wait_command_id == id),
         Some(Kind::User(u)) => u.command_id == id,
         _ => false,
     })
@@ -220,22 +220,40 @@ async fn attached_objective(st: &HeadState, id: &str) -> anyhow::Result<Option<S
     Ok(crate::work::title_and_goal(st, &work).await.map(|(_, done)| done).filter(|done| !done.trim().is_empty()))
 }
 
+async fn close_snapshot_interval(st: &HeadState, s: &SessionRow, old: &Idle, now: i64) -> anyhow::Result<()> {
+    // The turn can settle and open a check while this observer waits for a
+    // writer. An older running/disabled snapshot must not close that interval.
+    sqlx::query(
+        "UPDATE session_idle_intervals SET ended_at = MAX(started_at, ?2) WHERE session_id = ?1 AND ended_at IS NULL \
+         AND EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND last_seq = ?3 AND ownership_epoch = ?4 AND worker_id = ?5) \
+         AND EXISTS(SELECT 1 FROM session_idle WHERE session_id = ?1 AND generation = ?6 AND checked_seq = ?7)",
+    )
+    .bind(&s.id)
+    .bind(now)
+    .bind(s.last_seq)
+    .bind(s.ownership_epoch)
+    .bind(&s.worker_id)
+    .bind(old.generation)
+    .bind(old.checked_seq)
+    .execute(st.store.pool())
+    .await?;
+    Ok(())
+}
+
 async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
     let Some(s) = st.store.session(id).await? else { return Ok(()) };
     let old = row(st, id).await?;
     let goal_active = crate::goals::get(st, id).await?.is_some_and(|g| g.state == "active");
     if !eligible(&s) || s.status != "idle" || goal_active {
-        if old.is_some() {
-            let mut db = st.store.pool().acquire().await?;
-            interval(&mut db, id, None, now).await?;
+        if let Some(old) = &old {
+            close_snapshot_interval(st, &s, old, now).await?;
         }
         return Ok(());
     }
     let topology = crate::sessions::topology_for_role_models(st, &s).await?;
     if !old.as_ref().and_then(|r| r.enabled).unwrap_or_else(|| topology.as_ref().is_some_and(|t| t.autonomous)) {
-        if old.is_some() {
-            let mut db = st.store.pool().acquire().await?;
-            interval(&mut db, id, None, now).await?;
+        if let Some(old) = &old {
+            close_snapshot_interval(st, &s, old, now).await?;
         }
         return Ok(());
     }
@@ -563,6 +581,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn process_receipt_settles_only_its_own_subscription() {
+        let mut events = vec![SessionEvent {
+            kind: Some(Kind::ToolResult(c6_proto::ToolResult {
+                tool: "wait_for".into(),
+                call_id: "fixture-wait".into(),
+                output: c6_tools::subscriptions::WAIT_ACCEPTED.into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }];
+        assert!(subscribed(&events));
+        events.push(SessionEvent {
+            kind: Some(Kind::NoticeQueued(c6_proto::NoticeQueued {
+                command_id: "liveness:fixture".into(),
+                task_notice: Some(c6_proto::TaskNotice { wait_command_id: "subscription:other".into(), ..Default::default() }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert!(subscribed(&events));
+        let Some(Kind::NoticeQueued(notice)) = events.last_mut().unwrap().kind.as_mut() else { unreachable!() };
+        notice.task_notice.as_mut().unwrap().wait_command_id = "subscription:fixture-wait".into();
+        assert!(!subscribed(&events));
+    }
+
+    #[test]
     fn repeated_left_and_the_turn_budget_stop_continuations() {
         assert!(matches!(next("continue", &Idle::default(), "Fix the test", 2), Next::Continue));
         let old = Idle { turns: 1, left_to_do: "Fix the test".into(), ..Idle::default() };
@@ -578,6 +622,24 @@ mod tests {
         assert!(matches!(next("needs_you", &state, "confirm scope", 1), Next::Card));
         state.card_requested = true;
         assert!(matches!(next("needs_you", &state, "confirm scope", 1), Next::Stop(why) if why.contains("decision card")));
+    }
+
+    #[tokio::test]
+    async fn an_old_observer_cannot_close_a_new_checks_interval() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let s = st.store.session("session").await.unwrap().unwrap();
+        sqlx::query("INSERT INTO session_idle (session_id, enabled) VALUES ('session', 1)").execute(st.store.pool()).await.unwrap();
+        let old = row(st, "session").await.unwrap().unwrap();
+        let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE session_idle SET checked_seq = checked_seq + 1 WHERE session_id = 'session'").execute(&mut *tx).await.unwrap();
+        interval(&mut tx, "session", Some("no_work_in_flight"), 20).await.unwrap();
+        tx.commit().await.unwrap();
+        close_snapshot_interval(st, &s, &old, 10).await.unwrap();
+        assert!(metrics(st, Some("session")).await.unwrap()[0]["intervals"][0]["ended_at"].is_null());
+        let current = row(st, "session").await.unwrap().unwrap();
+        close_snapshot_interval(st, &s, &current, 25).await.unwrap();
+        assert_eq!(metrics(st, Some("session")).await.unwrap()[0]["intervals"][0]["ended_at"], 25);
     }
 
     #[tokio::test]

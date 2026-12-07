@@ -1547,7 +1547,7 @@ async fn a_user_nudge_while_the_idle_check_is_pending_counts_one_miss() {
         .unwrap()
         .iter()
         .find(|r| r["reason"] == "no_work_in_flight" && r["ended_at"].is_null())
-        .expect("the check's no-work interval to be open");
+        .unwrap_or_else(|| panic!("the check's no-work interval to be open: {before}"));
     let floor = env.events(&id).await.last().unwrap().seq;
     let response = env.http.post(format!("{}/sessions/{id}/messages", env.api)).json(&json!({"text": nudge})).send().await.unwrap();
     assert!(response.status().is_success(), "sending user nudge: {}", response.text().await.unwrap());
