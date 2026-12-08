@@ -20,7 +20,8 @@ const RERUN: &str = "WIDGET-RERUN";
 const POLICY_V1: &str = "Keep the widget interface stable.";
 const POLICY_V2: &str = "Keep widget adapters separate.";
 const CI_CAPABILITY: &str = "check CI";
-const CI_DESCRIPTION: &str = "Observe CI for example-org/product.\nInspect the check named \"widget\" and leave `{{date}}` unchanged.";
+const CI_DESCRIPTION: &str =
+    "Observe CI for example-org/product.\nInspect the check named \"widget\" and leave `{{date}} {{time}} {{target}} {{input}}` unchanged.";
 const OTHER_CAPABILITY: &str = "inspect widget";
 const CI_COMMAND_PATTERN: &str = "gh run view";
 
@@ -280,6 +281,13 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     let command = format!("gh() {{ printf '%s\\n' 'synthetic-ci-observed'; }}; {CI_COMMAND_PATTERN}");
     let child_scope = user_prompt_scope(CHILD);
     let child_gate = mock.push_gated_about(&child_scope, Reply::ToolCalls(vec![("bash".into(), json!({"command": command}).to_string())]));
+    for (tool, input) in [
+        ("template_start", json!({"template":"ci-observer"})),
+        ("task", json!({"template":"ci-observer", "description":"retry CI", "prompt":"Retry this procedure"})),
+        ("capability", json!({"name":CI_CAPABILITY, "input":{"part":"widget-panel", "rerun":true}})),
+    ] {
+        mock.push_about(&child_scope, Reply::ToolCalls(vec![(tool.into(), input.to_string())]));
+    }
     mock.push_about(&child_scope, Reply::Text(terminal.to_string()));
     write(&http, &api, Method::POST, &messages_path, json!({"text": LAUNCH})).await;
     let started = tool_result(&completed_turn(&http, &api, &session.id, LAUNCH, &mock).await);
@@ -298,6 +306,16 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     assert!(v2.contains(POLICY_V2) && !v2.contains(POLICY_V1));
     assert!(v2.contains(CI_CAPABILITY) && v2.contains(CI_COMMAND_PATTERN));
 
+    eventually_or(
+        "the gated template child to be running",
+        async || {
+            let child = head.state.store.session(child_id).await.ok()??;
+            (child.status == "running" && mock.requests().iter().any(|request| request["messages"].to_string().contains(&child_scope)))
+                .then_some(())
+        },
+        || mock.log(),
+    )
+    .await;
     mock.push_about(REUSE_ACTIVE, tool_reply(invocation.clone()));
     mock.push_about(REUSE_ACTIVE, Reply::Text("Reused the running observation.".into()));
     write(&http, &api, Method::POST, &messages_path, json!({"text": REUSE_ACTIVE})).await;
@@ -352,6 +370,20 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     assert_eq!(bash_results.len(), 1);
     let (output, is_error) = bash_results[0];
     assert!(!is_error && output.contains("synthetic-ci-observed") && !output.contains("Deferred:"), "{output}");
+    for tool in ["template_start", "task", "capability"] {
+        assert!(
+            child_turn.iter().any(|event| matches!(&event.kind,
+                EventKind::ToolResult { tool: name, output, is_error: true, .. }
+                if name == tool && output.contains("you are this capability's runner; perform the procedure here"))),
+            "{tool} must be refused by the head for the actual runner: {child_turn:#?}"
+        );
+    }
+    let descendants: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE parent_id = ?")
+        .bind(child_id)
+        .fetch_one(head.state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(descendants, 0, "refused retries must not launch another child");
     let (child_spec, _) = worker.journal.load_session(child_id).await.unwrap().unwrap();
     assert_eq!(child_spec.running_capabilities, [CI_CAPABILITY.to_owned()]);
     let effective: ProjectContract = serde_json::from_str(child_spec.project_contract_json.as_deref().unwrap()).unwrap();
@@ -382,6 +414,12 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
         })
         .unwrap();
     assert!(first_message.contains(CI_DESCRIPTION), "missing verbatim procedure: {first_message}");
+    let invocation: Value = first_message.lines().find_map(|line| serde_json::from_str(line).ok()).expect("invocation JSON");
+    assert_eq!(invocation["capability"], CI_CAPABILITY);
+    assert_eq!(invocation["location"], json!({"kind":"template", "name":"ci-observer"}));
+    assert_eq!(invocation["contract_version"], 2);
+    assert_eq!(invocation["input"], json!({"part":"widget-panel"}));
+    assert_eq!(invocation["result_schema"], contract_edit(1, POLICY_V2)["contract"]["capabilities"][0]["value"]["result_schema"]);
     for value in ["example.test/synthetic/caller-widget", "feature/widget-context", caller_sha.as_str(), caller_note] {
         assert!(first_message.contains(value), "missing caller context {value}: {first_message}");
     }

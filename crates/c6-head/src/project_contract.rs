@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn runner_opening_message_keeps_procedure_verbatim_with_invocation_metadata() {
-        let procedure = "Read CI for example-org/product.\nInspect \"widget\" and preserve `{{date}}`.";
+        let procedure = "Read CI for example-org/product.\nInspect \"widget\" and preserve `{{date}} {{time}} {{target}} {{input}}`.";
         let cap = Capability {
             name: "check CI".into(),
             description: procedure.into(),

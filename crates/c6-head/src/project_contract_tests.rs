@@ -229,6 +229,12 @@ async fn capability_runner_cannot_relaunch_its_own_template_through_either_tool_
     let (_dir, head, _mock, _work) = routing_fixture().await;
     let st = &head.state;
     ci_run_fixture(st).await;
+    let counts = || async {
+        let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions").fetch_one(&st.store.pool).await.unwrap();
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM project_capability_runs").fetch_one(&st.store.pool).await.unwrap();
+        (sessions, runs)
+    };
+    let before = counts().await;
     let worker = c6_core::WorkerId::new();
     sqlx::query("UPDATE sessions SET worker_id = ? WHERE id = ?")
         .bind(worker.to_string())
@@ -254,6 +260,7 @@ async fn capability_runner_cannot_relaunch_its_own_template_through_either_tool_
             }
         }
     }
+    assert_eq!(counts().await, before, "refused retries must not create sessions or capability runs");
     head.shutdown().await.unwrap();
 }
 

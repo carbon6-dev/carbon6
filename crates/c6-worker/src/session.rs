@@ -10630,14 +10630,28 @@ mod capability_context_tests {
                 .env_remove("GIT_TEST_ASSUME_DIFFERENT_OWNER")
                 .env("GIT_CONFIG_GLOBAL", &global)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Synthetic fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
+                .env("GIT_COMMITTER_NAME", "Synthetic fixture")
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
                 .env("LC_ALL", "C");
             command
         };
-        let output = git().args(["init", "--template=", "checkout"]).output().await.unwrap();
+        let output = git().args(["init", "--template=", "--initial-branch=feature/ownership", "checkout"]).output().await.unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let origin = "https://example.test/example-org/product.git";
         let output = git().current_dir(&repo).args(["remote", "add", "origin", origin]).output().await.unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output = git()
+            .current_dir(&repo)
+            .args(["-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--no-gpg-sign", "-m", "Synthetic ownership fixture"])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output = git().current_dir(&repo).args(["rev-parse", "--verify", "HEAD"]).output().await.unwrap();
+        assert!(output.status.success());
+        let sha = String::from_utf8(output.stdout).unwrap().trim().to_owned();
 
         let probe = || {
             let mut command = git();
@@ -10645,14 +10659,13 @@ mod capability_context_tests {
             command
         };
         let baseline = probe().args(["rev-parse", "--show-toplevel"]).output().await.unwrap();
-        if baseline.status.success() {
-            // Some Git versions ignore the simulation; the argv test still applies.
-            return;
-        }
+        assert!(!baseline.status.success(), "Git must enforce the ownership mismatch for this regression; do not silently skip it");
         assert!(String::from_utf8_lossy(&baseline.stderr).contains("dubious ownership"));
-        let trusted = probe().args(capability_git_args(CAPABILITY_GIT_QUERIES[0])).output().await.unwrap();
-        assert!(trusted.status.success(), "{}", String::from_utf8_lossy(&trusted.stderr));
-        assert_eq!(String::from_utf8_lossy(&trusted.stdout).trim(), origin);
+        for (query, expected) in CAPABILITY_GIT_QUERIES.into_iter().zip([origin, "refs/heads/feature/ownership", sha.as_str()]) {
+            let trusted = probe().args(capability_git_args(query)).output().await.unwrap();
+            assert!(trusted.status.success(), "{}", String::from_utf8_lossy(&trusted.stderr));
+            assert_eq!(String::from_utf8_lossy(&trusted.stdout).trim(), expected);
+        }
     }
 
     #[test]
