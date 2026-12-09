@@ -70,6 +70,10 @@ pub fn watch_sessions(live: LiveFeed, ws: crate::workspace::Workspace, filter: c
                     waiting.update_value(|w| w.retain(|x| *x != s.id));
                 }
                 if (finished || asks) && hidden && enabled() && crate::labels::matches(s, &wanted) {
+                    if s.incognito {
+                        let _ = Notification::new("Incognito session");
+                        continue;
+                    }
                     let opts = NotificationOptions::new();
                     opts.set_body(&format!(
                         "{} on {}",

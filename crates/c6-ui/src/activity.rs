@@ -331,10 +331,10 @@ fn DockItem(s: Session, t: Tracked) -> impl IntoView {
             <span class=dot(s.display_status(), t)></span>
             <Go to=View::session(s.id.clone()) class="min-w-0 flex-1" title="Open (⌘/Ctrl-click: new tile if not already open)">
                 <div class="flex items-center gap-1.5">
-                    <span class="min-w-0 flex-1 truncate text-sm">{s.title.clone()}</span>
-                    <span class="flex shrink-0 items-center gap-0.5"><crate::aspects::AspectGlyphs s=s.clone() /></span>
+                    <span class="min-w-0 flex-1 truncate text-sm">{if s.incognito { "Incognito session".to_owned() } else { s.title.clone() }}</span>
+                    {(!s.incognito).then(|| view! { <span class="flex shrink-0 items-center gap-0.5"><crate::aspects::AspectGlyphs s=s.clone() /></span> })}
                 </div>
-                <div title=s.on_head.then_some(api::HEAD_TITLE) class="truncate text-[11px] text-muted">{format!("{} · {}", what(s.display_status(), t), worker)}</div>
+                {(!s.incognito).then(|| view! { <div title=s.on_head.then_some(api::HEAD_TITLE) class="truncate text-[11px] text-muted">{format!("{} · {}", what(s.display_status(), t), worker)}</div> })}
             </Go>
             {move || number.get().map(tile_badge)}
             {dismissable.then(|| {
@@ -408,9 +408,9 @@ fn InboxRow(s: Session, t: Tracked) -> impl IntoView {
         <div class="flex items-center gap-3 px-4 py-3">
             <span class=dot(s.display_status(), t)></span>
             <Go to=View::session(s.id.clone()) class="min-w-0 flex-1">
-                <div class="truncate font-medium">{s.title.clone()}</div>
-                <div title=s.on_head.then_some(api::HEAD_TITLE) class="truncate text-xs text-muted">{format!("{} · {} · {}", what(s.display_status(), t), worker, ago(now_ms() - s.updated_at))}</div>
-                {(!s.labels.is_empty() || !crate::labels::shown_auto(&s.auto_labels).is_empty()).then(|| view! {
+                <div class="truncate font-medium">{if s.incognito { "Incognito session".to_owned() } else { s.title.clone() }}</div>
+                {(!s.incognito).then(|| view! { <div title=s.on_head.then_some(api::HEAD_TITLE) class="truncate text-xs text-muted">{format!("{} · {} · {}", what(s.display_status(), t), worker, ago(now_ms() - s.updated_at))}</div> })}
+                {(!s.incognito && (!s.labels.is_empty() || !crate::labels::shown_auto(&s.auto_labels).is_empty())).then(|| view! {
                     <div class="mt-1 flex flex-wrap gap-1 [overflow-wrap:anywhere]">
                         {crate::labels::shown_auto(&s.auto_labels).into_iter().map(|l| view! { <crate::labels::LabelChip label=l auto=true stay=true /> }).collect_view()}
                         {s.labels.iter().cloned().map(|l| view! { <crate::labels::LabelChip label=l stay=true /> }).collect_view()}
@@ -451,7 +451,11 @@ pub fn MissionPage() -> impl IntoView {
             {move || ids.with(Vec::is_empty).then(|| view! { <p class="text-sm text-muted">"No sessions with these labels."</p> })}
             <div class="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(min(20rem,100%),1fr))]">
                 <For each=move || ids.get() key=|id| id.clone() let:id>
-                    <MissionCard id />
+                    {if live.session(&id).is_some_and(|s| s.incognito) {
+                        view! { <Go to=View::session(id) class="rounded-lg border px-3 py-2 text-sm hover:underline">"Incognito session"</Go> }.into_any()
+                    } else {
+                        view! { <MissionCard id /> }.into_any()
+                    }}
                 </For>
             </div>
         </main>

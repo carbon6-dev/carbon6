@@ -5,6 +5,7 @@ use leptos::prelude::*;
 
 mod drafts;
 pub use drafts::attachments as draft_attachments;
+pub use drafts::attachments_until as draft_attachments_until;
 
 /// API links copied by browser views need their origin. Native rendering keeps
 /// the relative address, without calling browser-only window bindings.

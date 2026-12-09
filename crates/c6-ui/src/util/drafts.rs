@@ -275,6 +275,13 @@ async fn write(draft: Draft) -> Result<usize, JsValue> {
 /// The same per-place key as text drafts, captured before asynchronous work
 /// can run in a different page/realm. `None` is an explicitly unsaved form.
 pub fn attachments(key: Option<&str>) -> (RwSignal<Vec<AttachmentUpload>>, RwSignal<Option<String>>, RwSignal<bool>) {
+    attachments_until(key, None)
+}
+
+pub fn attachments_until(
+    key: Option<&str>,
+    private: Option<RwSignal<bool>>,
+) -> (RwSignal<Vec<AttachmentUpload>>, RwSignal<Option<String>>, RwSignal<bool>) {
     let uploads = RwSignal::new(Vec::<AttachmentUpload>::new());
     let note = RwSignal::new(None);
     let ready = RwSignal::new(key.is_none());
@@ -288,6 +295,10 @@ pub fn attachments(key: Option<&str>) -> (RwSignal<Vec<AttachmentUpload>>, RwSig
     leptos::task::spawn_local(async move {
         let loaded = load(&restore_key).await;
         if uploads.is_disposed() {
+            return;
+        }
+        if private.is_some_and(|p| p.get_untracked()) {
+            ready.set(true);
             return;
         }
         match loaded {
@@ -304,7 +315,7 @@ pub fn attachments(key: Option<&str>) -> (RwSignal<Vec<AttachmentUpload>>, RwSig
         ready.set(true);
     });
     Effect::new(move || {
-        if !ready.get() {
+        if private.is_some_and(|p| p.get()) || !ready.get() {
             return;
         }
         let files = uploads.get();

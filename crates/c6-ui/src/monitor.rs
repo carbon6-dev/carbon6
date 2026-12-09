@@ -130,7 +130,7 @@ pub fn ActivityPage() -> impl IntoView {
                 <div class="divide-y divide-zinc-100 rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
                     {move || {
                         let rows = get("sessions").as_array().cloned().unwrap_or_default();
-                        if rows.is_empty() {
+                        if rows.is_empty() && get("incognito_running").as_u64().unwrap_or(0) == 0 {
                             return view! { <p class="px-3 py-2 text-sm text-muted">"None."</p> }.into_any();
                         }
                         rows.into_iter().map(|r| view! {
@@ -143,6 +143,9 @@ pub fn ActivityPage() -> impl IntoView {
                             </a>
                         }).collect_view().into_any()
                     }}
+                    <Show when=move || get("incognito_running").as_u64().is_some_and(|count| count > 0)>
+                        <p class="px-3 py-2 text-sm">"Incognito session"</p>
+                    </Show>
                 </div>
             </section>
 

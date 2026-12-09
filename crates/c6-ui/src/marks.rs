@@ -63,6 +63,9 @@ pub fn fill(mark: &str) -> String {
 /// A session's mark: the one it has, or (sessions from before colours) one
 /// from its id.
 pub fn of(s: &Session) -> String {
+    if s.incognito {
+        return "violet/diagonal".into();
+    }
     if m::is_mark(&s.colour) { s.colour.clone() } else { m::hashed(&s.id).to_owned() }
 }
 

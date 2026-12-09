@@ -804,6 +804,10 @@ pub async fn set_archived(id: String, archived: bool) -> Result<(), String> {
     empty(Request::patch(&format!("/api/v1/sessions/{id}")).json(&Body { archived }).map_err(|e| e.to_string())?.send().await).await
 }
 
+pub async fn erase_incognito(id: &str) -> Result<(), String> {
+    empty(Request::post(&format!("/api/v1/sessions/{id}/erase")).send().await).await
+}
+
 pub async fn rename(id: String, title: String) -> Result<(), String> {
     #[derive(Serialize)]
     struct Body {

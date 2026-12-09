@@ -163,9 +163,9 @@ fn Main() -> impl IntoView {
         let presenter = window().location().search().unwrap_or_default().contains("presenter=1");
         return view! { <deck::Present id=id.to_owned() presenter /> }.into_any();
     }
+    util::Notice::provide();
     let ws = workspace::Workspace::restore();
     provide_context(ws);
-    util::Notice::provide();
     session_archive::SessionArchive::provide();
     ws.watch(live);
     notify::watch_sessions(live, ws, labels::use_filter());

@@ -879,6 +879,7 @@ pub(crate) fn SessionMenu(id: String, #[prop(optional)] dismiss: Option<Callback
     let live = api::live();
     let archiver = crate::session_archive::SessionArchive::get();
     let id = StoredValue::new(id);
+    let ws = use_workspace();
     let archive = Callback::new(move |()| {
         archiver.start(id.get_value());
     });
@@ -886,8 +887,12 @@ pub(crate) fn SessionMenu(id: String, #[prop(optional)] dismiss: Option<Callback
     if let Some(d) = dismiss {
         items.push(("Dismiss", d));
     }
-    if live.session(&id.get_value()).is_some_and(|s| s.is_user_session()) {
-        items.push(("Archive", archive));
+    if let Some(s) = live.session(&id.get_value()).filter(Session::is_user_session) {
+        if s.incognito {
+            items.push(("Close and erase", Callback::new(move |()| ws.erase_incognito(id.get_value()))));
+        } else {
+            items.push(("Archive", archive));
+        }
     }
     view! { <crate::util::Menu items row=true label="Session actions" /> }
 }
@@ -1840,6 +1845,8 @@ fn SessionForm(
     let model = RwSignal::new(if seeded_connection.is_some() { seed.model.clone() } else { String::new() });
     let effort = RwSignal::new(if seeded { seed.effort.clone() } else { storage_get("c6.effort").unwrap_or_default() });
     let worktree = RwSignal::new(seed.worktree && seed.ssh.is_none());
+    let incognito = RwSignal::new(false);
+    let private_draft = RwSignal::new(false);
     // A fresh form keeps what you typed until the session starts.
     let saved_draft = !seeded && first_message.is_none();
     let prompt = match first_message {
@@ -1918,7 +1925,7 @@ fn SessionForm(
     let pending = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     // Images and files for the first message: pasted, dropped or picked.
-    let (attachments, draft_note, draft_ready) = crate::util::draft_attachments(saved_draft.then_some("new"));
+    let (attachments, draft_note, draft_ready) = crate::util::draft_attachments_until(saved_draft.then_some("new"), Some(private_draft));
     let picker = NodeRef::<leptos::html::Input>::new();
     let conns = StoredValue::new(connections);
     // Effort only where the connection passes it on to the model.
@@ -2135,7 +2142,9 @@ fn SessionForm(
                 return;
             }
         };
+        let private = incognito.get_untracked();
         let req = CreateSession {
+            incognito: private,
             worker_id,
             cwd: if on_ssh { remote_dir.get_untracked().trim().to_owned() } else { cwd.get_untracked() },
             ssh: on_ssh.then(|| target.clone()),
@@ -2164,18 +2173,19 @@ fn SessionForm(
             realm: Some(start_realm.get_untracked()).filter(|r| !r.is_empty()),
             topology: chosen_topology,
             // "An agent picks" asks for its guess.
-            work: Some(work_pick.get_untracked()).map(|w| if w.is_empty() { "guess".to_owned() } else { w }),
-            work_refs: work_refs.get_value(),
+            work: Some(if private { "none".to_owned() } else { work_pick.get_untracked() })
+                .map(|w| if w.is_empty() { "guess".to_owned() } else { w }),
+            work_refs: if private { Vec::new() } else { work_refs.get_value() },
             // Its to-do, while it still joins that work.
             todo: Some(todo.get_value())
-                .filter(|t| !t.is_empty() && work_pick.get_untracked() == todo_work.get_value())
+                .filter(|t| !private && !t.is_empty() && work_pick.get_untracked() == todo_work.get_value())
                 .and_then(|t| t.split(',').next().map(str::to_owned)),
             todos: Some(todo.get_value())
-                .filter(|t| !t.is_empty() && work_pick.get_untracked() == todo_work.get_value())
+                .filter(|t| !private && !t.is_empty() && work_pick.get_untracked() == todo_work.get_value())
                 .map(|t| t.split(',').skip(1).map(str::to_owned).collect())
                 .unwrap_or_default(),
         };
-        if on_ssh {
+        if on_ssh && !private {
             // Recent targets of this worker, newest first.
             let mut recent = recent_ssh();
             recent.retain(|t| *t != target);
@@ -2185,7 +2195,7 @@ fn SessionForm(
         }
         // A seeded form leaves the main form's defaults alone. Folder history
         // helps work dialogs, but scratch starts must not erase that history.
-        if !seeded {
+        if !seeded && !private {
             storage_set("c6.effort", &effort.get_untracked());
             storage_set("c6.worker", &req.worker_id.to_string());
             if !on_ssh && (!req.cwd.is_empty() || explicit_placement) {
@@ -2205,6 +2215,9 @@ fn SessionForm(
                 // The new session takes the form's tile (Back returns to
                 // the form); from a popup, a tile of its own.
                 Ok(s) => {
+                    if s.incognito {
+                        live.remember_session(s.clone());
+                    }
                     if saved_draft {
                         // Clear storage, not signals: opening the session
                         // disposes this form and its pending render effects.
@@ -2436,7 +2449,22 @@ fn SessionForm(
                         <StartSettingsChip kind=StartSettings::More open=changing pop=chip_pop.clone() />
                     }.into_any(),
                 }}
-                {move || (page && !templates.with(Vec::is_empty)).then(|| view! {
+                <Show when=move || template.with(Option::is_none)>
+                    <label class="inline-flex items-center gap-1 text-xs text-soft"
+                        title="Carbon6 does not keep the transcript; providers and tools may keep their own records">
+                        <input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || incognito.get()
+                            on:change=move |ev| {
+                                let checked = event_target_checked(&ev);
+                                if checked && saved_draft && !private_draft.get_untracked() {
+                                    private_draft.set(true);
+                                    crate::util::forget_draft("new");
+                                }
+                                incognito.set(checked);
+                            } />
+                        "Incognito"
+                    </label>
+                </Show>
+                {move || (page && !incognito.get() && !templates.with(Vec::is_empty)).then(|| view! {
                     <button class=tool aria-haspopup="menu" aria-expanded=move || template_at.with(Option::is_some).to_string() title="Run a template: it sets where and how its sessions run"
                         on:click=move |ev| template_at.set(Some(below(&ev, 320.0)))>
                         "Template" <span class="text-muted">{crate::icons::chevron_down()}</span>
@@ -2591,6 +2619,7 @@ fn SessionForm(
                                 <label class="block min-w-0 text-xs text-muted" title="What you mean to finish that this session serves (docs/work.md)">
                                     "Work"
                                     <select class=format!("mt-1 {INPUT}")
+                                        disabled=move || incognito.get()
                                         prop:value=move || { work_items.track(); quick_projects.track(); work_pick.get() }
                                         on:change=move |ev| work_pick.set(event_target_value(&ev))>
                                         <option value="">"An agent picks (or starts one)"</option>

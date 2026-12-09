@@ -838,6 +838,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
     });
     let liveness_loss = Memo::new(move |_| own_session.with(|s| s.as_ref().and_then(|s| s.liveness_loss.clone())));
     let archived = Signal::derive(move || own_session.get().is_some_and(|s| s.archived));
+    let incognito = Signal::derive(move || own_session.with(|s| s.as_ref().is_some_and(|s| s.incognito)));
     let running = move || {
         liveness_loss.with(Option::is_none)
             && recovery.with(|s| s.as_ref().is_none_or(|s| s.automatic))
@@ -1285,6 +1286,11 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         <Show when=own_strip>
             <SessionStrip chrome />
         </Show>
+        <Show when=move || incognito.get()>
+            <p class="shrink-0 border-b border-violet-500/30 px-3 py-1 text-xs text-soft">
+                <strong>"Incognito"</strong> " · Carbon6 doesn’t keep this transcript. Providers and tools may keep their own records."
+            </p>
+        </Show>
         <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <div class="relative flex min-h-0 flex-1 flex-col">
         // This overlay is outside ScrollBox: refreshing history cannot change
@@ -1416,7 +1422,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
                 });
                 match wake {
                     Some(w) => view! {
-                        <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived error files wake=w recovery=feed.composer />
+                        <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived incognito=incognito.get() error files wake=w recovery=feed.composer />
                     }.into_any(),
                     None => {
                         let row = detail.get().and_then(|d| d.ok()).map(|d| d.session);
@@ -1430,7 +1436,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
                         });
                         view! {
                             <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived error model=choice files subagents=subagents no_claude_code ask recovery=feed.composer header_model=model_disclosure shift_events=events
-                                top_level=top_level.get()
+                                top_level=top_level.get() incognito=incognito.get()
                                 topology_roles=Signal::derive(move || detail.get().and_then(Result::ok).map(|d| d.topology_roles).unwrap_or_default()) />
                         }.into_any()
                     }
@@ -1874,6 +1880,8 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
     let session = move || live.session(&id.get_value()).or_else(|| detail.get().and_then(Result::ok).map(|d| d.session));
     let archive_error = RwSignal::new(None::<String>);
     let archiver = crate::session_archive::SessionArchive::get();
+    let ws = crate::workspace::use_workspace();
+    let ordinary = move || session().is_some_and(|s| !s.incognito);
     // Its catch-up card and folding its finished turns, on or off (kept on
     // the head). The switch moves once the head has it.
     let cards = crate::catchup::cards();
@@ -1898,8 +1906,8 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
     let flag = move |f: fn(&c6_api::SessionViewSettings) -> bool| Signal::derive(move || view_settings.with(|v| v.as_ref().is_some_and(f)));
     let has_topology = move || detail.get().and_then(Result::ok).is_some_and(|d| d.has_topology || !d.topology_roles.is_empty());
     // Your own sessions are renamed; subagents and observed ones aren't.
-    let renamable = move || session().is_some_and(|s| s.parent_id.is_none() && !s.observed);
-    let seeds = move || session().is_some_and(|s| !s.observed && s.instance.is_empty());
+    let renamable = move || session().is_some_and(|s| !s.incognito && s.parent_id.is_none() && !s.observed);
+    let seeds = move || session().is_some_and(|s| !s.incognito && !s.observed && s.instance.is_empty());
     view! {
         <div class="flex flex-col">
             <Show when=renamable>
@@ -1925,8 +1933,10 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
             <button class=MENU_ITEM on:click=move |_| { details.set(true); on_done.run(()) }>
                 "Session details…"<span class=MENU_HINT>"usage, config"</span>
             </button>
-            <crate::details::CopySession session=id.get_value() />
-            <crate::details::CopySession session=id.get_value() link=true />
+            <Show when=ordinary>
+                <crate::details::CopySession session=id.get_value() />
+                <crate::details::CopySession session=id.get_value() link=true />
+            </Show>
             <Show when=seeds>
                 <div class=MENU_RULE></div>
                 <button class=MENU_ITEM
@@ -1936,7 +1946,7 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
                     title="Save this session's worker, folder, model and labels as a template, which agents can start as a remote subagent"
                     on:click=move |_| { as_template.run(()); on_done.run(()) }>"Save as template…"</button>
             </Show>
-            <Show when=move || view_settings.with(Option::is_some)>
+            <Show when=move || ordinary() && view_settings.with(Option::is_some)>
                 <div class=MENU_RULE></div>
                 <Switch on=flag(|v| v.catchup) label="Catch-up" hint="a card when you come back"
                     on_change=move |on| set_view(|v, on| v.catchup = on, on) />
@@ -1945,11 +1955,17 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
                         on_change=move |on| set_view(|v, on| v.fold = on, on) />
                 })}
             </Show>
-            <Show when=has_topology>
+            <Show when=move || ordinary() && has_topology()>
                 <div class=MENU_RULE></div>
                 <TopologyPin id />
             </Show>
-            <Show when=move || session().is_some_and(|s| s.is_user_session())>
+            <Show when=move || session().is_some_and(|s| s.is_user_session() && s.incognito)>
+                <button class=format!("{MENU_ITEM} text-red-600 dark:text-red-400") on:click=move |_| {
+                    ws.erase_incognito(id.get_value());
+                    on_done.run(());
+                }>"Close and erase"</button>
+            </Show>
+            <Show when=move || session().is_some_and(|s| s.is_user_session() && !s.incognito)>
                 <div class=MENU_RULE></div>
                 {move || archive_error.get().map(|message| view! { <ErrorBox message /> })}
                 <button class=format!("{MENU_ITEM} text-red-600 dark:text-red-400") title="Archive or unarchive the session without closing this tile" on:click=move |_| {
@@ -2287,6 +2303,7 @@ fn move_target_ready(w: &c6_api::Worker, realm: &str) -> bool {
 
 fn can_change_place(s: &Session) -> bool {
     s.status == SessionStatus::Idle
+        && !s.incognito
         && !s.archived
         && !s.on_head
         && !s.observed
@@ -3483,7 +3500,7 @@ fn Transcript(
     provide_context(Subagents::new(events, child_list));
 
     // Side chats branch off any session; subagents are not rewound.
-    let can_branch = true;
+    let can_branch = !session.incognito;
     let can_rewind = session.parent_call_id.is_none();
     let rewind_ready = Signal::derive(move || feed.synced.get() && !feed.stream_failed.get());
     // A side chat's setup (prompt, tools) is the parent's: not worth a line.
@@ -6477,7 +6494,9 @@ fn subagent_thread(id: String, subagents: Subagents, waiting: Signal<bool>) -> A
     };
     let toggle = move |_: web_sys::MouseEvent| {
         open.update(|o| *o = !*o);
-        storage_set(&key.get_value(), if open.get_untracked() { "1" } else { "0" });
+        if row.with_untracked(|s| s.as_ref().is_some_and(|s| !s.incognito)) {
+            storage_set(&key.get_value(), if open.get_untracked() { "1" } else { "0" });
+        }
     };
     // While it runs or is open, its log is followed live.
     let busy = Signal::derive(move || {
@@ -6661,7 +6680,7 @@ fn SubagentLive(
                         {move || progress.get().filter(|markdown| !markdown.trim().is_empty()).map(|markdown| view! {
                             <div class="md min-w-0 break-words text-sm" aria-label="Latest subagent progress" inner_html=crate::markdown::with_citations(&markdown, &[])></div>
                         })}
-                        <Transcript session=s feed running />
+                        <Transcript session=s.clone() feed running />
                         {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
                         <div class="flex flex-wrap items-center gap-2">
                             {move || running.get().then(|| view! {
@@ -6671,7 +6690,7 @@ fn SubagentLive(
                                 <button class=format!("{BUTTON} text-xs") title="Continue it where it stopped, with the resume prompt (Settings → Prompts)" on:click=resume>{crate::icons::rotate()}" Resume"</button>
                             })}
                         </div>
-                        <Composer id=sid.get_value() running disabled=Signal::derive(|| false) error inline=true wake recovery=feed.composer />
+                        <Composer id=sid.get_value() running disabled=Signal::derive(|| false) error inline=true incognito=s.incognito wake recovery=feed.composer />
                     </div>
                 }.into_any(),
                 None => view! { <p class="py-1 text-xs text-muted">"Starting…"</p> }.into_any(),
@@ -7428,6 +7447,10 @@ fn TaskShiftCard(
     }
 }
 
+fn unavailable_incognito(name: &str) -> bool {
+    matches!(name, "updates" | "goal" | "export" | "todo" | "next" | "clear")
+}
+
 #[component]
 fn Composer(
     id: String,
@@ -7442,6 +7465,7 @@ fn Composer(
     /// The root session's composer can control periodic updates.
     #[prop(optional)]
     top_level: bool,
+    #[prop(optional)] incognito: bool,
     /// Offer a model picker; sending with another model switches to it.
     #[prop(optional)]
     model: Option<ModelChoice>,
@@ -7482,8 +7506,8 @@ fn Composer(
     if model.is_some() || subagents.is_some() {
         crate::models::prefetch();
     }
-    let text = crate::util::draft(&id);
-    let (attachments, draft_note, draft_ready) = crate::util::draft_attachments(Some(&id));
+    let text = if incognito { RwSignal::new(String::new()) } else { crate::util::draft(&id) };
+    let (attachments, draft_note, draft_ready) = crate::util::draft_attachments((!incognito).then_some(id.as_str()));
     // What you'd likely type next (docs/suggestions.md): fetched when a turn
     // ends, shown faintly while the box is empty, taken with a tap or Tab.
     let next = RwSignal::new(None::<c6_api::Suggestion>);
@@ -7593,12 +7617,25 @@ fn Composer(
             async move {
                 let mut list = api::commands(id).await.unwrap_or_default();
                 // Side chats have no /clear, and only the root has /updates.
-                list.retain(|c| c.source != "built-in" || !(inline && c.name == "clear" || !top_level && c.name == "updates"));
-                if top_level && !list.iter().any(|c| c.name == "updates") {
+                list.retain(|c| {
+                    c.source != "built-in"
+                        || !(inline && c.name == "clear"
+                            || !top_level && c.name == "updates"
+                            || incognito && unavailable_incognito(&c.name))
+                });
+                if top_level && !incognito && !list.iter().any(|c| c.name == "updates") {
                     list.push(c6_api::CommandInfo {
                         name: "updates".into(),
                         description: "Set or turn off periodic session updates".into(),
                         argument_hint: "<minutes|off>".into(),
+                        source: "built-in".into(),
+                    });
+                }
+                if top_level && !list.iter().any(|c| c.name == "incognito") {
+                    list.push(c6_api::CommandInfo {
+                        name: "incognito".into(),
+                        description: "Start a new incognito session in this folder".into(),
+                        argument_hint: String::new(),
                         source: "built-in".into(),
                     });
                 }
@@ -7646,9 +7683,10 @@ fn Composer(
         });
     };
     let (col, ws) = (crate::workspace::use_column(), crate::workspace::use_workspace());
-    // /clear and an accepted handover start the same place/work with the
-    // composer's chosen model. Only the handover supplies a first message.
-    let start_fresh = move |handover: Option<(String, c6_api::TaskShiftHandover)>, pending: Option<RwSignal<bool>>| {
+    // /clear, /incognito and an accepted handover reuse the place and model.
+    // Incognito starts independently; only a handover supplies a first message.
+    let live = api::live();
+    let start_fresh = move |private: bool, handover: Option<(String, c6_api::TaskShiftHandover)>, pending: Option<RwSignal<bool>>| {
         let Some(m) = model else { return };
         let session_id = id.get_value();
         let (connection_id, model, effort) = (m.connection.get_untracked(), m.model.get_untracked(), m.effort.get_untracked());
@@ -7657,13 +7695,13 @@ fn Composer(
                 let d = api::session(session_id.clone()).await?;
                 // The requested cwd may be the repository root while Started
                 // resolved a worktree. Reuse the actual latest placement.
-                let cwd = api::placements(session_id.clone())
-                    .await?
-                    .last()
-                    .map(|place| place.cwd.clone())
-                    .filter(|cwd| !cwd.is_empty())
-                    .unwrap_or(d.session.cwd.clone());
-                let work = api::work_of(format!("session:{}", d.session.id)).await.ok().and_then(|w| w.first().map(|w| w.id.clone()));
+                let placements = api::placements(session_id.clone()).await?;
+                let cwd = placements.last().map(|place| place.cwd.clone()).filter(|cwd| !cwd.is_empty()).unwrap_or(d.session.cwd.clone());
+                let work = if private {
+                    Some("none".into())
+                } else {
+                    api::work_of(format!("session:{}", d.session.id)).await.ok().and_then(|w| w.first().map(|w| w.id.clone()))
+                };
                 let (command_id, prompt, attachments) = if let Some((command_id, handover)) = handover {
                     if api::task_shift_offer(session_id.clone()).await?.is_none_or(|offer| offer.command_id != command_id) {
                         return Err("That fresh-start offer is no longer current.".to_owned());
@@ -7673,12 +7711,13 @@ fn Composer(
                     (None, None, Vec::new())
                 };
                 let s = api::create_session(c6_api::CreateSession {
+                    incognito: private,
                     work,
                     work_refs: Vec::new(),
                     todo: None,
                     todos: Vec::new(),
-                    labels: d.session.labels,
-                    worker_id: d.session.worker_id,
+                    labels: if private { Vec::new() } else { d.session.labels },
+                    worker_id: placements.last().and_then(|place| place.worker_id.parse().ok()).unwrap_or(d.session.worker_id),
                     cwd,
                     ssh: d.session.ssh,
                     connection_id,
@@ -7701,6 +7740,9 @@ fn Composer(
                 if let Some(command_id) = command_id {
                     let _ = api::task_shift_choice(session_id, command_id, true).await;
                 }
+                if s.incognito {
+                    live.remember_session(s.clone());
+                }
                 Ok::<_, String>(s.id)
             }
             .await;
@@ -7708,6 +7750,10 @@ fn Composer(
                 pending.try_set(false);
             }
             match result {
+                Ok(id) if private => match col {
+                    Some(c) => c.open(crate::workspace::View::session(id), crate::workspace::How::OwnTile),
+                    None => ws.open(None, crate::workspace::View::session(id), crate::workspace::How::OwnTile),
+                },
                 Ok(id) => match col {
                     Some(c) => c.replace(crate::workspace::View::session(id)),
                     None => ws.open(None, crate::workspace::View::session(id), crate::workspace::How::Beside),
@@ -7738,7 +7784,9 @@ fn Composer(
     let shift_offer = LocalResource::new(move || {
         shift_anchor.track();
         shift_refresh.track();
-        async move { if shift_events.is_some() && !ask { api::task_shift_offer(id.get_value()).await.ok().flatten() } else { None } }
+        async move {
+            if !incognito && shift_events.is_some() && !ask { api::task_shift_offer(id.get_value()).await.ok().flatten() } else { None }
+        }
     });
     // `now`: Send now (the agent gets it at once, not at its next step).
     let send_with = move |now: bool| {
@@ -7756,6 +7804,23 @@ fn Composer(
         let custom = |n: &str| {
             commands.get_untracked().and_then(|l| l.into_iter().find(|c| c.name == n).map(|c| c.source == "custom")).unwrap_or(false)
         };
+        let trimmed = t.trim();
+        if top_level && trimmed.split_whitespace().next() == Some("/incognito") && !custom("incognito") {
+            if trimmed != "/incognito" || !uploads.is_empty() {
+                error.set(Some("Use /incognito without arguments or attachments.".into()));
+                return;
+            }
+            text.set(String::new());
+            command.set(None);
+            start_fresh(true, None, None);
+            return;
+        }
+        if incognito
+            && trimmed.strip_prefix('/').and_then(|t| t.split_whitespace().next()).is_some_and(|n| unavailable_incognito(n) && !custom(n))
+        {
+            error.set(Some("That command isn’t available in incognito sessions.".into()));
+            return;
+        }
         if top_level && !custom("updates") {
             let arg = t.trim().strip_prefix("/updates").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace));
             if let Some(arg) = arg.map(str::trim) {
@@ -7841,7 +7906,7 @@ fn Composer(
                 }
                 text.set(String::new());
                 command.set(None);
-                start_fresh(None, None);
+                start_fresh(false, None, None);
                 return;
             }
             _ => {}
@@ -7865,7 +7930,9 @@ fn Composer(
         draft_note.set(None);
         // Also clear a loss marker when no files survived restoration: the
         // empty attachment signal alone would not trigger a storage write.
-        crate::util::forget_draft(&id.get_value());
+        if !incognito {
+            crate::util::forget_draft(&id.get_value());
+        }
         mention.set(None);
         command.set(None);
         let waking = wake.is_some_and(|w| w.get_untracked());
@@ -7971,14 +8038,14 @@ fn Composer(
                         updates_off=Callback::new(move |()| set_updates(None, None)) />
                 })}
                 {(!inline && wake.is_none()).then(|| view! {
-                    <Show when=move || !archived.get()><crate::goal::KeepGoingStrip session=id.get_value() /></Show>
+                    <Show when=move || !incognito && !archived.get()><crate::goal::KeepGoingStrip session=id.get_value() /></Show>
                 })}
                 {(!inline).then(|| view! { <crate::capture::UpNext session=id.get_value() running=running /> })}
                 {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
                 <For each=move || { shift_offer.get().flatten().into_iter().filter(|_| !disabled.get()).collect::<Vec<_>>() }
                     key=|offer| offer.command_id.clone() let:offer>
                     <TaskShiftCard session=id.get_value() offer running refresh=shift_refresh start_fresh=Callback::new(move |(command_id, draft, pending)| {
-                        start_fresh(Some((command_id, draft)), Some(pending));
+                        start_fresh(false, Some((command_id, draft)), Some(pending));
                     }) />
                 </For>
                 <Show when=move || archived.get()>

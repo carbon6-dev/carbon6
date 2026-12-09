@@ -908,6 +908,30 @@ impl Layout {
         self.settle_focus();
     }
 
+    fn forget_sessions(&mut self, forget: impl Fn(&str) -> bool) {
+        let keep = |c: &Column| !c.view.session_id().is_some_and(&forget);
+        for i in (0..self.tiles.len()).rev() {
+            let tile = &mut self.tiles[i];
+            tile.back.iter_mut().chain(&mut tile.forward).for_each(|cols| cols.retain(keep));
+            tile.back.retain(|cols| !cols.is_empty());
+            tile.forward.retain(|cols| !cols.is_empty());
+            let before = tile.columns.len();
+            tile.columns.retain(keep);
+            if tile.columns.len() == before {
+                continue;
+            }
+            if tile.columns.is_empty() {
+                if let Some(cols) = tile.back.pop().or_else(|| tile.forward.pop()) {
+                    tile.columns = cols;
+                } else {
+                    self.remove_tile(i);
+                    continue;
+                }
+            }
+            tile.settle();
+        }
+    }
+
     /// Closes tile `ti`; the focus stays where it was, or goes to the tile
     /// shown that was used last. The last tile closing leaves the home view.
     fn remove_tile(&mut self, ti: usize) {
@@ -1252,6 +1276,8 @@ const PINNED_KEY: &str = "c6.pinned";
 
 #[derive(Clone, Copy)]
 pub struct Workspace {
+    live: LiveFeed,
+    notice: crate::util::Notice,
     pub layout: RwSignal<Layout>,
     /// Explicit target visits, including a second click on the same target.
     /// Transient: restoring a layout does not replay another pane's visit.
@@ -1503,6 +1529,8 @@ impl Workspace {
             }
         };
         let ws = Workspace {
+            live: api::live(),
+            notice: crate::util::Notice::get(),
             layout: RwSignal::new(layout),
             navigation: RwSignal::new((0, 0)),
             brief_request: RwSignal::new(request),
@@ -1526,12 +1554,26 @@ impl Workspace {
             ws.open(None, here, How::Beside);
         }
         // Save, and show the focused column in the address bar.
+        let private = Memo::new(move |previous: Option<&HashSet<String>>| {
+            let is_private = |s: &&Session| s.incognito;
+            // Retain IDs already seen: a session can leave the live list
+            // while a reference to it is still in a tile's history.
+            let mut ids = previous.cloned().unwrap_or_default();
+            ws.live.sessions.with(|rows| ids.extend(rows.iter().filter(is_private).map(|s| s.id.clone())));
+            ws.live.resolved_sessions.with(|rows| ids.extend(rows.values().filter(is_private).map(|s| s.id.clone())));
+            ids
+        });
         Effect::new(move || {
-            let l = ws.layout.get();
-            storage_set(LAYOUT_KEY, &serde_json::to_string(&l).unwrap_or_default());
+            let mut l = ws.layout.get();
             if let Some(v) = l.focused_view() {
                 show_address(&v.href());
             }
+            private.with(|ids| {
+                if !ids.is_empty() {
+                    l.forget_sessions(|id| ids.contains(id));
+                }
+            });
+            storage_set(LAYOUT_KEY, &serde_json::to_string(&l).unwrap_or_default());
         });
         // Where focus was, for the browser's Back (not across reloads).
         let focused = StoredValue::new(None::<u64>);
@@ -1706,6 +1748,10 @@ impl Workspace {
     /// Closes a pane: the item (the list stays), or the list (the item
     /// takes the tile); a tile's last pane closes the tile.
     pub fn close_column(&self, tile: u64, col: u64) {
+        if let Some(id) = self.private_root(tile, Some(col)) {
+            self.erase_incognito(id);
+            return;
+        }
         self.update_layout(|l| {
             let Some(ti) = l.tiles.iter().position(|t| t.key == tile) else { return };
             let t = &mut l.tiles[ti];
@@ -1721,9 +1767,41 @@ impl Workspace {
     }
 
     pub fn close_tile(&self, tile: u64) {
+        if let Some(id) = self.private_root(tile, None) {
+            self.erase_incognito(id);
+            return;
+        }
         self.update_layout(|l| {
             let Some(ti) = l.tiles.iter().position(|t| t.key == tile) else { return };
             l.remove_tile(ti);
+        });
+    }
+
+    fn private_root(&self, tile: u64, col: Option<u64>) -> Option<String> {
+        self.layout.with(|l| {
+            l.tile(tile)?.columns.iter().find_map(|c| match &c.view {
+                View::Session { id, .. } if col.is_none_or(|key| key == c.key) => {
+                    self.live.session(id).filter(|s| s.incognito && s.is_user_session()).map(|s| s.id)
+                }
+                _ => None,
+            })
+        })
+    }
+
+    pub(crate) fn erase_incognito(&self, id: String) {
+        let ws = *self;
+        leptos::task::spawn_local(async move {
+            match api::erase_incognito(&id).await {
+                Ok(()) => {
+                    // Remove all panes and navigation history for the erased session.
+                    let children = ws.live.resolved_sessions.with_untracked(|rows| {
+                        rows.values().filter(|s| s.root_id.as_deref() == Some(id.as_str())).map(|s| s.id.clone()).collect::<HashSet<_>>()
+                    });
+                    ws.update_layout(|l| l.forget_sessions(|other| other == id || children.contains(other)));
+                    ws.notice.show("Incognito session erased", None);
+                }
+                Err(e) => ws.notice.show(format!("Couldn’t erase the incognito session: {e}"), None),
+            }
         });
     }
 
@@ -1833,6 +1911,9 @@ impl Workspace {
     }
 
     pub fn toggle_pin(&self, id: &str) {
+        if self.live.session(id).is_some_and(|s| s.incognito) {
+            return;
+        }
         self.pinned.update(|p| match p.iter().position(|x| x == id) {
             Some(i) => {
                 p.remove(i);
@@ -1935,7 +2016,7 @@ impl Workspace {
             let visible = ws.layout.with_untracked(Layout::visible_sessions);
             let mut flagged = Vec::new();
             previous.update_value(|prev| {
-                for s in &sessions {
+                for s in sessions.iter().filter(|s| !s.incognito) {
                     let status = s.display_status();
                     let was = prev.insert(s.id.clone(), status);
                     let ended = was == Some(SessionStatus::Running) && matches!(status, SessionStatus::Idle | SessionStatus::Failed);
@@ -1981,7 +2062,7 @@ impl Workspace {
                 in_view.set_value(HashSet::new());
                 return;
             }
-            let now: HashSet<String> = sessions.iter().filter(|s| visible.contains(&s.id)).map(|s| s.id.clone()).collect();
+            let now: HashSet<String> = sessions.iter().filter(|s| !s.incognito && visible.contains(&s.id)).map(|s| s.id.clone()).collect();
             let (back, gone): (HashSet<String>, Vec<String>) =
                 in_view.with_value(|was| (now.difference(was).cloned().collect(), was.difference(&now).cloned().collect()));
             // When each one back was last on screen, read before it's on
@@ -1995,7 +2076,9 @@ impl Workspace {
             for s in sessions.iter().filter(|s| back.contains(&s.id) && !matches!(s.status, SessionStatus::Idle | SessionStatus::Failed)) {
                 leptos::task::spawn_local(crate::catchup::look(ws.catchups, s.id.clone(), looked_at(&s.id)));
             }
-            for s in sessions.iter().filter(|s| visible.contains(&s.id) && matches!(s.status, SessionStatus::Idle | SessionStatus::Failed))
+            for s in sessions
+                .iter()
+                .filter(|s| !s.incognito && visible.contains(&s.id) && matches!(s.status, SessionStatus::Idle | SessionStatus::Failed))
             {
                 if told.with_value(|t| t.get(&s.id) == Some(&s.updated_at)) && !back.contains(&s.id) {
                     continue;
@@ -2024,7 +2107,9 @@ impl Workspace {
             })
         });
         Effect::new(move || {
-            if let (Some(id), true) = (focused.get(), page.get()) {
+            if let (Some(id), true) = (focused.get(), page.get())
+                && live.session(&id).is_some_and(|s| !s.incognito)
+            {
                 leptos::task::spawn_local(async move {
                     if api::session_viewed(id).await {
                         let _ = ws.viewed.try_update(|n| *n += 1);
@@ -2858,7 +2943,7 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
     let panes_at = RwSignal::new(None::<(f64, f64)>);
     // The session the tile shows on its own (beside a list, its pane pins it).
     let pinnable = move || {
-        if phone.get() {
+        let id = if phone.get() {
             current.get().and_then(|c| match c.view {
                 View::Session { id, .. } => Some(id),
                 _ => None,
@@ -2871,7 +2956,8 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                 },
                 _ => None,
             }
-        }
+        }?;
+        live.session(&id).filter(|s| !s.incognito).map(|_| id)
     };
     // The session it shows (alone, as the item beside a list, or with one
     // of its panes beside it): its pane, and how it is now. The bar wears
@@ -2906,7 +2992,10 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
     });
     let rename_at = RwSignal::new(None::<(f64, f64)>);
     let session_actions = move || !phone.get() || current.get().is_some_and(|c| matches!(c.view, View::Session { .. }));
-    let renamable = move || session_actions() && session.get().is_some_and(|s| s.parent_id.is_none() && !s.observed);
+    let incognito = move || session.with(|s| s.as_ref().is_some_and(|s| s.incognito));
+    let private_root = move || ws.private_root(key, None).is_some();
+    let close_label = move || if private_root() { "Close and erase" } else { "Close this tile" };
+    let renamable = move || session_actions() && session.get().is_some_and(|s| !s.incognito && s.parent_id.is_none() && !s.observed);
     let chrome = move || shown.get().and_then(|(col, _)| ws.chrome.with(|m| m.get(&col).copied()));
     let menu_chrome = move || session_actions().then(chrome).flatten();
     let view_actions = move || {
@@ -3048,7 +3137,7 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                 <For each=chrome key=|c| c.token let:c>
                     {c.borrow(move || view! { <crate::session::SessionControls chrome=c /> })}
                 </For>
-                <Show when=move || shown.get().is_some()>
+                <Show when=move || shown.get().is_some() && !incognito()>
                     <button class=format!("{btn} hidden md:@min-[30rem]/tile:flex")
                         disabled=move || pinnable().is_none()
                         title=move || if pinnable().is_some_and(|id| ws.pinned.with(|p| p.contains(&id))) { "Unpin" } else { "Pin to the dock" }
@@ -3064,7 +3153,7 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                     on:click=move |ev| { ev.stop_propagation(); ws.set_full(if full.get_untracked() { None } else { Some(key) }) }>
                     {move || if full.get() { crate::icons::minimize() } else { crate::icons::maximize() }}
                 </button>
-                <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title="Close this tile" aria-label="Close this tile" on:click=move |_| ws.close_tile(key)>{crate::icons::x()}</button>
+                <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title=close_label aria-label=close_label on:click=move |_| ws.close_tile(key)>{crate::icons::x()}</button>
                 <crate::activity::SessionsPicker />
             </div>
             <For each=move || if phone.get() { None } else { chrome() } key=|c| c.token let:c>
@@ -3089,7 +3178,7 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                     <div on:click=move |_| menu_at.set(None)>{(actions.1)()}</div>
                 </For>
                 <div class="flex flex-col md:@min-[30rem]/tile:hidden">
-                    <Show when=move || session_actions() && shown.get().is_some()>
+                    <Show when=move || session_actions() && shown.get().is_some() && !incognito()>
                         <button class=crate::session::MENU_ITEM disabled=move || pinnable().is_none() on:click=move |_| { if let Some(id) = pinnable() { ws.toggle_pin(&id); } menu_at.set(None); }>
                             {move || crate::icons::star(pinnable().is_some_and(|id| ws.pinned.with(|p| p.contains(&id))))}
                             {move || if pinnable().is_some_and(|id| ws.pinned.with(|p| p.contains(&id))) { "Unpin" } else { "Pin" }}
@@ -3101,9 +3190,11 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                     {move || if full.get() { "Defocus" } else { "Focus" }}
                 </button>
                 <Show when=move || phone.get() && two()>
-                    <button class=crate::session::MENU_ITEM on:click=move |_| { menu_at.set(None); if let Some(c) = current.get_untracked() { ws.close_column(key, c.key); } }>{crate::icons::x()}"Close this pane"</button>
+                    <button class=crate::session::MENU_ITEM on:click=move |_| { menu_at.set(None); if let Some(c) = current.get_untracked() { ws.close_column(key, c.key); } }>{crate::icons::x()}
+                        {move || if current.get().is_some_and(|c| ws.private_root(key, Some(c.key)).is_some()) { "Close and erase" } else { "Close this pane" }}
+                    </button>
                 </Show>
-                <button class=format!("{} md:@min-[14rem]/tile:hidden", crate::session::MENU_ITEM) on:click=move |_| { menu_at.set(None); ws.close_tile(key); }>{crate::icons::x()}"Close this tile"</button>
+                <button class=format!("{} md:@min-[14rem]/tile:hidden", crate::session::MENU_ITEM) on:click=move |_| { menu_at.set(None); ws.close_tile(key); }>{crate::icons::x()}{close_label}</button>
                 <div class="flex flex-col border-t border-zinc-200 pt-1 text-xs dark:border-zinc-700">
                     <button class=crate::session::MENU_ITEM disabled=move || !can_back() on:click=move |_| { ws.step(-1); menu_at.set(None); }>{crate::icons::chevron_left()}"Back"</button>
                     <button class=crate::session::MENU_ITEM disabled=move || !can_forward() on:click=move |_| { ws.step(1); menu_at.set(None); }>{crate::icons::chevron_right()}"Forward"</button>
@@ -3113,7 +3204,7 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                     <Show when=move || many.get()>
                         <button class=crate::session::MENU_ITEM on:click=move |_| { ws.minimize(key); menu_at.set(None); }>{crate::icons::minus()}"Minimize"</button>
                     </Show>
-                    <Show when=move || colour.get().is_some()>
+                    <Show when=move || colour.get().is_some() && !incognito()>
                         <button class=crate::session::MENU_ITEM on:click=move |ev| { palette_at.set(Some(below(&ev, 380.0))); menu_at.set(None); }>{crate::icons::circle()}"Session mark"</button>
                     </Show>
                 </div>
@@ -4914,6 +5005,7 @@ fn ColumnHeader(label: Signal<String>, pos: Signal<Option<Pos>>, view: Signal<Op
         _ => None,
     };
     let pinned = move || session().is_some_and(|id| ws.pinned.with(|p| p.contains(&id)));
+    let close_label = move || if ws.private_root(ctx.tile, Some(ctx.col)).is_some() { "Close and erase" } else { "Close this pane" };
     // 24px round a 16px glyph (the bar is 28px), 40px on a touch screen.
     let btn = "flex size-6 shrink-0 items-center justify-center rounded text-muted outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60 pointer-fine:hover:bg-zinc-200 pointer-fine:hover:text-zinc-900 pointer-coarse:size-10 dark:pointer-fine:hover:bg-zinc-800 dark:pointer-fine:hover:text-zinc-100";
     view! {
@@ -4925,14 +5017,14 @@ fn ColumnHeader(label: Signal<String>, pos: Signal<Option<Pos>>, view: Signal<Op
                 <button class=format!("{btn} md:@min-[40rem]/tile:hidden") title="Back to the list" aria-label="Back to the list" on:click=move |_| ws.show_list(ctx.tile)>{crate::icons::chevron_left()}</button>
             </Show>
             <span class="min-w-0 flex-1 truncate">{label}</span>
-            {move || session().map(|id| view! {
+            {move || session().filter(|id| ws.live.session(id).is_some_and(|s| !s.incognito)).map(|id| view! {
                 <button class=btn title=move || if pinned() { "Unpin" } else { "Pin to the dock" } aria-label=move || if pinned() { "Unpin" } else { "Pin" }
                     on:click=move |_| ws.toggle_pin(&id)>
                     {move || crate::icons::star(pinned())}
                 </button>
             })}
             <Show when=move || pos.get().is_some_and(|p| p.len == 2)>
-                <button class=btn title="Close this pane" aria-label="Close this pane" on:click=move |_| ctx.close()>{crate::icons::x()}</button>
+                <button class=btn title=close_label aria-label=close_label on:click=move |_| ctx.close()>{crate::icons::x()}</button>
             </Show>
         </div>
     }
