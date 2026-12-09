@@ -5,6 +5,14 @@ Old cards without structured presentation remain readable and keep their existin
 actions. The action-bearing option labels and application context are authoritative;
 clarifying wording must never replace them.
 
+Incognito decisions and tool approvals are live only. The user can answer them
+in the console while the session and its worker connection are available.
+Answering, withdrawing, erasing the session, or losing the connection leaves
+no card history. An incognito card cannot start a follow-up session or keep a
+discussion. An elapsed deadline closes it without taking a default answer.
+External notifications contain only a generic prompt to check the console,
+without a case, input, session title, or actionable link.
+
 ## Questions from subagents
 
 A decision raised by a subagent, including a subagent of a subagent, is also

@@ -93,7 +93,9 @@ pub fn spawn(st: Arc<HeadState>) {
 /// many wait in each other realm it may know about.
 pub async fn get(st: &HeadState, caller: &Caller) -> anyhow::Result<api::Attention> {
     let here = caller.listing_realm();
-    let waiting = waiting(st, here).await?;
+    let mut waiting = waiting(st, here).await?;
+    waiting.extend(crate::decisions::live_attention(st, caller, None).await?);
+    waiting.sort_by_key(|i| std::cmp::Reverse(i.at));
     let mut worth = turns(st, here, &waiting).await?;
     for realm in memex_realms(st, here).await? {
         let seen = seen_in(st, &realm).await;
@@ -208,7 +210,9 @@ const OF_SESSION_SQL: &str = "WITH RECURSIVE agents(id) AS (\
 
 pub async fn of_session(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Result<Vec<api::AttentionItem>> {
     let rows = sqlx::query(OF_SESSION_SQL).bind(id).bind(now_ms()).bind(caller.listing_realm()).fetch_all(&st.store.pool).await?;
-    waiting_items(st, rows).await
+    let mut out = waiting_items(st, rows).await?;
+    out.extend(crate::decisions::live_attention(st, caller, Some(id)).await?);
+    Ok(out)
 }
 
 async fn waiting_items(st: &HeadState, rows: Vec<sqlx::sqlite::SqliteRow>) -> anyhow::Result<Vec<api::AttentionItem>> {

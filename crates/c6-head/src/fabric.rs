@@ -279,9 +279,8 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
     if session.worker_id != from.to_string() {
         return Err(bad_request("that session is not on this worker"));
     }
-    if (session.incognito || session.parent_id.as_deref().is_some_and(|id| st.store.is_incognito(id)))
-        && !incognito_memex_read(method)
-    {
+    let private = session.incognito || session.parent_id.as_deref().is_some_and(|id| st.store.is_incognito(id));
+    if private && !incognito_memex_read(method) {
         return Err(crate::forbidden("this tool is unavailable in incognito because it may persist or disclose session data"));
     }
     let labels = session.all_labels();
@@ -294,6 +293,14 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
     params["owner"] = json!(owner);
     if method == "memex.note" && params["labels"].as_array().is_none_or(|a| a.is_empty()) {
         params["labels"] = json!(labels.into_iter().filter(|l| !l.starts_with("model:")).collect::<Vec<_>>());
+    }
+    // Cross-realm forwarding records grant use (including search text).
+    // Private reads stay in their realm and omit the private session ID.
+    if private {
+        let fields = params.as_object_mut().unwrap();
+        fields.remove("made_by");
+        fields.remove("session_id");
+        return crate::memex::call_in(st, &session.realm, method, params).await;
     }
     let by = format!("session:{session_id}");
     // Another realm's operation, through a grant (docs/os.md §3.7): it runs
@@ -316,7 +323,7 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
 fn incognito_session_call(method: &str, params: &Value) -> bool {
     match method {
         "decision" => params["push_approval"].is_null(),
-        "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec" | "collections" | "records_query"
+        "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec" | "collections" | "records_query" | "subagent_continue"
         | "records_get" | "series_query" | "subagent_continue" => true,
         _ => false,
     }

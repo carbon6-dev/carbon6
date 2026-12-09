@@ -149,6 +149,9 @@ fn closed(d: &api::Decision) -> bool {
 }
 
 async fn card(st: &HeadState, id: i64) -> anyhow::Result<api::Decision> {
+    if crate::decisions::is_live(id) {
+        return Err(not_found("incognito decisions do not have card discussions"));
+    }
     crate::decisions::get(st, id).await?.ok_or_else(|| not_found("no such decision"))
 }
 

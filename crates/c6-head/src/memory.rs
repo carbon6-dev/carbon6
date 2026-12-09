@@ -247,16 +247,18 @@ async fn history(
 
 /// Applies an agent's MemoryUpdate (while its event is stored).
 pub async fn apply(tx: &mut sqlx::SqliteConnection, session_id: &str, u: &c6_proto::MemoryUpdate) -> anyhow::Result<()> {
+    // Only an existing durable session can change stored memory. Incognito
+    // sessions have no row, even if an event reaches this path by mistake.
+    let Some(realm) = sqlx::query_scalar::<_, String>("SELECT realm FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+    else { return Ok(()) };
     let by = format!("session:{session_id}");
     match u.op.as_str() {
         "remember" if !u.id.is_empty() && !u.text.trim().is_empty() => {
             let text: String = u.text.trim().chars().take(MAX_TEXT).collect();
             // A session's notes belong to its realm.
-            let realm: String = sqlx::query_scalar("SELECT realm FROM sessions WHERE id = ?")
-                .bind(session_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .unwrap_or_else(|| crate::realms::HOME.to_owned());
             upsert(tx, &u.id, u.scope.trim(), &text, Some(session_id), None, &realm, &by).await
         }
         "forget" => remove(tx, &u.id, &by).await,
