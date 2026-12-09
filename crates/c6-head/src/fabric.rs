@@ -153,9 +153,6 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         if private && !incognito_session_call(what, &params) {
             return Err(crate::forbidden("this tool is unavailable in incognito because it may persist or disclose session data"));
         }
-        if session.incognito && matches!(what, "app_call" | "template_start") {
-            return Err(crate::forbidden(format!("{what} is unavailable in incognito sessions")));
-        }
         // Its own remote subagents (docs/remote-subagents.md).
         if let Some(what) = what.strip_prefix("subagent_") {
             return crate::remote::for_session(st, &session, what, &params).await;
@@ -320,7 +317,7 @@ fn incognito_session_call(method: &str, params: &Value) -> bool {
     match method {
         "decision" => params["push_approval"].is_null(),
         "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec" | "collections" | "records_query"
-        | "records_get" | "series_query" => true,
+        | "records_get" | "series_query" | "subagent_continue" => true,
         _ => false,
     }
 }

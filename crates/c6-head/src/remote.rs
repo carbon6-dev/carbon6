@@ -1021,6 +1021,7 @@ mod tests {
 
         let args = json!({"session_id": parent.id, "to": child.id});
         assert_eq!(for_session(st, &parent, "continue", &args).await.unwrap()["unarchived"], false);
+        assert_eq!(crate::fabric::handle(st, worker, "session.subagent_continue", args.clone()).await.unwrap()["unarchived"], false);
         assert!(for_session(st, &parent, "start", &args).await.unwrap_err().to_string().contains("incognito"));
         for method in ["session.template_start", "session.app_call", "session.batches", "session.capability"] {
             assert!(crate::fabric::handle(st, worker, method, args.clone()).await.unwrap_err().to_string().contains("incognito"));
