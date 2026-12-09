@@ -180,7 +180,13 @@ pub async fn admit(st: &HeadState, caller: &Caller, method: &Method, path: &str)
         ["sessions", "recent"] => Ok(()),
         // Not a session: the catalog for a new session, checked against the caller's realm by its handler.
         ["sessions", "subagent-connections"] => Ok(()),
-        ["sessions", id, ..] => owned("sessions", "session", (*id).to_owned()).await,
+        // The erase handler checks scope itself so repeating an erase of an
+        // absent session is a successful no-op.
+        ["sessions", _, "erase"] if *method == Method::POST => Ok(()),
+        ["sessions", id, ..] => match st.store.session(id).await {
+            Ok(Some(s)) if s.realm == realm => Ok(()),
+            _ => Err((StatusCode::NOT_FOUND, "no such session".into())),
+        },
         ["decisions", "count" | "stats" | "backfill" | "review-recommended" | "close-stale"] => Ok(()),
         ["decisions", id, ..] => owned("decisions", "decision", (*id).to_owned()).await,
         ["memories", id, ..] => owned("memories", "note", (*id).to_owned()).await,
@@ -349,6 +355,9 @@ pub fn serves(realms: &[String], realm: &str) -> bool {
 
 /// The realm a session runs in.
 pub async fn of_session(st: &HeadState, session_id: &str) -> anyhow::Result<Option<String>> {
+    if let Some(row) = st.store.incognito.get(session_id) {
+        return Ok(Some(row.realm));
+    }
     Ok(sqlx::query("SELECT realm FROM sessions WHERE id = ?")
         .bind(session_id)
         .fetch_optional(&st.store.pool)

@@ -18,6 +18,9 @@ use crate::{HeadState, bad_request};
 
 /// `session.subagent_<what>` from the worker of `parent`, its parent.
 pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params: &Value) -> anyhow::Result<Value> {
+    if parent.incognito && what != "continue" {
+        return Err(crate::forbidden("remote subagents are unavailable in incognito sessions"));
+    }
     let s = |k: &str| params[k].as_str().unwrap_or_default().trim().to_owned();
     match what {
         "start" => {
@@ -44,10 +47,15 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
                 child.parent_id.as_deref() == Some(parent.id.as_str())
                     && child.parent_call_id.is_some()
                     && child.worker_id == parent.worker_id
+                    && child.incognito == parent.incognito
                     && child.remote_template.is_empty()
                     && child.status != "failed"
             });
             let child = child.ok_or_else(|| bad_request(format!("no local subagent {to:?} was started by this session")))?;
+            if child.incognito {
+                // Private children have no durable archive to clear.
+                return Ok(json!({"unarchived": false, "note": null}));
+            }
             let unarchived = crate::sessions::unarchive_to_continue(st, parent, &child).await?;
             Ok(json!({"unarchived": unarchived, "note": unarchived.then_some(crate::sessions::UNARCHIVED_CONTINUE_NOTE)}))
         }
@@ -110,7 +118,7 @@ pub(crate) const LOCAL_WAIT_PREFIX: &str = "subagent:local-wait:delegation:";
 /// One of `parent`'s remote subagents, by session id.
 async fn own_child(st: &HeadState, parent: &SessionRow, to: &str) -> anyhow::Result<SessionRow> {
     match st.store.session(to).await? {
-        Some(c) if c.parent_id.as_deref() == Some(parent.id.as_str()) && !c.remote_template.is_empty() => Ok(c),
+        Some(c) if !c.incognito && c.parent_id.as_deref() == Some(parent.id.as_str()) && !c.remote_template.is_empty() => Ok(c),
         _ => Err(bad_request(format!("no remote subagent {to:?} was started by this session"))),
     }
 }
@@ -156,6 +164,9 @@ async fn digest(st: &HeadState, child_id: &str, status: &str) -> anyhow::Result<
 /// its outcome; a turn no call waited on (you messaged the subagent) comes
 /// to the parent as a notice.
 pub async fn turn_ended(st: &HeadState, session_id: &str, end_seq: u64, reason: i32) {
+    if st.store.is_incognito(session_id) {
+        return;
+    }
     if let Err(e) = crate::project_contract::observe(st, session_id).await {
         warn!(session = %session_id, "recording a capability result: {e:#}");
     }
@@ -230,6 +241,9 @@ fn turn_report_seq(child: &str, id: &str) -> Option<u64> {
 /// A background-only completion has no TurnEnded of its own. Revisit the
 /// latest deferred turn unless the child is working on a new turn.
 pub(crate) async fn background_ended(st: &HeadState, session_id: &str) {
+    if st.store.is_incognito(session_id) {
+        return;
+    }
     if let Err(e) = crate::project_contract::observe(st, session_id).await {
         warn!(session = %session_id, "recording a capability's background completion: {e:#}");
     }
@@ -247,7 +261,7 @@ pub(crate) async fn revisit_pending_turn(st: &HeadState, session_id: &str) {
 
 async fn flush_pending_turn(st: &HeadState, child: &str) -> anyhow::Result<()> {
     let Some(session) = st.store.session(child).await? else { return Ok(()) };
-    if session.parent_id.is_none() || session.remote_template.is_empty() || session.status == "running" {
+    if session.incognito || session.parent_id.is_none() || session.remote_template.is_empty() || session.status == "running" {
         return Ok(());
     }
     let pending = st.store.waiting_delegations(child).await?;
@@ -297,6 +311,9 @@ pub async fn recover(st: &HeadState) -> anyhow::Result<()> {
 async fn relay_snapshot(st: &HeadState, child_id: &str, end_seq: u64, reason: i32) -> anyhow::Result<bool> {
     let Some(child) = st.store.session(child_id).await? else { return Ok(true) };
     let Some(parent_id) = child.parent_id.as_deref().filter(|_| !child.remote_template.is_empty()) else { return Ok(true) };
+    if child.incognito || st.store.is_incognito(parent_id) {
+        return Ok(true);
+    }
     if child.status == "running" || has_counted_background(st, child_id).await? {
         // Keep the turn marker and the inputs it took. An ended foreground
         // turn is not the end of a child with outstanding background work.
@@ -623,6 +640,9 @@ fn group_obligations(pending: Vec<(String, String)>) -> (Vec<String>, BTreeMap<S
 /// A command for a remote subagent was rejected: calls waiting on it (or,
 /// when the subagent failed to start, on any of its inputs) hear that.
 pub async fn rejected(st: &HeadState, session_id: &str, command_id: &str, why: &str) {
+    if st.store.is_incognito(session_id) {
+        return;
+    }
     let result: anyhow::Result<()> = async {
         let Some(child) = st.store.session(session_id).await? else { return Ok(()) };
         let Some(parent_id) = child.parent_id.clone().filter(|_| !child.remote_template.is_empty()) else { return Ok(()) };
@@ -664,6 +684,9 @@ pub(crate) async fn recovery_notice(
     parent: &str,
     status: &c6_api::SessionRecovery,
 ) -> anyhow::Result<()> {
+    if child.incognito || st.store.is_incognito(parent) {
+        return Ok(());
+    }
     let prompt = if status.automatic { "session.subagent_recovery_waiting" } else { "session.subagent_recovery_stuck" };
     let text = crate::prompts::get(st, prompt, &child.realm).await.replace("{{child}}", &child.id).replace("{{reason}}", &status.reason);
     send(
@@ -705,6 +728,9 @@ pub(crate) async fn liveness_notice(st: &HeadState, child: &SessionRow, incident
     let (Some(parent), Some(original_call)) = (child.parent_id.as_deref(), child.parent_call_id.as_deref()) else {
         return Ok(());
     };
+    if child.incognito || st.store.is_incognito(parent) {
+        return Ok(());
+    }
     let prefix = format!("liveness:lost:{}:{incident}:", child.id);
     // Include only obligations that existed at the observation. In particular,
     // retrying an old report must not settle a newly queued continuation.
@@ -852,6 +878,9 @@ pub(crate) async fn queue_process_notice(
     status: &str,
     text: String,
 ) -> anyhow::Result<WorkerId> {
+    if recipient.incognito {
+        return Err(crate::forbidden("cannot queue a durable process notice for an incognito session"));
+    }
     let worker_id = recipient.worker_id.parse()?;
     let cmd = SessionCommand {
         command_id: id.to_owned(),
@@ -885,6 +914,9 @@ pub(crate) async fn queue_process_notice(
 /// and again until the parent's log says it got it.
 async fn send(st: &HeadState, parent_id: &str, id: &str, inputs: &[String], ended: DelegationEnded) -> anyhow::Result<()> {
     let parent = st.store.session(parent_id).await?.ok_or_else(|| anyhow::anyhow!("parent session {parent_id} is missing"))?;
+    if parent.incognito || st.store.is_incognito(&ended.child_session_id) {
+        return Err(crate::forbidden("cannot send a durable delegation notice involving an incognito session"));
+    }
     let worker_id: WorkerId = parent.worker_id.parse()?;
     let cmd = SessionCommand {
         command_id: id.to_owned(),
@@ -954,6 +986,57 @@ mod tests {
         assert_eq!(turn_report_seq("other", &turn_report_id("child", 42)), None);
         assert_eq!(turn_report_seq("child", "subagent:turn:child:0"), None);
         assert_eq!(turn_report_seq("child", "subagent:input:child:42"), None);
+    }
+
+    #[tokio::test]
+    async fn private_local_continuation_avoids_the_durable_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        let worker = WorkerId::new();
+        sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at) VALUES ('ordinary', ?, '', '', '', '', 'idle', 0, 0)")
+            .bind(worker.to_string())
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        let mut parent = st.store.session("ordinary").await.unwrap().unwrap();
+        parent.id = "private-parent".into();
+        parent.incognito = true;
+        parent.realm = "private-realm".into();
+        let mut child = parent.clone();
+        child.id = "private-child".into();
+        child.parent_id = Some(parent.id.clone());
+        child.parent_call_id = Some("call".into());
+        st.store.incognito.insert(parent.clone());
+        st.store.incognito.insert(child.clone());
+
+        let args = json!({"session_id": parent.id, "to": child.id});
+        assert_eq!(for_session(st, &parent, "continue", &args).await.unwrap()["unarchived"], false);
+        assert!(for_session(st, &parent, "start", &args).await.unwrap_err().to_string().contains("incognito"));
+        for method in ["session.template_start", "session.app_call", "session.batches", "session.capability"] {
+            assert!(crate::fabric::handle(st, worker, method, args.clone()).await.unwrap_err().to_string().contains("incognito"));
+        }
+        let op = json!({"session_id": parent.id, "op": "workflows.run"});
+        assert!(crate::fabric::handle(st, worker, "session.op", op).await.unwrap_err().to_string().contains("incognito"));
+        assert_eq!(crate::realms::of_session(st, &parent.id).await.unwrap().as_deref(), Some("private-realm"));
+        assert!(st.store.pending_commands(worker, 0).await.unwrap().is_empty());
+        let private_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE id IN (?, ?)")
+            .bind(&parent.id)
+            .bind(&child.id)
+            .fetch_one(st.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(private_rows, 0);
+        head.shutdown().await.unwrap();
     }
 
     #[tokio::test]

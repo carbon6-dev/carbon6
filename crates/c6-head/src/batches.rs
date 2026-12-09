@@ -97,6 +97,9 @@ async fn get_stats(
 
 // HTTP callers can read; only the session-scoped worker RPC writes here.
 pub(crate) async fn for_session(st: &HeadState, worker: WorkerId, from: &SessionRow, params: &Value) -> anyhow::Result<Value> {
+    if from.incognito {
+        return Err(crate::forbidden("the durable batch board is unavailable in incognito sessions"));
+    }
     let action: BatchAction = serde_json::from_value(params["input"].clone()).map_err(|e| bad_request(e.to_string()))?;
     let hops = params["hops"].as_u64().unwrap_or(1).clamp(1, u32::MAX as u64) as u32;
     if matches!(action, BatchAction::Finding { .. })

@@ -136,6 +136,9 @@ pub async fn run_for_session(
     realm: &str,
     session: &crate::store::SessionRow,
 ) -> anyhow::Result<api::TemplateRun> {
+    if session.incognito {
+        return Err(crate::forbidden("incognito sessions cannot start templates"));
+    }
     crate::project_contract::guard_runner_template(st, session, realm, name).await?;
     start(st, name, input, labels, realm, None, Some(session)).await
 }
@@ -316,6 +319,7 @@ async fn start(
         };
         let req = api::CreateSession {
             worker_id: w.id,
+            incognito: false,
             cwd: t.cwd.clone(),
             connection_id: connection_id.clone(),
             model: model.clone(),
@@ -406,6 +410,10 @@ pub(crate) async fn start_subagent_with(
     t: &api::Template,
     acting: &str,
 ) -> anyhow::Result<(api::Session, api::RemoteSubagent)> {
+    // A linked template uses durable delegation obligations and report commands.
+    if parent.incognito {
+        return Err(crate::forbidden("incognito sessions cannot start remote subagents from templates"));
+    }
     let name = req.template;
     let realm = parent.realm.clone();
     if !t.enabled {
@@ -459,6 +467,7 @@ pub(crate) async fn start_subagent_with(
     let labels = crate::sessions::check_labels(&labels)?;
     let title = if t.title.trim().is_empty() { req.description.to_owned() } else { fill(&t.title, req.prompt, &tname) };
     let create = api::CreateSession {
+        incognito: false,
         worker_id: w.id,
         cwd: t.cwd.clone(),
         connection_id,

@@ -613,6 +613,12 @@ async fn project_id(st: &HeadState, realm: &str, project: &str) -> anyhow::Resul
 
 /// Runs `op` for a session family after the rule says it may.
 async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, root: &str, session: &str) -> anyhow::Result<Value> {
+    // Mutations can retain session input directly, via a decision, or in a
+    // non-incognito template/workflow. The generic catalog cannot inherit
+    // session lifetime into all of those downstream operations.
+    if op.effect != Effect::Read && (st.store.is_incognito(session) || st.store.is_incognito(root)) {
+        return Err(crate::forbidden("writing through carbon6 operations is unavailable in incognito sessions"));
+    }
     let mut class = class_of(op, &args);
     if class == Class::Never {
         return Err(crate::forbidden(format!("{} is the user's alone; tell them what you'd like done", op.name)));

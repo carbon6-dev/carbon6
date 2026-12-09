@@ -149,6 +149,13 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         if session.worker_id != from.to_string() {
             return Err(bad_request("that session is not on this worker"));
         }
+        let private = session.incognito || session.parent_id.as_deref().is_some_and(|id| st.store.is_incognito(id));
+        if private && !incognito_session_call(what, &params) {
+            return Err(crate::forbidden("this tool is unavailable in incognito because it may persist or disclose session data"));
+        }
+        if session.incognito && matches!(what, "app_call" | "template_start") {
+            return Err(crate::forbidden(format!("{what} is unavailable in incognito sessions")));
+        }
         // Its own remote subagents (docs/remote-subagents.md).
         if let Some(what) = what.strip_prefix("subagent_") {
             return crate::remote::for_session(st, &session, what, &params).await;
@@ -245,7 +252,7 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             // The work it belongs to (docs/work.md §4).
             "work" => crate::work::for_session(st, &target, &params).await,
             // Anything you can do, by your rule for agents (docs/agent-actions.md).
-            "op" => crate::agent_ops::for_session(st, &target, &params).await,
+            "op" => crate::agent_ops::for_session(st, if session.incognito { &session.id } else { &target }, &params).await,
             // Documents (docs/docs.md §9).
             "doc" => match params["action"].as_str().unwrap_or("") {
                 "archive" | "unarchive" | "archive_many" => crate::docs::archive::for_session(st, &target, &params).await,
@@ -275,6 +282,11 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
     if session.worker_id != from.to_string() {
         return Err(bad_request("that session is not on this worker"));
     }
+    if (session.incognito || session.parent_id.as_deref().is_some_and(|id| st.store.is_incognito(id)))
+        && !incognito_memex_read(method)
+    {
+        return Err(crate::forbidden("this tool is unavailable in incognito because it may persist or disclose session data"));
+    }
     let labels = session.all_labels();
     params["scope"] = json!(session_scope(st, &session).await?);
     params["made_by"] = json!(format!("session:{session_id}"));
@@ -300,6 +312,26 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         "memex.get" => get_granted(st, &session.realm, &by, params).await,
         _ => crate::memex::call_in(st, &session.realm, method, params).await,
     }
+}
+
+/// An allowlist protects new session tool methods by default. Catalog calls
+/// have their own effect check; direct put/write routes never run here.
+fn incognito_session_call(method: &str, params: &Value) -> bool {
+    match method {
+        "decision" => params["push_approval"].is_null(),
+        "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec" | "collections" | "records_query"
+        | "records_get" | "series_query" => true,
+        _ => false,
+    }
+}
+
+fn incognito_memex_read(method: &str) -> bool {
+    matches!(method,
+        "memex.search" | "memex.get" | "memex.related" | "memex.timeline" | "memex.trail" | "memex.claims.list"
+        | "memex.knowledge.list" | "memex.knowledge.page" | "memex.requests.list" | "memex.drafts.get"
+        | "memex.chat.messages" | "memex.chat.thread" | "memex.mail.threads" | "memex.mail.thread"
+        | "memex.calendar.events" | "memex.calendar.busy"
+    )
 }
 
 /// The worker owns threshold transitions and hysteresis; the head routes only

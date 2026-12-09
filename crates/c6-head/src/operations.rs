@@ -178,6 +178,11 @@ fn derived(w: &api::OperationWrite, input: &Value) -> Option<Vec<String>> {
 /// realm, or in another realm through a `call` grant on
 /// `op:<instance>.<name>`.
 pub async fn for_session(st: &HeadState, session_id: &str, p: &Value) -> anyhow::Result<Value> {
+    // An app operation can start an ordinary template through the app, or
+    // persist its input in records or a kit job.
+    if st.store.is_incognito(session_id) {
+        return Err(crate::forbidden("app operations are unavailable in incognito sessions"));
+    }
     let own = crate::realms::of_session(st, session_id).await?.unwrap_or_else(|| crate::realms::HOME.to_owned());
     let realm = p["realm"].as_str().filter(|r| !r.is_empty()).unwrap_or(&own).to_owned();
     let (instance, name) = (p["instance"].as_str().unwrap_or_default(), p["operation"].as_str().unwrap_or_default());

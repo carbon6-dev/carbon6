@@ -210,6 +210,9 @@ pub async fn for_work(st: &HeadState, work: &str, realm: &str) -> anyhow::Result
 /// Failure evidence only suggests a clearer instruction; accepting the card
 /// remains the only path from an observation to project policy.
 pub async fn failure(st: &HeadState, session: &crate::store::SessionRow, p: &Value) -> anyhow::Result<Value> {
+    if session.incognito {
+        return Ok(json!({"proposed":false}));
+    }
     let Some((pid, contract)) = for_row(st, session).await? else { return Ok(json!({"proposed":false})) };
     let requested = p["capabilities"].as_array().cloned().unwrap_or_default();
     let names: Vec<&str> = contract
@@ -488,6 +491,9 @@ pub(crate) async fn capability_at(
     p: &Value,
     clock: impl FnOnce() -> i64,
 ) -> anyhow::Result<Value> {
+    if session.incognito {
+        return Err(crate::forbidden("project capability runs are unavailable in incognito sessions"));
+    }
     if let Some(run) = p["run_id"].as_str() {
         return capability_result(st, session, run).await;
     }
