@@ -501,26 +501,36 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     assert!(spec.running_capabilities.is_empty());
     let effective: ProjectContract = serde_json::from_str(spec.project_contract_json.as_deref().unwrap()).unwrap();
     assert!(effective.content.capabilities.iter().any(|item| item.value.name == CI_CAPABILITY));
-    mock.push_about(
-        TEMPLATE_COMMAND,
-        Reply::ToolCalls(vec![(
-            "bash".into(),
-            json!({
-                "command":format!("gh() {{ printf '%s\\n' 'ordinary-template-command-ran'; }}; {CI_COMMAND_PATTERN}")
-            })
-            .to_string(),
-        )]),
-    );
+    for code in [0, 3, 4] {
+        mock.push_about(
+            TEMPLATE_COMMAND,
+            Reply::ToolCalls(vec![(
+                "bash".into(),
+                json!({
+                    "command":format!("gh() {{ printf '%s\\n' 'ordinary-template-command-ran'; return {code}; }}; {CI_COMMAND_PATTERN}")
+                })
+                .to_string(),
+            )]),
+        );
+    }
     mock.push_about(TEMPLATE_COMMAND, Reply::Text("Ordinary template command completed.".into()));
     write(&http, &api, Method::POST, &format!("sessions/{}/messages", ordinary.id), json!({"text":TEMPLATE_COMMAND})).await;
     let ordinary_turn = completed_turn(&http, &api, &ordinary.id, TEMPLATE_COMMAND, &mock).await;
-    assert!(
-        ordinary_turn.iter().any(|event| matches!(&event.kind,
-            EventKind::ToolResult { tool, output, is_error, .. }
-                if tool == "bash" && !is_error && output.contains("ordinary-template-command-ran") && !output.contains("Deferred")
-        )),
-        "ordinary template must execute its matching command: {ordinary_turn:#?}"
-    );
+    let results: Vec<_> = ordinary_turn
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolResult { tool, output, .. } if tool == "bash" => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 3, "every matching command must execute: {ordinary_turn:#?}");
+    for output in results {
+        assert!(output.contains("ordinary-template-command-ran") && !output.contains("Deferred"), "{output}");
+        assert!(
+            !output.contains(c6_agent::PROJECT_CONTRACT_REMINDER.split("{{capabilities}}").next().unwrap()),
+            "matching template failures must not receive capability advice: {output}"
+        );
+    }
 
     stop.cancel();
     within("the contract test worker to stop", connection_task).await.unwrap().unwrap();

@@ -324,14 +324,17 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     let args = std::fs::read_to_string(template_dir.path().join("spawns.txt")).unwrap();
     let settings = args.lines().last().unwrap().split_once("--settings ").unwrap().1;
     let settings = serde_json::Deserializer::from_str(settings).into_iter::<Value>().next().unwrap().unwrap();
-    let command = settings["hooks"]["PreToolUse"]
+    assert!(settings["hooks"]["PreToolUse"].as_array().unwrap().iter().all(|group| {
+        group["hooks"].as_array().unwrap().iter().all(|hook| !hook["command"].as_str().unwrap_or_default().contains(" claude-capability "))
+    }));
+    let command = settings["hooks"]["PostToolUseFailure"]
         .as_array()
         .unwrap()
         .iter()
         .flat_map(|group| group["hooks"].as_array().unwrap())
         .filter_map(|hook| hook["command"].as_str())
         .find(|command| command.contains(" claude-capability "))
-        .expect("unrelated capability keeps its PreToolUse hook");
+        .expect("unrelated capability keeps its failure-advice hook");
     // Decode configure's single-quoted JSON argument, then exercise the same
     // handler the command hook dispatches to (the test executable is not c6w).
     let policy = command.split_once(" claude-capability '").unwrap().1.strip_suffix('\'').unwrap().replace("'\\''", "'");
@@ -339,20 +342,28 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     assert_eq!(policy.capabilities.len(), 1);
     assert_eq!(policy.capabilities[0].name, "other observer");
     let hook_state = template_dir.path().join("hook-state.json");
-    let hook = |command: &str| {
+    let hook = |event: &str, command: &str| {
         c6_worker::claude_capability::handle(
             &policy,
             &hook_state,
             &json!({
-                "hook_event_name":"PreToolUse", "session_id":ordinary.id, "tool_name":"Bash", "tool_input":{"command":command}
+                "hook_event_name":event, "session_id":ordinary.id, "tool_name":"Bash", "tool_input":{"command":command},
+                "error":"Exit code 3\nSynthetic failure", "is_interrupt":false
             })
             .to_string(),
         )
         .unwrap()
     };
-    assert!(hook("fixture-own-command").is_none(), "template's own first command must not be deferred");
-    let denied = hook("fixture-other-command").expect("unrelated capability still guarded");
-    assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
+    for event in ["PreToolUse", "PostToolUse"] {
+        assert!(hook(event, "fixture-other-command").is_none(), "no verdict before execution or advice on success");
+    }
+    assert!(hook("PostToolUseFailure", "fixture-own-command").is_none(), "template's own failure stays exempt");
+    let advice = hook("PostToolUseFailure", "fixture-other-command").expect("unrelated capability still offers advice");
+    assert!(advice["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("other observer"));
+    for field in ["permissionDecision", "permissionDecisionReason", "decision", "continue"] {
+        assert!(advice.get(field).is_none() && advice["hookSpecificOutput"].get(field).is_none(), "advice must never carry {field}");
+    }
+    assert!(hook("PostToolUseFailure", "fixture-other-command").is_none(), "second failure in the same turn is silent");
     worker.stop();
     head.shutdown().await.unwrap();
 }
