@@ -3058,6 +3058,10 @@ pub(crate) mod tests {
         assert_eq!(st.store.events_after(&root.id, 0, 10).await.unwrap()[0].seq, user.seq);
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT SUM(input) FROM incognito_usage").fetch_one(&st.store.pool).await.unwrap(), 13);
         assert!(st.store.enqueue_command(&command("private command", &root.id, worker, Some("not on disk"))).await.is_err());
+        let memo = serde_json::json!({"session_id": root.id, "text": "synthetic private memory"});
+        assert!(crate::fabric::handle(st, worker, "memex.note", memo).await.unwrap_err().to_string().contains("incognito"));
+        let goal = c6_api::GoalSet { text: "synthetic goal".into(), ..Default::default() };
+        assert!(crate::goals::set(st, &root.id, &goal).await.unwrap_err().to_string().contains("incognito"));
 
         let started = SessionEvent {
             seq: 1,
