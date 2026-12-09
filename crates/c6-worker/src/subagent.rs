@@ -769,7 +769,7 @@ impl Subagents for Runner {
                 _ => None,
             })
             .ok_or_else(|| "the delegation has not started yet".to_owned())?;
-        self.link_continuation(spawn, call_id, Some(task)).await
+        self.link_continuation(spawn, call_id, task).await
     }
 
     async fn run_template(
