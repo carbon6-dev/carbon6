@@ -18,6 +18,9 @@ fn interval(minutes: u32) -> anyhow::Result<i64> {
 }
 
 pub(crate) fn top_level(s: &SessionRow) -> anyhow::Result<()> {
+    if s.incognito {
+        return Err(bad_request("periodic updates are unavailable in incognito sessions"));
+    }
     if s.parent_id.is_some() || s.parent_call_id.is_some() || s.fork_seq.is_some() || s.observed || crate::watchers::is_watcher(s) {
         return Err(bad_request("periodic updates are only for top-level sessions"));
     }

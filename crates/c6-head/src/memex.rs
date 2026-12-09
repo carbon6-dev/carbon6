@@ -538,7 +538,7 @@ pub async fn on_events(st: &HeadState, session_id: &str, events: &[SessionEvent]
     }
     let Ok(Some(session)) = st.store.session(session_id).await else { return };
     // What a session does goes to its realm's knowledge (root keeps none).
-    if !has_memex(&session.realm) {
+    if session.incognito || !has_memex(&session.realm) {
         return;
     }
     let realm = session.realm.clone();

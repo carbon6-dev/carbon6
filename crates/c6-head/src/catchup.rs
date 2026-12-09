@@ -90,7 +90,7 @@ pub(crate) async fn visible(st: &HeadState, id: &str, caller: &Caller) -> anyhow
 /// catch-up is off.
 pub async fn get(st: &HeadState, id: &str, q: &api::CatchupQuery, caller: &Caller) -> anyhow::Result<Option<api::Catchup>> {
     let row = visible(st, id, caller).await?;
-    if !st.store.session_view(id).await?.catchup {
+    if row.incognito || !st.store.session_view(id).await?.catchup {
         return Ok(None);
     }
     let last = st.store.last_seq(id).await?;
@@ -620,6 +620,7 @@ async fn summary(st: &HeadState, row: &SessionRow, c: &api::Catchup, events: &[E
 /// Asks the model a routing rule for `label` picks (else the session's
 /// own) for text; its tokens count toward the session.
 pub(crate) async fn ask(st: &HeadState, row: &SessionRow, label: &str, what: &str, prompt: String, max: u32) -> anyhow::Result<String> {
+    anyhow::ensure!(!row.incognito, "head summaries are unavailable in incognito sessions");
     if let Some(why) = crate::usage::blocked(st, &row.all_labels(), &row.realm).await? {
         anyhow::bail!("over budget: {why}");
     }

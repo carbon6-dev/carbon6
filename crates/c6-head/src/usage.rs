@@ -44,6 +44,49 @@ pub async fn record(tx: &mut sqlx::SqliteConnection, session_id: &str, seq: u64,
     Ok(())
 }
 
+/// Meter only newly accepted private events. Never write a call row, a
+/// session identifier, or an exact timestamp for an incognito session.
+pub(crate) async fn incognito_events(st: &HeadState, session_id: &str, events: &[c6_proto::SessionEvent]) {
+    use c6_proto::session_event::Kind;
+
+    if !events.iter().any(|e| matches!(e.kind, Some(Kind::Usage(_)))) {
+        return;
+    }
+    let Ok(Some(s)) = st.store.session(session_id).await else { return };
+    if !s.incognito {
+        return;
+    }
+    let result = async {
+        let mut tx = st.store.pool.begin().await?;
+        for e in events {
+            let Some(Kind::Usage(u)) = &e.kind else { continue };
+            let day = Local.timestamp_millis_opt(e.ts_ms).single().unwrap_or_else(Local::now).format("%Y-%m-%d").to_string();
+            let model = if u.model.is_empty() { &s.model } else { &u.model };
+            sqlx::query(
+                "INSERT INTO incognito_usage (day, realm, model, keep_warm, calls, input, output, cache_read, cache_write) \
+                 VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?) ON CONFLICT(day, realm, model, keep_warm) DO UPDATE SET \
+                 calls = calls + 1, input = input + excluded.input, output = output + excluded.output, \
+                 cache_read = cache_read + excluded.cache_read, cache_write = cache_write + excluded.cache_write",
+            )
+            .bind(day)
+            .bind(&s.realm)
+            .bind(model)
+            .bind(u.keep_warm)
+            .bind(u.input_tokens as i64)
+            .bind(u.output_tokens as i64)
+            .bind(u.cache_read_tokens as i64)
+            .bind(u.cache_write_tokens as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await
+    }
+    .await;
+    if let Err(error) = result {
+        warn!(%error, "recording aggregate incognito usage");
+    }
+}
+
 /// Fills the table from events stored before it existed (once).
 pub fn spawn_backfill(st: std::sync::Arc<HeadState>) {
     spawn_event_backfill(st, EventBackfill::Usage);
@@ -304,14 +347,18 @@ impl Call {
 }
 
 fn add(row: &mut api::UsageRow, c: &Call, cost: Option<f64>) {
+    add_calls(row, c, cost, 1);
+}
+
+fn add_calls(row: &mut api::UsageRow, c: &Call, cost: Option<f64>, calls: u64) {
     row.input += c.input;
     row.output += c.output;
     row.cache_read += c.cache_read;
     row.cache_write += c.cache_write;
-    row.calls += 1;
+    row.calls += calls;
     match cost {
         Some(x) => row.cost += x,
-        None => row.unpriced_calls += 1,
+        None => row.unpriced_calls += calls,
     }
 }
 
@@ -329,6 +376,42 @@ pub(crate) async fn calls_since(st: &HeadState, since_ms: i64) -> anyhow::Result
             output: r.get::<i64, _>("output") as u64,
             cache_read: r.get::<i64, _>("cache_read") as u64,
             cache_write: r.get::<i64, _>("cache_write") as u64,
+        })
+        .collect())
+}
+
+struct PrivateBucket {
+    day: String,
+    calls: u64,
+    tokens: Call,
+}
+
+async fn private_since(st: &HeadState, start: DateTime<Local>, realm: Option<&str>) -> anyhow::Result<Vec<PrivateBucket>> {
+    let rows = sqlx::query(
+        "SELECT day, model, keep_warm, calls, input, output, cache_read, cache_write FROM incognito_usage \
+         WHERE day >= ? AND (? IS NULL OR realm = ?) ORDER BY day",
+    )
+    .bind(start.format("%Y-%m-%d").to_string())
+    .bind(realm)
+    .bind(realm)
+    .fetch_all(&st.store.pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| PrivateBucket {
+            day: r.get("day"),
+            calls: r.get::<i64, _>("calls") as u64,
+            tokens: Call {
+                keep_warm: r.get("keep_warm"),
+                session_id: String::new(),
+                ts: 0,
+                connection_id: String::new(),
+                model: r.get("model"),
+                input: r.get::<i64, _>("input") as u64,
+                output: r.get::<i64, _>("output") as u64,
+                cache_read: r.get::<i64, _>("cache_read") as u64,
+                cache_write: r.get::<i64, _>("cache_write") as u64,
+            },
         })
         .collect())
 }
@@ -429,6 +512,9 @@ async fn spent(
         if covers(b, realm, &s.all_labels(), &s.realm) {
             total += c.cost(prices).unwrap_or(0.0);
         }
+    }
+    if b.applies_to.is_empty() {
+        total += private_since(st, start, realm.as_deref()).await?.iter().filter_map(|b| b.tokens.cost(prices)).sum::<f64>();
     }
     Ok(total)
 }
@@ -672,6 +758,24 @@ pub async fn report(st: &HeadState, days: u32, filter: &[String], realm: Option<
             up = r.parent_id.clone().filter(|_| r.parent_call_id.is_some());
         }
         row(&mut by_session, root, title);
+    }
+    if filter.is_empty() {
+        for PrivateBucket { day, calls, tokens: c } in private_since(st, since, realm).await? {
+            let cost = c.cost(&prices);
+            if cost.is_none() {
+                unpriced.insert(c.model.clone());
+            }
+            let add_bucket = |row: &mut api::UsageRow| add_calls(row, &c, cost, calls);
+            add_bucket(&mut total);
+            if c.keep_warm {
+                add_bucket(&mut keep_warm);
+            }
+            add_bucket(by_day.entry(day.clone()).or_insert_with(|| api::UsageRow { key: day.clone(), name: day, ..Default::default() }));
+            let model = c.model.clone();
+            add_bucket(
+                by_model.entry(model.clone()).or_insert_with(|| api::UsageRow { key: model.clone(), name: model, ..Default::default() }),
+            );
+        }
     }
     let by_cost = |m: BTreeMap<String, api::UsageRow>, n: usize| {
         let mut v: Vec<api::UsageRow> = m.into_values().collect();

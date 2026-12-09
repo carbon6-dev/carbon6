@@ -29,7 +29,7 @@ async fn row(st: &HeadState, id: &str) -> anyhow::Result<Option<Idle>> {
 }
 
 fn eligible(s: &SessionRow) -> bool {
-    s.parent_call_id.is_none() && !s.observed && s.archived == 0 && !crate::watchers::is_watcher(s)
+    !s.incognito && s.parent_call_id.is_none() && !s.observed && s.archived == 0 && !crate::watchers::is_watcher(s)
 }
 
 pub async fn get(st: &HeadState, id: &str) -> anyhow::Result<api::SessionIdle> {
@@ -54,6 +54,9 @@ pub async fn get(st: &HeadState, id: &str) -> anyhow::Result<api::SessionIdle> {
 
 pub async fn set(st: &HeadState, id: &str, enabled: bool) -> anyhow::Result<api::SessionIdle> {
     let s = st.store.session(id).await?.ok_or_else(|| not_found("no such session"))?;
+    if s.incognito {
+        return Err(bad_request("Keep going is unavailable in incognito sessions"));
+    }
     if !eligible(&s) {
         return Err(bad_request("Keep going is for top-level sessions, not subagents, watchers, or archived sessions"));
     }
@@ -166,6 +169,9 @@ pub(crate) async fn on_turn_end(st: &HeadState, id: &str) {
 }
 
 pub(crate) async fn on_activity(st: &HeadState, id: &str, events: &[SessionEvent]) {
+    if st.store.is_incognito(id) {
+        return;
+    }
     if let Some(start) = events.iter().rev().find(|e| matches!(e.kind, Some(Kind::TurnStarted(_)))) {
         let result = sqlx::query(
             "UPDATE session_idle_intervals SET ended_at = MAX(started_at, ?2) WHERE session_id = ?1 AND ended_at IS NULL \

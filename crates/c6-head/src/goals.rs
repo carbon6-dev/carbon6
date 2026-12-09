@@ -49,6 +49,9 @@ pub async fn all(st: &HeadState) -> anyhow::Result<std::collections::HashMap<Str
 /// at once; a working one is checked when its turn ends.
 pub async fn set(st: &HeadState, session: &str, g: &api::GoalSet) -> anyhow::Result<api::SessionGoal> {
     let s = st.store.session(session).await?.ok_or_else(|| not_found("no such session"))?;
+    if s.incognito {
+        return Err(bad_request("goals are unavailable in incognito sessions"));
+    }
     if s.parent_call_id.is_some() || crate::watchers::is_watcher(&s) {
         return Err(bad_request("a goal is set on a session of yours, not a subagent or watcher"));
     }
@@ -165,6 +168,9 @@ async fn send_continue(st: &HeadState, s: &crate::store::SessionRow, g: &api::Se
 
 /// Tells you where a goal went.
 pub(crate) fn tell(st: &HeadState, s: &crate::store::SessionRow, what: &str, why: &str, high: bool) {
+    if s.incognito {
+        return;
+    }
     st.notifier.send(crate::notify::Note {
         event: "goal",
         title: format!("{}: {what}", s.title),
@@ -178,6 +184,9 @@ pub(crate) fn tell(st: &HeadState, s: &crate::store::SessionRow, what: &str, why
 
 /// A session's turns ending: a goal's check, in the background.
 pub async fn on_events(st: &HeadState, session_id: &str, events: &[SessionEvent]) {
+    if st.store.is_incognito(session_id) {
+        return;
+    }
     let Some(end) = events.iter().rev().find(|e| matches!(e.kind, Some(Kind::TurnEnded(_)))) else { return };
     let Some(Kind::TurnEnded(t)) = &end.kind else { return };
     let (seq, reason) = (end.seq, TurnEndReason::try_from(t.reason).unwrap_or(TurnEndReason::Unspecified));

@@ -85,6 +85,7 @@ pub async fn call(st: &HeadState, id: u64) -> anyhow::Result<Option<Value>> {
 pub async fn counts(st: &HeadState) -> anyhow::Result<Value> {
     let calls = c6_llm::activity::calls().iter().filter(|c| c.ended_at.is_none()).count();
     let syncing = ROUNDS.lock().unwrap().values().filter(|r| r.ended_at.is_none()).count();
+    // Only durable sessions appear here. In-memory incognito rows are not activity data.
     let sessions: i64 = sqlx::query_scalar(concat!(
         "SELECT COUNT(*) FROM sessions WHERE status = 'running' AND archived = 0 AND ",
         crate::store::user_session_sql!(),

@@ -73,6 +73,9 @@ pub fn spawn(st: Arc<HeadState>) {
                 n = rx.recv() => match n { Some(n) => n, None => return },
                 _ = st.shutdown.cancelled() => return,
             };
+            if note.session_id.as_deref().is_some_and(|id| st.store.is_incognito(id)) {
+                continue;
+            }
             let channels = match channels(&st).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -421,6 +424,9 @@ const INVALID: &str = "<p>This link is not valid or has expired. Open the sessio
 /// previews in chat apps cannot answer).
 pub async fn approve_page(State(st): State<Arc<HeadState>>, Path(token): Path<String>) -> Html<String> {
     let Some((session_id, call_id)) = verify(&st, &token).await else { return page("Approval", INVALID) };
+    if st.store.is_incognito(&session_id) {
+        return page("Approval", INVALID);
+    }
     // A decision ("dc:", its id): its options as buttons.
     if session_id == "dc:" {
         let d = match call_id.parse::<i64>().ok() {
@@ -485,6 +491,9 @@ pub struct Answer {
 /// `POST /approve/{token}`.
 pub async fn approve_answer(State(st): State<Arc<HeadState>>, Path(token): Path<String>, Form(a): Form<Answer>) -> Html<String> {
     let Some((session_id, call_id)) = verify(&st, &token).await else { return page("Approval", INVALID) };
+    if st.store.is_incognito(&session_id) {
+        return page("Approval", INVALID);
+    }
     if session_id == "dc:" {
         let Ok(id) = call_id.parse::<i64>() else { return page("Decision", INVALID) };
         let answer = api::DecisionAnswer { option: Some(a.option.clone()), ..Default::default() };

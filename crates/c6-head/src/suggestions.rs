@@ -35,7 +35,7 @@ pub async fn enabled(st: &HeadState, realm: &str) -> bool {
 /// last turn finished and nothing waits on you; None otherwise.
 pub async fn get(st: &HeadState, session_id: &str, caller: &Caller) -> anyhow::Result<Option<api::Suggestion>> {
     let Some(row) = st.store.session(session_id).await? else { return Ok(None) };
-    if !caller.sees(&row.realm) || !enabled(st, &row.realm).await {
+    if row.incognito || !caller.sees(&row.realm) || !enabled(st, &row.realm).await {
         return Ok(None);
     }
     let for_seq = row.last_seq;

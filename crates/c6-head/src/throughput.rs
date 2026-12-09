@@ -224,6 +224,9 @@ where
 }
 
 pub(crate) async fn run(st: &HeadState, def: &WatcherDef, lead: &SessionRow, now: i64) -> anyhow::Result<()> {
+    if lead.incognito {
+        return Ok(());
+    }
     if lead.archived != 0 || !def.enabled {
         return Ok(());
     }

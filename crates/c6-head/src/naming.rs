@@ -40,6 +40,9 @@ const NAMING: &str = "naming";
 /// A new session of yours, or a conversation with the assistant, with
 /// its first line for a title: named once its first turn finishes.
 pub async fn expect(st: &HeadState, id: &str) -> anyhow::Result<()> {
+    if st.store.is_incognito(id) {
+        return Ok(());
+    }
     sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").bind(key(id)).bind(FIRST).execute(&st.store.pool).await?;
     Ok(())
 }
@@ -81,6 +84,9 @@ async fn swap(st: &HeadState, id: &str, from: &str, to: &str) -> anyhow::Result<
 /// New events: a finished turn of a session that waits for its name names
 /// it, in the background (the model takes a moment).
 pub async fn on_events(st: &HeadState, session_id: &str, events: &[c6_proto::SessionEvent]) {
+    if st.store.is_incognito(session_id) {
+        return;
+    }
     let finished =
         events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::TurnEnded(t)) if t.reason == TurnEndReason::Completed as i32));
     if !finished {
@@ -154,6 +160,9 @@ async fn after_turn(st: &HeadState, id: &str, state: &str) -> anyhow::Result<()>
 /// A name for a session as it started (the Rename box's Suggest): the
 /// same call as after its first turn, made now.
 pub async fn suggest(st: &HeadState, row: &SessionRow) -> anyhow::Result<String> {
+    if row.incognito {
+        return Err(crate::bad_request("suggested names are unavailable in incognito sessions"));
+    }
     let (opening, _) = opening(st, &row.id).await?;
     anyhow::ensure!(!opening.is_empty(), "nothing has been said in it yet");
     let name = make(st, row, &opening).await?;

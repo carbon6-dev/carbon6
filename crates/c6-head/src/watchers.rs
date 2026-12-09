@@ -549,6 +549,9 @@ pub(crate) fn digest(events: &[SessionEvent]) -> String {
 /// After new events in a session: wake the watchers that follow it, when
 /// something they wake on may have happened.
 pub async fn on_events(st: &HeadState, session_id: &str, subagent: bool, events: &[SessionEvent]) {
+    if st.store.is_incognito(session_id) {
+        return;
+    }
     // carbon6's own tools failing, for the improvement watcher.
     for e in events {
         if let Some(Kind::ToolResult(r)) = &e.kind
@@ -581,6 +584,9 @@ pub async fn on_events(st: &HeadState, session_id: &str, subagent: bool, events:
 /// A session that ended (archived): its watchers take a last turn if they
 /// wake on that, and end with it.
 pub async fn session_ended(st: &HeadState, session_id: &str) {
+    if st.store.is_incognito(session_id) {
+        return;
+    }
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT watcher, session_id FROM watcher_state WHERE key = ? AND ended_at IS NULL")
         .bind(session_id)
         .fetch_all(&st.store.pool)
@@ -664,6 +670,9 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     }
     let watched = if key == "*" { None } else { st.store.session(key).await? };
     if key != "*" && watched.is_none() {
+        return Ok(());
+    }
+    if watched.as_ref().is_some_and(|s| s.incognito) {
         return Ok(());
     }
     if name == "throughput" {
@@ -1226,7 +1235,7 @@ async fn act(
 async fn card_source(st: &HeadState, realm: &str) -> Option<String> {
     let rows = st.store.sessions(Some(realm), 200).await.ok()?;
     rows.into_iter()
-        .find(|r| !is_watcher(r) && r.all_labels().iter().any(|l| l.starts_with("repo:") && l.ends_with("/carbon6")))
+        .find(|r| !r.incognito && !is_watcher(r) && r.all_labels().iter().any(|l| l.starts_with("repo:") && l.ends_with("/carbon6")))
         .map(|r| r.id)
 }
 
@@ -1703,6 +1712,9 @@ async fn signal_groups(st: &HeadState, threshold: u32) -> anyhow::Result<Vec<(St
 /// worker asks you when the head can't answer.
 pub async fn guard(st: &HeadState, session: &SessionRow, tool: &str, input: &str) -> anyhow::Result<Option<String>> {
     let Some(d) = def(st, "guard").await.filter(|d| d.enabled) else { return Ok(None) };
+    if session.incognito {
+        return Ok(Some("the guard cannot inspect an incognito session, so it asks you".into()));
+    }
     if d.daily_tokens > 0 && spent(st, "guard").await >= d.daily_tokens as i64 {
         return Ok(Some("the guard is over its daily budget, so it asks you".into()));
     }
@@ -1904,6 +1916,9 @@ pub async fn run_now(st: &HeadState, name: &str, session: Option<&str>) -> anyho
         ("session", None) => return Err(bad_request("this watcher follows sessions: say which")),
         _ => "*".to_owned(),
     };
+    if st.store.is_incognito(&key) {
+        return Err(bad_request("watchers cannot follow incognito sessions"));
+    }
     // What went wrong is the answer: you asked for this wake.
     wake(st, name, &key, &["now".to_owned()], None).await.map_err(|e| match e.downcast_ref::<crate::UserError>() {
         Some(_) => e,

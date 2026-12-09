@@ -108,6 +108,7 @@ fn peak(spans: &[(i64, i64)]) -> u64 {
 /// `GET /api/v1/analytics`: the last `days` days, for sessions with
 /// `filter` (and in `realm`, for a realm's caller), grouped by the label
 /// key `by`.
+/// Uses the durable event marks and call ledger, not anonymous incognito usage totals.
 pub async fn report(st: &HeadState, days: u32, filter: &[String], by: &str, realm: Option<&str>) -> anyhow::Result<api::AnalyticsReport> {
     let days = days.clamp(1, 366);
     let since = crate::usage::period_start("day", Local::now()) - Duration::days(days as i64 - 1);
