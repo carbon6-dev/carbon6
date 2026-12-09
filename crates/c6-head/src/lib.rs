@@ -170,6 +170,7 @@ pub(crate) fn conflict(msg: impl Into<String>) -> anyhow::Error {
 
 pub struct HeadState {
     pub store: store::Store,
+    pub(crate) private_delegations: remote::PrivateDelegations,
     pub machines: machines::Machines,
     pub pki: pki::Pki,
     pub registry: registry::Registry,
@@ -374,6 +375,7 @@ async fn start_bound(
     let messages_sent = std::sync::Mutex::new(store.recent_session_messages(c6_core::now_ms() - 3_600_000).await?);
     let state = Arc::new(HeadState {
         store,
+        private_delegations: Default::default(),
         machines,
         pki,
         registry,

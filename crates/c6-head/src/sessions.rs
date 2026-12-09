@@ -108,6 +108,10 @@ impl LiveHub {
         self.channels.lock().unwrap().entry(session_id.to_owned()).or_insert_with(|| broadcast::channel(1024).0).subscribe()
     }
 
+    fn close(&self, session_id: &str) {
+        self.channels.lock().unwrap().remove(session_id);
+    }
+
     pub(crate) fn publish(&self, session_id: &str, msg: api::StreamMsg) {
         let mut channels = self.channels.lock().unwrap();
         if let Some(tx) = channels.get(session_id)
@@ -1454,11 +1458,7 @@ async fn insert(
         if let Some(input) = first {
             live.push(SessionCommand::decode(input_command(&input_id, &session_id, input).as_slice())?);
         }
-        st.store.incognito.insert(row.clone());
-        if !st.registry.send_incognito(worker_id, live) {
-            erase_incognito(st, &session_id).await?;
-            return Err(conflict("incognito sessions require a connected worker that supports incognito"));
-        }
+        crate::remote::private_register_and_send(st, &row, &create_id, &input_id, worker_id, live)?;
         st.registry.bump();
         return Ok(convert::session(&row, st.assistant.head_id()));
     }
@@ -3183,12 +3183,13 @@ async fn send_control(st: &HeadState, session: &SessionRow, mut cmd: SessionComm
 
 /// Only live state exists; erasing an already-closed session is harmless.
 pub(crate) async fn erase_incognito(st: &HeadState, id: &str) -> anyhow::Result<bool> {
-    let removed = st.store.incognito.erase_tree(id);
+    let removed = crate::remote::private_erase_tree(st, id);
     if removed.is_empty() {
         return Ok(false);
     }
     crate::decisions::erase_live(st, &removed);
     for row in removed {
+        st.hub.close(&row.id);
         stop_incognito_worker(st, row.worker_id.parse()?, &row.id, row.ownership_epoch as u64);
     }
     st.registry.bump();
@@ -3761,6 +3762,7 @@ async fn ingest_batch(
         }
     }
     if ing.incognito {
+        crate::remote::private_events(st, &batch.session_id, &ing.events);
         crate::decisions::on_events(st, &batch.session_id, &ing.events).await;
         crate::usage::incognito_events(st, &batch.session_id, &ing.events).await;
         if !ing.events.is_empty() {
@@ -4024,7 +4026,7 @@ pub async fn on_rejected(st: &HeadState, worker_id: WorkerId, r: CommandRejected
         return Ok(());
     }
     if st.store.is_incognito(&r.session_id) {
-        if r.reason.contains("unknown session") {
+        if crate::remote::private_rejected(st, &r.session_id, &r.command_id) || r.reason.contains("unknown session") {
             erase_incognito(st, &r.session_id).await?;
         }
         return Ok(());
@@ -4216,6 +4218,12 @@ pub(crate) async fn topology_roles(st: &HeadState, row: &SessionRow) -> anyhow::
 
 pub(crate) async fn session_requires_topology(st: &HeadState, id: &str) -> anyhow::Result<bool> {
     let Some(session) = st.store.session(id).await? else { return Ok(false) };
+    if session.incognito {
+        // No durable spec to consult. Until a Started event proves this is
+        // a plain session, refuse standalone tools that would bypass a role.
+        return Ok(started_role(&st.store.incognito.events(id, 0, usize::MAX).unwrap_or_default())
+            .is_none_or(|role| !role.is_empty()));
+    }
     if original_topology(st, &session).await?.is_some() {
         return Ok(true);
     }

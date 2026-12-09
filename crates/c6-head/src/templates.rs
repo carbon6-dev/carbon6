@@ -136,8 +136,8 @@ pub async fn run_for_session(
     realm: &str,
     session: &crate::store::SessionRow,
 ) -> anyhow::Result<api::TemplateRun> {
-    if session.incognito {
-        return Err(crate::forbidden("incognito sessions cannot start templates"));
+    if session.incognito && session.realm != realm {
+        return Err(crate::forbidden("incognito sessions can only start templates in their own realm"));
     }
     crate::project_contract::guard_runner_template(st, session, realm, name).await?;
     start(st, name, input, labels, realm, None, Some(session)).await
@@ -213,7 +213,7 @@ async fn targets(
         let by = format!("session:{}", s.id);
         if !elsewhere {
             workers = vec![own];
-        } else if !(t.agents && realm == s.realm) && !crate::grants::may_reach(st, realm, &s.realm, name, &by).await {
+        } else if !(t.agents && realm == s.realm) && (s.incognito || !crate::grants::may_reach(st, realm, &s.realm, name, &by).await) {
             return Err(bad_request(format!(
                 "template {name:?} runs on other workers, hosts or SSH targets; a session starts it only on its own worker unless you \
                  allow it: ask with grant_request (from_realm {realm}, kind workers, mode start, scope {{\"template\": {name:?}}})"
@@ -291,6 +291,12 @@ async fn start(
         (None, crate::lists::Layer::Instance(n)) => n.clone(),
         _ => String::new(),
     };
+    let private = from.is_some_and(|s| s.incognito);
+    if private && (t.worktree || !t.ssh.is_empty() || !t.hosts.is_empty() || !acting.is_empty()
+        || t.workers.iter().any(|w| w != "*" && from.is_some_and(|s| w != &s.worker_name)))
+    {
+        return Err(crate::forbidden("incognito template_start requires a plain template on this worker without SSH or worktrees"));
+    }
     if !t.enabled {
         return Err(bad_request(format!("template {name:?} is switched off")));
     }
@@ -319,7 +325,7 @@ async fn start(
         };
         let req = api::CreateSession {
             worker_id: w.id,
-            incognito: false,
+            incognito: private,
             cwd: t.cwd.clone(),
             connection_id: connection_id.clone(),
             model: model.clone(),
@@ -336,7 +342,7 @@ async fn start(
             work_refs: Vec::new(),
             todo: None,
             todos: Vec::new(),
-            topology: None,
+            topology: private.then(String::new),
             subagent_connection_id: None,
             subagent_model: None,
             subagent_effort: None,
@@ -410,9 +416,8 @@ pub(crate) async fn start_subagent_with(
     t: &api::Template,
     acting: &str,
 ) -> anyhow::Result<(api::Session, api::RemoteSubagent)> {
-    // A linked template uses durable delegation obligations and report commands.
-    if parent.incognito {
-        return Err(crate::forbidden("incognito sessions cannot start remote subagents from templates"));
+    if parent.incognito && (req.capability.is_some() || t.worktree || !t.ssh.is_empty() || !t.hosts.is_empty()) {
+        return Err(crate::forbidden("incognito remote subagents cannot use SSH, worktrees, or tracked capabilities"));
     }
     let name = req.template;
     let realm = parent.realm.clone();
@@ -420,7 +425,7 @@ pub(crate) async fn start_subagent_with(
         return Err(bad_request(format!("template {name:?} is switched off")));
     }
     let by = format!("session:{}", parent.id);
-    if !t.agents && !crate::grants::may_reach(st, &realm, &realm, name, &by).await {
+    if !t.agents && (parent.incognito || !crate::grants::may_reach(st, &realm, &realm, name, &by).await) {
         return Err(bad_request(format!(
             "template {name:?} is not one agents may start; {} (the user ticks Agents may start it on a template)",
             agent_list(st, &realm).await
@@ -434,7 +439,13 @@ pub(crate) async fn start_subagent_with(
     }
     let root = parent.root_id.clone().unwrap_or_else(|| parent.id.clone());
     if limits.max_running != 0 {
-        let running = st.store.running_subagents(&root).await?;
+        let running = if parent.incognito {
+            st.store.incognito.rows().into_iter().filter(|row| row.root_id.as_deref() == Some(root.as_str())
+                && (matches!(row.status.as_str(), "starting" | "running") || crate::remote::private_pending(st, &row.id)))
+                .count() as i64
+        } else {
+            st.store.running_subagents(&root).await?
+        };
         if running >= i64::from(limits.max_running) {
             return Err(bad_request(format!(
                 "{running} subagents are already working in this session; wait for one to finish (or stop one) before starting another"
@@ -467,7 +478,7 @@ pub(crate) async fn start_subagent_with(
     let labels = crate::sessions::check_labels(&labels)?;
     let title = if t.title.trim().is_empty() { req.description.to_owned() } else { fill(&t.title, req.prompt, &tname) };
     let create = api::CreateSession {
-        incognito: false,
+        incognito: parent.incognito,
         worker_id: w.id,
         cwd: t.cwd.clone(),
         connection_id,

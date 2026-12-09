@@ -204,10 +204,12 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
                 if crate::sessions::session_requires_topology(st, &session.id).await? {
                     return Err(crate::forbidden("topology sessions cannot use standalone template_start"));
                 }
-                let own = crate::realms::of_session(st, &target).await?.unwrap_or_else(|| crate::realms::HOME.to_owned());
+                let own = if session.incognito { session.realm.clone() } else {
+                    crate::realms::of_session(st, &target).await?.unwrap_or_else(|| crate::realms::HOME.to_owned())
+                };
                 let realm = params["realm"].as_str().filter(|r| !r.is_empty()).unwrap_or(&own).to_owned();
                 let template = params["template"].as_str().unwrap_or_default();
-                if realm != own && !crate::grants::may_start(st, &realm, &own, template, &format!("session:{target}")).await {
+                if realm != own && (session.incognito || !crate::grants::may_start(st, &realm, &own, template, &format!("session:{target}")).await) {
                     return Err(bad_request(format!("realm {own} may not start {realm}'s template {template:?}; no grant allows it")));
                 }
                 let run = crate::templates::run_for_session(
@@ -323,8 +325,9 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
 fn incognito_session_call(method: &str, params: &Value) -> bool {
     match method {
         "decision" => params["push_approval"].is_null(),
-        "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec" | "collections" | "records_query" | "subagent_continue"
-        | "records_get" | "series_query" | "subagent_continue" => true,
+        "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec" | "collections" | "records_query"
+        | "records_get" | "series_query" | "template_start" | "subagent_start" | "subagent_continue" | "subagent_message"
+        | "subagent_interrupt" | "subagent_state" | "subagent_peek" => true,
         _ => false,
     }
 }

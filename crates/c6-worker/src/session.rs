@@ -10572,7 +10572,6 @@ fn incognito_head_write(method: &str) -> bool {
             | "memex.knowledge.record"
             | "memex.knowledge.verify"
             | "memex.knowledge.set"
-            | "session.template_start"
             | "session.capability"
     )
 }

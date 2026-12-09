@@ -793,9 +793,6 @@ impl Subagents for Runner {
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let p = &self.parent;
-        if p.spec.incognito {
-            return Err("incognito sessions can only start local subagents".into());
-        }
         let depth = depth_of(&p.spec);
         self.check_depth()?;
         // Waiting before it starts: its first turn may end at once.
