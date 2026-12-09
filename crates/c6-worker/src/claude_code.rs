@@ -2617,8 +2617,7 @@ impl Process {
             cmd.envs(observer.tools.command_env());
         }
         if let Some(dir) = &private_dir {
-            let config = dir.join("claude-config");
-            c6_core::create_private_dir(&config)?;
+            let config = private_claude_config(dir)?;
             cmd.env("CLAUDE_CONFIG_DIR", config).env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1").arg("--no-session-persistence");
         }
         if let Some(root) = &output_root {
@@ -4591,6 +4590,29 @@ impl Process {
         self.release_held();
         Ok(deadline)
     }
+}
+
+fn private_claude_config(runtime: &Path) -> std::io::Result<PathBuf> {
+    let config = runtime.join("claude-config");
+    c6_core::create_private_dir(&config)?;
+    Ok(config)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn private_claude_config_is_removed_with_the_session_runtime() {
+    let state = tempfile::tempdir().unwrap();
+    let journal = crate::journal::Journal::open(&state.path().join("journal.db")).await.unwrap();
+    let id = "synthetic-private";
+    journal.prepare_incognito(id).unwrap();
+    let runtime = journal.incognito_dir(id).unwrap();
+    let config = private_claude_config(&runtime).unwrap();
+    assert!(config.is_dir());
+    let projects = config.join("projects");
+    std::fs::create_dir(&projects).unwrap();
+    std::fs::write(projects.join("synthetic.jsonl"), "synthetic transcript").unwrap();
+    journal.erase_incognito(id).await.unwrap();
+    assert!(!config.exists());
 }
 
 /// An input as Claude Code's user message content: its text (or
