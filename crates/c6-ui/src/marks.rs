@@ -297,6 +297,7 @@ mod tests {
             provide_context(api::LiveFeed {
                 workers: signal(Vec::new()).0,
                 sessions: signal(Vec::new()).0,
+                sessions_loaded: signal(false).0,
                 resolved_sessions: RwSignal::new(Default::default()),
                 connected: signal(false).0,
                 doc: signal(None).0,

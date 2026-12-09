@@ -22,6 +22,8 @@ use serde::de::DeserializeOwned;
 pub struct LiveFeed {
     pub workers: ReadSignal<Vec<Worker>>,
     pub sessions: ReadSignal<Vec<Session>>,
+    /// A session snapshot has arrived on the current connection.
+    pub(crate) sessions_loaded: ReadSignal<bool>,
     /// Metadata for open workspace sessions, including those absent from
     /// the non-archived live list. Never added to that list or the rail.
     pub(crate) resolved_sessions: RwSignal<std::collections::HashMap<String, Session>>,
@@ -46,6 +48,7 @@ impl LiveFeed {
     pub fn connect() -> Self {
         let (workers, set_workers) = signal(Vec::new());
         let (sessions, set_sessions) = signal(Vec::new());
+        let (sessions_loaded, set_sessions_loaded) = signal(false);
         let (connected, set_connected) = signal(false);
         let (doc, set_doc) = signal(None);
         let (marks, set_marks) = signal(c6_api::marks::Marks::new());
@@ -65,6 +68,9 @@ impl LiveFeed {
                                     LiveEvent::Workers { workers } => set_workers.set(workers),
                                     LiveEvent::Sessions { sessions } => {
                                         set_sessions.set(sessions.into_iter().filter(Session::is_user_session).collect());
+                                        if !sessions_loaded.get_untracked() {
+                                            set_sessions_loaded.set(true);
+                                        }
                                     }
                                     LiveEvent::Doc { change } => set_doc.set(Some(change)),
                                     LiveEvent::Attention => set_attention.update(|n| *n = n.wrapping_add(1)),
@@ -81,11 +87,14 @@ impl LiveFeed {
                     }
                 }
                 connection_state(connected, set_connected, false);
+                if sessions_loaded.get_untracked() {
+                    set_sessions_loaded.set(false);
+                }
                 gloo_timers::future::sleep(Duration::from_millis(backoff)).await;
                 backoff = (backoff * 2).min(10_000);
             }
         });
-        Self { workers, sessions, resolved_sessions: RwSignal::new(Default::default()), connected, doc, marks, attention }
+        Self { workers, sessions, sessions_loaded, resolved_sessions: RwSignal::new(Default::default()), connected, doc, marks, attention }
     }
 
     /// The live row wins when present; otherwise an open tile's by-id row.
@@ -655,6 +664,15 @@ pub async fn session_events_before(id: String, before: u64, limit: u64, at: Opti
 
 pub fn session(id: String) -> LocalBoxFuture<'static, Result<SessionDetail, String>> {
     get_json(format!("/api/v1/sessions/{id}"))
+}
+
+/// The live list is bounded. Only a by-ID 404 confirms that an omitted session is gone.
+pub(crate) async fn session_if_present(id: &str) -> Result<Option<SessionDetail>, String> {
+    let reply = Request::get(&format!("/api/v1/sessions/{id}")).send().await;
+    if reply.as_ref().is_ok_and(|r| r.status() == 404) {
+        return Ok(None);
+    }
+    json(reply).await.map(Some)
 }
 
 pub fn topology_pin(id: String) -> LocalBoxFuture<'static, Result<bool, String>> {

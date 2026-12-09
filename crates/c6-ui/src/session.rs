@@ -7693,6 +7693,9 @@ fn Composer(
         spawn_local(async move {
             let result = async {
                 let d = api::session(session_id.clone()).await?;
+                if private && d.session.ssh.is_some() {
+                    return Err("Incognito sessions don’t support SSH. Start one in a local folder or scratch space instead.".to_owned());
+                }
                 // The requested cwd may be the repository root while Started
                 // resolved a worktree. Reuse the actual latest placement.
                 let placements = api::placements(session_id.clone()).await?;
@@ -9397,6 +9400,7 @@ mod tests {
             provide_context(crate::api::LiveFeed {
                 workers: signal(Vec::new()).0,
                 sessions: signal(Vec::new()).0,
+                sessions_loaded: signal(false).0,
                 resolved_sessions: RwSignal::new(Default::default()),
                 connected: signal(false).0,
                 doc: signal(None).0,
@@ -9790,6 +9794,7 @@ mod tests {
             provide_context(api::LiveFeed {
                 workers: signal(Vec::new()).0,
                 sessions: signal(Vec::new()).0,
+                sessions_loaded: signal(false).0,
                 resolved_sessions: RwSignal::new(Default::default()),
                 connected: signal(false).0,
                 doc: signal(None).0,

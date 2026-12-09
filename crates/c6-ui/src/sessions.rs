@@ -2122,6 +2122,11 @@ fn SessionForm(
             return;
         }
         let on_ssh = remote.get_untracked();
+        let private = incognito.get_untracked();
+        if private && (on_ssh || worktree.get_untracked()) {
+            error.set(Some("Incognito sessions need a local folder or scratch space; they don’t support SSH or new worktrees.".into()));
+            return;
+        }
         let target = ssh.get_untracked().trim().to_owned();
         if on_ssh && target.is_empty() {
             error.set(Some("Enter the SSH host (user@host, or an alias from the worker's ~/.ssh/config)".into()));
@@ -2142,7 +2147,6 @@ fn SessionForm(
                 return;
             }
         };
-        let private = incognito.get_untracked();
         let req = CreateSession {
             incognito: private,
             worker_id,

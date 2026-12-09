@@ -4337,7 +4337,16 @@ mod tests {
             let (marks, _) = signal(Default::default());
             let (attention, _) = signal(0);
             let resolved_sessions = RwSignal::new(Default::default());
-            provide_context(api::LiveFeed { workers, sessions, resolved_sessions, connected, doc, marks, attention });
+            provide_context(api::LiveFeed {
+                workers,
+                sessions,
+                sessions_loaded: signal(true).0,
+                resolved_sessions,
+                connected,
+                doc,
+                marks,
+                attention,
+            });
             author_names()
         });
         // The list's async render can run under a different root, with no

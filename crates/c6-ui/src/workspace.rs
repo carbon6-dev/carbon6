@@ -1793,16 +1793,20 @@ impl Workspace {
         leptos::task::spawn_local(async move {
             match api::erase_incognito(&id).await {
                 Ok(()) => {
-                    // Remove all panes and navigation history for the erased session.
-                    let children = ws.live.resolved_sessions.with_untracked(|rows| {
-                        rows.values().filter(|s| s.root_id.as_deref() == Some(id.as_str())).map(|s| s.id.clone()).collect::<HashSet<_>>()
-                    });
-                    ws.update_layout(|l| l.forget_sessions(|other| other == id || children.contains(other)));
+                    ws.forget_incognito(&id);
                     ws.notice.show("Incognito session erased", None);
                 }
                 Err(e) => ws.notice.show(format!("Couldn’t erase the incognito session: {e}"), None),
             }
         });
+    }
+
+    fn forget_incognito(&self, id: &str) {
+        // Remove all panes and navigation history for the erased session.
+        let children = self.live.resolved_sessions.with_untracked(|rows| {
+            rows.values().filter(|s| s.root_id.as_deref() == Some(id)).map(|s| s.id.clone()).collect::<HashSet<_>>()
+        });
+        self.update_layout(|l| l.forget_sessions(|other| other == id || children.contains(other)));
     }
 
     /// Minimizes a tile (not the last one shown).
@@ -1953,7 +1957,8 @@ impl Workspace {
         // Open views own their metadata, not their membership in a recent,
         // non-archived list. This also covers restored layouts, direct links,
         // minimized tiles and standalone session panes. Keep the last good
-        // row while resolving an omission; never close a view because of it.
+        // row while resolving an omission. Incognito views only close if a
+        // by-ID request confirms removal, not on an omission or disconnect.
         let open = Memo::new(move |_| {
             ws.layout.with(|l| {
                 l.tiles.iter().flat_map(|t| &t.columns).filter_map(|c| c.view.session_id().map(str::to_owned)).collect::<HashSet<_>>()
@@ -1966,6 +1971,7 @@ impl Workspace {
             let ids = open.get();
             let eligible = ws.layout.with(|l| initial_metadata_ids(l, loading.one_pane.get(), loading.released.get()));
             let sessions = live.sessions.get();
+            let sessions_loaded = live.sessions_loaded.get();
             let mut cached = live.resolved_sessions.get_untracked();
             cached.retain(|id, _| ids.contains(id));
             for s in sessions.iter().filter(|s| ids.contains(&s.id)) {
@@ -1975,6 +1981,10 @@ impl Workspace {
                 live.resolved_sessions.set(cached);
             }
             for id in ids.into_iter().filter(|id| eligible.contains(id) && !sessions.iter().any(|s| s.id == *id)) {
+                let private = live.resolved_sessions.with_untracked(|rows| rows.get(&id).is_some_and(|s| s.incognito));
+                if private && (!sessions_loaded || !live.connected.get_untracked()) {
+                    continue;
+                }
                 // A slow by-id request must get to finish even if newer
                 // live snapshots arrive; never pile up or starve requests.
                 if fetching.try_update_value(|pending| pending.insert(id.clone())) != Some(true) {
@@ -1982,11 +1992,16 @@ impl Workspace {
                 }
                 // Capture the owned future while its arena handle is live.
                 // A completed cached value must not suppress a fresh check.
-                let pending = crate::resources::pending_session(&id).map(|data| std::future::IntoFuture::into_future(data.detail));
+                let pending = if private {
+                    None
+                } else {
+                    crate::resources::pending_session(&id).map(|data| std::future::IntoFuture::into_future(data.detail))
+                };
                 leptos::task::spawn_local(async move {
-                    let result = match pending {
-                        Some(pending) => pending.await,
-                        None => api::session(id.clone()).await,
+                    let result = match (private, pending) {
+                        (true, _) => api::session_if_present(&id).await,
+                        (false, Some(pending)) => pending.await.map(Some),
+                        (false, None) => api::session(id.clone()).await.map(Some),
                     };
                     let failed = result.is_err();
                     fetching.try_update_value(|pending| pending.remove(&id));
@@ -1994,7 +2009,11 @@ impl Workspace {
                         && open.try_with_untracked(|ids| ids.contains(&id)) == Some(true)
                         && live.sessions.try_with_untracked(|ss| !ss.iter().any(|s| s.id == id)) == Some(true)
                     {
-                        live.remember_session(detail.session);
+                        if let Some(detail) = detail {
+                            live.remember_session(detail.session);
+                        } else {
+                            ws.forget_incognito(&id);
+                        }
                     } else if failed {
                         // Live snapshots are change-driven. A transient
                         // read failure must recover without another change.
@@ -3368,6 +3387,7 @@ mod tests {
             let live = LiveFeed {
                 workers: signal(Vec::new()).0,
                 sessions,
+                sessions_loaded: signal(true).0,
                 resolved_sessions: RwSignal::new(HashMap::from([("old".to_owned(), archived.clone())])),
                 connected: signal(true).0,
                 doc: signal(None).0,
