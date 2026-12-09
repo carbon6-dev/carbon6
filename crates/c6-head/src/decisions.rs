@@ -2870,8 +2870,25 @@ mod tests {
         st.store.set_archived("session", false).await.unwrap();
         sqlx::query("UPDATE sessions SET observed = 1 WHERE id = 'session'").execute(&st.store.pool).await.unwrap();
         for (session, status) in [("session", reqwest::StatusCode::BAD_REQUEST), ("missing", reqwest::StatusCode::NOT_FOUND)] {
+            if session == "missing" {
+                // An erased or unknown caller cannot create a durable card.
+                assert!(from_session(st, session, "decision", &json!({"title":"Late request"})).await.is_err());
+                sqlx::query(
+                    "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at) \
+                     SELECT 'missing', worker_id, 'Temporary question fixture', cwd, connection_id, model, 'idle', 0, 0 \
+                     FROM sessions WHERE id = 'session'",
+                )
+                .execute(&st.store.pool)
+                .await
+                .unwrap();
+            }
             let card = from_session(st, session, "decision", &json!({"title": format!("Question from {session}")})).await.unwrap();
             let id = card["id"].as_i64().unwrap();
+            if session == "missing" {
+                // Exercise a session disappearing *after* its question exists,
+                // without weakening the caller-existence/privacy fence.
+                sqlx::query("DELETE FROM sessions WHERE id = 'missing'").execute(&st.store.pool).await.unwrap();
+            }
             let response = http.post(format!("{api}/decisions/{id}/answer")).json(&json!({"note": "An answer"})).send().await.unwrap();
             assert_eq!(response.status(), status);
             let pending = get(st, id).await.unwrap().unwrap();

@@ -760,11 +760,11 @@ mod tests {
         worker.overrides.lock().unwrap().kit_jobs = Some(true);
         assert_eq!(
             crate::capabilities(&worker, false, true),
-            vec!["queue_ops", "send_now", "user_input_prompt_v1", "same_worker_placement_v1", "kits"]
+            vec!["queue_ops", "send_now", "user_input_prompt_v1", "same_worker_placement_v1", "incognito", "kits"]
         );
         assert_eq!(
             crate::capabilities(&worker, false, false),
-            vec!["queue_ops", "send_now", "user_input_prompt_v1", "same_worker_placement_v1"]
+            vec!["queue_ops", "send_now", "user_input_prompt_v1", "same_worker_placement_v1", "incognito"]
         );
         worker.overrides.lock().unwrap().kit_jobs = Some(false);
         assert_eq!(
@@ -776,7 +776,8 @@ mod tests {
                 "queue_ops",
                 "send_now",
                 "user_input_prompt_v1",
-                "same_worker_placement_v1"
+                "same_worker_placement_v1",
+                "incognito"
             ]
         );
         let e = handle(&worker, "kit.job", json!({"spec": {}, "command": []})).await.unwrap_err();
