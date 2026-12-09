@@ -209,6 +209,7 @@ pub struct SessionTools {
     publisher: Mutex<Option<PublishSink>>,
     /// Where memory changes go (the session's log, then the head).
     memory: Mutex<Option<MemorySink>>,
+    incognito_dir: std::sync::OnceLock<PathBuf>,
     /// Where notices go (the session's log, then your channels).
     notices: Mutex<Option<NoticeSink>>,
     /// The session's web browser, started on first use.
@@ -245,6 +246,7 @@ impl SessionTools {
             ssh,
             publisher: Mutex::default(),
             memory: Mutex::default(),
+            incognito_dir: std::sync::OnceLock::new(),
             notices: Mutex::default(),
             browser: Default::default(),
             head: Mutex::default(),
@@ -254,7 +256,28 @@ impl SessionTools {
     }
 
     pub fn set_memory(&self, m: Option<MemorySink>) {
-        *self.memory.lock().unwrap() = m;
+        *self.memory.lock().unwrap() = if self.incognito_dir.get().is_some() { None } else { m };
+    }
+
+    /// Install before exposing the tool context. Worker-owned artifacts are
+    /// confined here; commands can still deliberately write in their workspace.
+    pub fn set_incognito(&self, dir: PathBuf) {
+        if self.incognito_dir.set(dir.clone()).is_ok() {
+            self.set_memory(None);
+            self.browser.set_profile(dir.join("browser"));
+        }
+    }
+
+    pub(crate) fn incognito_dir(&self) -> Option<&std::path::Path> {
+        self.incognito_dir.get().map(PathBuf::as_path)
+    }
+
+    pub async fn close_incognito(&self) {
+        self.background.cancel_shell_contexts();
+        for task in self.background.list().into_iter().filter(|task| task.running) {
+            self.background.kill(&task.id);
+        }
+        self.browser.close().await;
     }
 
     /// Release foreground delegation waits without stopping their children.

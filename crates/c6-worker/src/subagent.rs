@@ -567,6 +567,9 @@ impl Subagents for Runner {
         install_task_role(&mut spec, &choice.role, role.as_ref())?;
         let mut place = p.started.clone();
         if spec.worktree {
+            if spec.incognito {
+                return Err("incognito subagents cannot create a worktree".into());
+            }
             if !place.ssh_target.is_empty() {
                 return Err(format!("Topology role {:?} requires its own worktree, which is unavailable over SSH.", choice.role));
             }
@@ -790,6 +793,9 @@ impl Subagents for Runner {
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let p = &self.parent;
+        if p.spec.incognito {
+            return Err("incognito sessions can only start local subagents".into());
+        }
         let depth = depth_of(&p.spec);
         self.check_depth()?;
         // Waiting before it starts: its first turn may end at once.

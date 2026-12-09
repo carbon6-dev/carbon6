@@ -2582,7 +2582,8 @@ impl Process {
         mcp: Option<crate::mcp_bridge::Registration>,
         observer: Option<Arc<Observer>>,
     ) -> std::io::Result<Self> {
-        Self::spawn_with(bin, launch, resume, cwd, model, stdin, mcp, observer, Some((dir, session)))
+        let held = (!observer.as_ref().is_some_and(|o| o.spec.incognito)).then_some((dir, session));
+        Self::spawn_with(bin, launch, resume, cwd, model, stdin, mcp, observer, held)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2597,8 +2598,13 @@ impl Process {
         observer: Option<Arc<Observer>>,
         held_in: Option<(&Path, &str)>,
     ) -> std::io::Result<Self> {
-        let output_root = match OutputRoot::new() {
+        let private = observer.as_ref().filter(|o| o.spec.incognito);
+        let private_dir = private
+            .map(|o| o.journal.incognito_dir(&o.session_id).ok_or_else(|| std::io::Error::other("incognito session has closed")))
+            .transpose()?;
+        let output_root = match private_dir.as_deref().map_or_else(OutputRoot::new, OutputRoot::new_in) {
             Ok(root) => Some(root),
+            Err(e) if private.is_some() => return Err(e),
             Err(e) => {
                 warn!(%e, "cannot create private Claude Code output directory; file inspection unavailable");
                 None
@@ -2610,6 +2616,11 @@ impl Process {
         if let Some(observer) = &observer {
             cmd.envs(observer.tools.command_env());
         }
+        if let Some(dir) = &private_dir {
+            let config = dir.join("claude-config");
+            c6_core::create_private_dir(&config)?;
+            cmd.env("CLAUDE_CONFIG_DIR", config).env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1").arg("--no-session-persistence");
+        }
         if let Some(root) = &output_root {
             cmd.env("CLAUDE_CODE_TMPDIR", &root.0);
             // A separate command hook uses only the documented hook JSON.
@@ -2620,6 +2631,7 @@ impl Process {
         }
         cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
         cmd.args(["--replay-user-messages", "--dangerously-skip-permissions"]);
+        let resume = resume && private.is_none();
         cmd.args(if resume { ["--resume", &launch.conversation] } else { ["--session-id", &launch.conversation] });
         if !model.is_empty() && model != "default" {
             cmd.args(["--model", model]);
@@ -2719,7 +2731,10 @@ impl Process {
                                     break;
                                 }
                             }
-                            Err(_) => warn!(line = %l.chars().take(200).collect::<String>(), "non-JSON output from claude"),
+                            Err(_) if private_dir.is_none() => {
+                                warn!(line = %l.chars().take(200).collect::<String>(), "non-JSON output from claude")
+                            }
+                            Err(_) => warn!("non-JSON output from incognito Claude Code"),
                         }
                     }
                 });
@@ -4423,7 +4438,11 @@ impl Process {
             self.kill().await;
         }
         self.release_held();
-        warn!(session = %self.launch.conversation, %status, stderr = %stderr.trim().lines().last().unwrap_or(""), "Claude Code exited between turns");
+        if self.mapper.observer.as_ref().is_some_and(|o| o.spec.incognito) {
+            warn!(%status, "incognito Claude Code exited between turns");
+        } else {
+            warn!(session = %self.launch.conversation, %status, stderr = %stderr.trim().lines().last().unwrap_or(""), "Claude Code exited between turns");
+        }
         *self.stdin.lock().await = None;
         self.take_unsent()
     }
@@ -4784,8 +4803,12 @@ fn no_nul(s: &str) -> std::borrow::Cow<'_, str> {
 
 impl OutputRoot {
     fn new() -> std::io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
         let base = std::env::temp_dir().canonicalize()?;
+        Self::new_in(&base)
+    }
+
+    fn new_in(base: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
         let path = base.join(format!("c6-claude-{}", uuid::Uuid::now_v7()));
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))

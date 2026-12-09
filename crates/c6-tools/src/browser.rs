@@ -339,6 +339,10 @@ pub struct BrowserSlot {
 }
 
 impl BrowserSlot {
+    pub(crate) async fn close(&self) {
+        *self.browser.lock().await = None;
+    }
+
     /// Where the browser keeps its profile (cookies, sign-ins).
     pub fn set_profile(&self, dir: PathBuf) {
         *self.profile.lock().unwrap() = Some(dir);

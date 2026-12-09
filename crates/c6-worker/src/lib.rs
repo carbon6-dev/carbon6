@@ -158,6 +158,7 @@ impl Worker {
             tracing::warn!(%error, "could not finish checkpoint startup recovery");
         }
         let journal = Arc::new(journal::Journal::open(&state_dir.join("journal.db")).await?);
+        journal.sweep_incognito().await.context("cleaning up incognito runtimes from a previous worker process")?;
         // What its kit runs make on the container runtime carries its id.
         c6_tools::kits::set_owner(&identity.meta.worker_id.to_string());
         let link = Arc::new(link::HeadLink::default());
@@ -271,6 +272,7 @@ pub(crate) fn capabilities(worker: &Worker, claude_code: bool, runtime: bool) ->
     c.push("send_now".into());
     c.push("user_input_prompt_v1".into());
     c.push("same_worker_placement_v1".into());
+    c.push(c6_proto::INCOGNITO_CAPABILITY.into());
     if runtime && worker.runs_kit_jobs() {
         c.push("kits".into());
     }

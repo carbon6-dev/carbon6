@@ -135,6 +135,8 @@ type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 #[derive(Clone)]
 struct Handle {
     tx: mpsc::UnboundedSender<ActorMsg>,
+    close: CancellationToken,
+    retired: CancellationToken,
     recovery: Arc<RecoveryGate>,
     tools: Arc<SessionTools>,
     /// A turn is running.
@@ -1027,6 +1029,9 @@ impl SessionManager {
     }
 
     pub(crate) async fn refresh_spec_for(&self, session_id: &str, spec: CreateSession, generation: u64) -> Result<(), String> {
+        if self.journal.is_incognito(session_id) && self.journal.incognito_dir(session_id).is_none() {
+            return Ok(());
+        }
         if generation != self.config_generation.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
@@ -1449,6 +1454,7 @@ impl SessionManager {
     }
 
     pub(crate) async fn freeze_for_move(&self, session: &str, epoch: u64, move_id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.journal.is_incognito(session), "incognito sessions cannot be moved");
         anyhow::ensure!(!self.journal.move_aborted(session, epoch, move_id).await?, "this move was aborted");
         let (owned, blocked, previous) = self.journal.ownership(session).await?;
         anyhow::ensure!(owned == epoch, "stale session ownership generation");
@@ -1585,7 +1591,44 @@ impl SessionManager {
     /// an edit racing delivery from changing a file already given to the agent.
     pub(crate) async fn prepare_attachments(&self, session_id: &str, input: &mut PendingInput) -> anyhow::Result<()> {
         let remote = self.actors.lock().unwrap().get(session_id).is_some_and(|h| h.tools.ssh().is_some());
-        crate::attachments::prepare(&self.state_dir, session_id, input, remote).await
+        crate::attachments::prepare(&self.session_state(session_id)?, session_id, input, remote).await
+    }
+
+    fn session_state(&self, session_id: &str) -> anyhow::Result<PathBuf> {
+        if self.journal.is_incognito(session_id) {
+            self.journal.incognito_dir(session_id).context("incognito session has closed")
+        } else {
+            Ok(self.state_dir.clone())
+        }
+    }
+
+    pub(crate) async fn close_all_incognito(&self) -> anyhow::Result<()> {
+        for id in self.journal.incognito_ids() {
+            self.close_incognito(&id).await?;
+        }
+        Ok(())
+    }
+
+    async fn close_incognito(&self, session_id: &str) -> anyhow::Result<()> {
+        let mut pending = vec![session_id.to_owned()];
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !self.journal.is_incognito(&id) || !seen.insert(id.clone()) {
+                continue;
+            }
+            let _loading = self.load_gate(&id).lock_owned().await;
+            let handle = self.actors.lock().unwrap().remove(&id);
+            if let Some(handle) = handle {
+                handle.tools.background.cancel_shell_contexts();
+                handle.close.cancel();
+                handle.retired.cancelled().await;
+                handle.tools.close_incognito().await;
+            }
+            pending.extend(self.journal.incognito_children(&id).await?);
+            self.held_config.lock().unwrap().remove(&id);
+            self.journal.erase_incognito(&id).await?;
+        }
+        Ok(())
     }
 
     /// Only for a completed public rewind whose selected branch has no held
@@ -1798,6 +1841,12 @@ impl SessionManager {
             self.specs_ready();
             return Ok(());
         }
+        if matches!(&cmd.kind, Some(session_command::Kind::CloseIncognito(_))) {
+            return self.close_incognito(&cmd.session_id).await.map_err(internal);
+        }
+        if self.journal.is_incognito(&cmd.session_id) && self.journal.incognito_dir(&cmd.session_id).is_none() {
+            return Err("unknown session on this worker (incognito session has closed)".into());
+        }
         // The current owner's journal may have been lost. A head-authorized
         // Restore is the only normal command allowed to install a newer
         // incarnation, and must not reuse an earlier worker cache silently.
@@ -1814,10 +1863,16 @@ impl SessionManager {
         self.journal.check_ownership(&cmd.session_id, cmd.ownership_epoch).await.map_err(internal)?;
         match cmd.kind {
             Some(session_command::Kind::Create(spec)) => {
+                let _loading = self.load_gate(&cmd.session_id).lock_owned().await;
                 if self.journal.has_session(&cmd.session_id).await.map_err(internal)? {
                     return Ok(()); // redelivered
                 }
-                self.create(&cmd.session_id, &cmd.command_id, spec).await
+                let private = spec.incognito;
+                let result = self.create(&cmd.session_id, &cmd.command_id, spec).await;
+                if private && result.is_err() && self.journal.is_incognito(&cmd.session_id) {
+                    self.journal.erase_incognito(&cmd.session_id).await.map_err(internal)?;
+                }
+                result
             }
             Some(session_command::Kind::Input(input)) => {
                 if let Some(reason) = self.journal.command_rejection(&cmd.command_id).await.map_err(internal)? {
@@ -1859,6 +1914,9 @@ impl SessionManager {
                 Ok(())
             }
             Some(session_command::Kind::Rewind(r)) => {
+                if self.journal.is_incognito(&cmd.session_id) {
+                    return Err("incognito sessions cannot be rewound".into());
+                }
                 if let Some(reason) = self.journal.command_rejection(&cmd.command_id).await.map_err(internal)? {
                     return Err(reason);
                 }
@@ -2034,6 +2092,7 @@ impl SessionManager {
                     None => Ok(()),
                 }
             }
+            Some(session_command::Kind::CloseIncognito(_)) => unreachable!("handled before ownership checks"),
             None => Err("unsupported command".into()),
         }
     }
@@ -2046,6 +2105,9 @@ impl SessionManager {
         place: c6_proto::ChangePlace,
     ) -> Result<Option<impl Future<Output = Result<(), String>> + Send + use<>>, String> {
         let internal = |e: anyhow::Error| format!("worker error: {e:#}");
+        if self.journal.is_incognito(session_id) {
+            return Err("incognito sessions cannot change place".into());
+        }
         if self.journal.is_applied(command_id).await.map_err(internal)? {
             return Ok(None);
         }
@@ -2067,6 +2129,12 @@ impl SessionManager {
 
     async fn create(&self, session_id: &str, command_id: &str, spec: CreateSession) -> Result<(), String> {
         let _build_use = self.journal.build_folder_lifecycle.read().await;
+        if spec.incognito {
+            if !spec.ssh_target.trim().is_empty() || spec.worktree {
+                return Err("incognito sessions do not support SSH or new worktrees".into());
+            }
+            self.journal.prepare_incognito(session_id).map_err(|e| format!("preparing incognito runtime: {e:#}"))?;
+        }
         if !spec.ssh_target.trim().is_empty() {
             return self.create_remote(session_id, command_id, spec).await;
         }
@@ -2075,7 +2143,7 @@ impl SessionManager {
             if spec.worktree {
                 return Err("a git worktree needs a folder".into());
             }
-            let dir = self.state_dir.join("scratch").join(session_id);
+            let dir = self.session_state(session_id).map_err(|e| e.to_string())?.join("scratch").join(session_id);
             std::fs::create_dir_all(&dir).map_err(|e| format!("creating a scratch workspace: {e}"))?;
             dir
         } else {
@@ -2185,7 +2253,8 @@ impl SessionManager {
         system_prompt: String,
     ) -> Result<(), String> {
         let Place { cwd, local, home, repo, worktree_branch, repo_root, ssh_target, system, setup_log } = place;
-        crate::attachments::restore(&self.state_dir, session_id, &mut spec.seed, !ssh_target.is_empty()).await;
+        let state = self.session_state(session_id).map_err(|e| e.to_string())?;
+        crate::attachments::restore(&state, session_id, &mut spec.seed, !ssh_target.is_empty()).await;
         let model = spec.model.clone().unwrap_or_default();
         let mut setup_errors = Vec::new();
         let mut session_tools = Vec::new();
@@ -2440,8 +2509,9 @@ impl SessionManager {
         let turns = events.iter().filter(|e| matches!(e.kind, Some(session_event::Kind::TurnStarted(_)))).count() as u64;
         let mut spec = spec;
         let local_child = spec.delegation.is_some();
-        crate::attachments::restore(&self.state_dir, session_id, &mut spec.seed, !started.ssh_target.is_empty()).await;
-        crate::attachments::restore(&self.state_dir, session_id, &mut events, !started.ssh_target.is_empty()).await;
+        let state = self.session_state(session_id)?;
+        crate::attachments::restore(&state, session_id, &mut spec.seed, !started.ssh_target.is_empty()).await;
+        crate::attachments::restore(&state, session_id, &mut events, !started.ssh_target.is_empty()).await;
         let conv = conversation_from_log(&mut spec, &events);
         let handle = self.spawn(session_id, spec, started, conv, next_seq, turns, None, epoch).await?;
         let tx = handle.tx.clone();
@@ -2501,6 +2571,7 @@ impl SessionManager {
         started: SessionStarted,
         tools: Vec<Arc<dyn Tool>>,
     ) -> anyhow::Result<mpsc::UnboundedSender<ActorMsg>> {
+        let _loading = self.load_gate(session_id).lock_owned().await;
         let ev = SessionEvent { seq: 1, ts_ms: c6_core::now_ms(), kind: Some(session_event::Kind::Started(started.clone())) };
         self.journal.create_session(session_id, &spec, &ev).await?;
         self.journal
@@ -2646,10 +2717,13 @@ impl SessionManager {
                 session_tools.background.reserve_ids(n);
             }
         }
-        session_tools.browser.set_profile(self.state_dir.join("browser").join(session_id));
-        // Shell commands outlive the worker, and its next run takes them up
-        // (docs/restarts.md §3).
-        session_tools.background.set_held_dir(self.state_dir.join("held").join(session_id));
+        if spec.incognito {
+            session_tools.set_incognito(self.session_state(session_id)?);
+        } else {
+            session_tools.browser.set_profile(self.state_dir.join("browser").join(session_id));
+            // Shell commands outlive the worker, and its next run takes them up.
+            session_tools.background.set_held_dir(self.state_dir.join("held").join(session_id));
+        }
         let mut hooks = None;
         let mut policies = None;
         // A subagent works with its parent's tool hooks and policies (held
@@ -2680,6 +2754,7 @@ impl SessionManager {
             session_tools.set_notices(parent.notices());
             session_tools.set_head(parent.head().map(|inherited| {
                 Arc::new(SessionHead {
+                    incognito: spec.incognito,
                     link: self.link.clone(),
                     session_id: session_id.to_owned(),
                     on_behalf_of: on_behalf_of.clone(),
@@ -2689,6 +2764,7 @@ impl SessionManager {
             }));
         } else {
             session_tools.set_head(Some(Arc::new(SessionHead {
+                incognito: spec.incognito,
                 link: self.link.clone(),
                 session_id: session_id.to_owned(),
                 on_behalf_of: on_behalf_of.clone(),
@@ -2724,7 +2800,9 @@ impl SessionManager {
             // Memory changes go to the actor, which logs them (the head
             // applies them).
             let (mem_tx, mut mem_rx) = mpsc::unbounded_channel();
-            session_tools.set_memory(Some(mem_tx));
+            if !spec.incognito {
+                session_tools.set_memory(Some(mem_tx));
+            }
             let actor_tx = relay.clone();
             tokio::spawn(async move {
                 while let Some(m) = mem_rx.recv().await {
@@ -2788,7 +2866,11 @@ impl SessionManager {
             link: self.link.clone(),
             inbox: Arc::new(Mutex::new(Inbox::default())),
             // Files on an SSH target are not checkpointed.
-            checkpoints: Arc::new(Checkpoints::new(&self.state_dir, session_id, if remote { &local } else { Path::new(&started_cwd) })),
+            checkpoints: Arc::new(Checkpoints::new(
+                &self.session_state(session_id)?,
+                session_id,
+                if remote { &local } else { Path::new(&started_cwd) },
+            )),
             notice_arrivals: HashMap::new(),
             notice_deadline: None,
             notice_ready: HashSet::new(),
@@ -2829,6 +2911,8 @@ impl SessionManager {
         });
         let handle = Handle {
             tx,
+            close: CancellationToken::new(),
+            retired: CancellationToken::new(),
             recovery: recovery.clone(),
             tools: actor.session_tools.clone(),
             running: actor.running_flag.clone(),
@@ -2851,7 +2935,12 @@ impl SessionManager {
                 let _ = handle.tx.send(ActorMsg::NoticeLimits(limits));
             }
         }
-        tokio::spawn(actor.supervise(rx, recovery));
+        let close = handle.close.clone();
+        let retired = handle.retired.clone().drop_guard();
+        tokio::spawn(async move {
+            let _retired = retired;
+            actor.supervise(rx, recovery, close).await;
+        });
         actors.insert(session_id.to_owned(), handle.clone());
         Ok(handle)
     }
@@ -3073,6 +3162,17 @@ pub(crate) async fn journal_claude_conversation(
     spec: &CreateSession,
     events: &[SessionEvent],
 ) -> anyhow::Result<crate::claude_code::ClaudeConversation> {
+    if spec.incognito {
+        // A live child keeps its pipe and context. If it exits, a new CLI
+        // gets only the context we still hold in the in-memory journal.
+        let history = [seed_events(spec), c6_agent::effective_events(events)].concat();
+        return Ok(crate::claude_code::ClaudeConversation {
+            id: uuid::Uuid::now_v7().to_string(),
+            resume: false,
+            preamble: (!history.is_empty())
+                .then(|| c6_agent::handoff_context(&history, "this incognito session", c6_agent::HANDOFF_BUDGET)),
+        });
+    }
     let mut conversation = claude_conversation(session_id, spec, events);
     let handoff_seq = events.iter().rev().find(|e| handoff_of(e).is_some()).map_or(0, |e| e.seq);
     let mut anchor = handoff_seq;
@@ -4650,6 +4750,9 @@ impl Actor {
     }
 
     fn cache_warm_candidate(&self) -> Option<(CacheWarmKey, String, CacheObservation)> {
+        if self.spec.incognito {
+            return None;
+        }
         let settings = self
             .spec
             .keep_warm_json
@@ -4705,11 +4808,15 @@ impl Actor {
     /// Keep the mailbox and tool sinks alive while the journal is unavailable.
     /// In particular, background callbacks cannot be recovered by head input
     /// redelivery. The old turn must finish dropping before its cursor is reset.
-    async fn supervise(mut self, mut rx: mpsc::UnboundedReceiver<ActorMsg>, gate: Arc<RecoveryGate>) {
+    async fn supervise(mut self, mut rx: mpsc::UnboundedReceiver<ActorMsg>, gate: Arc<RecoveryGate>, close: CancellationToken) {
         let mut running = None;
         loop {
             let mut recoverable = true;
-            self.run(&mut rx, &mut running, &mut recoverable, &gate).await;
+            tokio::select! {
+                biased;
+                _ = close.cancelled() => recoverable = false,
+                _ = self.run(&mut rx, &mut running, &mut recoverable, &gate) => {},
+            }
             gate.active.store(recoverable && !rx.is_closed(), std::sync::atomic::Ordering::Release);
             if let Some((task, cancel)) = running.take() {
                 cancel.cancel();
@@ -4730,7 +4837,10 @@ impl Actor {
                     }
                 }
             }
-            self.recover_supervised(&gate).await;
+            tokio::select! {
+                _ = close.cancelled() => return,
+                _ = self.recover_supervised(&gate) => {},
+            }
             // Time spent in deliberate recovery is not mailbox silence.
             gate.probe.lock().unwrap().pending = None;
             gate.active.store(false, std::sync::atomic::Ordering::Release);
@@ -5061,7 +5171,7 @@ impl Actor {
                     error!(session = %self.writer.session_id, "refreshing session configuration: {e:#}");
                     return;
                 }
-                if self.claude.as_ref().is_some_and(|p| p.trim_quiet()) {
+                if !self.spec.incognito && self.claude.as_ref().is_some_and(|p| p.trim_quiet()) {
                     *running = Some(self.start_claude_maintenance());
                     maintenance_running = true;
                     self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5384,8 +5494,9 @@ impl Actor {
                         if ssh.is_none() {
                             crate::mentions::resolve(cwd, &mut input);
                         }
+                        let Ok(state) = self.manager.session_state(&self.writer.session_id) else { return };
                         if let Err(e) = crate::attachments::prepare(
-                            &self.manager.state_dir,
+                            &state,
                             &self.writer.session_id,
                             &mut input,
                             ssh.is_some(),
@@ -5854,6 +5965,9 @@ impl Actor {
                         }
                     }
                     Some(ActorMsg::Memory(m)) => {
+                        if self.spec.incognito {
+                            continue;
+                        }
                         let update = c6_proto::MemoryUpdate { op: m.op, id: m.id, scope: m.scope, text: m.text };
                         if let Err(e) = self.writer.append(session_event::Kind::Memory(update)).await {
                             error!(session = %self.writer.session_id, "recording a memory change: {e:#}");
@@ -6141,7 +6255,7 @@ impl Actor {
                                     self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                                 }
                                 Ok(false) => {
-                                    if self.claude.as_ref().is_some_and(|p| p.trim_quiet()) {
+                                    if !self.spec.incognito && self.claude.as_ref().is_some_and(|p| p.trim_quiet()) {
                                         // Draining the last trailing result or native-task
                                         // update can make a deferred trim eligible. This
                                         // owns the supervised slot, not a model turn.
@@ -8948,9 +9062,10 @@ async fn claude_turn(
     // Read only while the runtime is held; writing is forbidden until its
     // entire process group is confirmed absent. Missing/unknown transcripts
     // simply defer maintenance, never the user's next turn.
-    let trim_path = process.as_ref().zip(trim.as_ref()).and_then(|(p, trim)| trim.candidate(p, cwd));
+    let private = observer.spec.incognito;
+    let trim_path = if private { None } else { process.as_ref().zip(trim.as_ref()).and_then(|(p, trim)| trim.candidate(p, cwd)) };
     let worth_trimming = trim_path.is_some();
-    if let Some(p) = process.take_if(|p| p.replacement_ready(&launch) || (worth_trimming && p.trim_quiet())) {
+    if let Some(p) = process.take_if(|p| !private && (p.replacement_ready(&launch) || (worth_trimming && p.trim_quiet()))) {
         // A reset initializes non-held until its branch is confirmed. Promote
         // that quiet process to restart-surviving transport on its next turn;
         // this alone is not a settings/worker change to announce.
@@ -9018,7 +9133,16 @@ async fn claude_turn(
                 register(),
                 Some(observer.clone()),
             ) {
-                Ok(p) => (p, Some(bin)),
+                Ok(mut p) => {
+                    if private {
+                        let dir = journal.incognito_dir(session).context("incognito session has closed")?;
+                        if let Err(e) = p.record_in(&dir.join("processes")).await {
+                            drop(p);
+                            return failed(format!("failed to track incognito Claude Code: {e}")).await;
+                        }
+                    }
+                    (p, Some(bin))
+                }
                 Err(e) => return failed(format!("failed to start Claude Code: {e}")).await,
             }
         }
@@ -10393,6 +10517,7 @@ fn task_notice(t: &BackgroundTask, output: &str, cause: Option<&str>) -> String 
 /// Calls to the head on a session's behalf: the head checks the session is
 /// ours and applies its scope.
 struct SessionHead {
+    incognito: bool,
     link: Arc<HeadLink>,
     session_id: String,
     on_behalf_of: String,
@@ -10404,6 +10529,9 @@ struct SessionHead {
 #[async_trait::async_trait]
 impl c6_tools::HeadCaller for SessionHead {
     async fn call(&self, method: &str, mut params: serde_json::Value) -> Result<serde_json::Value, String> {
+        if self.incognito && incognito_head_write(method) {
+            return Err("this operation would write to memory or start persistent work from an incognito session".into());
+        }
         if method == "session.capability" {
             // Capture before any delegation to an inherited HeadCaller. Both
             // the workspace and the run's owning session must be the caller's.
@@ -10431,6 +10559,22 @@ impl c6_tools::HeadCaller for SessionHead {
         params["session_id"] = serde_json::json!(caller);
         self.link.call(method, params).await.map_err(|e| format!("{e:#}"))
     }
+}
+
+fn incognito_head_write(method: &str) -> bool {
+    matches!(
+        method,
+        "memex.note"
+            | "memex.trail_append"
+            | "memex.claims.add"
+            | "memex.claims.retract"
+            | "memex.things.create"
+            | "memex.knowledge.record"
+            | "memex.knowledge.verify"
+            | "memex.knowledge.set"
+            | "session.template_start"
+            | "session.capability"
+    )
 }
 
 async fn capability_call_params(mut params: serde_json::Value, tools: Option<&SessionTools>) -> serde_json::Value {
@@ -12925,6 +13069,8 @@ mod notice_tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = Handle {
             tx,
+            close: CancellationToken::new(),
+            retired: CancellationToken::new(),
             recovery: Arc::default(),
             tools: tools.clone(),
             running: Arc::default(),
@@ -16154,6 +16300,48 @@ mod handoff_tests {
     }
 
     #[tokio::test]
+    async fn closing_incognito_erases_local_descendants_and_rejects_late_input() {
+        let (dir, manager) = rewind_test_manager().await;
+        let spec = CreateSession {
+            incognito: true,
+            model: Some(ModelSpec { connection_kind: "claude_code".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let cmd = |name: &str, kind| SessionCommand {
+            session_id: "private".into(),
+            command_id: name.into(),
+            kind: Some(kind),
+            ..Default::default()
+        };
+        manager.handle(cmd("create", session_command::Kind::Create(spec.clone()))).await.unwrap();
+        let parent_runtime = manager.journal.incognito_dir("private").unwrap();
+        let (spec, events) = manager.journal.load_session("private").await.unwrap().unwrap();
+        let first = journal_claude_conversation(&manager.journal, "private", &spec, &events).await.unwrap();
+        let second = journal_claude_conversation(&manager.journal, "private", &spec, &events).await.unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(!first.resume && !second.resume);
+        assert!(!dir.path().join("scratch/private").exists());
+
+        let child = CreateSession {
+            delegation: Some(c6_proto::Delegation {
+                parent_session_id: "private".into(),
+                root_session_id: "private".into(),
+                ..Default::default()
+            }),
+            ..spec
+        };
+        manager.journal.create_session("child", &child, &events[0]).await.unwrap();
+        let child_runtime = manager.journal.incognito_dir("child").unwrap();
+        manager.handle(cmd("close", session_command::Kind::CloseIncognito(c6_proto::CloseIncognito {}))).await.unwrap();
+        assert!(!parent_runtime.exists() && !child_runtime.exists());
+        assert!(manager.journal.session_cursors().await.unwrap().is_empty());
+        assert!(
+            manager.handle(cmd("late", session_command::Kind::Input(Default::default()))).await.unwrap_err().contains("unknown session")
+        );
+        assert!(!manager.journal.is_applied("late").await.unwrap());
+    }
+
+    #[tokio::test]
     async fn same_worker_placement_commits_once_and_reloads_the_current_place() {
         let (dir, manager) = rewind_test_manager().await;
         let scratch = dir.path().join("scratch/s");
@@ -16737,6 +16925,8 @@ trace(dict(kind='eof'))
             "resumed-child".into(),
             Handle {
                 tx,
+                close: CancellationToken::new(),
+                retired: CancellationToken::new(),
                 recovery: Arc::default(),
                 tools: Arc::new(SessionTools::new(dir.path().into())),
                 running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -16943,6 +17133,8 @@ for line in sys.stdin:
             "s".into(),
             Handle {
                 tx,
+                close: CancellationToken::new(),
+                retired: CancellationToken::new(),
                 recovery: Arc::default(),
                 tools: Arc::new(SessionTools::new(dir.path().into())),
                 running: Arc::default(),
@@ -17012,6 +17204,8 @@ for line in sys.stdin:
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = Handle {
             tx,
+            close: CancellationToken::new(),
+            retired: CancellationToken::new(),
             recovery: Arc::default(),
             tools: tools.clone(),
             running: Arc::default(),
@@ -17044,6 +17238,8 @@ for line in sys.stdin:
             "child".into(),
             Handle {
                 tx,
+                close: CancellationToken::new(),
+                retired: CancellationToken::new(),
                 recovery: Arc::default(),
                 tools: Arc::new(SessionTools::new(dir.path().into())),
                 running: Arc::default(),
@@ -17247,6 +17443,8 @@ for line in sys.stdin:
             "child".into(),
             Handle {
                 tx,
+                close: CancellationToken::new(),
+                retired: CancellationToken::new(),
                 recovery: Arc::default(),
                 tools: Arc::new(SessionTools::new(work.path().into())),
                 running: Arc::default(),
@@ -17450,6 +17648,8 @@ for line in sys.stdin:
             "child".into(),
             Handle {
                 tx,
+                close: CancellationToken::new(),
+                retired: CancellationToken::new(),
                 recovery: Arc::default(),
                 tools: Arc::new(SessionTools::new(work.path().into())),
                 running: Arc::default(),
@@ -17510,6 +17710,8 @@ for line in sys.stdin:
             "child".into(),
             Handle {
                 tx,
+                close: CancellationToken::new(),
+                retired: CancellationToken::new(),
                 recovery: Arc::default(),
                 tools: Arc::new(SessionTools::new(dir.path().into())),
                 running: Arc::default(),
@@ -18452,6 +18654,8 @@ mod steering_wait_tests {
             "child".into(),
             Handle {
                 tx,
+                close: CancellationToken::new(),
+                retired: CancellationToken::new(),
                 recovery: Arc::default(),
                 tools: Arc::new(SessionTools::new(dir.path().into())),
                 running: Arc::new(AtomicBool::new(true)),

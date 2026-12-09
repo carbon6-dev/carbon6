@@ -101,12 +101,14 @@ pub async fn run(worker: Arc<Worker>, state: watch::Sender<ConnState>, shutdown:
     crate::codex_limits::spawn(worker.clone(), shutdown.clone());
     sweep_kits(shutdown.clone());
     let mut backoff = MIN_BACKOFF;
+    let mut private_grace = None;
     loop {
         state.send_replace(ConnState::Connecting);
         let started = Instant::now();
-        let ended = attach_once(&worker, &state, &shutdown).await;
+        let ended = attach_once(&worker, &state, &shutdown, &mut private_grace).await;
         if !matches!(&ended, Ended::Retry(_)) {
             worker.link.stop_credentials();
+            worker.sessions.close_all_incognito().await?;
         }
         worker.link.disconnected();
         let err = match ended {
@@ -117,6 +119,21 @@ pub async fn run(worker: Arc<Worker>, state: watch::Sender<ConnState>, shutdown:
             }
             Ended::Retry(e) => e,
         };
+        if private_grace.is_none() {
+            let cancel = CancellationToken::new();
+            private_grace = Some(cancel.clone());
+            let sessions = worker.sessions.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                        if let Err(error) = sessions.close_all_incognito().await {
+                            warn!(%error, "closing disconnected incognito sessions");
+                        }
+                    }
+                }
+            });
+        }
         if started.elapsed() >= STABLE_AFTER {
             backoff = MIN_BACKOFF;
         }
@@ -124,14 +141,19 @@ pub async fn run(worker: Arc<Worker>, state: watch::Sender<ConnState>, shutdown:
         warn!(error = %format!("{err:#}"), retry_in = ?delay, "disconnected from head");
         state.send_replace(ConnState::Disconnected { reason: format!("{err:#}") });
         tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
+            _ = shutdown.cancelled() => return worker.sessions.close_all_incognito().await,
             _ = tokio::time::sleep(delay) => {}
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
-async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shutdown: &CancellationToken) -> Ended {
+async fn attach_once(
+    worker: &Arc<Worker>,
+    state: &watch::Sender<ConnState>,
+    shutdown: &CancellationToken,
+    private_grace: &mut Option<CancellationToken>,
+) -> Ended {
     let identity = &worker.identity;
     let endpoint = match Endpoint::from_shared(identity.meta.head_url.clone()).and_then(|e| e.tls_config(identity.tls_config())) {
         Ok(e) => e
@@ -174,6 +196,7 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
         os: c6_core::host_os().into(),
         arch: c6_core::host_arch().into(),
         capabilities,
+        incognito_sessions: worker.journal.incognito_ids(),
         sessions: match worker.journal.session_cursors().await {
             Ok(cursors) => cursors,
             Err(e) => return Ended::Retry(e.context("reading journal")),
@@ -216,6 +239,14 @@ async fn attach_once(worker: &Arc<Worker>, state: &watch::Sender<ConnState>, shu
         _ => return Ended::Retry(anyhow::anyhow!("expected Welcome from head")),
     };
 
+    if !head_caps.iter().any(|c| c == c6_proto::INCOGNITO_CAPABILITY) {
+        if let Err(error) = worker.sessions.close_all_incognito().await {
+            return Ended::Retry(error.context("closing incognito sessions before attaching to an older head"));
+        }
+    }
+    if let Some(grace) = private_grace.take() {
+        grace.cancel();
+    }
     worker.link.connected(tx.clone());
     // After connecting: the sessions this wakes pull their configuration now.
     worker.sessions.configure_lazy(head_caps.iter().any(|c| c == c6_proto::LAZY_SPECS_CAPABILITY), config_rev);

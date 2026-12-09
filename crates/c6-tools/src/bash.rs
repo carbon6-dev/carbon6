@@ -105,7 +105,8 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
     let cwd = ctx.session.cwd();
     let call = unique();
     let pid = std::process::id();
-    let cwd_file = std::env::temp_dir().join(format!("c6-cwd-{pid}-{call}"));
+    let temp = ctx.session.incognito_dir().map(std::path::Path::to_owned).unwrap_or_else(std::env::temp_dir);
+    let cwd_file = temp.join(format!("c6-cwd-{pid}-{call}"));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let marker = format!("fg-{pid}-{now}-{call}");
     // The EXIT trap records the final directory even if the command calls `exit`.
@@ -245,7 +246,12 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
     if text.is_empty() {
         text = "(no output)".into();
     }
-    let saved = (text.chars().count() > crate::SHELL_INLINE_CHARS).then(|| crate::util::save_output(&text)).flatten();
+    let saved = (text.chars().count() > crate::SHELL_INLINE_CHARS)
+        .then(|| match ctx.session.incognito_dir() {
+            Some(dir) => crate::util::save_output_in(&dir.join("output"), &text),
+            None => crate::util::save_output(&text),
+        })
+        .flatten();
     let mut output = ToolOutput::shell(text, is_error, saved.as_deref());
     output.exit_code = exit_code;
     Ok(output)
