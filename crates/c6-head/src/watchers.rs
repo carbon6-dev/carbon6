@@ -286,6 +286,7 @@ async fn state_for(st: &HeadState, d: &WatcherDef, key: &str, realm: &str, watch
     };
     let labels = vec![LABEL.to_owned(), format!("{LABEL}:{}", d.name)];
     let row = SessionRow {
+        incognito: false,
         id: uuid::Uuid::now_v7().to_string(),
         worker_id: head_id.to_string(),
         ownership_epoch: 0,

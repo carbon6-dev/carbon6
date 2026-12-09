@@ -259,6 +259,21 @@ impl Registry {
         tx.is_some_and(|tx| tx.try_send(Ok(HeadMsg { msg: Some(head_msg::Msg::Command(cmd)) })).is_ok())
     }
 
+    /// Gate on the same connection that receives these private commands.
+    pub(crate) fn send_incognito(&self, worker_id: WorkerId, commands: Vec<SessionCommand>) -> bool {
+        self.send_incognito_on(worker_id, None, commands)
+    }
+
+    pub(crate) fn send_incognito_on(&self, worker_id: WorkerId, connection: Option<u64>, commands: Vec<SessionCommand>) -> bool {
+        let conns = self.conns.lock().unwrap();
+        let Some(live) = conns.get(&worker_id).filter(|live| {
+            connection.is_none_or(|id| live.conn_id == id) && live.capabilities.iter().any(|c| c == c6_proto::INCOGNITO_CAPABILITY)
+        }) else {
+            return false;
+        };
+        commands.into_iter().all(|cmd| live.tx.push(Ok(HeadMsg { msg: Some(head_msg::Msg::Command(cmd)) })).is_ok())
+    }
+
     /// Live observations must not disappear merely because the control stream
     /// is busy. Recovered waits explicitly report an unavailable observer.
     pub async fn send_capability_observation(&self, worker_id: WorkerId, cmd: SessionCommand) -> bool {

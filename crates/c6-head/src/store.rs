@@ -34,6 +34,7 @@ macro_rules! without_active_session_move {
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: SqlitePool,
+    pub(crate) incognito: crate::incognito::Live,
     pub(crate) auth_cache: std::sync::Arc<crate::brief_cache::BriefCache<crate::auth::CachedAuth>>,
     pub(crate) realm_cache: std::sync::Arc<crate::brief_cache::BriefCache<bool>>,
 }
@@ -257,6 +258,7 @@ pub async fn check_upgrade(path: &Path) -> anyhow::Result<c6_core::upgrade::Repo
 /// Settings each realm may set for itself; where it hasn't, root's applies
 /// (docs/realms-ux.md §9). A realm's own is kept as `<key>@<realm>`.
 pub const PER_REALM: &[&str] = &[
+    crate::incognito::IDLE_ERASE_SETTING,
     crate::project_contract::CAPABILITY_DEDUPE_SECONDS,
     "session_suggestions",
     "web_search",
@@ -365,7 +367,7 @@ impl Store {
         crate::prompts::seed(&pool).await?;
         crate::claims::seed(&pool).await?;
         crate::packages::fix_legacy(&pool).await?;
-        Ok((Self { pool, auth_cache: Default::default(), realm_cache: Default::default() }, report))
+        Ok((Self { pool, incognito: Default::default(), auth_cache: Default::default(), realm_cache: Default::default() }, report))
     }
 
     /// Earlier upgrades of this database, newest first.
@@ -607,6 +609,8 @@ pub(crate) struct ResolvedConnection {
 #[derive(Clone, Debug, FromRow)]
 pub struct SessionRow {
     pub id: String,
+    #[sqlx(skip)]
+    pub incognito: bool,
     pub worker_id: String,
     pub ownership_epoch: i64,
     pub title: String,
@@ -724,6 +728,7 @@ pub struct CommandRow {
 
 /// What an event batch changed.
 pub struct Ingested {
+    pub(crate) incognito: bool,
     pub last_seq: u64,
     pub events: Vec<c6_proto::SessionEvent>,
     /// Commands the worker has now applied.
@@ -772,6 +777,7 @@ impl Store {
         held: bool,
         capability: Option<&crate::project_contract::RunStart>,
     ) -> anyhow::Result<String> {
+        anyhow::ensure!(!s.incognito, "incognito sessions must not enter the durable store");
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let colour = match (s.colour.is_empty(), &s.parent_id) {
             (true, None) => least_used_colour(&mut tx, &s.realm).await?,
@@ -909,7 +915,14 @@ impl Store {
     }
 
     pub async fn session(&self, id: &str) -> anyhow::Result<Option<SessionRow>> {
+        if let Some(row) = self.incognito.get(id) {
+            return Ok(Some(row));
+        }
         Ok(sqlx::query_as("SELECT * FROM sessions WHERE id = ?").bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    pub fn is_incognito(&self, id: &str) -> bool {
+        self.incognito.contains(id)
     }
 
     /// When a session's last turn ended (or it failed) and when you last
@@ -935,7 +948,7 @@ impl Store {
     /// every realm's): a realm's own, so a busy realm can't crowd another
     /// out of its list.
     pub async fn sessions(&self, realm: Option<&str>, limit: i64) -> anyhow::Result<Vec<SessionRow>> {
-        Ok(sqlx::query_as(concat!(
+        let mut rows: Vec<SessionRow> = sqlx::query_as(concat!(
             "SELECT * FROM sessions WHERE archived = 0 AND ",
             user_session_sql!(),
             " AND (? IS NULL OR realm = ?) ORDER BY updated_at DESC LIMIT ?"
@@ -944,7 +957,13 @@ impl Store {
         .bind(realm)
         .bind(limit)
         .fetch_all(&self.pool)
-        .await?)
+        .await?;
+        rows.extend(
+            self.incognito.rows().into_iter().filter(|row| row.parent_id.is_none() && realm.is_none_or(|realm| row.realm == realm)),
+        );
+        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        rows.truncate(limit.try_into().unwrap_or(usize::MAX));
+        Ok(rows)
     }
 
     /// The most recently active side chats of one realm (not subagents).
@@ -1003,6 +1022,19 @@ impl Store {
     /// Every session below `id`: its side chats and subagents, theirs, and so
     /// on, oldest first.
     pub async fn descendant_sessions(&self, id: &str) -> anyhow::Result<Vec<SessionRow>> {
+        if self.is_incognito(id) {
+            let rows = self.incognito.rows();
+            let mut parents = vec![id.to_owned()];
+            let mut descendants = Vec::new();
+            while let Some(parent) = parents.pop() {
+                for row in rows.iter().filter(|r| r.parent_id.as_deref() == Some(parent.as_str())) {
+                    parents.push(row.id.clone());
+                    descendants.push(row.clone());
+                }
+            }
+            descendants.sort_by_key(|r| r.created_at);
+            return Ok(descendants);
+        }
         Ok(sqlx::query_as(
             "WITH RECURSIVE tree(id) AS (SELECT id FROM sessions WHERE parent_id = ? \
              UNION SELECT s.id FROM sessions s JOIN tree ON s.parent_id = tree.id) \
@@ -1014,6 +1046,12 @@ impl Store {
     }
 
     pub async fn child_sessions(&self, parent_id: &str) -> anyhow::Result<Vec<SessionRow>> {
+        if self.is_incognito(parent_id) {
+            let mut rows = self.incognito.rows();
+            rows.retain(|row| row.parent_id.as_deref() == Some(parent_id));
+            rows.sort_by_key(|r| r.created_at);
+            return Ok(rows);
+        }
         Ok(sqlx::query_as("SELECT * FROM sessions WHERE parent_id = ? ORDER BY created_at").bind(parent_id).fetch_all(&self.pool).await?)
     }
 
@@ -1317,6 +1355,12 @@ impl Store {
     ) -> anyhow::Result<Vec<c6_proto::SessionCursor>> {
         let mut out = Vec::new();
         for cursor in cursors {
+            if let Some(row) = self.incognito.get(&cursor.session_id) {
+                if row.worker_id == worker_id.to_string() && row.ownership_epoch as u64 == cursor.ownership_epoch {
+                    out.push(c6_proto::SessionCursor { seq: row.last_seq as u64, ..cursor.clone() });
+                }
+                continue;
+            }
             let Ok(epoch) = i64::try_from(cursor.ownership_epoch) else { continue };
             if let Some(last_seq) =
                 sqlx::query_scalar::<_, i64>("SELECT last_seq FROM sessions WHERE id = ? AND worker_id = ? AND ownership_epoch = ?")
@@ -1335,6 +1379,9 @@ impl Store {
     /// Normal worker controls must not bypass a move's delivery gate. This is
     /// advisory for messages already sent; the worker fences those locally.
     pub(crate) async fn session_routable(&self, session_id: &str, worker_id: WorkerId, ownership_epoch: i64) -> anyhow::Result<bool> {
+        if let Some(row) = self.incognito.get(session_id) {
+            return Ok(row.worker_id == worker_id.to_string() && row.ownership_epoch == ownership_epoch);
+        }
         Ok(sqlx::query_scalar(concat!(
             "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ? AND s.worker_id = ? AND s.ownership_epoch = ? AND ",
             without_active_session_move!(),
@@ -1396,6 +1443,9 @@ impl Store {
         use c6_proto::session_event::Kind;
         use prost::Message;
 
+        if let Some(ingested) = self.incognito.ingest(worker_id, session_id, ownership_epoch, events, c6_core::now_ms()) {
+            return Ok(Some(ingested));
+        }
         let Ok(epoch) = i64::try_from(ownership_epoch) else { return Ok(None) };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut row = sqlx::query("SELECT worker_id, ownership_epoch, last_seq, status, remote_template FROM sessions WHERE id = ?")
@@ -1656,6 +1706,7 @@ impl Store {
         }
         tx.commit().await?;
         Ok(Some(Ingested {
+            incognito: false,
             last_seq: last,
             events: stored,
             done_commands: done,
@@ -1764,6 +1815,9 @@ impl Store {
     }
 
     pub async fn last_seq(&self, session_id: &str) -> anyhow::Result<u64> {
+        if let Some(row) = self.incognito.get(session_id) {
+            return Ok(row.last_seq as u64);
+        }
         let n: Option<i64> =
             sqlx::query_scalar("SELECT MAX(seq) FROM events WHERE session_id = ?").bind(session_id).fetch_one(&self.pool).await?;
         Ok(n.unwrap_or(0) as u64)
@@ -1814,6 +1868,9 @@ impl Store {
     }
 
     pub async fn events_after(&self, session_id: &str, after: u64, limit: i64) -> anyhow::Result<Vec<c6_proto::SessionEvent>> {
+        if let Some(events) = self.incognito.events(session_id, after, limit.try_into().unwrap_or(usize::MAX)) {
+            return Ok(events);
+        }
         use prost::Message;
         let rows = sqlx::query("SELECT data FROM events WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?")
             .bind(session_id)
@@ -2187,6 +2244,7 @@ impl Store {
     }
 
     pub async fn enqueue_command(&self, c: &NewCommand<'_>) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.is_incognito(c.session_id), "incognito commands must be sent live");
         let mut conn = self.pool.acquire().await?;
         insert_command(&mut conn, c, false).await
     }
@@ -2919,6 +2977,7 @@ pub(crate) mod tests {
 
     fn session(id: &str, worker_id: WorkerId) -> SessionRow {
         SessionRow {
+            incognito: false,
             id: id.into(),
             worker_id: worker_id.to_string(),
             ownership_epoch: 0,
@@ -2963,6 +3022,92 @@ pub(crate) mod tests {
 
     fn command<'a>(id: &'a str, session_id: &'a str, worker_id: WorkerId, text: Option<&'a str>) -> NewCommand<'a> {
         NewCommand { id, session_id, worker_id, data: id.as_bytes().to_vec(), text }
+    }
+
+    #[tokio::test]
+    async fn incognito_ingest_streams_without_writing_and_erases_its_tree() {
+        use c6_proto::{SessionEvent, SessionEventBatch, SessionStarted, Usage, session_event::Kind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        let worker = WorkerId::new();
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        let connection = st.registry.attach(worker, c6_core::now_ms(), tx, vec![c6_proto::INCOGNITO_CAPABILITY.into()], "worker").await;
+        let mut root = session("private-root", worker);
+        root.incognito = true;
+        root.title = "Incognito".into();
+        root.updated_at = c6_core::now_ms();
+        st.store.incognito.insert(root.clone());
+        let mut live = st.hub.subscribe(&root.id);
+        let user = input_event(1, "private prompt");
+        let usage = SessionEvent { seq: 2, ts_ms: user.ts_ms, kind: Some(Kind::Usage(Usage { input_tokens: 13, ..Default::default() })) };
+        let input = SessionEventBatch { session_id: root.id.clone(), ownership_epoch: 0, events: vec![user.clone(), usage] };
+        assert_eq!(crate::sessions::ingest(st, worker, input.clone()).await.unwrap(), Some(2));
+        assert_eq!(crate::sessions::ingest(st, worker, input).await.unwrap(), Some(2));
+        assert!(matches!(live.try_recv(), Ok(c6_api::StreamMsg::Event { event }) if event.seq == 1));
+        assert_eq!(st.store.events_after(&root.id, 0, 10).await.unwrap()[0].seq, user.seq);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT SUM(input) FROM incognito_usage").fetch_one(&st.store.pool).await.unwrap(), 13);
+        assert!(st.store.enqueue_command(&command("private command", &root.id, worker, Some("not on disk"))).await.is_err());
+
+        let started = SessionEvent {
+            seq: 1,
+            ts_ms: user.ts_ms,
+            kind: Some(Kind::Started(SessionStarted {
+                parent_session_id: root.id.clone(),
+                parent_call_id: "private-call".into(),
+                ..Default::default()
+            })),
+        };
+        let child = SessionEventBatch { session_id: "private-child".into(), ownership_epoch: 0, events: vec![started] };
+        assert_eq!(crate::sessions::ingest(st, worker, child).await.unwrap(), Some(1));
+        assert!(st.store.session("private-child").await.unwrap().unwrap().incognito);
+        async fn assert_clean(pool: &sqlx::SqlitePool) {
+            for (table, field) in [
+                ("sessions", "id"),
+                ("events", "session_id"),
+                ("commands", "session_id"),
+                ("usage", "session_id"),
+                ("notice_holds", "session_id"),
+            ] {
+                let count: i64 =
+                    sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE {field} IN ('private-root', 'private-child')"))
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                assert_eq!(count, 0, "private records in {table}");
+            }
+        }
+        assert_clean(&st.store.pool).await;
+        assert!(crate::sessions::erase_incognito(st, &root.id).await.unwrap());
+        assert!(!crate::sessions::erase_incognito(st, &root.id).await.unwrap());
+        assert!(st.store.session("private-child").await.unwrap().is_none());
+        assert!(st.store.events_after(&root.id, 0, 10).await.unwrap().is_empty());
+        assert_clean(&st.store.pool).await;
+
+        // Explicit time, independent of the periodic production sweep.
+        let now = c6_core::now_ms();
+        root.updated_at = now;
+        st.store.incognito.insert(root.clone());
+        crate::incognito::sweep(st, now + 119 * 60_000).await;
+        assert!(st.store.is_incognito(&root.id));
+        crate::incognito::sweep(st, now + 120 * 60_000).await;
+        assert!(!st.store.is_incognito(&root.id));
+
+        st.store.incognito.insert(root.clone());
+        crate::incognito::reconcile_worker(st, worker, &[]).await;
+        assert!(!st.store.is_incognito(&root.id));
+        drop(connection);
+        head.shutdown().await.unwrap();
     }
 
     fn input_event(seq: u64, command_id: &str) -> c6_proto::SessionEvent {

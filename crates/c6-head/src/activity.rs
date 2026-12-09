@@ -114,8 +114,11 @@ pub async fn get(st: &HeadState) -> anyhow::Result<Value> {
                "worker": r.get::<String, _>("worker_name"), "updated_at": r.get::<i64, _>("updated_at")})
     })
     .collect();
-    Ok(json!({"calls": calls, "sessions": sessions, "connectors": connectors(st).await?, "memex": memex(st).await,
-              "liveness": crate::liveness::snapshot(st).await?, "decision_backfill": crate::decision_backfill::activity(st)}))
+    let incognito_running = st.store.incognito.rows().iter().filter(|row| row.parent_id.is_none() && row.status == "running").count();
+    Ok(
+        json!({"calls": calls, "sessions": sessions, "incognito_running": incognito_running, "connectors": connectors(st).await?, "memex": memex(st).await,
+              "liveness": crate::liveness::snapshot(st).await?, "decision_backfill": crate::decision_backfill::activity(st)}),
+    )
 }
 
 /// Each app's scheduled syncs: their schedule, the round going on (or the

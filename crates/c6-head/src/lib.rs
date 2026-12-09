@@ -42,6 +42,7 @@ pub mod hosts;
 pub mod hub;
 pub mod idle;
 pub mod imports;
+mod incognito;
 pub mod instances;
 pub mod kitjobs;
 pub mod knowledge;
@@ -233,6 +234,7 @@ pub struct HeadState {
     pub(crate) watchers: watchers::Runtime,
     /// Per-card action/revision guards; discussion model calls stay unlocked.
     pub(crate) card_chat: card_chat::Runtime,
+    pub(crate) live_decisions: decisions::LiveDecisions,
     pub(crate) liveness: liveness::Runtime,
     /// HeadConfig's `watchers`: the shipped ones start as they ship.
     pub(crate) watchers_as_shipped: bool,
@@ -408,6 +410,7 @@ async fn start_bound(
         backups: Default::default(),
         watchers: Default::default(),
         card_chat: Default::default(),
+        live_decisions: Default::default(),
         liveness: Default::default(),
         watchers_as_shipped: cfg.watchers.unwrap_or(false),
         config_file: cfg.config_file.clone(),
@@ -481,6 +484,7 @@ async fn start_bound(
     // Watchers take up where they were (docs/watchers.md).
     watchers::spawn(state.clone());
     liveness::spawn(state.clone());
+    tasks.spawn(incognito::run(state.clone()));
     {
         let st = state.clone();
         tokio::spawn(async move {

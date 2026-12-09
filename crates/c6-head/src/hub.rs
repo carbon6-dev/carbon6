@@ -27,6 +27,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// What this head's worker link supports (docs/control-plane.md).
 const LINK_CAPABILITIES: &[&str] = &[
+    c6_proto::INCOGNITO_CAPABILITY,
     c6_proto::CONTROL_PLANE_CAPABILITY,
     c6_proto::DATA_PLANE_CAPABILITY,
     c6_proto::LAZY_SPECS_CAPABILITY,
@@ -275,6 +276,7 @@ impl WorkerHub for HubSvc {
 
         tokio::spawn(async move {
             let guard = st.registry.attach(worker_id, now_ms(), tx.clone(), hello.capabilities.clone(), &role).await;
+            crate::incognito::reconcile_worker(&st, worker_id, &hello.incognito_sessions).await;
             if control {
                 let offer = crate::registry::ControlOffer {
                     worker_id,

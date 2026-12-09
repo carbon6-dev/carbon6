@@ -326,8 +326,14 @@ async fn create_linked_with_origin(
         return Err(bad_request("attachments need a prompt"));
     }
     let named_by_first_line = req.title.as_deref().is_none_or(|t| t.trim().is_empty());
-    let title = req.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| default_title(prompt));
+    let incognito = req.incognito || link.as_ref().is_some_and(|l| st.store.is_incognito(&l.parent_id));
+    let title = if incognito {
+        "Incognito".into()
+    } else {
+        req.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| default_title(prompt))
+    };
     let row = SessionRow {
+        incognito,
         id: Uuid::now_v7().to_string(),
         worker_id: worker_id.to_string(),
         ownership_epoch: 0,
@@ -380,6 +386,11 @@ async fn create_linked_with_origin(
         None => row,
     };
     let mut spec = session_spec(st, &row, Vec::new(), Some(&req)).await?;
+    if incognito && (spec.worktree || !spec.ssh_target.is_empty()) {
+        return Err(bad_request(
+            "Incognito sessions need a local folder or scratch space; they do not start SSH sessions or make worktrees",
+        ));
+    }
     if let Some(run) = link.as_ref().and_then(|l| l.capability.as_ref()) {
         spec.running_capabilities.push(run.name.clone());
         crate::project_contract::filter_spec(st, &row.realm, &mut spec, &run.contract).await?;
@@ -411,7 +422,7 @@ async fn create_linked_with_origin(
         let mut o = req.worktree_options.clone().unwrap_or_default();
         o.branch = api::starts::branch_name(&o.branch, &row.title, None);
         api::starts::check_options(&o).map_err(bad_request)?;
-        if req.worktree_options.is_some() {
+        if !incognito && req.worktree_options.is_some() {
             let template = labels.iter().find_map(|l| l.strip_prefix("template:")).unwrap_or("");
             crate::starts::remember(st, &row.id, &o, template).await?;
         }
@@ -435,13 +446,13 @@ async fn create_linked_with_origin(
     ));
     let input_id = Uuid::now_v7().to_string();
     // The parent's call waits on the turn that takes the first message.
-    if let (Some(l), Some(_)) = (&link, prompt) {
+    if !incognito && let (Some(l), Some(_)) = (&link, prompt) {
         st.store.add_remote_delegation(&input_id, &row.id, &l.parent_id, &l.parent_call_id).await?;
     }
     let brief = Brief { labels: brief_labels, text: prompt.unwrap_or("").to_owned() };
     // Your session with its first line for a title is named after its
     // first turn (waiting for it before that can end).
-    if link.is_none() && named_by_first_line {
+    if !incognito && link.is_none() && named_by_first_line {
         crate::naming::expect(st, &row.id).await?;
     }
     let first = prompt.map(|p| UserInput {
@@ -520,6 +531,7 @@ async fn create_assistant_with_origin(
     let now = now_ms();
     let row = SessionRow {
         id: Uuid::now_v7().to_string(),
+        incognito: false,
         worker_id: head_id.to_string(),
         ownership_epoch: 0,
         title: default_title(Some(prompt)),
@@ -642,6 +654,7 @@ async fn create_side_chat_with_origin(
     let now = now_ms();
     let row = SessionRow {
         id: Uuid::now_v7().to_string(),
+        incognito: false,
         worker_id: parent.worker_id.clone(),
         ownership_epoch: 0,
         title: default_title(Some(prompt)),
@@ -829,6 +842,7 @@ async fn session_spec(
     let mut config = session_config(st, row, contract.as_ref()).await?;
     materialize_runtime_settings(&mut config, project.as_deref(), selected.or(journal_topology.as_deref()));
     let mut spec = CreateSession {
+        incognito: row.incognito,
         model: Some(ModelSpec {
             connection_id: row.connection_id.clone(),
             model: row.model.clone(),
@@ -1434,6 +1448,20 @@ async fn insert(
         kind: Some(session_command::Kind::Create(spec)),
         ownership_epoch: 0,
     };
+    if row.incognito {
+        anyhow::ensure!(capability.is_none(), "tracked capability runs are not available in incognito sessions");
+        let mut live = vec![create];
+        if let Some(input) = first {
+            live.push(SessionCommand::decode(input_command(&input_id, &session_id, input).as_slice())?);
+        }
+        st.store.incognito.insert(row.clone());
+        if !st.registry.send_incognito(worker_id, live) {
+            erase_incognito(st, &session_id).await?;
+            return Err(conflict("incognito sessions require a connected worker that supports incognito"));
+        }
+        st.registry.bump();
+        return Ok(convert::session(&row, st.assistant.head_id()));
+    }
     let mut commands = vec![NewCommand { id: &create_id, session_id: &session_id, worker_id, data: create.encode_to_vec(), text: None }];
     let text = first.as_ref().map(|input| input.text.clone());
     if let Some(mut input) = first {
@@ -2065,6 +2093,15 @@ async fn send_input_with(
     let shown = if names.is_empty() { text.to_owned() } else { format!("{text} [{}]", names.join(", ")).trim().to_owned() };
     // To a subagent: whether its report should wake its parent.
     let wake = req.wake && session.parent_call_id.is_some();
+    if session.incognito {
+        let input = UserInput { text: text.to_owned(), model, attachments: files, wake, send_now: req.send_now, ..input };
+        let command = SessionCommand::decode(input_command(&id, session_id, input).as_slice())?;
+        if !st.registry.send_incognito(worker_id, vec![command]) {
+            return Err(conflict("the incognito session's worker is not available"));
+        }
+        st.store.incognito.touch(session_id, now_ms());
+        return Ok(api::QueuedInput { command_id: id, text: shown, created_at: now_ms(), rejected: None, with_agent: false });
+    }
     let input = with_command(
         st,
         &session.realm,
@@ -3138,7 +3175,36 @@ async fn send_control(st: &HeadState, session: &SessionRow, mut cmd: SessionComm
         return Err(crate::conflict("the session's worker is changing"));
     }
     cmd.ownership_epoch = session.ownership_epoch as u64;
+    if session.incognito {
+        return Ok(st.registry.send_incognito(worker_id, vec![cmd]));
+    }
     Ok(st.registry.send_command(worker_id, cmd))
+}
+
+/// Only live state exists; erasing an already-closed session is harmless.
+pub(crate) async fn erase_incognito(st: &HeadState, id: &str) -> anyhow::Result<bool> {
+    let removed = st.store.incognito.erase_tree(id);
+    if removed.is_empty() {
+        return Ok(false);
+    }
+    crate::decisions::erase_live(st, &removed);
+    for row in removed {
+        stop_incognito_worker(st, row.worker_id.parse()?, &row.id, row.ownership_epoch as u64);
+    }
+    st.registry.bump();
+    Ok(true)
+}
+
+pub(crate) fn stop_incognito_worker(st: &HeadState, worker: WorkerId, id: &str, epoch: u64) {
+    st.registry.send_incognito(
+        worker,
+        vec![SessionCommand {
+            command_id: Uuid::now_v7().to_string(),
+            session_id: id.to_owned(),
+            kind: Some(session_command::Kind::CloseIncognito(c6_proto::CloseIncognito {})),
+            ownership_epoch: epoch,
+        }],
+    );
 }
 
 async fn interrupt_on(st: &HeadState, session: &SessionRow, send_now: String) -> anyhow::Result<bool> {
@@ -3694,6 +3760,14 @@ async fn ingest_batch(
             st.hub.publish(&batch.session_id, api::StreamMsg::Event { event });
         }
     }
+    if ing.incognito {
+        crate::decisions::on_events(st, &batch.session_id, &ing.events).await;
+        crate::usage::incognito_events(st, &batch.session_id, &ing.events).await;
+        if !ing.events.is_empty() {
+            st.registry.bump();
+        }
+        return Ok(Some(ing.last_seq));
+    }
     if ing.pending_notices_changed {
         // A stream subscriber reads the committed snapshot, not a buffered
         // payload that might predate its initial history replay.
@@ -3926,10 +4000,15 @@ pub async fn on_ephemeral(st: &HeadState, worker_id: WorkerId, ev: EphemeralEven
     if !st.store.session_routable(&ev.session_id, worker_id, epoch).await.unwrap_or(false) {
         return;
     }
-    crate::liveness::progress(st, &ev.session_id).await;
+    let incognito = st.store.is_incognito(&ev.session_id);
+    if !incognito {
+        crate::liveness::progress(st, &ev.session_id).await;
+    }
     match &ev.kind {
         // Claude Code's report of its subscription's limits.
-        Some(c6_proto::ephemeral_event::Kind::RateLimit(r)) => crate::quotas::from_claude_code(st, &ev.session_id, &r.json).await,
+        Some(c6_proto::ephemeral_event::Kind::RateLimit(r)) if !incognito => {
+            crate::quotas::from_claude_code(st, &ev.session_id, &r.json).await
+        }
         Some(kind) => {
             if let Some(msg) = convert::ephemeral(kind) {
                 st.hub.publish(&ev.session_id, msg);
@@ -3942,6 +4021,12 @@ pub async fn on_ephemeral(st: &HeadState, worker_id: WorkerId, ev: EphemeralEven
 pub async fn on_rejected(st: &HeadState, worker_id: WorkerId, r: CommandRejected) -> anyhow::Result<()> {
     let Ok(epoch) = i64::try_from(r.ownership_epoch) else { return Ok(()) };
     if !st.store.session_routable(&r.session_id, worker_id, epoch).await? {
+        return Ok(());
+    }
+    if st.store.is_incognito(&r.session_id) {
+        if r.reason.contains("unknown session") {
+            erase_incognito(st, &r.session_id).await?;
+        }
         return Ok(());
     }
     // The worker lost (or trimmed) this session: send it the log, then the

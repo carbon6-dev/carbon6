@@ -91,6 +91,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/settings/brief", get(get_brief).put(put_brief))
         .route("/api/v1/settings/subagent-limits", get(get_subagent_limits).put(put_subagent_limits))
         .route("/api/v1/settings/capability-dedupe-seconds", get(get_capability_dedupe_seconds).put(put_capability_dedupe_seconds))
+        .route("/api/v1/settings/incognito-idle-erase-minutes", get(get_incognito_idle_erase_minutes).put(put_incognito_idle_erase_minutes))
         .route("/api/v1/settings/claude-code-tools", get(get_claude_code_tools).put(put_claude_code_tools))
         .route("/api/v1/settings/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/api/v1/settings/commands", get(get_commands_setting).put(put_commands))
@@ -1749,6 +1750,7 @@ fn per_realm_key(name: &str) -> ApiResult<&'static str> {
         "assistant" => Ok(crate::assistant::SETTING),
         "subagent-limits" => Ok(crate::sessions::SUBAGENT_LIMITS),
         "capability-dedupe-seconds" => Ok(crate::project_contract::CAPABILITY_DEDUPE_SECONDS),
+        "incognito-idle-erase-minutes" => Ok(crate::incognito::IDLE_ERASE_SETTING),
         "claude-code-tools" => Ok(crate::sessions::CLAUDE_CODE_TOOLS),
         "brief" => Ok(crate::memex::BRIEF),
         "work" => Ok(crate::work::SETTING),
@@ -2084,7 +2086,11 @@ async fn update_session(
 }
 
 /// An explicit, retryable close for memory-only sessions. Never affects a retained session.
-async fn erase_session(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+async fn erase_session(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
     if crate::agent_ops::actor().is_some() {
         return Err(crate::forbidden("Only the user can erase an incognito session").into());
     }
@@ -2415,6 +2421,18 @@ async fn get_capability_dedupe_seconds(State(st): State<Arc<HeadState>>) -> ApiR
 
 async fn put_capability_dedupe_seconds(State(st): State<Arc<HeadState>>, Json(seconds): Json<u32>) -> ApiResult<StatusCode> {
     st.store.set_setting(crate::project_contract::CAPABILITY_DEDUPE_SECONDS, &seconds.to_string()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_incognito_idle_erase_minutes(State(st): State<Arc<HeadState>>) -> ApiResult<Json<u32>> {
+    Ok(Json(crate::incognito::idle_minutes(st.store.setting(crate::incognito::IDLE_ERASE_SETTING).await?)))
+}
+
+async fn put_incognito_idle_erase_minutes(State(st): State<Arc<HeadState>>, Json(minutes): Json<u32>) -> ApiResult<StatusCode> {
+    if minutes == 0 {
+        return Err(ApiErr(StatusCode::BAD_REQUEST, "The timeout must be at least one minute".into()));
+    }
+    st.store.set_setting(crate::incognito::IDLE_ERASE_SETTING, &minutes.to_string()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3034,9 +3052,11 @@ async fn stop_task(State(st): State<Arc<HeadState>>, Path((id, task)): Path<(Str
 
 async fn decide_approval(
     State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
     Path((id, call_id)): Path<(String, String)>,
     Json(d): Json<api::ApprovalDecision>,
 ) -> ApiResult<StatusCode> {
+    private_answer_access(&st, &caller, &id)?;
     if crate::sessions::decide(&st, &id, &call_id, d.allow).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -5568,14 +5588,25 @@ async fn call_catalog(
 /// Your answers to the assistant's question (a form).
 async fn answer_question(
     State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
     Path((id, call_id)): Path<(String, String)>,
     Json(a): Json<api::AnswerIn>,
 ) -> ApiResult<StatusCode> {
+    private_answer_access(&st, &caller, &id)?;
     if crate::sessions::answer_question(&st, &id, &call_id, a.values, a.cancelled).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiErr(StatusCode::CONFLICT, "the conversation is not running".into()))
     }
+}
+
+fn private_answer_access(st: &HeadState, caller: &Caller, id: &str) -> ApiResult<()> {
+    if let Some(row) = st.store.incognito.get(id)
+        && !(caller.human_origin(st.auth.required) && caller.sees(&row.realm))
+    {
+        return Err(ApiErr(StatusCode::NOT_FOUND, "no such session".into()));
+    }
+    Ok(())
 }
 
 // --- Work (docs/work.md) -----------------------------------------------------
@@ -6029,8 +6060,15 @@ async fn close_stale_decisions(
     Ok(Json(crate::decisions::close_stale(&st, &req.ids, &caller).await?))
 }
 
-async fn get_decision(State(st): State<Arc<HeadState>>, Path(id): Path<i64>) -> ApiResult<Json<api::Decision>> {
-    Ok(Json(crate::decisions::get(&st, id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such decision".into()))?))
+async fn get_decision(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<api::Decision>> {
+    let decision = crate::decisions::get(&st, id)
+        .await?
+        .filter(|d| !crate::decisions::is_live(id) || (caller.human_origin(st.auth.required) && caller.sees(&d.realm)));
+    Ok(Json(decision.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such decision".into()))?))
 }
 
 async fn edit_decision(

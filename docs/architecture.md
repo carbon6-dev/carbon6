@@ -160,6 +160,8 @@ origin. There is no custom live transport decoder and no event-history rewrite.
 
 ## 5. Session model and event log
 
+[Incognito sessions](incognito.md) are the exception to the durable session log described here.
+
 ### 5.1 Entities (head-owned metadata)
 
 - `Worker{id, name, hostname, os, arch, last_seen, version, status}`

@@ -113,6 +113,7 @@ pub async fn append(st: &HeadState, from: WorkerId, p: &Value) -> anyhow::Result
         let title = ms("title");
         let label = if source == "codex" { "imported:codex" } else { "imported:claude-code" };
         let row = SessionRow {
+            incognito: false,
             id: id.clone(),
             worker_id: from.to_string(),
             ownership_epoch: 0,
