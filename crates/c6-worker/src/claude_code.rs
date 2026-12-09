@@ -11061,7 +11061,6 @@ done
     async fn human_send_uses_send_now_during_blocking_carbon6_mcp_calls() {
         for (tool, first) in [
             ("mcp__carbon6__Task", "delivering"),
-            ("mcp__carbon6__SendMessage", "delivering"),
             // The peer emits this tool call only after reading the waiting
             // input: left as a normal Send, it would never reach the model.
             ("mcp__carbon6__wait_for", "delivering late"),
@@ -11097,7 +11096,7 @@ done
 
     #[tokio::test]
     async fn human_send_stays_queued_behind_other_claude_code_tools() {
-        for tool in ["Bash", "mcp__other__wait_for", "mcp__carbon6__doc"] {
+        for tool in ["Bash", "mcp__other__wait_for", "mcp__carbon6__doc", "mcp__carbon6__SendMessage"] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("auto-tool.txt"), tool).unwrap();
             let bin = send_now_claude(dir.path());

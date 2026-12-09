@@ -599,7 +599,7 @@ async fn continues_stopped_subagent(archive: bool) {
     );
     // The subagent saw what it had done before.
     let reqs = env.mock.requests();
-    let child_req = reqs[before..].iter().find(|r| request_text(r).contains("Carry on.")).unwrap();
+    let child_req = reqs[before..].iter().find(|r| request_text(r).contains(r#"Carry on.","role":"user"}"#)).unwrap();
     assert!(request_text(child_req).contains("found-half"));
     stop.cancel();
 }

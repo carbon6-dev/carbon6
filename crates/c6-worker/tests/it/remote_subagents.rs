@@ -753,7 +753,6 @@ async fn a_topology_lead_runs_an_external_template_on_another_worker() {
         &scope,
         Reply::ToolCalls(vec![("wait_for".into(), json!({"task": task, "until": "finished", "timeout": 900}).to_string())]),
     );
-    env.mock.push_about(&scope, Reply::Text("Waiting for the continuation.".into()));
     env.message(&id, "wait for the continuation", false).await;
     assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
     let parent = env.events(&id).await;
@@ -817,18 +816,24 @@ async fn a_topology_lead_runs_an_external_template_on_another_worker() {
     }
     gate.notify_one();
     assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
-    let parent_events = eventually("the restored child's report notice", async || {
+    let parent_events = eventually("the restored child's delivered report", async || {
         let events = env.events(&id).await;
         events
             .iter()
             .any(|e| {
                 e.seq > seq
                     && matches!(&e.kind,
-            EventKind::NoticeQueued { text, .. } if text.contains("The remote work was resumed."))
+            EventKind::User { text, .. } if text.contains("The remote work was resumed."))
             })
             .then_some(events)
     })
     .await;
+    let report_seq = parent_events
+        .iter()
+        .find(|e| matches!(&e.kind, EventKind::User { text, .. } if text.contains("The remote work was resumed.")))
+        .unwrap()
+        .seq;
+    assert_eq!(env.turn_ended_after(&id, report_seq).await, TurnEndReason::Completed);
     let child_events = env.events(&child_id).await;
     let (out, is_error) = result_of(&parent_events, "send_message").unwrap();
     assert!(!is_error && out.starts_with("Sent to "), "{out}");

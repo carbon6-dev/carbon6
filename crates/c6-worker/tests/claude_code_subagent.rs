@@ -148,6 +148,7 @@ async fn a_subagent_on_claude_code_runs_as_a_claude_code_session() {
         Reply::ToolCalls(vec![("send_message".into(), json!({"to":child,"message":"Continue the synthetic inspection."}).to_string())]),
     );
     mock.push_about(r#""tool_call_id":"call_0_send_message""#, Reply::Text("The resumed native child reported.".into()));
+    mock.push_about("Found it on Claude Code.", Reply::Text("Received the resumed native report.".into()));
     post(&format!("/sessions/{id}/messages"), json!({"text":"Continue the native child."})).await;
     eventually("the dormant native child's resumed report", async || {
         events(&id)
@@ -155,8 +156,8 @@ async fn a_subagent_on_claude_code_runs_as_a_claude_code_session() {
             .iter()
             .any(|e| {
                 matches!(&e.kind,
-            EventKind::ToolResult { tool, output, is_error, .. }
-                if tool == "send_message" && !is_error && output.contains("Found it on Claude Code."))
+            EventKind::User { command_id, text, .. }
+                if command_id.starts_with("task:") && text.contains("Found it on Claude Code."))
             })
             .then_some(())
     })
