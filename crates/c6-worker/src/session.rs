@@ -9,10 +9,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
-use c6_agent::{
-    Conversation, EventSink, PendingInput, ToolReminders, TurnConfig, build_system_prompt, history_from_events,
-    run_turn_with_tool_reminders,
-};
+use c6_agent::{Conversation, EventSink, PendingInput, TurnConfig, build_system_prompt, history_from_events, run_turn};
 use c6_api::project_contract::ProjectContract;
 use c6_llm::{Block, Message, Provider, Role, ToolProfile, model_info};
 use c6_proto::{
@@ -4299,8 +4296,8 @@ impl EventSink for TurnSink {
         Ok(())
     }
 
-    fn tool_failed(&self, name: &str, input_json: &str, output: &str) {
-        let Some(proposal) = self.contract.as_ref().and_then(|guardian| guardian.claim_failure(name, input_json, output)) else { return };
+    fn tool_failed(&self, name: &str, input_json: &str, _output: &str) {
+        let Some(proposal) = self.contract.as_ref().and_then(|guardian| guardian.claim_failure(name, input_json)) else { return };
         let link = self.writer.link.clone();
         let session_id = self.writer.session_id.clone();
         // Advisory only; never block or fail the running turn on head I/O.
@@ -4313,8 +4310,8 @@ impl EventSink for TurnSink {
         });
     }
 
-    fn defer_tools(&self, calls: &[(String, String, String)], is_available: &dyn Fn(&str) -> bool) -> Vec<Option<String>> {
-        self.contract.as_ref().map_or_else(Vec::new, |guardian| guardian.defer_tools(calls, is_available))
+    fn tool_failure_reminder(&self, name: &str, input_json: &str, exit_code: Option<i32>) -> Option<String> {
+        self.contract.as_ref()?.failure_reminder(name, input_json, exit_code)
     }
 
     fn ephemeral(&self, kind: ephemeral_event::Kind) {
@@ -8529,8 +8526,7 @@ impl Actor {
         let task = tokio::spawn(async move {
             let _build_use = journal.build_folder_lifecycle.clone().read_owned().await;
             let contract = if claude_code { None } else { ProjectContractGuardian::new(&sub.spec).map(Arc::new) };
-            let sink: Arc<dyn EventSink> =
-                Arc::new(TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence, contract: contract.clone() });
+            let sink: Arc<dyn EventSink> = Arc::new(TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence, contract });
             if !claude_code {
                 cfg.context_window = link.context_window(&on_behalf_of, &model).await;
                 // As the window the connection says, not the model's default.
@@ -8694,7 +8690,6 @@ impl Actor {
                     &inbox,
                     &c,
                     sub,
-                    contract.as_deref(),
                 )
                 .await
             };
@@ -9150,7 +9145,7 @@ struct ProjectContractGuardian {
     contract: ProjectContract,
     template: String,
     reported_failure: AtomicBool,
-    advised_before_execution: Mutex<HashSet<String>>,
+    reminded_failures: Mutex<HashSet<String>>,
 }
 
 impl ProjectContractGuardian {
@@ -9168,64 +9163,32 @@ impl ProjectContractGuardian {
             contract,
             template: spec_prompt(spec, "project.contract_reminder", c6_agent::PROJECT_CONTRACT_REMINDER),
             reported_failure: AtomicBool::new(false),
-            advised_before_execution: Mutex::default(),
+            reminded_failures: Mutex::default(),
         })
     }
 
-    fn matched_capabilities(&self, evidence: &[(&str, &str, &str)]) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut names = Vec::new();
-        for &(name, input, _) in evidence {
-            let Ok(input) = serde_json::from_str::<serde_json::Value>(input) else { continue };
-            let Some(command) = crate::claude_capability::command_text(name, &input) else { continue };
-            for capability in self.contract.reminders(&command) {
-                if !capability.trim().is_empty() && seen.insert(capability.clone()) {
-                    names.push(capability);
-                }
-            }
+    fn matched_capabilities(&self, name: &str, input_json: &str) -> Vec<String> {
+        let Ok(input) = serde_json::from_str(input_json) else { return Vec::new() };
+        let Some(command) = crate::claude_capability::command_text(name, &input) else { return Vec::new() };
+        self.contract.reminders(&command).into_iter().filter(|name| !name.trim().is_empty()).collect()
+    }
+
+    fn failure_reminder(&self, name: &str, input_json: &str, exit_code: Option<i32>) -> Option<String> {
+        // Invoked Bash tools also return errors for policy refusals, launch errors,
+        // etc. Only an actual nonzero exit is a shell failure for the reminder.
+        if matches!(name, "Bash" | "bash" | "shell") && !exit_code.is_some_and(|code| code != 0) {
+            return None;
         }
-        names
+        let names = self.matched_capabilities(name, input_json);
+        let mut seen = self.reminded_failures.lock().unwrap();
+        crate::claude_capability::render_reminders(&self.template, names.into_iter().filter(|name| seen.insert(name.clone())))
     }
 
-    fn reminder(&self, evidence: &[(&str, &str, &str)]) -> Option<String> {
-        let mut names = self.matched_capabilities(evidence);
-        let advised = self.advised_before_execution.lock().unwrap();
-        names.retain(|name| !advised.contains(name));
-        (!names.is_empty()).then(|| self.template.replace("{{capabilities}}", &names.join(", ")))
-    }
-
-    fn defer_tools(&self, calls: &[(String, String, String)], is_available: &dyn Fn(&str) -> bool) -> Vec<Option<String>> {
-        let mut advised = self.advised_before_execution.lock().unwrap();
-        let mut newly_advised = HashSet::new();
-        let deferrals = calls
-            .iter()
-            .map(|(_, tool, input)| {
-                if tool.eq_ignore_ascii_case("capability") || !is_available(tool) {
-                    return None;
-                }
-                let mut names = self.matched_capabilities(&[(tool, input, "")]);
-                names.retain(|name| !advised.contains(name));
-                if names.is_empty() || serde_json::from_str::<serde_json::Value>(input).is_err() {
-                    return None;
-                }
-                newly_advised.extend(names.iter().cloned());
-                let reminder = self.template.replace("{{capabilities}}", &names.join(", "));
-                Some(format!(
-                    "Deferred: this tool was not run. {reminder}\n\nIf the capability is not suitable, you may retry the original tool."
-                ))
-            })
-            .collect();
-        // The model has not seen this batch's results yet: defer duplicate
-        // matches in that batch too. Only a later request can be a retry.
-        advised.extend(newly_advised);
-        deferrals
-    }
-
-    fn claim_failure(&self, name: &str, input_json: &str, output: &str) -> Option<(Vec<String>, String)> {
+    fn claim_failure(&self, name: &str, input_json: &str) -> Option<(Vec<String>, String)> {
         if self.reported_failure.load(Ordering::Relaxed) {
             return None;
         }
-        let names = self.matched_capabilities(&[(name, input_json, output)]);
+        let names = self.matched_capabilities(name, input_json);
         if names.is_empty() || self.reported_failure.swap(true, Ordering::Relaxed) {
             return None;
         }
@@ -9252,7 +9215,6 @@ async fn run_session_turn(
     inbox: &Mutex<Inbox>,
     cancel: &CancellationToken,
     sub: crate::subagent::Parent,
-    contract: Option<&ProjectContractGuardian>,
 ) -> anyhow::Result<()> {
     let first = inbox.lock().unwrap().drain();
     let idle_compact = first.first().is_some_and(is_idle_compact);
@@ -9309,21 +9271,8 @@ async fn run_session_turn(
     }
     let mut pending = || inbox.lock().unwrap().drain();
     let visible = delegation_tools_for_turn(&sub.spec, tools);
-    let render = |evidence: &[(&str, &str, &str)]| contract.and_then(|guardian| guardian.reminder(evidence));
     session_tools.set_subagents(Some(Arc::new(crate::subagent::Runner::new(sub, tools))));
-    let result = run_turn_with_tool_reminders(
-        turn,
-        cfg,
-        client.as_ref(),
-        &visible,
-        session_tools,
-        sink,
-        conv,
-        &mut pending,
-        cancel,
-        contract.map(|_| &render as &ToolReminders<'_>),
-    )
-    .await;
+    let result = run_turn(turn, cfg, client.as_ref(), &visible, session_tools, sink, conv, &mut pending, cancel).await;
     session_tools.set_subagents(None);
     result?;
     Ok(())
@@ -11235,16 +11184,99 @@ mod route_tool_tests {
         }
     }
 
+    #[tokio::test]
+    async fn project_guardian_runs_all_matching_commands_and_only_reminds_on_the_first_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = c6_testkit::MockLlm::start().await;
+        for command in [
+            "printf '%s\\n' inspect_widget > sample.txt",
+            "printf '%s\\n' inspect_widget-first >> sample.txt; exit 3",
+            "printf '%s\\n' inspect_widget-second >> sample.txt; exit 4",
+        ] {
+            mock.push(c6_testkit::Reply::ToolCalls(vec![("bash".into(), serde_json::json!({"command": command}).to_string())]));
+        }
+        mock.push(c6_testkit::Reply::Text("Done.".into()));
+        let client = c6_llm::openai_chat::OpenAiChat::new(&mock.base_url(), "test-key", HashMap::new()).unwrap();
+        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+        let spec = contract_spec(3);
+        let started = SessionEvent { seq: 1, kind: Some(session_event::Kind::Started(SessionStarted::default())), ..Default::default() };
+        journal.create_session("s", &spec, &started).await.unwrap();
+        let writer = Arc::new(Writer::new("s".into(), journal.clone(), Arc::new(HeadLink::default()), 2));
+        let sink: Arc<dyn EventSink> = Arc::new(TurnSink {
+            writer,
+            inbox: Arc::default(),
+            task_fence: None,
+            contract: ProjectContractGuardian::new(&spec).map(Arc::new),
+        });
+        let cfg = TurnConfig {
+            model: "mock".into(),
+            system_prompt: "Inspect the sample.".into(),
+            max_output_tokens: None,
+            cache_key: "s".into(),
+            effort: None,
+            context_window: 128_000,
+            web_search: false,
+            compact: Default::default(),
+            compact_at: 0,
+            trim_at: 0,
+        };
+        let session_tools = Arc::new(SessionTools::new(dir.path().to_owned()));
+        let mut conv = Conversation { history: vec![c6_llm::Message::user_text("Inspect the sample.")], context_tokens: 0 };
+        let reason = run_turn(
+            1,
+            &cfg,
+            &client,
+            &c6_tools::default_tools(),
+            &session_tools,
+            &sink,
+            &mut conv,
+            &mut Vec::new,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, c6_proto::TurnEndReason::Completed);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sample.txt")).unwrap(),
+            "inspect_widget\ninspect_widget-first\ninspect_widget-second\n"
+        );
+        let events = journal.events_after("s", 0, u32::MAX).await.unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                Some(session_event::Kind::ToolResult(result)) => Some(result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.iter().map(|r| r.exit_code).collect::<Vec<_>>(), [Some(0), Some(3), Some(4)]);
+        let reminder =
+            "This looks like work the project's 'inspect widget' capability covers; if you can't do it here, use the capability.";
+        assert!(!results[0].output.contains(reminder));
+        assert_eq!(results[1].output.matches(reminder).count(), 1);
+        assert!(results[1].output.ends_with(reminder));
+        assert!(!results[2].output.contains(reminder));
+        let requests = mock.requests();
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let model_results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(model_results, results.iter().map(|r| r.output.as_str()).collect::<Vec<_>>());
+    }
+
     #[test]
-    fn project_guardian_matches_literal_tool_evidence_and_deduplicates() {
+    fn project_guardian_renders_once_for_each_literal_match_and_resets_next_turn() {
         let mut spec = contract_spec(3);
         spec.prompts_json = r#"{"project.contract_reminder":"Available: {{capabilities}}"}"#.into();
         let guardian = ProjectContractGuardian::new(&spec).unwrap();
+        let bash = r#"{"command":"WIDGET-CHECK [ALL]"}"#;
+        let fetch = r#"{"url":"https://example.test/inspect_widget/read-sample"}"#;
+        assert!(guardian.failure_reminder("bash", bash, None).is_none());
+        assert!(guardian.failure_reminder("bash", bash, Some(0)).is_none());
+        assert_eq!(guardian.failure_reminder("bash", bash, Some(1)).as_deref(), Some("Available: inspect widget"));
+        assert_eq!(guardian.failure_reminder("web_fetch", fetch, None).as_deref(), Some("Available: read sample"));
+        assert!(guardian.failure_reminder("web_fetch", fetch, None).is_none());
         assert_eq!(
-            guardian.reminder(&[("bash", r#"{"command":"WIDGET-CHECK [ALL]; SAMPLE STATUS"}"#, "ignored")]).as_deref(),
-            Some("Available: inspect widget, read sample"),
+            ProjectContractGuardian::new(&spec).unwrap().failure_reminder("web_fetch", fetch, None).as_deref(),
+            Some("Available: inspect widget\n\nAvailable: read sample"),
         );
-        assert_eq!(guardian.reminder(&[("unrelated", r#"{"cmd":"widget-check a"}"#, "sample"), ("status", "{}", "ok")]), None);
         assert!(ProjectContractGuardian::new(&CreateSession::default()).is_none());
         spec.project_contract_json = Some("not JSON".into());
         assert!(ProjectContractGuardian::new(&spec).is_none());
@@ -11254,37 +11286,12 @@ mod route_tool_tests {
     fn project_guardian_reports_only_the_first_matching_failure_each_turn() {
         let spec = contract_spec(3);
         let guardian = ProjectContractGuardian::new(&spec).unwrap();
-        assert!(guardian.claim_failure("other_tool", "{}", "unrelated failure").is_none());
-        let (names, detail) = guardian.claim_failure("bash", r#"{"command":"inspect_widget; SAMPLE STATUS"}"#, "omit this text").unwrap();
+        assert!(guardian.claim_failure("other_tool", "{}").is_none());
+        let (names, detail) = guardian.claim_failure("bash", r#"{"command":"inspect_widget; SAMPLE STATUS"}"#).unwrap();
         assert_eq!(names, ["inspect widget", "read sample"]);
-        assert!(detail.contains("bash") && !detail.contains("omit this text"));
-        assert!(guardian.claim_failure("bash", r#"{"command":"inspect_widget"}"#, "failed again").is_none());
-        assert!(
-            ProjectContractGuardian::new(&spec).unwrap().claim_failure("bash", r#"{"command":"inspect_widget"}"#, "new turn").is_some()
-        );
-    }
-
-    #[test]
-    fn project_guardian_defers_all_new_matches_in_a_batch_then_allows_retries() {
-        let spec = contract_spec(3);
-        let guardian = ProjectContractGuardian::new(&spec).unwrap();
-        let call = |tool: &str, input: &str| (String::new(), tool.to_owned(), input.to_owned());
-        let matches = call("bash", r#"{"command":"widget-check [all]"}"#);
-        let calls = [
-            call("Capability", r#"{"name":"widget-check [all]"}"#),
-            call("unavailable", r#"{"command":"widget-check [all]"}"#),
-            call("bash", "invalid JSON widget-check [all]"),
-            matches.clone(),
-            matches.clone(),
-            call("bash", r#"{"command":"ordinary work"}"#),
-        ];
-        let deferrals = guardian.defer_tools(&calls, &|tool| tool != "unavailable");
-        assert_eq!(deferrals.iter().map(Option::is_some).collect::<Vec<_>>(), [false, false, false, true, true, false]);
-        assert!(deferrals[3].as_ref().unwrap().contains("inspect widget"));
-        assert!(guardian.reminder(&[("bash", &matches.2, "")]).is_none());
-        assert_eq!(guardian.defer_tools(std::slice::from_ref(&matches), &|_| true), [None]);
-        assert!(guardian.defer_tools(&[call("bash", r#"{"command":"read-sample"}"#)], &|_| true)[0].is_some());
-        assert!(ProjectContractGuardian::new(&spec).unwrap().defer_tools(&[matches], &|_| true)[0].is_some());
+        assert!(detail.contains("bash") && !detail.contains("inspect_widget"));
+        assert!(guardian.claim_failure("bash", r#"{"command":"inspect_widget"}"#).is_none());
+        assert!(ProjectContractGuardian::new(&spec).unwrap().claim_failure("bash", r#"{"command":"inspect_widget"}"#).is_some());
     }
 
     #[test]
@@ -11292,30 +11299,24 @@ mod route_tool_tests {
         let guardian = ProjectContractGuardian::new(&contract_spec(3)).unwrap();
         for tool in ["Task", "SendMessage", "TaskPropose", "mcp__carbon6__TaskPropose", "mcp__carbon6__SendMessage", "write", "edit"] {
             let input = r#"{"command":"widget-check [all]", "text":"inspect_widget"}"#;
-            assert!(guardian.reminder(&[(tool, input, "sample status")]).is_none(), "{tool}");
-            assert!(guardian.claim_failure(tool, input, "sample status").is_none(), "{tool}");
+            assert!(guardian.failure_reminder(tool, input, Some(1)).is_none(), "{tool}");
+            assert!(guardian.claim_failure(tool, input).is_none(), "{tool}");
         }
-        assert!(guardian.reminder(&[("bash", r#"{"command":"true","description":"inspect_widget"}"#, "sample status")]).is_none());
-        assert!(guardian.reminder(&[("bash", r#"{"command":"widget-check [all]"}"#, "")]).is_some());
+        assert!(guardian.failure_reminder("bash", r#"{"command":"true","description":"inspect_widget"}"#, Some(1)).is_none());
     }
 
     #[test]
     fn project_guardian_exempts_the_matching_template_only() {
         let mut spec = contract_spec(3);
-        let calls = [
-            ("a".into(), "bash".into(), r#"{"command":"widget-check [all]"}"#.into()),
-            ("b".into(), "bash".into(), r#"{"command":"read-sample"}"#.into()),
-        ];
+        let command = r#"{"command":"inspect_widget"}"#;
         spec.labels = vec!["template:infra-tools-other".into()];
-        let outside = ProjectContractGuardian::new(&spec).unwrap().defer_tools(&calls, &|_| true);
-        assert!(outside[0].as_deref().unwrap().starts_with("Deferred: this tool was not run."));
+        assert!(ProjectContractGuardian::new(&spec).unwrap().failure_reminder("bash", command, Some(1)).is_some());
 
         spec.labels = vec!["template:infra-tools".into()];
         let guardian = ProjectContractGuardian::new(&spec).unwrap();
-        assert!(guardian.reminder(&[("bash", r#"{"command":"inspect_widget"}"#, "")]).is_none());
-        let inside = guardian.defer_tools(&calls, &|_| true);
-        assert_eq!(inside[0], None);
-        assert!(inside[1].as_deref().unwrap().contains("read sample"));
+        assert!(guardian.failure_reminder("bash", command, Some(1)).is_none());
+        assert!(guardian.claim_failure("bash", command).is_none());
+        assert!(guardian.failure_reminder("bash", r#"{"command":"read-sample"}"#, Some(1)).unwrap().contains("read sample"));
     }
 
     #[test]
@@ -11323,12 +11324,8 @@ mod route_tool_tests {
         let mut spec = contract_spec(3);
         spec.running_capabilities = vec!["inspect widget".into()];
         let guardian = ProjectContractGuardian::new(&spec).unwrap();
-        assert!(guardian.reminder(&[("bash", r#"{"command":"widget-check [all]"}"#, "")]).is_none());
-        assert_eq!(
-            guardian.defer_tools(&[("call".into(), "bash".into(), r#"{"command":"widget-check [all]"}"#.into())], &|_| true),
-            [None]
-        );
-        assert!(guardian.reminder(&[("bash", r#"{"command":"read-sample"}"#, "")]).is_some());
+        assert!(guardian.failure_reminder("bash", r#"{"command":"widget-check [all]"}"#, Some(1)).is_none());
+        assert!(guardian.failure_reminder("bash", r#"{"command":"read-sample"}"#, Some(1)).is_some());
         for profile in [ToolProfile::Generic, ToolProfile::Claude] {
             let (tools, _) = builtin_tools(&spec, profile, &[], None);
             assert!(tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("capability")));

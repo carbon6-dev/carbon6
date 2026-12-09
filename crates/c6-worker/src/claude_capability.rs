@@ -9,6 +9,8 @@ use c6_proto::CreateSession;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+const FAILURE_EVENT: &str = "PostToolUseFailure";
+
 /// The process's private, lifetime-managed output root owns this state file.
 pub const STATE_ENV: &str = "C6_CAPABILITY_HOOK_STATE";
 
@@ -62,6 +64,13 @@ impl Policy {
     }
 }
 
+/// Render each name independently so a result matching two capabilities gives
+/// one reminder for each, with the same editable prompt that a single match uses.
+pub(crate) fn render_reminders(template: &str, names: impl IntoIterator<Item = String>) -> Option<String> {
+    let reminders: Vec<_> = names.into_iter().map(|name| template.replace("{{capabilities}}", &name)).collect();
+    (!reminders.is_empty()).then(|| reminders.join("\n\n"))
+}
+
 /// A template launch carries its identity in the session spec, independent of
 /// the prompt. Only suppress this capability's guards, not other capabilities.
 pub(crate) fn needs_reminder(spec: &CreateSession, cap: &Capability) -> bool {
@@ -101,9 +110,9 @@ pub(crate) fn configure(settings: &mut Value, spec: &CreateSession, reminder: St
     if !settings.get("hooks").is_some_and(Value::is_object) {
         settings["hooks"] = json!({});
     }
-    for event in ["PreToolUse", "UserPromptSubmit"] {
-        let handler = json!({"type":"command","command":command,"timeout":10,"onFailure":"block"});
-        let group = if event == "PreToolUse" {
+    for event in [FAILURE_EVENT, "UserPromptSubmit"] {
+        let handler = json!({"type":"command","command":command,"timeout":10});
+        let group = if event == FAILURE_EVENT {
             json!({"matcher":format!("^({})$", NATIVE_COMMAND_TOOLS.join("|")),"hooks":[handler]})
         } else {
             json!({"hooks":[handler]})
@@ -132,12 +141,12 @@ pub fn command(policy: &str, state_path: &Path, input: &str) -> anyhow::Result<O
     handle(&serde_json::from_str(policy)?, state_path, input)?.map(|output| serde_json::to_string(&output).map_err(Into::into)).transpose()
 }
 
-/// None means no verdict, *not* approval. A separate lease or permission hook
-/// still applies, including after this hook's once-per-turn reminder.
+/// Advisory only. Unexpected events (including PreToolUse from an older
+/// settings file) do not read or change turn state and never return a verdict.
 pub fn handle(policy: &Policy, state_path: &Path, input: &str) -> anyhow::Result<Option<Value>> {
     let input: Value = serde_json::from_str(input)?;
     let event = input["hook_event_name"].as_str().unwrap_or_default();
-    if !matches!(event, "PreToolUse" | "UserPromptSubmit") {
+    if !matches!(event, FAILURE_EVENT | "UserPromptSubmit") {
         return Ok(None);
     }
     let names = if event == "UserPromptSubmit" {
@@ -145,7 +154,19 @@ pub fn handle(policy: &Policy, state_path: &Path, input: &str) -> anyhow::Result
         policy.matches(input["prompt"].as_str().unwrap_or_default(), false)
     } else {
         let tool = input["tool_name"].as_str().unwrap_or_default();
-        if !NATIVE_COMMAND_TOOLS.contains(&tool) {
+        if !NATIVE_COMMAND_TOOLS.contains(&tool) || input["is_interrupt"].as_bool() == Some(true) {
+            return Ok(None);
+        }
+        // Claude Code documents this first line for a Bash command that ran
+        // and exited. A shell launch error instead has no exit-code line.
+        if tool == "Bash"
+            && !input["error"]
+                .as_str()
+                .and_then(|s| s.lines().next())
+                .and_then(|s| s.strip_prefix("Exit code "))
+                .and_then(|s| s.parse::<i32>().ok())
+                .is_some_and(|code| code != 0)
+        {
             return Ok(None);
         }
         let Some(text) = command_text(tool, &input["tool_input"]) else { return Ok(None) };
@@ -160,8 +181,8 @@ pub fn handle(policy: &Policy, state_path: &Path, input: &str) -> anyhow::Result
     let mut state = if stored.is_empty() {
         TurnState::default()
     } else if event == "UserPromptSubmit" {
-        // A new prompt can recover an interrupted state rewrite; a tool in the
-        // same turn still fails closed rather than guessing it was reminded.
+        // Recover interrupted writes at the next submitted prompt. A failure
+        // hook with unreadable state simply skips advice (no duplicate guess).
         serde_json::from_str(&stored).unwrap_or_default()
     } else {
         serde_json::from_str(&stored)?
@@ -178,15 +199,8 @@ pub fn handle(policy: &Policy, state_path: &Path, input: &str) -> anyhow::Result
     file.seek(SeekFrom::Start(0))?;
     file.set_len(0)?;
     file.write_all(&serde_json::to_vec(&state)?)?;
-    if fresh.is_empty() {
-        return Ok(None);
-    }
-    let reminder = policy.reminder.replace("{{capabilities}}", &fresh.join(", "));
-    Ok(Some(if event == "PreToolUse" {
-        json!({"hookSpecificOutput":{"hookEventName":event,"permissionDecision":"deny","permissionDecisionReason":reminder}})
-    } else {
-        json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":reminder}})
-    }))
+    Ok(render_reminders(&policy.reminder, fresh)
+        .map(|context| json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":context}})))
 }
 
 #[cfg(test)]
@@ -200,25 +214,41 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn tool_denial_is_once_per_turn_and_prompt_context_resets_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        let p = policy();
-        let tool = json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"widget-check"}}).to_string();
-        let first = handle(&p, &state, &tool).unwrap().unwrap();
-        assert_eq!(first["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert!(first["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("inspect widget"));
-        assert!(handle(&p, &state, &tool).unwrap().is_none());
-        let prompt = json!({"hook_event_name":"UserPromptSubmit","prompt":"WIDGET STATUS please"}).to_string();
-        let context = handle(&p, &state, &prompt).unwrap().unwrap();
-        assert_eq!(context["hookSpecificOutput"]["additionalContext"], "Use capability inspect widget.");
-        assert!(context["hookSpecificOutput"].get("permissionDecision").is_none());
-        assert!(handle(&p, &state, &tool).unwrap().is_some());
+    fn bash_failure(command: &str) -> Value {
+        json!({"hook_event_name":FAILURE_EVENT,"tool_name":"Bash","tool_input":{"command":command},"error":"Exit code 1\nsample output"})
     }
 
     #[test]
-    fn non_command_tools_and_metadata_do_not_claim_the_shell_denial() {
+    fn pre_tool_use_never_returns_a_capability_verdict_and_success_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        for event in ["PreToolUse", "PostToolUse"] {
+            for tool in NATIVE_COMMAND_TOOLS {
+                let call = json!({"hook_event_name":event,"tool_name":tool,
+                    "tool_input":{"command":"widget-check", "url":"https://example.test/widget-check"}});
+                assert!(handle(&policy(), &state, &call.to_string()).unwrap().is_none(), "{event}: {tool}");
+            }
+        }
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn failure_context_is_once_per_turn_and_prompt_triggers_still_add_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let policy = policy();
+        let failure = bash_failure("widget-check").to_string();
+        let context =
+            |event: &str| json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":"Use capability inspect widget."}});
+        assert_eq!(handle(&policy, &state, &failure).unwrap(), Some(context(FAILURE_EVENT)));
+        assert!(handle(&policy, &state, &failure).unwrap().is_none());
+        let prompt = json!({"hook_event_name":"UserPromptSubmit","prompt":"WIDGET STATUS please"}).to_string();
+        assert_eq!(handle(&policy, &state, &prompt).unwrap(), Some(context("UserPromptSubmit")));
+        assert_eq!(handle(&policy, &state, &failure).unwrap(), Some(context(FAILURE_EVENT)));
+    }
+
+    #[test]
+    fn non_command_tools_metadata_launch_errors_and_interrupts_do_not_claim_a_reminder() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let policy = policy();
@@ -232,27 +262,29 @@ mod tests {
             ("Bash", json!({"command":"other", "description":"widget status"})),
             ("WebFetch", json!({"url":"https://example.test/other", "prompt":"widget status"})),
         ] {
-            assert!(
-                handle(&policy, &state, &json!({"hook_event_name":"PreToolUse","tool_name":tool,"tool_input":input}).to_string())
-                    .unwrap()
-                    .is_none(),
-                "{tool}"
-            );
+            let call = json!({"hook_event_name":FAILURE_EVENT,"tool_name":tool,"tool_input":input,"error":"Exit code 1"});
+            assert!(handle(&policy, &state, &call.to_string()).unwrap().is_none(), "{tool}");
         }
-        let bash = json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"widget-check"}}).to_string();
-        assert_eq!(handle(&policy, &state, &bash).unwrap().unwrap()["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert!(handle(&policy, &state, &bash).unwrap().is_none());
+        let mut call = bash_failure("widget-check");
+        call["error"] = json!("Could not start shell");
+        assert!(handle(&policy, &state, &call.to_string()).unwrap().is_none());
+        call["error"] = json!("Exit code 0");
+        assert!(handle(&policy, &state, &call.to_string()).unwrap().is_none());
+        call["error"] = json!("Exit code 130");
+        call["is_interrupt"] = json!(true);
+        assert!(handle(&policy, &state, &call.to_string()).unwrap().is_none());
+        assert!(handle(&policy, &state, &bash_failure("widget-check").to_string()).unwrap().is_some());
     }
 
     #[test]
-    fn native_and_bridged_web_fetch_match_only_the_url() {
+    fn failed_native_and_bridged_web_fetch_match_the_url() {
         let dir = tempfile::tempdir().unwrap();
         for tool in ["WebFetch", "mcp__carbon6__WebFetch"] {
             let state = dir.path().join(tool);
-            let fetch = json!({"hook_event_name":"PreToolUse","tool_name":tool,
-                "tool_input":{"url":"https://example.test/widget-check", "prompt":"ordinary work"}});
-            let verdict = handle(&policy(), &state, &fetch.to_string()).unwrap().unwrap();
-            assert_eq!(verdict["hookSpecificOutput"]["permissionDecision"], "deny");
+            let fetch = json!({"hook_event_name":FAILURE_EVENT,"tool_name":tool,
+                "tool_input":{"url":"https://example.test/widget-check", "prompt":"ordinary work"},"error":"fetch failed"});
+            let context = handle(&policy(), &state, &fetch.to_string()).unwrap().unwrap();
+            assert_eq!(context["hookSpecificOutput"]["additionalContext"], "Use capability inspect widget.");
         }
     }
 
@@ -275,7 +307,7 @@ mod tests {
         policy.capabilities[0].command_patterns = vec!["widget-check \"ready\"".into()];
         let prompt = json!({"hook_event_name":"UserPromptSubmit","prompt":"widget-check \"ready\""});
         assert!(handle(&policy, &state, &prompt.to_string()).unwrap().is_none());
-        let call = json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"widget-check \"ready\""}});
+        let call = bash_failure("widget-check \"ready\"");
         assert!(handle(&policy, &state, &call.to_string()).unwrap().is_some());
     }
 
@@ -284,7 +316,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let policy = policy();
-        let mut call = json!({"hook_event_name":"PreToolUse","session_id":"widget","prompt_id":"prompt-a","tool_name":"Bash","tool_input":{"command":"widget-check"}});
+        let mut call = bash_failure("widget-check");
+        call["session_id"] = json!("widget");
+        call["prompt_id"] = json!("prompt-a");
         assert!(handle(&policy, &state, &call.to_string()).unwrap().is_some());
         let prompt = json!({"hook_event_name":"UserPromptSubmit","session_id":"widget","prompt_id":"prompt-a","prompt":"widget status"});
         assert!(handle(&policy, &state, &prompt.to_string()).unwrap().is_some());
@@ -298,8 +332,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let policy = std::sync::Arc::new(policy());
-        let call = json!({"hook_event_name":"PreToolUse","session_id":"widget","tool_name":"Bash","tool_input":{"command":"widget-check"}})
-            .to_string();
+        let mut call = bash_failure("widget-check");
+        call["session_id"] = json!("widget");
+        let call = call.to_string();
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let (policy, state, call) = (policy.clone(), state.clone(), call.clone());
@@ -328,17 +363,16 @@ mod tests {
             ..Default::default()
         };
         configure(&mut settings, &spec, "reminder".into());
-        assert_eq!(settings["hooks"]["PreToolUse"][0], original["hooks"]["PreToolUse"][0]);
-        assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
-        assert_eq!(settings["hooks"]["PreToolUse"][1]["matcher"], "^(Bash|WebFetch|mcp__carbon6__WebFetch)$");
+        assert_eq!(settings["hooks"]["PreToolUse"], original["hooks"]["PreToolUse"]);
+        assert_eq!(settings["hooks"][FAILURE_EVENT][0]["matcher"], "^(Bash|WebFetch|mcp__carbon6__WebFetch)$");
         assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
-        let command = settings["hooks"]["PreToolUse"][1]["hooks"][0]["command"].as_str().unwrap();
+        let command = settings["hooks"][FAILURE_EVENT][0]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains(" claude-capability "));
 
         spec.labels = vec!["template:inspect".into()];
         let mut settings = original.clone();
         configure(&mut settings, &spec, "reminder".into());
-        // Neither the preflight deny nor the submitted-prompt reminder is installed.
+        // Neither advisory hook is installed for its own template.
         assert_eq!(settings, original);
     }
 
@@ -358,7 +392,7 @@ mod tests {
         };
         let mut settings = json!({});
         configure(&mut settings, &spec, "Use capability {{capabilities}}.".into());
-        for event in ["PreToolUse", "UserPromptSubmit"] {
+        for event in [FAILURE_EVENT, "UserPromptSubmit"] {
             let command = settings["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
             for trigger in ["inspect widget", "widget status", "widget-check"] {
                 assert!(!command.contains(trigger), "{event}: {trigger}");

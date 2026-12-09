@@ -139,31 +139,11 @@ pub async fn run_turn(
     pending: &mut (dyn FnMut() -> Vec<PendingInput> + Send),
     cancel: &CancellationToken,
 ) -> anyhow::Result<TurnEndReason> {
-    run_turn_with_tool_reminders(turn, cfg, client, tools, session_tools, sink, conv, pending, cancel, None).await
-}
-
-/// Renders an optional model-only advisory from the latest tool exchange, in
-/// result order. Each entry is (tool name, input JSON, result text).
-pub type ToolReminders<'a> = dyn Fn(&[(&str, &str, &str)]) -> Option<String> + Send + Sync + 'a;
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_turn_with_tool_reminders(
-    turn: u64,
-    cfg: &TurnConfig,
-    client: &dyn ModelClient,
-    tools: &[Arc<dyn Tool>],
-    session_tools: &Arc<SessionTools>,
-    sink: &Arc<dyn EventSink>,
-    conv: &mut Conversation,
-    pending: &mut (dyn FnMut() -> Vec<PendingInput> + Send),
-    cancel: &CancellationToken,
-    reminders: Option<&ToolReminders<'_>>,
-) -> anyhow::Result<TurnEndReason> {
     session_tools.polling.lock().unwrap().turn_started();
     session_tools.background.subscriptions().take_yield();
     sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window })).await?;
     let t = Turn { turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
-    let reason = t.run(tools, session_tools, conv, pending, reminders).await?;
+    let reason = t.run(tools, session_tools, conv, pending).await?;
     sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
     Ok(reason)
 }
@@ -308,7 +288,7 @@ impl Turn<'_> {
 
     /// At any request boundary (including the first request after a cold
     /// resume), replace only old tool-result contents, never pending user text.
-    async fn trim_for_request(&self, conv: &mut Conversation, estimate: u64, next: u64, extra_tokens: u64) -> anyhow::Result<Option<u64>> {
+    async fn trim_for_request(&self, conv: &mut Conversation, estimate: u64, next: u64) -> anyhow::Result<Option<u64>> {
         if self.cfg.trim_at == 0 || next <= self.cfg.trim_at {
             return Ok(None);
         }
@@ -316,7 +296,7 @@ impl Turn<'_> {
         if crate::history::trim_old_tool_output(&mut history, &self.cfg.compact.trimmed) == 0 {
             return Ok(None);
         }
-        let after = self.estimate_request(&history, &self.specs) + extra_tokens;
+        let after = self.estimate_request(&history, &self.specs);
         // Rewriting a prefix is only worthwhile when it saves at least a fifth.
         if u128::from(after) * 5 > u128::from(estimate) * 4 {
             return Ok(None);
@@ -387,7 +367,6 @@ impl Turn<'_> {
         session_tools: &Arc<SessionTools>,
         conv: &mut Conversation,
         pending: &mut (dyn FnMut() -> Vec<PendingInput> + Send),
-        reminders: Option<&ToolReminders<'_>>,
     ) -> anyhow::Result<TurnEndReason> {
         let by_name: HashMap<String, Arc<dyn Tool>> = self.specs.iter().map(|s| s.name.clone()).zip(tools.iter().cloned()).collect();
         let mut compacted_for_overflow = false;
@@ -396,21 +375,14 @@ impl Turn<'_> {
         // Recompacting unchanged history cannot help, even if the fixed
         // prefix alone exceeds the threshold.
         let mut compacted_estimate = None;
-        let mut reminder = None;
 
         for _ in 0..MAX_STEPS {
             if self.cancel.is_cancelled() {
                 return Ok(TurnEndReason::Interrupted);
             }
-            // Derive before compaction can remove the tool exchange. Carry the
-            // advisory through overflow recovery, but not into later requests.
-            if reminder.is_none() {
-                reminder = reminders.and_then(|render| latest_tool_reminder(&conv.history, render));
-            }
-            let reminder_tokens = reminder.as_ref().map_or(0, |text| (2 * (text.chars().count() as u64 + 48)).div_ceil(7));
-            let mut estimate = self.estimate_request(&conv.history, &self.specs) + reminder_tokens;
+            let mut estimate = self.estimate_request(&conv.history, &self.specs);
             let mut next = next_tokens(conv.context_tokens, estimate, reported);
-            if let Some(after) = self.trim_for_request(conv, estimate, next, reminder_tokens).await? {
+            if let Some(after) = self.trim_for_request(conv, estimate, next).await? {
                 reported = None;
                 estimate = after;
                 next = after;
@@ -428,18 +400,11 @@ impl Turn<'_> {
                         return self.fail(format!("compaction failed: {e}")).await;
                     }
                     reported = None;
-                    compacted_estimate = Some(self.estimate_request(&conv.history, &self.specs) + reminder_tokens);
+                    compacted_estimate = Some(self.estimate_request(&conv.history, &self.specs));
                 }
             }
 
-            let mut messages = conv.history.clone();
-            if let Some(text) = &reminder {
-                match messages.last_mut() {
-                    Some(last) if last.role == Role::User => last.blocks.push(Block::Text(text.clone())),
-                    _ => messages.push(Message::user_text(text.clone())),
-                }
-            }
-            let req = self.request(messages, self.cfg.max_output_tokens);
+            let req = self.request(conv.history.clone(), self.cfg.max_output_tokens);
             let resp = match self.call_retrying(&req).await {
                 Ok(r) => r,
                 Err(LlmError::ContextOverflow(_)) if !compacted_for_overflow => {
@@ -448,12 +413,11 @@ impl Turn<'_> {
                         return self.fail(format!("context window exceeded and compaction failed: {e}")).await;
                     }
                     reported = None;
-                    compacted_estimate = Some(self.estimate_request(&conv.history, &self.specs) + reminder_tokens);
+                    compacted_estimate = Some(self.estimate_request(&conv.history, &self.specs));
                     continue;
                 }
                 Err(e) => return self.fail(format!("model request failed: {e}")).await,
             };
-            reminder = None;
 
             let complete = !resp.interrupted && resp.error.is_none();
             if let Some(msg) = resp.message {
@@ -472,7 +436,7 @@ impl Turn<'_> {
             if resp.usage != Default::default() {
                 let u = resp.usage;
                 conv.context_tokens = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens;
-                reported = (conv.context_tokens > 0).then(|| self.estimate_request(&conv.history, &self.specs) + reminder_tokens);
+                reported = (conv.context_tokens > 0).then(|| self.estimate_request(&conv.history, &self.specs));
             }
             if resp.interrupted {
                 return Ok(TurnEndReason::Interrupted);
@@ -513,7 +477,13 @@ impl Turn<'_> {
             };
             // Images tools return go after all the results, each labelled.
             let mut images: Vec<Block> = Vec::new();
-            for ((id, name, input), ToolRun { output, elapsed, failure_output_len }) in calls.into_iter().zip(results) {
+            for ((id, name, input), ToolRun { mut output, elapsed, failure_output_len }) in calls.into_iter().zip(results) {
+                if failure_output_len.is_some()
+                    && let Some(reminder) = self.sink.tool_failure_reminder(&name, &input, output.exit_code)
+                {
+                    output.content.push_str("\n\n");
+                    output.content.push_str(&reminder);
+                }
                 images.extend(crate::history::tool_image_blocks(&name, &output.images));
                 self.sink
                     .append(session_event::Kind::ToolResult(ToolResult {
@@ -975,26 +945,6 @@ async fn fail(sink: &dyn EventSink, message: String) -> anyhow::Result<TurnEndRe
     Ok(TurnEndReason::Error)
 }
 
-fn latest_tool_reminder(history: &[Message], render: &ToolReminders<'_>) -> Option<String> {
-    let [.., assistant, user] = history else { return None };
-    if assistant.role != Role::Assistant || user.role != Role::User {
-        return None;
-    }
-    let calls: HashMap<_, _> = assistant.tool_uses().map(|(id, name, input)| (id, (name, input))).collect();
-    let evidence: Vec<_> = user
-        .blocks
-        .iter()
-        .filter_map(|block| match block {
-            Block::ToolResult { id, content, .. } => {
-                let &(name, input) = calls.get(id.as_str())?;
-                Some((name, input, content.as_str()))
-            }
-            _ => None,
-        })
-        .collect();
-    if evidence.is_empty() { None } else { render(&evidence) }
-}
-
 struct ToolRun {
     output: ToolOutput,
     elapsed: u64,
@@ -1013,7 +963,6 @@ async fn run_tools(
     cancel: &CancellationToken,
 ) -> Vec<ToolRun> {
     let mut out = Vec::with_capacity(calls.len());
-    let deferrals = if cancel.is_cancelled() { Vec::new() } else { sink.defer_tools(calls, &|name| by_name.contains_key(name)) };
     let mut i = 0;
     while i < calls.len() {
         if session_tools.background.subscriptions().yielding() {
@@ -1026,18 +975,7 @@ async fn run_tools(
         }
         let shared = |c: &(String, String, String)| by_name.get(&c.1).is_some_and(|t| t.concurrency() == Concurrency::Shared);
         let end = if shared(&calls[i]) { i + calls[i..].iter().take_while(|c| shared(c)).count() } else { i + 1 };
-        let batch = calls[i..end].iter().enumerate().map(|(offset, (id, name, input))| {
-            let advisory = deferrals.get(i + offset).and_then(Option::as_ref);
-            async move {
-                if let Some(advisory) = advisory {
-                    // Not an invocation or failure: policies and tool code have
-                    // not run. The synthetic reply closes the provider's call ID.
-                    ToolRun { output: ToolOutput::ok(advisory.clone()), elapsed: 0, failure_output_len: None }
-                } else {
-                    run_one(id, name, input, by_name, session_tools, sink, cancel).await
-                }
-            }
-        });
+        let batch = calls[i..end].iter().map(|(id, name, input)| run_one(id, name, input, by_name, session_tools, sink, cancel));
         out.extend(join_all(batch).await);
         i = end;
     }
@@ -1079,7 +1017,9 @@ async fn run_one(
                     let stream_to = sink_output(sink, call_id);
                     let ctx = ToolCtx { session: session_tools.clone(), cancel: cancel.clone(), output: stream_to, call_id: id.to_owned() };
                     let mut output = tool.call(&ctx, value.clone()).await;
-                    if output.is_error && !cancel.is_cancelled() {
+                    // Shell tools expose nonzero exits as command results
+                    // rather than setting the tool-protocol error flag.
+                    if (output.is_error || output.exit_code.is_some_and(|code| code != 0)) && !cancel.is_cancelled() {
                         failure_output_len = Some(output.content.len());
                     }
                     if let Some(h) = &hooks
@@ -1281,57 +1221,6 @@ mod compact_tests {
         assert!(journal.0.lock().unwrap().iter().any(|event| {
             matches!(event, session_event::Kind::Notice(notice) if notice.quiet && notice.title == "Trimmed old tool output")
         }));
-    }
-
-    #[tokio::test]
-    async fn cold_resume_trim_savings_include_the_request_only_reminder() {
-        let cfg = TurnConfig { trim_at: 1_000, ..cfg() };
-        let model = Model::default();
-        let journal = Arc::new(Journal::default());
-        let sink: Arc<dyn EventSink> = journal.clone();
-        let mut history = vec![Message::user_text("Read the sample files")];
-        for n in 0..30 {
-            let id = format!("call-{n}");
-            history.push(assistant(Block::ToolUse { id: id.clone(), name: "Read".into(), input_json: "{}".into() }));
-            history.push(Message { role: Role::User, blocks: vec![tool_result(&id, &"x".repeat(500))] });
-        }
-        let original = history.clone();
-        let mut conv = Conversation { history, context_tokens: 4_500 };
-        let dir = tempfile::tempdir().unwrap();
-        let session_tools = Arc::new(SessionTools::new(dir.path().to_owned()));
-        let reminder = "Request-only policy reminder. ".repeat(4_000);
-        let render = |_: &[(&str, &str, &str)]| Some(reminder.clone());
-
-        run_turn_with_tool_reminders(
-            1,
-            &cfg,
-            &model,
-            &[],
-            &session_tools,
-            &sink,
-            &mut conv,
-            &mut Vec::new,
-            &CancellationToken::new(),
-            Some(&render),
-        )
-        .await
-        .unwrap();
-
-        let requests = model.0.lock().unwrap();
-        let [request] = requests.as_slice() else { panic!("a reminder needs no extra request") };
-        let mut expected = original.clone();
-        expected.last_mut().unwrap().blocks.push(Block::Text(reminder));
-        assert_eq!(request.messages, expected);
-        assert_eq!(&conv.history[..original.len()], original.as_slice(), "request-only context must not alter durable history");
-        assert!(
-            !journal
-                .0
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|event| { matches!(event, session_event::Kind::Notice(notice) if notice.title == "Trimmed old tool output") }),
-            "the unchanged reminder makes the total saving smaller than a fifth"
-        );
     }
 
     #[test]

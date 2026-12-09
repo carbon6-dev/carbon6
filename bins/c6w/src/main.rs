@@ -234,12 +234,9 @@ fn claude_capability(policy: &str) -> ! {
             println!("{output}");
             std::process::exit(0);
         }
-        Ok(None) => std::process::exit(0),
-        Err(_) => {
-            // Hook input and policy are user data; never echo either on error.
-            eprintln!("carbon6 could not check the project capability reminder; this action was not run. Retry after fixing the hook.");
-            std::process::exit(2);
-        }
+        // Capability advice must never block a tool or a submitted prompt,
+        // including when a previously generated settings file calls this hook.
+        Ok(None) | Err(_) => std::process::exit(0),
     }
 }
 

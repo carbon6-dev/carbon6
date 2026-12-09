@@ -71,8 +71,8 @@ pub const DEFAULTS: &[Prompt] = &[
     },
     Prompt {
         name: "project.contract_reminder",
-        description: "Deterministic capability trigger reminder. Substitution: {{capabilities}}.",
-        default: "The project contract declares a capability for this task: {{capabilities}}. Use the capability instead of improvising. Leave rerun unset when acting on this reminder.",
+        description: "Deterministic capability reminder, rendered once per matched capability. Substitution: {{capabilities}} (the capability name).",
+        default: c6_agent::PROJECT_CONTRACT_REMINDER,
     },
     Prompt {
         name: "project.capability",

@@ -18,12 +18,11 @@ pub use history::{
 pub use prompt::build_system_prompt;
 pub use turn::{
     COMPACT_AT, COMPACT_AT_LARGE, COMPACT_PROMPT, COMPACT_WHY, COMPACT_WHY_ASKED, CompactPrompts, Conversation, IDLE_COMPACT_PROMPT,
-    LARGE_WINDOW, ToolReminders, TurnConfig, compact_share, compact_turn, idle_compact_turn, run_turn, run_turn_with_tool_reminders,
+    LARGE_WINDOW, TurnConfig, compact_share, compact_turn, idle_compact_turn, run_turn,
 };
 
-pub const PROJECT_CONTRACT_REMINDER: &str = "Project contract reminder: The recent tool activity matches these documented capabilities: \
-    {{capabilities}}. Check the project contract and use the appropriate capability if it applies, before improvising an alternative. \
-    Leave rerun unset when acting on this reminder.";
+pub const PROJECT_CONTRACT_REMINDER: &str =
+    "This looks like work the project's '{{capabilities}}' capability covers; if you can't do it here, use the capability.";
 
 /// What a subagent is told (docs/os.md §4.6: an editable prompt).
 pub const SUBAGENT_NOTE: &str = "You are a subagent working for another agent, which does not receive this conversation automatically. \
@@ -107,11 +106,9 @@ pub trait EventSink: Send + Sync {
 
     fn ephemeral(&self, kind: ephemeral_event::Kind);
 
-    /// Optional preflight for a whole model-proposed batch. Entries are in
-    /// call order (id, name, input JSON); an advisory at an index replaces
-    /// that invocation's result. An empty vector defers nothing.
-    fn defer_tools(&self, _calls: &[(String, String, String)], _is_available: &dyn Fn(&str) -> bool) -> Vec<Option<String>> {
-        Vec::new()
+    /// Optional advice appended to an actual failed invocation's tool result.
+    fn tool_failure_reminder(&self, _name: &str, _input_json: &str, _exit_code: Option<i32>) -> Option<String> {
+        None
     }
 
     /// A tool actually ran and returned an error, and its result has been

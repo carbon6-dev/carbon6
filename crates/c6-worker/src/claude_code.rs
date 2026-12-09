@@ -6671,9 +6671,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{"i
         assert!(prompt.to_string().contains("widget status"));
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("hook-settings.txt")).unwrap()).unwrap();
         let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 4, "native allowlist, custom entry, capability entry, polling feedback");
+        assert_eq!(pre.len(), 3, "native allowlist, custom entry, polling feedback");
         assert!(pre.iter().any(|group| group["hooks"][0]["command"] == "custom-check"));
-        assert!(pre.iter().any(|group| group["hooks"][0]["command"].as_str().is_some_and(|s| s.contains(" claude-capability "))));
+        assert!(!pre.iter().any(|group| group["hooks"][0]["command"].as_str().is_some_and(|s| s.contains(" claude-capability "))));
+        assert!(settings["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"].as_str().unwrap().contains(" claude-capability "));
         assert!(pre.iter().any(|group| group["hooks"][0]["command"].as_str().is_some_and(|s| s.contains(" claude-polling "))));
         assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
         assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
@@ -6721,17 +6722,17 @@ EOF
         assert_eq!(run(&mut process, 1, &[input("c1", "hi")], &sink).await.reason, Some(TurnEndReason::Completed));
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.txt")).unwrap()).unwrap();
         let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(hooks.len(), 4, "existing, capability, role and polling hooks coexist");
+        assert_eq!(hooks.len(), 3, "existing, role and polling hooks coexist");
         assert_eq!(hooks[0]["matcher"], "Read", "preserve existing hooks");
-        assert!(hooks[1]["hooks"][0]["command"].as_str().unwrap().contains(" claude-capability "));
+        assert!(settings["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"].as_str().unwrap().contains(" claude-capability "));
         assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
         let state = PathBuf::from(std::fs::read_to_string(dir.path().join("capability-state.txt")).unwrap());
         assert!(state.is_absolute());
         assert_ne!(state.parent(), Some(dir.path()));
-        assert_eq!(hooks[2]["matcher"], "Bash");
-        let command = hooks[2]["hooks"][0]["command"].as_str().unwrap();
+        assert_eq!(hooks[1]["matcher"], "Bash");
+        let command = hooks[1]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.ends_with(" claude-role /worker/role.sock owner"));
-        assert!(hooks[3]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
+        assert!(hooks[2]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
         assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
         assert_eq!(settings["disableAllHooks"], false);
     }
