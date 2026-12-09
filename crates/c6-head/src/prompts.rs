@@ -82,7 +82,7 @@ pub const DEFAULTS: &[Prompt] = &[
     Prompt {
         name: "project.capability_caller_context",
         description: "Caller checkout and notes in a capability child's first turn. Substitutions: {{context}}, {{notes}} (JSON).",
-        default: "You are running for the caller described below. Inputs refer to the caller's repository, branch and commit, not to your own working folder unless the capability explicitly says otherwise. A null field is unknown; do not infer it from your checkout.\n\nCaller context: {{context}}\nCaller notes: {{notes}}",
+        default: "The caller context below identifies the repository you are working on, not your own working folder. Explicit inputs (branch, sha, pr) always take precedence over the caller context's branch and sha. A mismatch is not a reason to refuse: use the explicit inputs. When inputs don't specify a target, use the caller context unless the capability explicitly says otherwise. A null field is unknown; do not infer it from your checkout.\n\nCaller context: {{context}}\nCaller notes: {{notes}}",
     },
     Prompt {
         name: "project.capability_runner",

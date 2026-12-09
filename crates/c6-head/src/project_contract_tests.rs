@@ -535,13 +535,14 @@ async fn capability_run_transitions_publish_schema_validated_observations_to_the
     assert_eq!(observation.run_id, "run-a");
     assert_eq!(observation.status, "running");
     // A completed turn with a malformed structured result is unknown, not success.
+    let raw_reply = r#"{"status":"product-failed","details":{"reason":"Unit check failed"}}"#;
     let events = [
         SessionEvent {
             seq: 2,
             ts_ms: 2,
             kind: Some(session_event::Kind::Assistant(AssistantMessage {
                 blocks: vec![ContentBlock {
-                    block: Some(content_block::Block::Text(r#"{"status":"succeeded","details":{}}"#.into())),
+                    block: Some(content_block::Block::Text(raw_reply.into())),
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -559,7 +560,13 @@ async fn capability_run_transitions_publish_schema_validated_observations_to_the
     let Some(head_msg::Msg::Command(command)) = command.msg else { panic!("expected observation command") };
     let Some(session_command::Kind::CapabilityObservation(observation)) = command.kind else { panic!("expected capability observation") };
     assert_eq!(observation.status, "unknown");
-    assert!(observation.summary.contains("without a valid terminal structured result"));
+    let summary: serde_json::Value = serde_json::from_str(&observation.summary).unwrap();
+    assert!(summary["error"].as_str().unwrap().contains("without a valid terminal structured result"));
+    assert_eq!(summary["reply"], raw_reply);
+    let parent = st.store.session("session").await.unwrap().unwrap();
+    let result = contract::capability(st, &parent, &json!({"run_id":"run-a"})).await.unwrap();
+    assert_eq!(result["status"], "unknown");
+    assert_eq!(result["details"], summary);
 }
 
 #[tokio::test]

@@ -89,7 +89,7 @@ fn contract_edit(expected_version: u64, rule: &str) -> Value {
             "name": CI_CAPABILITY, "description": CI_DESCRIPTION,
             "location": {"kind": "template", "name": "ci-observer"},
             "command_patterns": [CI_COMMAND_PATTERN],
-            "inputs": {"type": "object", "properties": {"part": {"type": "string"}}, "required": ["part"], "additionalProperties": false},
+            "inputs": {"type": "object", "properties": {"part": {"type": "string"}, "branch": {"type": "string"}}, "required": ["part"], "additionalProperties": false},
             "result_schema": {"type": "object", "properties": {"observation": {"type": "string"}}, "required": ["observation"], "additionalProperties": false}
         }}, {"value": {
             "name": OTHER_CAPABILITY, "description": "Inspect a widget",
@@ -272,7 +272,7 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
 
     let launch_scope = user_prompt_scope(LAUNCH);
     let caller_note = "Check the widget without rebuilding it.";
-    let invocation = json!({"name": CI_CAPABILITY, "input": {"part": "widget-panel", "notes": caller_note}});
+    let invocation = json!({"name": CI_CAPABILITY, "input": {"part": "widget-panel", "branch": "main", "notes": caller_note}});
     mock.push_about(&launch_scope, tool_reply(invocation.clone()));
     mock.push_about(&launch_scope, Reply::Text("The synthetic CI observation was queued.".into()));
     let terminal = json!({"status": "succeeded", "details": {"observation": "widget-panel-ready"}});
@@ -418,11 +418,13 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
     assert_eq!(invocation["capability"], CI_CAPABILITY);
     assert_eq!(invocation["location"], json!({"kind":"template", "name":"ci-observer"}));
     assert_eq!(invocation["contract_version"], 2);
-    assert_eq!(invocation["input"], json!({"part":"widget-panel"}));
+    assert_eq!(invocation["input"], json!({"part":"widget-panel","branch":"main"}));
     assert_eq!(invocation["result_schema"], contract_edit(1, POLICY_V2)["contract"]["capabilities"][0]["value"]["result_schema"]);
     for value in ["example.test/synthetic/caller-widget", "feature/widget-context", caller_sha.as_str(), caller_note] {
         assert!(first_message.contains(value), "missing caller context {value}: {first_message}");
     }
+    assert!(first_message.contains("Explicit inputs (branch, sha, pr) always take precedence over the caller context's branch and sha."));
+    assert!(first_message.contains("A mismatch is not a reason to refuse: use the explicit inputs."));
     let persisted: String = sqlx::query_scalar("SELECT caller_context FROM project_capability_runs WHERE id = ?")
         .bind(run_id)
         .fetch_one(head.state.store.pool())

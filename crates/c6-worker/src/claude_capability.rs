@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use c6_api::project_contract::ProjectContract;
+use c6_api::project_contract::{Capability, CapabilityLocation, ProjectContract};
 use c6_proto::CreateSession;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,6 +62,14 @@ impl Policy {
     }
 }
 
+/// A template launch carries its identity in the session spec, independent of
+/// the prompt. Only suppress this capability's guards, not other capabilities.
+pub(crate) fn needs_reminder(spec: &CreateSession, cap: &Capability) -> bool {
+    !spec.running_capabilities.contains(&cap.name)
+        && !matches!(&cap.location, CapabilityLocation::Template { name }
+            if spec.labels.iter().any(|label| label.strip_prefix("template:") == Some(name.as_str())))
+}
+
 /// Append independent entries; never replace the head's or other guards' hooks.
 pub(crate) fn configure(settings: &mut Value, spec: &CreateSession, reminder: String) {
     let Some(contract) = spec.project_contract_json.as_deref().and_then(|s| serde_json::from_str::<ProjectContract>(s).ok()) else {
@@ -74,7 +82,7 @@ pub(crate) fn configure(settings: &mut Value, spec: &CreateSession, reminder: St
             .content
             .capabilities
             .into_iter()
-            .filter(|item| !spec.running_capabilities.contains(&item.value.name))
+            .filter(|item| needs_reminder(spec, &item.value))
             .map(|item| Triggers {
                 name: item.value.name,
                 trigger_phrases: item.value.trigger_phrases,
@@ -314,7 +322,11 @@ mod tests {
         let contract = json!({"version":1,"provenance":{"by":"you","at":1},"content":{
             "capabilities":[{"value":{"name":"inspect widget","description":"inspect","location":{"kind":"template","name":"inspect"},
                 "inputs":{},"result_schema":{},"trigger_phrases":["widget status"],"command_patterns":["widget-check"]}}]}});
-        let spec = CreateSession { project_contract_json: Some(contract.to_string()), ..Default::default() };
+        let mut spec = CreateSession {
+            project_contract_json: Some(contract.to_string()),
+            labels: vec!["template:inspect-other".into()],
+            ..Default::default()
+        };
         configure(&mut settings, &spec, "reminder".into());
         assert_eq!(settings["hooks"]["PreToolUse"][0], original["hooks"]["PreToolUse"][0]);
         assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
@@ -322,6 +334,12 @@ mod tests {
         assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
         let command = settings["hooks"]["PreToolUse"][1]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains(" claude-capability "));
+
+        spec.labels = vec!["template:inspect".into()];
+        let mut settings = original.clone();
+        configure(&mut settings, &spec, "reminder".into());
+        // Neither the preflight deny nor the submitted-prompt reminder is installed.
+        assert_eq!(settings, original);
     }
 
     #[test]

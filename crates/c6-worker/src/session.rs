@@ -9163,7 +9163,7 @@ impl ProjectContractGuardian {
                 return None;
             }
         };
-        contract.content.capabilities.retain(|c| !spec.running_capabilities.contains(&c.value.name));
+        contract.content.capabilities.retain(|c| crate::claude_capability::needs_reminder(spec, &c.value));
         Some(Self {
             contract,
             template: spec_prompt(spec, "project.contract_reminder", c6_agent::PROJECT_CONTRACT_REMINDER),
@@ -11211,14 +11211,15 @@ mod route_tool_tests {
 
     fn contract_spec(version: u64) -> CreateSession {
         let mut contract = ProjectContract { version, ..Default::default() };
-        for (name, trigger, pattern) in
-            [("inspect widget", "inspect_widget", "widget-check [all]"), ("read sample", "SAMPLE STATUS", "read-sample")]
-        {
+        for (name, template, trigger, pattern) in [
+            ("inspect widget", "infra-tools", "inspect_widget", "widget-check [all]"),
+            ("read sample", "sample-tools", "SAMPLE STATUS", "read-sample"),
+        ] {
             contract.content.capabilities.push(ContractItem {
                 value: Capability {
                     name: name.into(),
                     description: String::new(),
-                    location: CapabilityLocation::Template { name: "example".into() },
+                    location: CapabilityLocation::Template { name: template.into() },
                     inputs: serde_json::json!({}),
                     result_schema: serde_json::json!({}),
                     trigger_phrases: vec![trigger.into()],
@@ -11296,6 +11297,25 @@ mod route_tool_tests {
         }
         assert!(guardian.reminder(&[("bash", r#"{"command":"true","description":"inspect_widget"}"#, "sample status")]).is_none());
         assert!(guardian.reminder(&[("bash", r#"{"command":"widget-check [all]"}"#, "")]).is_some());
+    }
+
+    #[test]
+    fn project_guardian_exempts_the_matching_template_only() {
+        let mut spec = contract_spec(3);
+        let calls = [
+            ("a".into(), "bash".into(), r#"{"command":"widget-check [all]"}"#.into()),
+            ("b".into(), "bash".into(), r#"{"command":"read-sample"}"#.into()),
+        ];
+        spec.labels = vec!["template:infra-tools-other".into()];
+        let outside = ProjectContractGuardian::new(&spec).unwrap().defer_tools(&calls, &|_| true);
+        assert!(outside[0].as_deref().unwrap().starts_with("Deferred: this tool was not run."));
+
+        spec.labels = vec!["template:infra-tools".into()];
+        let guardian = ProjectContractGuardian::new(&spec).unwrap();
+        assert!(guardian.reminder(&[("bash", r#"{"command":"inspect_widget"}"#, "")]).is_none());
+        let inside = guardian.defer_tools(&calls, &|_| true);
+        assert_eq!(inside[0], None);
+        assert!(inside[1].as_deref().unwrap().contains("read sample"));
     }
 
     #[test]

@@ -748,18 +748,25 @@ async fn publish_observation(st: &HeadState, parent: &crate::store::SessionRow, 
 }
 
 fn parse_result(text: &str, schema: &Value) -> CapabilityResult {
-    match serde_json::from_str::<CapabilityResult>(text) {
-        Ok(result)
-            if !matches!(result.status, CapabilityStatus::Queued | CapabilityStatus::Running)
-                && crate::schema::validate(schema, &result.details).is_ok() =>
-        {
-            result
+    let normalized = (|| {
+        let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(text).ok()?;
+        let status = serde_json::from_value(fields.remove("status")?).ok()?;
+        if matches!(status, CapabilityStatus::Queued | CapabilityStatus::Running) {
+            return None;
         }
-        _ => CapabilityResult {
-            status: CapabilityStatus::Unknown,
-            details: json!({"error":"the capability ended without a valid terminal structured result","reply":text}),
-        },
-    }
+        if let Some(details) = fields.remove("details") {
+            let Value::Object(details) = details else { return None };
+            // The canonical nested form wins if the runner supplies both.
+            fields.extend(details);
+        }
+        let details = Value::Object(fields);
+        crate::schema::validate(schema, &details).ok()?;
+        Some(CapabilityResult { status, details })
+    })();
+    normalized.unwrap_or_else(|| CapabilityResult {
+        status: CapabilityStatus::Unknown,
+        details: json!({"error":"the capability ended without a valid terminal structured result","reply":text}),
+    })
 }
 
 #[cfg(test)]
@@ -823,6 +830,25 @@ mod tests {
     }
 
     #[test]
+    fn terminal_results_normalize_nested_flat_and_mixed_details() {
+        let schema = json!({
+            "type":"object", "required":["sha","pr","ci_green"], "additionalProperties":true,
+            "properties":{"sha":{"type":"string"},"pr":{"type":"integer"},"ci_green":{"type":"boolean"}}
+        });
+        let expected = json!({"sha":"abc","pr":42,"ci_green":false,"reason":"A check failed","check":"unit"});
+        for reply in [
+            json!({"status":"product-failed","details":expected}),
+            json!({"status":"product-failed","sha":"abc","pr":42,"ci_green":false,"reason":"A check failed","check":"unit"}),
+            json!({"status":"product-failed","sha":"abc","pr":"stale","reason":"A check failed",
+                   "details":{"pr":42,"ci_green":false,"check":"unit"}}),
+        ] {
+            let result = parse_result(&reply.to_string(), &schema);
+            assert_eq!(result.status, CapabilityStatus::ProductFailed);
+            assert_eq!(result.details, expected);
+        }
+    }
+
+    #[test]
     fn structured_results_do_not_infer_success_from_completion() {
         let schema = json!({"type":"object","properties":{"observation":{"type":"string"}},"required":["observation"]});
         let good = json!({"status":"succeeded","details":{"observation":"widget ready"}});
@@ -831,10 +857,15 @@ mod tests {
             "finished",
             "{}",
             r#"{"status":"succeeded","details":{}}"#,
+            r#"{"status":"succeeded","observation":"widget ready","details":{"observation":false}}"#,
+            r#"{"status":"succeeded","observation":"widget ready","details":null}"#,
+            r#"{"status":"succeeded","observation":"widget ready","extra":true}"#,
             r#"{"status":"running","details":{"observation":"pending"}}"#,
             r#"{"status":"queued","details":{"observation":"pending"}}"#,
         ] {
-            assert_eq!(parse_result(text, &schema).status, CapabilityStatus::Unknown);
+            let result = parse_result(text, &schema);
+            assert_eq!(result.status, CapabilityStatus::Unknown);
+            assert_eq!(result.details["reply"], text);
         }
     }
 
