@@ -541,10 +541,7 @@ async fn capability_run_transitions_publish_schema_validated_observations_to_the
             seq: 2,
             ts_ms: 2,
             kind: Some(session_event::Kind::Assistant(AssistantMessage {
-                blocks: vec![ContentBlock {
-                    block: Some(content_block::Block::Text(raw_reply.into())),
-                    ..Default::default()
-                }],
+                blocks: vec![ContentBlock { block: Some(content_block::Block::Text(raw_reply.into())), ..Default::default() }],
                 ..Default::default()
             })),
         },

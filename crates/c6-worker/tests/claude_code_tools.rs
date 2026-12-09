@@ -259,6 +259,100 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     assert_eq!(pre[1]["matcher"], "Bash");
     assert!(pre[1]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
     assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
+    // Start from a real template, then attach a contract while idle. This is
+    // not a capability runner: only template identity can exempt its commands.
+    let template_dir = tempfile::tempdir().unwrap();
+    let r = http
+        .put(format!("{api}/settings/templates"))
+        .json(&json!([{
+            "name":"tool-observer", "workers":[worker.name()], "cwd":template_dir.path(),
+            "connection":cc["id"], "model":"opus", "agents":true, "prompt":"{{input}}"
+        }]))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    let launched = c6_head::templates::run(&head.state, "tool-observer", "Template ready", &[], "home").await.unwrap();
+    assert!(launched.errors.is_empty());
+    let ordinary = &launched.sessions[0];
+    let template_turns = async |count: usize| {
+        eventually("the ordinary template turn", async || {
+            let events: Vec<Event> = http.get(format!("{api}/sessions/{}/events", ordinary.id)).send().await.ok()?.json().await.ok()?;
+            (events.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count() >= count).then_some(())
+        })
+        .await;
+    };
+    template_turns(1).await;
+    assert!(ordinary.labels.iter().any(|label| label == "template:tool-observer"));
+    let r = http.post(format!("{api}/projects")).json(&json!({"title":"Hook fixture", "plan":false})).send().await.unwrap();
+    assert!(r.status().is_success());
+    let project: Value = r.json().await.unwrap();
+    let pid = project["id"].as_str().unwrap();
+    let browser = reqwest::Client::builder()
+        .default_headers(
+            [(reqwest::header::HeaderName::from_static("x-c6-realm"), reqwest::header::HeaderValue::from_static("home"))]
+                .into_iter()
+                .collect(),
+        )
+        .build()
+        .unwrap();
+    let capability = |name: &str, template: &str, pattern: &str| {
+        json!({"value":{
+            "name":name, "description":"Synthetic command observer",
+            "location":{"kind":"template", "name":template}, "command_patterns":[pattern],
+        "inputs":{"type":"object", "properties":{}}, "result_schema":{"type":"object", "properties":{}}
+        }})
+    };
+    let r = browser
+        .put(format!("{api}/projects/{pid}/contract"))
+        .json(&json!({
+            "expected_version":0, "contract":{"capabilities":[
+                capability("own observer", "tool-observer", "fixture-own-command"),
+                capability("other observer", "different-template", "fixture-other-command")
+            ]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let r = http.post(format!("{api}/projects/{pid}/sessions")).json(&json!({"session":ordinary.id})).send().await.unwrap();
+    assert!(r.status().is_success());
+    let r =
+        http.post(format!("{api}/sessions/{}/messages", ordinary.id)).json(&json!({"text":"Check template hooks"})).send().await.unwrap();
+    assert!(r.status().is_success());
+    template_turns(2).await;
+    let args = std::fs::read_to_string(template_dir.path().join("spawns.txt")).unwrap();
+    let settings = args.lines().last().unwrap().split_once("--settings ").unwrap().1;
+    let settings = serde_json::Deserializer::from_str(settings).into_iter::<Value>().next().unwrap().unwrap();
+    let command = settings["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["hooks"].as_array().unwrap())
+        .filter_map(|hook| hook["command"].as_str())
+        .find(|command| command.contains(" claude-capability "))
+        .expect("unrelated capability keeps its PreToolUse hook");
+    // Decode configure's single-quoted JSON argument, then exercise the same
+    // handler the command hook dispatches to (the test executable is not c6w).
+    let policy = command.split_once(" claude-capability '").unwrap().1.strip_suffix('\'').unwrap().replace("'\\''", "'");
+    let policy: c6_worker::claude_capability::Policy = serde_json::from_str(&policy).unwrap();
+    assert_eq!(policy.capabilities.len(), 1);
+    assert_eq!(policy.capabilities[0].name, "other observer");
+    let hook_state = template_dir.path().join("hook-state.json");
+    let hook = |command: &str| {
+        c6_worker::claude_capability::handle(
+            &policy,
+            &hook_state,
+            &json!({
+                "hook_event_name":"PreToolUse", "session_id":ordinary.id, "tool_name":"Bash", "tool_input":{"command":command}
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    assert!(hook("fixture-own-command").is_none(), "template's own first command must not be deferred");
+    let denied = hook("fixture-other-command").expect("unrelated capability still guarded");
+    assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
     worker.stop();
     head.shutdown().await.unwrap();
 }

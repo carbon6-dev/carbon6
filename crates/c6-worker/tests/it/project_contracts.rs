@@ -470,6 +470,58 @@ async fn project_contract_refresh_and_capability_run_follow_the_worker_turns() {
         .unwrap();
     assert_eq!(runs, 2, "rerun must persist and launch a second template child");
 
+    // An ordinary template launch has no running-capability exemption. Its
+    // location label alone must allow the first matching native command.
+    const TEMPLATE_START: &str = "WIDGET-TEMPLATE-START";
+    const TEMPLATE_COMMAND: &str = "WIDGET-TEMPLATE-COMMAND";
+    mock.push_about(TEMPLATE_START, Reply::Text("Template ready.".into()));
+    let launched = c6_head::templates::run(&head.state, "ci-observer", TEMPLATE_START, &[], "home").await.unwrap();
+    assert!(launched.errors.is_empty());
+    let ordinary = &launched.sessions[0];
+    completed_turn(&http, &api, &ordinary.id, TEMPLATE_START, &mock).await;
+    write(&http, &api, Method::POST, &format!("projects/{pid}/sessions"), json!({"session":ordinary.id})).await;
+    eventually_or(
+        "ordinary template contract refresh",
+        async || {
+            let (_, events) = worker.journal.load_session(&ordinary.id).await.ok()??;
+            events
+                .iter()
+                .any(|event| {
+                    matches!(&event.kind,
+                        Some(c6_proto::session_event::Kind::SpecRefreshed(refresh)) if refresh.system_prompt.contains(POLICY_V2)
+                    )
+                })
+                .then_some(())
+        },
+        || mock.log(),
+    )
+    .await;
+    let (spec, _) = worker.journal.load_session(&ordinary.id).await.unwrap().unwrap();
+    assert!(spec.labels.iter().any(|label| label == "template:ci-observer"));
+    assert!(spec.running_capabilities.is_empty());
+    let effective: ProjectContract = serde_json::from_str(spec.project_contract_json.as_deref().unwrap()).unwrap();
+    assert!(effective.content.capabilities.iter().any(|item| item.value.name == CI_CAPABILITY));
+    mock.push_about(
+        TEMPLATE_COMMAND,
+        Reply::ToolCalls(vec![(
+            "bash".into(),
+            json!({
+                "command":format!("gh() {{ printf '%s\\n' 'ordinary-template-command-ran'; }}; {CI_COMMAND_PATTERN}")
+            })
+            .to_string(),
+        )]),
+    );
+    mock.push_about(TEMPLATE_COMMAND, Reply::Text("Ordinary template command completed.".into()));
+    write(&http, &api, Method::POST, &format!("sessions/{}/messages", ordinary.id), json!({"text":TEMPLATE_COMMAND})).await;
+    let ordinary_turn = completed_turn(&http, &api, &ordinary.id, TEMPLATE_COMMAND, &mock).await;
+    assert!(
+        ordinary_turn.iter().any(|event| matches!(&event.kind,
+            EventKind::ToolResult { tool, output, is_error, .. }
+                if tool == "bash" && !is_error && output.contains("ordinary-template-command-ran") && !output.contains("Deferred")
+        )),
+        "ordinary template must execute its matching command: {ordinary_turn:#?}"
+    );
+
     stop.cancel();
     within("the contract test worker to stop", connection_task).await.unwrap().unwrap();
 }
