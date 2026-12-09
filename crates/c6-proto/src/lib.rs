@@ -17,6 +17,8 @@ pub const SESSION_MOVE_CAPABILITY: &str = "session_move_v1";
 pub const SESSION_MOVE_TARGET_CAPABILITY: &str = "session_move_target_v1";
 /// The worker journals derived configuration and applies it between turns.
 pub const SESSION_SPEC_REFRESH_CAPABILITY: &str = "session_spec_refresh_v1";
+/// The worker supports memory-only private sessions and their explicit close command.
+pub const INCOGNITO_CAPABILITY: &str = "incognito";
 /// This worker retains topology snapshots and enforces their role capabilities.
 pub const TOPOLOGY_CAPABILITY: &str = "topology_v1";
 /// The worker accepts structured capability observations for one-shot waits.
@@ -202,6 +204,7 @@ mod tests {
             subagent_model: "legacy choice".into(),
             subagent_target: Some(model.clone()),
             subagent_target_explicit: true,
+            incognito: true,
             ..Default::default()
         };
         let state = spec.clone();
@@ -234,6 +237,8 @@ mod tests {
         assert!(snapshot.delegation.is_none() && snapshot.labels.is_empty());
         assert!(snapshot.keep_warm_snapshot_json.is_none() && snapshot.memex_brief.is_empty());
         assert!(!snapshot.subagent_target_explicit);
+        assert!(spec.incognito);
+        assert!(!snapshot.incognito);
         assert_eq!(snapshot.topology_assignment(), fresh.topology_assignment());
         assert_eq!(snapshot.project_contract_json, fresh.project_contract_json);
         assert_eq!(snapshot.project_contract_prompt, fresh.project_contract_prompt);

@@ -647,10 +647,13 @@ message SessionCommand {
     // Worker-wide attach barrier, no session or ownership epoch.
     SessionSpecsReady specs_ready = 25;
     CapabilityObservation capability_observation = 26;
+    // Requires the incognito capability. Drops the private actor and its state.
+    CloseIncognito close_incognito = 27;
   }
 }
 
 message SessionSpecsReady {}
+message CloseIncognito {}
 
 // Structured project-run changes, never inferred from assistant prose.
 message CapabilityObservation {
@@ -903,6 +906,8 @@ message CreateSession {
   repeated string running_capabilities = 64;
   optional uint32 liveness_process_sample_seconds = 65;
   optional uint32 liveness_process_stall_seconds = 66;
+  // Immutable session state. Requires the worker's incognito capability.
+  bool incognito = 67;
 }
 
 // How a new git worktree is made: the branch ({{id}} is the session's

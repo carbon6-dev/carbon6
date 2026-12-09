@@ -72,6 +72,7 @@ and saved routing constraints. **Mixed** has explicit provenance.
 | 62 | `topology_role_json` | Derived: instructions and permissions for the assigned role. A refresh cannot change the assigned role or remove its restrictions by omitting it. |
 | 63 | `topology_prompt` | Derived: rendered lead or role instructions and playbook for either runtime. |
 | 64 | `running_capabilities` | Derived from durable capability-run ancestry: names excluded from this session's effective capabilities, tools and guards. Not caller-supplied labels. |
+| 67 | `incognito` | State: the session is memory-only. A refresh cannot switch it into or out of private mode. |
 
 Sessions automatically follow newer revisions of the same topology at their
 own quiet boundaries. Only the user can edit a topology, but no user acceptance

@@ -61,6 +61,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/ca.mobileconfig", get(ui_ca_profile))
         .route("/api/v1/sessions", get(list_sessions).post(create_session).layer(axum::extract::DefaultBodyLimit::max(ATTACHED_BODY)))
         .route("/api/v1/sessions/{id}", get(get_session).patch(update_session))
+        .route("/api/v1/sessions/{id}/erase", post(erase_session))
         .route("/api/v1/sessions/{id}/topology-pin", get(get_topology_pin).put(put_topology_pin))
         .route("/api/v1/sessions/{id}/events", get(session_events))
         .route("/api/v1/sessions/{id}/children", get(session_children))
@@ -1412,9 +1413,22 @@ async fn list_sessions(State(st): State<Arc<HeadState>>, Extension(caller): Exte
 async fn create_session(
     State(st): State<Arc<HeadState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Json(mut req): Json<api::CreateSession>,
 ) -> ApiResult<Json<api::Session>> {
+    check_session_source(&st, &caller, &headers, "start a new session like this one").await?;
     req.realm = Some(caller.realm_for_new(req.realm.as_deref())?);
+    if req.incognito {
+        if req.work.as_deref().is_some_and(|w| !matches!(w.trim(), "" | "none"))
+            || !req.work_refs.is_empty()
+            || req.todo.is_some()
+            || !req.todos.is_empty()
+        {
+            return Err(crate::bad_request("Incognito sessions cannot be attached to work or to-dos").into());
+        }
+        req.work = None;
+        return Ok(Json(crate::sessions::create_from(&st, req, &caller).await?));
+    }
     let (work, refs, prompt) = (req.work.take(), std::mem::take(&mut req.work_refs), req.prompt.clone().unwrap_or_default());
     let mut todos = std::mem::take(&mut req.todos);
     if let Some(t) = req.todo.take() {
@@ -1456,6 +1470,7 @@ async fn create_side_chat(
     Extension(caller): Extension<Caller>,
     Json(req): Json<api::CreateSideChat>,
 ) -> ApiResult<Json<api::Session>> {
+    require_retained(&visible_session(&st, &caller, &id).await?, "fork a side chat")?;
     Ok(Json(crate::sessions::create_side_chat_from(&st, &id, req, &caller).await?))
 }
 
@@ -1611,6 +1626,9 @@ async fn suggestion_seen(
     Path(id): Path<String>,
     Json(s): Json<api::SuggestionSeen>,
 ) -> ApiResult<StatusCode> {
+    if st.store.is_incognito(&id) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     crate::suggestions::seen(&st, &id, s.for_seq, s.accepted).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1622,6 +1640,9 @@ async fn session_catchup(
     Path(id): Path<String>,
     Query(q): Query<api::CatchupQuery>,
 ) -> ApiResult<Response> {
+    if visible_session(&st, &caller, &id).await?.incognito {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     Ok(match crate::catchup::get(&st, &id, &q, &caller).await? {
         Some(c) => Json(c).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
@@ -1662,6 +1683,9 @@ async fn put_session_view(
     Path(id): Path<String>,
     Json(v): Json<api::SessionViewSettings>,
 ) -> ApiResult<StatusCode> {
+    if visible_session(&st, &caller, &id).await?.incognito {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     crate::catchup::set_view(&st, &id, &v, &caller).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1945,12 +1969,18 @@ async fn update_session(
     Json(req): Json<UpdateSession>,
 ) -> ApiResult<StatusCode> {
     if req.archived.is_some() {
-        let session = st.store.session(&id).await?.ok_or_else(|| crate::not_found("no such session"))?;
-        if !caller.sees(&session.realm) {
-            return Err(crate::not_found("no such session").into());
-        }
+        let session = visible_session(&st, &caller, &id).await?;
         if session.parent_id.is_some() {
             return Err(crate::bad_request("archive or unarchive the top-level conversation instead").into());
+        }
+        if session.incognito {
+            if req.archived != Some(true) {
+                return Err(crate::bad_request("Incognito sessions are erased, not archived, and cannot be restored").into());
+            }
+            if !req.archive_docs.is_empty() || req.title.is_some() {
+                return Err(crate::bad_request("Erasing an incognito session cannot rename it or archive documents").into());
+            }
+            return erase_session(State(st), Extension(caller), Path(id)).await;
         }
     }
     let selected = if req.archive_docs.is_empty() {
@@ -2050,6 +2080,21 @@ async fn update_session(
     if req.archived.is_some() {
         st.attention.changed();
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// An explicit, retryable close for memory-only sessions. Never affects a retained session.
+async fn erase_session(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    if crate::agent_ops::actor().is_some() {
+        return Err(crate::forbidden("Only the user can erase an incognito session").into());
+    }
+    let Some(session) = st.store.session(&id).await?.filter(|s| caller.sees(&s.realm)) else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    if !session.incognito || session.parent_id.is_some() {
+        return Err(crate::bad_request("Only a top-level incognito session can be erased").into());
+    }
+    crate::sessions::erase_incognito(&st, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2441,7 +2486,13 @@ async fn get_templates(State(st): State<Arc<HeadState>>) -> ApiResult<Json<Vec<a
     Ok(Json(crate::templates::templates(&st).await?))
 }
 
-async fn put_templates(State(st): State<Arc<HeadState>>, Json(templates): Json<Vec<api::Template>>) -> ApiResult<StatusCode> {
+async fn put_templates(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    Json(templates): Json<Vec<api::Template>>,
+) -> ApiResult<StatusCode> {
+    check_session_source(&st, &caller, &headers, "save a template from this session").await?;
     crate::templates::check(&templates)?;
     st.store.set_setting(crate::templates::TEMPLATES, &serde_json::to_string(&templates).map_err(anyhow::Error::from)?).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -2656,15 +2707,18 @@ async fn send_message(
 
 /// You've seen how a session stands: its last turn end stops asking for you.
 async fn seen_session(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    if st.store.session(&id).await?.is_none() {
-        return Err(ApiErr(StatusCode::NOT_FOUND, "no such session".into()));
+    let row = st.store.session(&id).await?.ok_or_else(|| crate::not_found("no such session"))?;
+    if !row.incognito {
+        crate::work::seen_session(&st, &id, now_ms()).await?;
     }
-    crate::work::seen_session(&st, &id, now_ms()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// You viewed a session: it goes first in its realm's recently viewed.
 async fn viewed_session(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    if st.store.session(&id).await?.is_some_and(|s| s.incognito) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     crate::recent::view(&st, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2819,6 +2873,7 @@ async fn output(State(st): State<Arc<HeadState>>, Path((id, seq)): Path<(String,
 /// The session as a Markdown file.
 async fn export_session(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<Response> {
     let session = st.store.session(&id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such session".into()))?;
+    require_retained(&session, "export its transcript")?;
     let mut events = Vec::new();
     loop {
         let page = st.store.events_after(&id, events.last().map_or(0, |e: &c6_proto::SessionEvent| e.seq), EVENT_PAGE).await?;
@@ -2873,6 +2928,7 @@ async fn change_session_placement(
     Json(request): Json<crate::sessions::PlacementRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let session = visible_session(&st, &caller, &id).await?;
+    require_retained(&session, "move it")?;
     let command_id = crate::sessions::change_place(&st, &session, &request).await?;
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "command_id": command_id }))))
 }
@@ -2884,6 +2940,7 @@ async fn session_placement_candidates(
     Query(q): Params,
 ) -> ApiResult<Json<serde_json::Value>> {
     let session = visible_session(&st, &caller, &id).await?;
+    require_retained(&session, "find a move destination")?;
     let target = q.get("worker").ok_or_else(|| crate::bad_request("Worker: choose a destination worker"))?;
     Ok(Json(crate::sessions::placement_candidates(&st, &session, target).await?))
 }
@@ -4089,11 +4146,36 @@ struct StreamQuery {
     at: Option<u64>,
 }
 
-/// Durable events after `after` (gap-free, in order), then live updates.
+/// Recorded events after `after` (gap-free, in order), then live updates.
 /// Or a window: the summary's events before it, then the same from its start.
-async fn stream_socket(st: Arc<HeadState>, session_id: String, q: StreamQuery, mut socket: WebSocket) {
+async fn stream_socket(st: Arc<HeadState>, session_id: String, q: StreamQuery, socket: WebSocket) {
     // Subscribe before reading history so nothing falls between the two.
-    let mut live = st.hub.subscribe(&session_id);
+    let live = st.hub.subscribe(&session_id);
+    let mut changes = st.registry.subscribe();
+    let Ok(Some(row)) = st.store.session(&session_id).await else { return };
+    if row.incognito {
+        let erased = async {
+            // Watch revisions may coalesce, but removal is permanent for
+            // this id. Subscribe before the first check to avoid a gap.
+            while st.store.is_incognito(&session_id) && changes.changed().await.is_ok() {}
+        };
+        tokio::select! {
+            biased;
+            _ = erased => {},
+            _ = stream_session(&st, &session_id, q, socket, live) => {},
+        }
+    } else {
+        stream_session(&st, &session_id, q, socket, live).await;
+    }
+}
+
+async fn stream_session(
+    st: &HeadState,
+    session_id: &str,
+    q: StreamQuery,
+    mut socket: WebSocket,
+    mut live: tokio::sync::broadcast::Receiver<api::StreamMsg>,
+) {
     let mut last = q.after;
 
     async fn send(socket: &mut WebSocket, msg: &api::StreamMsg) -> bool {
@@ -4128,21 +4210,21 @@ async fn stream_socket(st: Arc<HeadState>, session_id: String, q: StreamQuery, m
         }
     }
 
-    if let Ok(rows) = st.store.queued_inputs(&session_id).await
+    if let Ok(rows) = st.store.queued_inputs(session_id).await
         && !send(&mut socket, &api::StreamMsg::Queue { queued: rows.iter().map(crate::convert::queued).collect() }).await
     {
         return;
     }
     if let Some(tail) = q.tail.filter(|_| q.after == 0) {
         let tail = tail.clamp(1, EVENT_PAGE as u64);
-        let Ok(end) = st.store.last_seq(&session_id).await else { return };
+        let Ok(end) = st.store.last_seq(session_id).await else { return };
         let want = (end + 1).saturating_sub(tail).min(q.at.unwrap_or(u64::MAX));
-        let Ok(from) = st.store.turn_start(&session_id, want, tail * TURN_LOOKBACK).await else { return };
+        let Ok(from) = st.store.turn_start(session_id, want, tail * TURN_LOOKBACK).await else { return };
         if !send(&mut socket, &api::StreamMsg::Window { from }).await {
             return;
         }
         while last + 1 < from {
-            let Ok(page) = st.store.events_after(&session_id, last, (from - 1 - last).min(EVENT_PAGE as u64) as i64).await else { return };
+            let Ok(page) = st.store.events_after(session_id, last, (from - 1 - last).min(EVENT_PAGE as u64) as i64).await else { return };
             let Some(end) = page.last() else { break };
             last = end.seq;
             for event in page.iter().filter_map(crate::convert::event).filter(|e| e.kind.summary()) {
@@ -4153,15 +4235,15 @@ async fn stream_socket(st: Arc<HeadState>, session_id: String, q: StreamQuery, m
         }
         last = from - 1;
     }
-    if !catch_up(&st, &session_id, &mut last, &mut socket).await {
+    if !catch_up(st, session_id, &mut last, &mut socket).await {
         return;
     }
     // Restore health before publishing pending notices or declaring replay
     // current: an older automatic hold must never conceal a recovery stop.
-    let status = crate::sessions::recovery_status(&st, &session_id).await;
+    let status = crate::sessions::recovery_status(st, session_id).await;
     let mut showing_recovery = status.is_some();
     if !send(&mut socket, &api::StreamMsg::Recovery { status }).await
-        || !send_notices(&st, &session_id, &mut socket).await
+        || !send_notices(st, session_id, &mut socket).await
         || !send(&mut socket, &api::StreamMsg::Synced).await
     {
         return;
@@ -4172,7 +4254,7 @@ async fn stream_socket(st: Arc<HeadState>, session_id: String, q: StreamQuery, m
             _ = st.shutdown.cancelled() => return,
             _ = recovery_lease.tick(), if showing_recovery => {
                 // A worker can go away without sending an explicit clear.
-                if crate::sessions::recovery_status(&st, &session_id).await.is_none() {
+                if crate::sessions::recovery_status(st, session_id).await.is_none() {
                     showing_recovery = false;
                     if !send(&mut socket, &api::StreamMsg::Recovery { status: None }).await { return }
                 }
@@ -4181,11 +4263,11 @@ async fn stream_socket(st: Arc<HeadState>, session_id: String, q: StreamQuery, m
                 Ok(api::StreamMsg::Event { event }) => {
                     if event.seq <= last { continue }
                     if event.seq != last + 1 {
-                        if !catch_up(&st, &session_id, &mut last, &mut socket).await { return }
-                        let status = crate::sessions::recovery_status(&st, &session_id).await;
+                        if !catch_up(st, session_id, &mut last, &mut socket).await { return }
+                        let status = crate::sessions::recovery_status(st, session_id).await;
                         showing_recovery = status.is_some();
                         if !send(&mut socket, &api::StreamMsg::Recovery { status }).await
-                            || !send_notices(&st, &session_id, &mut socket).await { return }
+                            || !send_notices(st, session_id, &mut socket).await { return }
                         continue;
                     }
                     last = event.seq;
@@ -4193,20 +4275,20 @@ async fn stream_socket(st: Arc<HeadState>, session_id: String, q: StreamQuery, m
                 }
                 Ok(api::StreamMsg::Recovery { .. }) => {
                     // Use the current state, not a stale broadcast from catch-up.
-                    let status = crate::sessions::recovery_status(&st, &session_id).await;
+                    let status = crate::sessions::recovery_status(st, session_id).await;
                     showing_recovery = status.is_some();
                     if !send(&mut socket, &api::StreamMsg::Recovery { status }).await { return }
                 }
                 Ok(api::StreamMsg::Notices { .. }) => {
-                    if !send_notices(&st, &session_id, &mut socket).await { return }
+                    if !send_notices(st, session_id, &mut socket).await { return }
                 }
                 Ok(other) => if !send(&mut socket, &other).await { return },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if !catch_up(&st, &session_id, &mut last, &mut socket).await { return }
-                    let status = crate::sessions::recovery_status(&st, &session_id).await;
+                    if !catch_up(st, session_id, &mut last, &mut socket).await { return }
+                    let status = crate::sessions::recovery_status(st, session_id).await;
                     showing_recovery = status.is_some();
                     if !send(&mut socket, &api::StreamMsg::Recovery { status }).await
-                        || !send_notices(&st, &session_id, &mut socket).await { return }
+                        || !send_notices(st, session_id, &mut socket).await { return }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             },
@@ -4510,12 +4592,17 @@ async fn get_catalog() -> Json<serde_json::Value> {
 
 /// `?realm=` on a Settings request: its lists are that realm's own.
 async fn settings_realm(State(st): State<Arc<HeadState>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let refresh = refreshes_session_specs(req.method(), req.uri().path());
+    let path = req.uri().path();
+    let refresh = refreshes_session_specs(req.method(), path);
+    // A private transcript or attachment must not survive in HTTP caches.
+    // The session list and state stream may mix private and retained sessions.
+    let private = matches!(path, "/api/v1/sessions" | "/api/v1/live")
+        || path.strip_prefix("/api/v1/sessions/").is_some_and(|rest| st.store.is_incognito(rest.split('/').next().unwrap_or_default()));
     let realm = (req.uri().path().starts_with("/api/v1/settings/"))
         .then(|| req.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("realm=")).map(str::to_owned)))
         .flatten()
         .filter(|r| !r.is_empty());
-    let response = match realm {
+    let mut response = match realm {
         None => next.run(req).await,
         Some(realm) => {
             // A realm's caller stays in its realm.
@@ -4537,6 +4624,9 @@ async fn settings_realm(State(st): State<Arc<HeadState>>, req: axum::extract::Re
         // The mutation already committed. Do not turn it into a failed edit
         // merely because a worker disconnected or a refresh read failed.
         tracing::warn!("refreshing session configurations after an API edit: {error:#}");
+    }
+    if private {
+        response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
     }
     response
 }
@@ -5667,13 +5757,30 @@ async fn visible_session(st: &HeadState, caller: &Caller, id: &str) -> ApiResult
     }
 }
 
+fn require_retained(session: &crate::store::SessionRow, action: &str) -> ApiResult<()> {
+    if session.incognito {
+        return Err(crate::forbidden(format!("Incognito sessions do not allow this action: {action}")).into());
+    }
+    Ok(())
+}
+
+/// Named derivatives declare their origin. A generic create or settings edit
+/// without a source is not a session-copy API.
+async fn check_session_source(st: &HeadState, caller: &Caller, headers: &HeaderMap, action: &str) -> ApiResult<()> {
+    if let Some(source) = headers.get("x-c6-source-session") {
+        let id = source.to_str().map_err(|_| crate::bad_request("Invalid source session id"))?;
+        require_retained(&visible_session(st, caller, id).await?, action)?;
+    }
+    Ok(())
+}
+
 async fn add_session_todo(
     State(st): State<Arc<HeadState>>,
     Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     Json(req): Json<api::work::SessionTodo>,
 ) -> ApiResult<Json<api::work::SessionTodoAdded>> {
-    visible_session(&st, &caller, &id).await?;
+    require_retained(&visible_session(&st, &caller, &id).await?, "add a work to-do")?;
     let (work, title) = crate::work::session_todo(&st, &id, &req.text, "", req.quote.as_ref(), &crate::agent_ops::by("you")).await?;
     Ok(Json(api::work::SessionTodoAdded { work, title }))
 }

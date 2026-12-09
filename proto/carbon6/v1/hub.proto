@@ -202,6 +202,9 @@ message Hello {
   repeated string capabilities = 6;
   // Last journaled seq of every session with events the head may not have.
   repeated SessionCursor sessions = 7;
+  // Live private actor IDs, used only to close actors the head no longer knows.
+  // Never a replay or recovery inventory.
+  repeated string incognito_sessions = 8;
 }
 
 message Welcome {

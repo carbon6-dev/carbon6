@@ -575,6 +575,9 @@ pub struct Session {
     /// Archived sessions remain readable by id; unarchive before sending.
     #[serde(default)]
     pub archived: bool,
+    /// A live, non-retained session. Archiving it erases it instead.
+    #[serde(default)]
+    pub incognito: bool,
     pub error: Option<String>,
     /// Cause of the current head-observed work loss, if any. This is not a
     /// worker event or a startup error; it clears when work resumes.
@@ -2274,6 +2277,9 @@ pub struct CreateSideChat {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateSession {
     pub worker_id: Uuid,
+    /// Start a memory-only session that is erased rather than archived.
+    #[serde(default)]
+    pub incognito: bool,
     /// Empty or omitted: a per-session scratch workspace on the worker.
     #[serde(default)]
     pub cwd: String,
@@ -2358,6 +2364,7 @@ mod create_session_tests {
         assert!(request.cwd.is_empty());
         assert!(request.connection_id.is_empty(), "routing still chooses the connection");
         assert!(!request.worktree);
+        assert!(!request.incognito);
         assert!(request.ssh.is_none());
         assert!(request.topology.is_none());
     }
@@ -2366,11 +2373,12 @@ mod create_session_tests {
     fn explicit_placement_is_preserved() {
         let request: CreateSession = serde_json::from_value(json!({
             "worker_id": uuid::Uuid::nil(), "cwd": "/work/repo", "worktree": true,
-            "ssh": "dev", "labels": ["project:acme"]
+            "ssh": "dev", "labels": ["project:acme"], "incognito": true
         }))
         .unwrap();
         assert_eq!(request.cwd, "/work/repo");
         assert!(request.worktree);
+        assert!(request.incognito);
         assert_eq!(request.ssh.as_deref(), Some("dev"));
         assert_eq!(request.labels, ["project:acme"]);
     }

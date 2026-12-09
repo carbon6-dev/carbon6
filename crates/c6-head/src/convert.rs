@@ -277,6 +277,7 @@ pub fn session(r: &SessionRow, head: Option<WorkerId>) -> api::Session {
             _ => api::SessionStatus::Starting,
         },
         archived: r.archived != 0,
+        incognito: r.incognito,
         error: r.error.clone(),
         liveness_loss: None,
         waiting_on: String::new(),
