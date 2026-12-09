@@ -280,16 +280,12 @@ mod tests {
             Ok("subagent report".into())
         }
 
-        async fn running(&self, _to: &str) -> Result<bool, String> {
-            Ok(false)
-        }
-
         async fn send(
             &self,
             _call: &str,
             _to: &str,
             _message: &str,
-            _background: Option<&str>,
+            _background: &str,
             _cancel: tokio_util::sync::CancellationToken,
         ) -> Result<Option<String>, String> {
             Ok(Some("continued report".into()))
@@ -319,20 +315,18 @@ mod tests {
         assert!(SendMessage::is_send(&get("send_message").spec().name));
         let result = task.call(&ctx, json!({"description": "look", "prompt": "Look around."})).await;
         assert!(!result.is_error && result.content == "subagent report", "{result:?}");
-        let send = get("send_message");
-        let result = send.call(&ctx, json!({"to": "child1", "message": "More."})).await;
-        assert!(!result.is_error && result.content == "continued report", "{result:?}");
         for (name, input) in [
             ("task", json!({"description": "look", "prompt": "Look around.", "run_in_background": true})),
             (
                 "task",
                 json!({"description": "look", "prompt": "Grouped work.", "run_in_background": true, "group": "reviews", "wake": "count:2"}),
             ),
-            ("send_message", json!({"to": "child1", "message": "More.", "run_in_background": true})),
+            ("send_message", json!({"to": "child1", "message": "More."})),
         ] {
             let result = get(name).call(&ctx, input).await;
-            assert!(!result.is_error && result.content.contains("background"), "{result:?}");
+            assert!(!result.is_error, "{result:?}");
             let started = c6_testkit::within("subagent started", rx.recv()).await.unwrap();
+            assert!(result.content.contains(&started.id), "{result:?}");
             assert_eq!((started.kind, started.state, started.notify), (crate::TaskKind::Agent, crate::TaskState::Started, true));
             let finished = c6_testkit::within("subagent report notice", rx.recv()).await.unwrap();
             assert_eq!((finished.state, finished.notify), (crate::TaskState::Finished, true));

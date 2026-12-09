@@ -5081,7 +5081,7 @@ impl Mapper {
         !self.main_calls.is_empty()
             && self.main_calls.iter().all(|id| {
                 self.calls.get(id).is_some_and(|(_, tool, input)| match tool.as_str() {
-                    "mcp__carbon6__Task" | "mcp__carbon6__SendMessage" => input["run_in_background"].as_bool() != Some(true),
+                    "mcp__carbon6__Task" => input["run_in_background"].as_bool() != Some(true),
                     "mcp__carbon6__wait_for" => true,
                     _ => false,
                 })
@@ -10917,7 +10917,7 @@ while True:
         let mut p = spawn(&bin, dir.path(), "s", false, None);
         let sink: Arc<dyn EventSink> = Arc::new(VecSink::default());
         let call = |id: &str, tool: &str, background: bool| serde_json::json!([{"type":"tool_use", "id":id, "name":tool, "input":{"run_in_background":background}}]);
-        for tool in ["Bash", "Task", "mcp__carbon6__doc", "mcp__other__wait_for"] {
+        for tool in ["Bash", "Task", "mcp__carbon6__doc", "mcp__other__wait_for", "mcp__carbon6__SendMessage"] {
             p.mapper.note_calls(&call("other", tool, false), None);
             assert!(!p.mapper.blocked_on_carbon6(), "{tool}");
         }

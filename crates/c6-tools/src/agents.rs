@@ -32,25 +32,20 @@ pub trait Subagents: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<String, String>;
 
-    /// Whether `to` (one of this session's subagents, by session id or
-    /// background task id) is running now. `Err`: it is not one of them.
-    async fn running(&self, to: &str) -> Result<bool, String>;
-
     /// Retain durable report ownership when a foreground call is backgrounded.
     async fn background_call(&self, _call_id: &str, _task: &str) -> Result<(), String> {
         Ok(())
     }
 
-    /// Sends `message` to the subagent `to`. If it is running, the message
-    /// joins its turn; with `background`, wait for that turn's report on the
-    /// task's behalf, otherwise return `Ok(None)` at once. An idle child
-    /// starts a turn and returns its report as from `run`.
+    /// Sends `message` to `to`, starting or joining a turn, and waits for its
+    /// report on the background task's behalf. `None` means the report will
+    /// arrive through a separate notice (older remote heads).
     async fn send(
         &self,
         call_id: &str,
         to: &str,
         message: &str,
-        background: Option<&str>,
+        background: &str,
         cancel: CancellationToken,
     ) -> Result<Option<String>, String>;
 
@@ -449,21 +444,15 @@ fn task_launched(id: &str) -> ToolOutput {
 /// of one that is running.
 pub struct SendMessage {
     claude: bool,
-    background: bool,
 }
 
 impl SendMessage {
     pub fn generic() -> Self {
-        Self { claude: false, background: true }
+        Self { claude: false }
     }
 
     pub fn claude() -> Self {
-        Self { claude: true, background: true }
-    }
-
-    /// The same tool, without `run_in_background`.
-    pub fn foreground_only(self) -> Self {
-        Self { background: false, ..self }
+        Self { claude: true }
     }
 
     pub fn is_send(name: &str) -> bool {
@@ -478,22 +467,15 @@ impl Tool for SendMessage {
             name: if self.claude { "SendMessage" } else { "send_message" }.into(),
             description: "Sends a message to a subagent you started, which keeps its whole conversation: to give one that \
                           finished a follow-up task, to continue one that was stopped or lost, or to steer one running in the \
-                          background. An idle subagent starts working on it and its report comes back like Task's (or as a \
-                          notice, with run_in_background). Steering a running subagent always returns at once, regardless of \
-                          run_in_background: it sees the message at its next step and its report arrives as a notice when it finishes."
+                          background. Returns immediately with a task id. An idle subagent starts a turn; a running one sees \
+                          the message at its next step. The report arrives as a notice when it finishes. Use wait_for with \
+                          the returned task id if you need to wait for it."
                 .into(),
-            parameters: {
-                let mut p = json!({"type": "object", "properties": {
+            parameters: json!({"type": "object", "properties": {
                     "to": {"type": "string", "description": "The subagent's id (from Task's result or notice), or its background task id"},
                     "message": {"type": "string", "description": "What to tell it"},
-                    "run_in_background": {"type": "boolean", "description": "Continue it in the background; its report arrives as a notice"},
                     "wake_on_progress": {"type": "boolean", "description": "Set true to receive substantive progress updates until disabled; set false to turn them off. Omit to keep the current setting (initially quiet)."}
-                }, "required": ["to", "message"], "additionalProperties": false});
-                if !self.background {
-                    p["properties"].as_object_mut().unwrap().remove("run_in_background");
-                }
-                p
-            },
+                }, "required": ["to", "message"], "additionalProperties": false}),
         }
     }
 
@@ -507,36 +489,19 @@ impl Tool for SendMessage {
         let Some(message) = input["message"].as_str().filter(|m| !m.trim().is_empty()) else {
             return ToolOutput::err("message is required");
         };
-        // Subscribe before the state lookup: a message can arrive while
-        // loading the child or asking a remote worker whether it is busy.
-        let messages = ctx.session.delegation_messages();
-        let running = match agents.running(to).await {
-            Ok(r) => r,
-            Err(e) => return ToolOutput::err(e),
-        };
-        if running || (self.background && input["run_in_background"].as_bool() == Some(true)) {
-            let (id, cancel) = ctx.session.background.start_agent(&format!("continue {to}"), true);
-            let (session, call_id, recipient, message, task) =
-                (ctx.session.clone(), ctx.call_id.clone(), to.to_owned(), message.to_owned(), id.clone());
-            tokio::spawn(async move {
-                let result = agents.send(&call_id, &recipient, &message, Some(&task), cancel).await.map(Option::unwrap_or_default);
-                session.background.finish_agent(&task, result);
-            });
-            return ToolOutput::ok(if running {
-                format!(
-                    "Sent: subagent {to} is running and will see your message at its next step. Its report will arrive as a notice when it finishes (task {id})."
-                )
-            } else {
-                format!("Continuing the subagent in the background as {id}. Its report will arrive as a notice when it finishes.")
-            });
+        if to.is_empty() || to.contains(['\r', '\n']) {
+            return ToolOutput::err("a subagent id is required");
         }
-        let (call_id, to, message) = (ctx.call_id.clone(), to.to_owned(), message.to_owned());
-        foreground_delegation(ctx, messages, |cancel| async move {
-            agents.send(&call_id, &to, &message, None, cancel).await.map(|answer| answer.unwrap_or_else(|| format!(
-                "Sent: subagent {to} is running and will see your message at its next step. Its report will arrive as a notice when it finishes."
-            )))
-        })
-        .await
+        // Resolve and deliver in the background too: a remote lookup or
+        // restoration must not hold the caller. Ignore legacy run_in_background.
+        let (id, cancel) = ctx.session.background.start_agent(&format!("continue {to}"), true);
+        let (session, call_id, recipient, message, task) =
+            (ctx.session.clone(), ctx.call_id.clone(), to.to_owned(), message.to_owned(), id.clone());
+        tokio::spawn(async move {
+            let result = agents.send(&call_id, &recipient, &message, &task, cancel).await.map(Option::unwrap_or_default);
+            session.background.finish_agent(&task, result);
+        });
+        ToolOutput::ok(format!("Sent to {to}; its reply/report arrives as a notice (task {id})."))
     }
 }
 
@@ -635,56 +600,7 @@ mod tests {
         assert!(tool.foreground_only().spec().parameters["properties"].get("group").is_none());
     }
 
-    struct EndedBeforeSend;
-
-    #[async_trait]
-    impl Subagents for EndedBeforeSend {
-        async fn run(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: Option<&AgentDef>,
-            _: &ModelChoice,
-            _: Option<&str>,
-            _: Option<&TaskGroup>,
-            _: CancellationToken,
-        ) -> Result<String, String> {
-            unreachable!()
-        }
-
-        async fn running(&self, _: &str) -> Result<bool, String> {
-            Ok(true)
-        }
-
-        async fn send(&self, _: &str, _: &str, _: &str, _: Option<&str>, _: CancellationToken) -> Result<Option<String>, String> {
-            Ok(Some("The report after the running snapshot became idle.".into()))
-        }
-
-        async fn peek(&self, _: &str) -> Result<String, String> {
-            unreachable!()
-        }
-    }
-
-    #[tokio::test]
-    async fn send_message_keeps_a_report_returned_after_a_stale_running_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let session = Arc::new(crate::SessionTools::new(dir.path().to_owned()));
-        session.set_subagents(Some(Arc::new(EndedBeforeSend)));
-        let (tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
-        session.background.set_sink(Some(tx));
-        let ctx = ToolCtx { session, cancel: Default::default(), output: Arc::new(|_| {}), call_id: "continue".into() };
-        for tool in [SendMessage::generic(), SendMessage::claude()] {
-            let output = tool.call(&ctx, json!({"to": "child", "message": "finish", "run_in_background": true})).await;
-            assert!(!output.is_error);
-            assert!(output.content.contains("notice when it finishes"));
-            assert_eq!(notices.recv().await.unwrap().state, crate::TaskState::Started);
-            assert_eq!(notices.recv().await.unwrap().output, "The report after the running snapshot became idle.");
-        }
-    }
-
     struct GatedSubagent {
-        running: bool,
         release: tokio::sync::Notify,
     }
 
@@ -707,22 +623,9 @@ mod tests {
             }
         }
 
-        async fn running(&self, _: &str) -> Result<bool, String> {
-            Ok(self.running)
-        }
-
-        async fn send(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            background: Option<&str>,
-            cancel: CancellationToken,
-        ) -> Result<Option<String>, String> {
-            if self.running {
-                assert!(background.is_some(), "a running steer owns a background report waiter");
-            }
-            self.run("call", "work", "continue", None, &ModelChoice::default(), background, None, cancel).await.map(Some)
+        async fn send(&self, _: &str, _: &str, _: &str, background: &str, cancel: CancellationToken) -> Result<Option<String>, String> {
+            assert!(background.starts_with("bg"), "SendMessage owns a background report waiter");
+            self.run("call", "work", "continue", None, &ModelChoice::default(), Some(background), None, cancel).await.map(Some)
         }
 
         async fn peek(&self, _: &str) -> Result<String, String> {
@@ -731,10 +634,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn running_send_returns_without_waiting_for_the_child_for_both_tool_profiles() {
+    async fn send_returns_without_waiting_for_the_child_for_both_tool_profiles() {
         let dir = tempfile::tempdir().unwrap();
         let session = Arc::new(crate::SessionTools::new(dir.path().to_owned()));
-        let child = Arc::new(GatedSubagent { running: true, release: Default::default() });
+        let child = Arc::new(GatedSubagent { release: Default::default() });
         session.set_subagents(Some(child.clone()));
         let (tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
         session.background.set_sink(Some(tx));
@@ -748,64 +651,42 @@ mod tests {
                 let call = tool.call(&ctx, input);
                 tokio::pin!(call);
                 let std::task::Poll::Ready(output) = futures_util::poll!(&mut call) else {
-                    panic!("a running child must never hold the caller");
+                    panic!("the child must never hold the caller");
                 };
                 assert!(!output.is_error);
-                assert!(output.content.contains("next step"));
-                assert!(output.content.contains("notice when it finishes"));
                 let started = notices.recv().await.unwrap();
                 assert_eq!(started.state, crate::TaskState::Started);
+                assert_eq!(output.content, format!("Sent to child; its reply/report arrives as a notice (task {}).", started.id));
                 assert!(notices.try_recv().is_err(), "the report has not completed");
                 child.release.notify_one();
                 let report = notices.recv().await.unwrap();
                 assert_eq!(report.id, started.id);
                 assert!(report.notify);
                 assert_eq!(report.output, "Finished the delegated work.");
+                assert!(notices.try_recv().is_err(), "only one report is emitted");
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn idle_send_still_waits_for_its_report_for_both_tool_profiles() {
-        for tool in [SendMessage::generic(), SendMessage::claude()] {
-            let dir = tempfile::tempdir().unwrap();
-            let session = Arc::new(crate::SessionTools::new(dir.path().to_owned()));
-            let child = Arc::new(GatedSubagent { running: false, release: Default::default() });
-            session.set_subagents(Some(child.clone()));
-            let ctx = ToolCtx { session, cancel: Default::default(), output: Arc::new(|_| {}), call_id: "continue".into() };
-            let call = tool.call(&ctx, json!({"to": "child", "message": "Continue."}));
-            tokio::pin!(call);
-            assert!(futures_util::poll!(&mut call).is_pending());
-            child.release.notify_one();
-            assert_eq!(call.await.content, "Finished the delegated work.");
         }
     }
 
     #[test]
     fn send_message_advertises_optional_progress_opt_in_in_all_profiles() {
-        for tool in [
-            SendMessage::generic(),
-            SendMessage::claude(),
-            SendMessage::generic().foreground_only(),
-            SendMessage::claude().foreground_only(),
-        ] {
-            let parameters = tool.spec().parameters;
+        for tool in [SendMessage::generic(), SendMessage::claude()] {
+            let spec = tool.spec();
+            assert!(spec.description.contains("wait_for"));
+            assert!(!spec.description.contains("run_in_background"));
+            let parameters = spec.parameters;
             assert_eq!(parameters["properties"]["wake_on_progress"]["type"], "boolean");
+            assert!(parameters["properties"].get("run_in_background").is_none());
             assert_eq!(parameters["required"], json!(["to", "message"]));
         }
     }
 
     #[tokio::test]
     async fn a_message_backgrounds_foreground_delegations_without_losing_the_report() {
-        for tool in [
-            Box::new(SendMessage::generic()) as Box<dyn Tool>,
-            Box::new(SendMessage::claude()),
-            Box::new(Task::generic()),
-            Box::new(Task::claude()),
-        ] {
+        for tool in [Task::generic(), Task::claude()] {
             let dir = tempfile::tempdir().unwrap();
             let session = Arc::new(crate::SessionTools::new(dir.path().to_owned()));
-            let child = Arc::new(GatedSubagent { running: false, release: Default::default() });
+            let child = Arc::new(GatedSubagent { release: Default::default() });
             session.set_subagents(Some(child.clone()));
             let (tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
             session.background.set_sink(Some(tx));
@@ -885,7 +766,6 @@ mod tests {
         assert!(spec.parameters["properties"]["run_in_background"].is_object());
         let fg = Task::claude().foreground_only().spec();
         assert!(fg.parameters["properties"].get("run_in_background").is_none());
-        assert!(SendMessage::claude().foreground_only().spec().parameters["properties"].get("run_in_background").is_none());
         let choice = ModelChoice::from_input(&json!({"connection": " gpt ", "model": "gpt-6.1-sol", "effort": "high"}));
         assert_eq!(
             choice,

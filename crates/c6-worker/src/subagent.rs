@@ -741,15 +741,6 @@ impl Subagents for Runner {
         self.delegate(&child_id, &child, input, cancel).await
     }
 
-    async fn running(&self, to: &str) -> Result<bool, String> {
-        let (child, remote) = self.resolve(to).await?;
-        if remote {
-            let v = self.head("session.subagent_state", serde_json::json!({"to": child})).await?;
-            return Ok(v["running"].as_bool().unwrap_or(false));
-        }
-        Ok(self.parent.manager.is_running(&child))
-    }
-
     async fn background_call(&self, call_id: &str, task: &str) -> Result<(), String> {
         let events =
             self.parent.manager.journal().events_after(&self.parent.session_id, 0, u32::MAX).await.map_err(|e| format!("{e:#}"))?;
@@ -839,7 +830,7 @@ impl Subagents for Runner {
         call_id: &str,
         to: &str,
         message: &str,
-        background: Option<&str>,
+        background: &str,
         cancel: CancellationToken,
     ) -> Result<Option<String>, String> {
         let p = &self.parent;
@@ -899,18 +890,12 @@ impl Subagents for Runner {
             Err(e) => return Err(format!("subagent {to} could not be loaded: {e:#}")),
         };
         let input = PendingInput {
-            command_id: delegation_command_id(background),
+            command_id: delegation_command_id(Some(background)),
             text: message.to_owned(),
             delegated_by: call_id.to_owned(),
             ..Default::default()
         };
-        // Running: the message joins its turn; the report comes as it would.
-        let running = p.manager.is_running(child_id);
-        if running && background.is_none() {
-            child.send(crate::session::ActorMsg::Delegate(Box::new(input), None)).map_err(|_| format!("subagent {to} stopped"))?;
-            return Ok(None);
-        }
-        if running {
+        if p.manager.is_running(child_id) {
             // Steering joins already admitted work: it needs a report waiter,
             // not another launch permit.
             self.link_continuation(&spawn, call_id, background).await?;
@@ -922,8 +907,7 @@ impl Subagents for Runner {
         }
         let limits = self.check_depth()?;
         let _working = self.permit(&root, limits.running as usize)?;
-        // A background invocation has its own waiter even if the child
-        // became busy since the tool checked. Link that waiter before input.
+        // Link this task's report waiter before delivering the input.
         self.link_continuation(&spawn, call_id, background).await?;
         self.delegate(child_id, &child, input, cancel).await.map(Some)
     }
@@ -984,13 +968,12 @@ impl Runner {
             .ok_or_else(|| format!("no subagent {to:?} was started in this session"))
     }
 
-    /// A continuation of the same child has a new call identity. Keep its
-    /// foreground link too: a message may later move that wait to a task.
-    /// Earlier background task ids still resolve to this child.
-    async fn link_continuation(&self, spawn: &SubagentSpawned, call_id: &str, background: Option<&str>) -> Result<(), String> {
+    /// Give the continuation its own call/task identity. Earlier background
+    /// task ids still resolve to the same child.
+    async fn link_continuation(&self, spawn: &SubagentSpawned, call_id: &str, background: &str) -> Result<(), String> {
         let mut link = spawn.clone();
         link.call_id = call_id.to_owned();
-        link.background_task_id = background.unwrap_or_default().to_owned();
+        link.background_task_id = background.to_owned();
         // SendMessage is a new task, not another member of Task's fan-out.
         link.group.clear();
         link.wake.clear();

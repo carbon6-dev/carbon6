@@ -162,6 +162,9 @@ impl Subscriptions {
         let wait = state.wait.take()?;
         let task = state.tasks.get(&wait.target)?;
         let mut event = task.event.clone();
+        if event.kind == crate::TaskKind::Agent && terminal(event.state) && matches!(outcome, Outcome::Reached | Outcome::TaskEnded) {
+            event.settled_agent = Some((wait.target.clone(), event.state));
+        }
         event.id = wait.command_id.clone();
         event.description = format!("Wait for {} ({})", wait.target, wait.until);
         event.state = TaskState::Subscription;
@@ -627,6 +630,7 @@ mod tests {
 
     fn event(id: &str, task_state: TaskState) -> TaskEvent {
         TaskEvent {
+            settled_agent: None,
             id: id.into(),
             kind: TaskKind::Shell,
             description: "widget validation".into(),

@@ -102,7 +102,7 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
             let child = own_child(st, parent, &s("to")).await?;
             let waiting = child.status == "idle" && has_counted_background(st, &child.id).await?;
             // `running` describes the foreground turn, not whether the child
-            // has more work. SendMessage uses it to choose steer vs new turn.
+            // has more work. Keep the endpoint for older workers.
             let status = if waiting { "waiting" } else { child.status.as_str() };
             Ok(json!({"running": child.status == "running", "status": status, "end_reason": child.end_reason}))
         }

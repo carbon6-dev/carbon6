@@ -522,8 +522,9 @@ async fn continues_stopped_subagent(archive: bool) {
         env.mock.push(continuation);
         None
     };
-    env.mock.push(Reply::Text("The needle is in the haystack.".into())); // the subagent
-    env.mock.push(Reply::Text("Found it.".into())); // the parent
+    let child_gate = env.mock.push_gated_about(r#"Carry on.","role":"user"}"#, Reply::Text("The needle is in the haystack.".into()));
+    env.mock.push_about(scope, Reply::Text("Queued it.".into()));
+    env.mock.push_about("The needle is in the haystack.", Reply::Text("Found it.".into()));
     let before = env.mock.requests().len();
     env.http
         .post(format!("{}/sessions/{id}/messages", env.api))
@@ -553,9 +554,10 @@ async fn continues_stopped_subagent(archive: bool) {
         }
         gate.notify_one();
     }
-    let parent = eventually("parent done", async || {
+    let parent = eventually("the parent to finish while the child is gated", async || {
         let ev = env.events(&id).await;
-        (turn_end(&ev) == Some(TurnEndReason::Completed)).then_some(ev)
+        let sent = ev.iter().find(|e| matches!(&e.kind, EventKind::ToolResult { tool, .. } if tool == "send_message"))?;
+        ev.iter().any(|e| e.seq > sent.seq && matches!(e.kind, EventKind::TurnEnded { .. })).then_some(ev)
     })
     .await;
     let (call_id, out) = parent
@@ -565,7 +567,24 @@ async fn continues_stopped_subagent(archive: bool) {
             _ => None,
         })
         .unwrap();
-    assert!(out.starts_with("The needle is in the haystack."), "{out}");
+    let task = out
+        .strip_prefix(&format!("Sent to {child_id}; its reply/report arrives as a notice (task "))
+        .and_then(|rest| rest.strip_suffix(")."))
+        .expect("SendMessage returned a task id before the child was released");
+    let command = format!("task:{task}:finished");
+    child_gate.notify_one();
+    let parent = eventually("the parent's continuation report", async || {
+        let events = env.events(&id).await;
+        events
+            .iter()
+            .any(|e| {
+                matches!(&e.kind,
+            EventKind::User { command_id, text, .. } if command_id == &command && text.contains("The needle is in the haystack."))
+            })
+            .then_some(events)
+    })
+    .await;
+    assert_eq!(parent.iter().filter(|e| matches!(&e.kind, EventKind::User { command_id, .. } if command_id == &command)).count(), 1);
     assert_eq!(env.children(&id).await.len(), 1, "the same subagent");
     let child = env.events(&child_id).await;
     let msgs = user_messages(&child);
@@ -638,7 +657,7 @@ async fn background_continuation_report(report: Option<&str>) {
 
     env.mock.push(Reply::ToolCalls(vec![(
         "send_message".into(),
-        json!({"to": child_id, "message": CONTINUE, "run_in_background": true}).to_string(),
+        json!({"to": child_id, "message": CONTINUE, "run_in_background": false}).to_string(),
     )]));
     // The root and the continued child can make their requests in either order.
     env.mock.push_about(r#""tool_call_id":"call_0_send_message""#, Reply::Text("The measurement task was queued.".into()));
@@ -674,6 +693,19 @@ async fn background_continuation_report(report: Option<&str>) {
                 _ => None,
             })?;
             Some((task, end))
+        },
+        || env.mock.log(),
+    )
+    .await;
+    eventually_or(
+        "the parent to return from SendMessage while the child's counted task is still gated",
+        async || {
+            let events = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
+            let sent = events.iter().find(|e| {
+                matches!(&e.kind, Some(Kind::ToolResult(t))
+                if t.tool == "send_message" && !t.is_error && t.output.starts_with("Sent to "))
+            })?;
+            events.iter().any(|e| e.seq > sent.seq && matches!(e.kind, Some(Kind::TurnEnded(_)))).then_some(())
         },
         || env.mock.log(),
     )
@@ -1125,7 +1157,7 @@ async fn the_parent_steers_a_running_subagent() {
             matches!(
                 &e.kind,
                 EventKind::ToolResult { tool, output, is_error, .. }
-                    if tool == "send_message" && !*is_error && output.starts_with("Sent:")
+                    if tool == "send_message" && !*is_error && output.starts_with("Sent to ")
             )
         }) && turn_end(&ev) == Some(TurnEndReason::Completed))
         .then_some(())
@@ -1185,7 +1217,7 @@ async fn the_parent_steers_a_running_subagent() {
             _ => None,
         })
         .unwrap();
-    assert!(sent.starts_with("Sent:"), "{sent}");
+    assert!(sent.starts_with("Sent to "), "{sent}");
     let msgs = user_messages(&env.events(&child_id).await);
     assert_eq!(msgs.len(), 2, "{msgs:?}");
     assert_eq!(msgs[1].0, "Also check the shed.");

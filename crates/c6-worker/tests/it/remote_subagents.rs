@@ -372,7 +372,7 @@ async fn background_continuation_identity(remote: bool) {
             .iter()
             .find_map(|e| match &e.kind {
                 EventKind::ToolResult { call_id, tool, is_error, output, .. } if e.seq > seq && tool == "send_message" => {
-                    assert!(!is_error && output.starts_with("Continuing the subagent in the background as "), "{output}");
+                    assert!(!is_error && output.starts_with("Sent to "), "{output}");
                     Some(call_id.clone())
                 }
                 _ => None,
@@ -431,11 +431,23 @@ async fn background_continuation_identity(remote: bool) {
         )]),
     );
     env.mock.push_about("identity-parent", Reply::Text("A durable id is required.".into()));
+    env.mock.push_about("no subagent", Reply::Text("The message could not be delivered.".into()));
     env.message(&id, "try an ambiguous name", false).await;
     assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
-    let events = env.events(&id).await;
+    let events = eventually("the invalid recipient notice", async || {
+        let events = env.events(&id).await;
+        events
+            .iter()
+            .any(|e| {
+                e.seq > seq
+                    && matches!(&e.kind,
+            EventKind::NoticeQueued { text, .. } if text.contains("no subagent"))
+            })
+            .then_some(events)
+    })
+    .await;
     let (out, error) = result_of(&events, "send_message").unwrap();
-    assert!(error && out.contains("no subagent"), "{out}");
+    assert!(!error && out.starts_with("Sent to "), "{out}");
     assert!(!events.iter().any(|e| e.seq > seq && matches!(e.kind, EventKind::SubagentSpawned { .. })));
 
     stop_a.cancel();
@@ -551,7 +563,7 @@ async fn failed_background_resume(remote: bool) {
     })
     .await;
     let (sent, error) = result_of(&parent_events, "send_message").unwrap();
-    assert!(!error && sent.starts_with("Sent:"), "{sent}\n{}", env.mock.log());
+    assert!(!error && sent.starts_with("Sent to "), "{sent}\n{}", env.mock.log());
     assert_eq!(
         parent_events.iter().filter(|e| matches!(e.kind, EventKind::SubagentSpawned { .. })).count(),
         2,
@@ -721,13 +733,60 @@ async fn a_topology_lead_runs_an_external_template_on_another_worker() {
 
     // SendMessage continues it, with its conversation, on beta.
     let seq = last_seq(&env.events(&id).await);
-    env.mock.push(Reply::ToolCalls(vec![("send_message".into(), json!({"to": child_id, "message": "Once more."}).to_string())]));
-    env.mock.push(Reply::Text("Still in the other project.".into()));
-    env.mock.push(Reply::Text("Ok.".into()));
+    let scope = user_prompt_scope("ask it again");
+    env.mock
+        .push_about(&scope, Reply::ToolCalls(vec![("send_message".into(), json!({"to": child_id, "message": "Once more."}).to_string())]));
+    let child_gate = env.mock.push_gated_about(&user_prompt_scope("Once more."), Reply::Text("Still in the other project.".into()));
+    env.mock.push_about(&scope, Reply::Text("Message queued.".into()));
     env.message(&id, "ask it again", false).await;
     assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
-    let (out, _) = result_of(&env.events(&id).await, "send_message").unwrap();
-    assert!(out.contains("Still in the other project."), "{out}");
+    let parent = env.events(&id).await;
+    let (out, error) = result_of(&parent, "send_message").unwrap();
+    assert!(!error);
+    let task = out
+        .strip_prefix(&format!("Sent to {child_id}; its reply/report arrives as a notice (task "))
+        .and_then(|rest| rest.strip_suffix(")."))
+        .expect("SendMessage returned a task id while the child is gated");
+    let seq = last_seq(&parent);
+    let scope = user_prompt_scope("wait for the continuation");
+    env.mock.push_about(
+        &scope,
+        Reply::ToolCalls(vec![("wait_for".into(), json!({"task": task, "until": "finished", "timeout": 900}).to_string())]),
+    );
+    env.mock.push_about(&scope, Reply::Text("Waiting for the continuation.".into()));
+    env.message(&id, "wait for the continuation", false).await;
+    assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
+    let parent = env.events(&id).await;
+    let call = parent
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolResult { call_id, tool, output, is_error: false, .. }
+                if tool == "wait_for" && output.contains(c6_tools::subscriptions::WAIT_ACCEPTED) =>
+            {
+                Some(call_id)
+            }
+            _ => None,
+        })
+        .expect("wait_for accepted the task id returned by SendMessage");
+    let receipt = format!("subscription:{call}");
+    env.mock.push_about(&format!("{task} reached finished"), Reply::Text("Received the remote report.".into()));
+    child_gate.notify_one();
+    assert_eq!(env.turn_ended_after(&id, last_seq(&parent)).await, TurnEndReason::Completed);
+    let events = eventually("the head to acknowledge the subscribed report", async || {
+        env.head.state.store.pending_commands(alpha_id, 0).await.unwrap().is_empty().then_some(())?;
+        Some(env.events(&id).await)
+    })
+    .await;
+    let delivered: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::User { command_id, text, .. } if text.contains("Still in the other project.") => Some(command_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, [&receipt], "the wait notice replaces the ordinary report");
+    assert!(!events.iter().any(|e| matches!(&e.kind, EventKind::NoticeQueued { command_id, text, .. }
+        if command_id != &receipt && text.contains("Still in the other project."))));
     let delegated = env.events(&child_id).await.into_iter().find_map(|e| match e.kind {
         EventKind::User { text, delegated_by, .. } if text == "Once more." => Some(delegated_by),
         _ => None,
@@ -744,8 +803,9 @@ async fn a_topology_lead_runs_an_external_template_on_another_worker() {
         &scope,
         Reply::ToolCalls(vec![("send_message".into(), json!({"to": child_id, "message": "Continue the archived work."}).to_string())]),
     );
-    env.mock.push(Reply::Text("The remote work was resumed.".into()));
-    env.mock.push(Reply::Text("Ok again.".into()));
+    env.mock.push_about(&user_prompt_scope("Continue the archived work."), Reply::Text("The remote work was resumed.".into()));
+    env.mock.push_about(&scope, Reply::Text("Queued it again.".into()));
+    env.mock.push_about("The remote work was resumed.", Reply::Text("Ok again.".into()));
     env.message(&id, "resume our work", false).await;
     eventually("the gated parent request", || async {
         env.mock.requests()[before..].iter().any(|r| r["messages"].to_string().contains(&scope)).then_some(())
@@ -757,10 +817,21 @@ async fn a_topology_lead_runs_an_external_template_on_another_worker() {
     }
     gate.notify_one();
     assert_eq!(env.turn_ended_after(&id, seq).await, TurnEndReason::Completed);
-    let parent_events = env.events(&id).await;
+    let parent_events = eventually("the restored child's report notice", async || {
+        let events = env.events(&id).await;
+        events
+            .iter()
+            .any(|e| {
+                e.seq > seq
+                    && matches!(&e.kind,
+            EventKind::NoticeQueued { text, .. } if text.contains("The remote work was resumed."))
+            })
+            .then_some(events)
+    })
+    .await;
     let child_events = env.events(&child_id).await;
     let (out, is_error) = result_of(&parent_events, "send_message").unwrap();
-    assert!(!is_error && out.contains("The remote work was resumed."), "{out}");
+    assert!(!is_error && out.starts_with("Sent to "), "{out}");
     for sid in [&id, &child_id] {
         assert_eq!(env.head.state.store.session(sid).await.unwrap().unwrap().archived, 0);
     }

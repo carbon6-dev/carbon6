@@ -3826,6 +3826,12 @@ fn call_invocation<'a>(kind: Option<&'a session_event::Kind>, call: &str) -> Opt
 fn background_report_task(output: &str) -> Option<&str> {
     let task = if let Some(rest) = output.strip_prefix("Started the subagent in the background as ") {
         rest.strip_suffix(". Its report will arrive as a notice when it finishes; continue with other work meanwhile.")?
+    } else if let Some(rest) = output.strip_prefix("Sent to ") {
+        let (target, task) = rest.strip_suffix(").")?.rsplit_once("; its reply/report arrives as a notice (task ")?;
+        if target.is_empty() || target.contains(['\n', '\r']) {
+            return None;
+        }
+        task
     } else if let Some(rest) = output.strip_prefix("Sent: subagent ") {
         let (target, task) = rest.strip_suffix(").")?.rsplit_once(
             " is running and will see your message at its next step. Its report will arrive as a notice when it finishes (task ",
@@ -3869,10 +3875,12 @@ fn background_report_owner<'a>(events: impl Iterator<Item = &'a SessionEvent>, c
 
 fn background_report_recorded<'a>(mut events: impl Iterator<Item = &'a SessionEvent>, task: &str, status: &str) -> bool {
     let prefix = format!("task:{task}:");
+    let settles = |state: &str| matches!(state, "finished" | "failed" | "stopped_by_user") || (state == "lost" && status == "lost");
     events.any(|e| {
-        matches!(&e.kind, Some(session_event::Kind::NoticeQueued(n)) if n.command_id.strip_prefix(&prefix).is_some_and(|state| {
-            matches!(state, "finished" | "failed" | "stopped_by_user") || (state == "lost" && status == "lost")
-        }))
+        matches!(&e.kind, Some(session_event::Kind::NoticeQueued(n))
+            if n.command_id.strip_prefix(&prefix).is_some_and(settles)
+                || (n.command_id.starts_with("subscription:")
+                    && n.task_notice.as_ref().is_some_and(|notice| notice.task_id == task && settles(&notice.status))))
     })
 }
 
@@ -5798,23 +5806,38 @@ impl Actor {
                     Some(ActorMsg::Task(ev)) => {
                         if matches!(ev.state, c6_tools::TaskState::Progress | c6_tools::TaskState::Stalled | c6_tools::TaskState::Subscription) {
                             if ev.notify {
+                                let (task_id, settled_status) = match ev.settled_agent {
+                                    Some((task_id, state)) => (task_id, Some(match state {
+                                        c6_tools::TaskState::Finished => "finished",
+                                        c6_tools::TaskState::Failed => "failed",
+                                        c6_tools::TaskState::Lost => "lost",
+                                        c6_tools::TaskState::StoppedByUser => "stopped_by_user",
+                                        _ => "stopped",
+                                    })),
+                                    None => (String::new(), None),
+                                };
                                 let input = PendingInput {
                                     command_id: if ev.state == c6_tools::TaskState::Subscription { ev.id.clone() } else { uuid::Uuid::now_v7().to_string() },
                                     command: "task-notification".into(),
                                     text: format!("Background observation for {}: {}\n{}", ev.id, ev.description, ev.output),
                                     task_notice: Some(c6_proto::TaskNotice {
                                         kind: "task".into(), title: ev.description.clone(),
-                                        status: match ev.state {
+                                        task_id,
+                                        status: settled_status.unwrap_or(match ev.state {
                                             c6_tools::TaskState::Progress => "progress",
                                             c6_tools::TaskState::Stalled => "stalled",
                                             _ => "finished",
-                                        }.into(), markdown: ev.output,
+                                        }).into(), markdown: ev.output,
                                         ..Default::default()
                                     }),
                                     ..Default::default()
                                 };
                                 if let Err(e) = self.notice(input, turn_running, true).await {
                                     error!("delivering a background observation: {e:#}");
+                                    return;
+                                }
+                                if settled_status.is_some() && let Err(e) = self.record_remote_receipts().await {
+                                    error!("recording a subscribed subagent report receipt: {e:#}");
                                     return;
                                 }
                             }
@@ -13022,14 +13045,16 @@ mod notice_tests {
     }
 
     #[test]
-    fn a_running_send_receipt_waits_for_its_exact_background_notice() {
+    fn a_send_receipt_waits_for_its_exact_background_notice() {
         use session_event::Kind;
-        let output = |task| {
-            format!(
-                "Sent: subagent child is running and will see your message at its next step. Its report will arrive as a notice when it finishes (task {task})."
-            )
-        };
+        let output = |task| format!("Sent to child; its reply/report arrives as a notice (task {task}).");
         assert_eq!(background_report_task(&output("bg2")), Some("bg2"));
+        assert_eq!(
+            background_report_task(
+                "Sent: subagent child is running and will see your message at its next step. Its report will arrive as a notice when it finishes (task bg2)."
+            ),
+            Some("bg2")
+        );
         for invalid in [output("bg"), output("bg-2"), output("other2"), format!("{} Extra prose.", output("bg2"))] {
             assert_eq!(background_report_task(&invalid), None);
         }
@@ -13052,6 +13077,18 @@ mod notice_tests {
         };
         events.push(notice(3, "task:bg3:finished"));
         assert!(!report_recorded(&events, "steer", "child", "completed"), "a different task does not settle this waiter");
+        let subscription = ev(
+            4,
+            4,
+            Kind::NoticeQueued(c6_proto::NoticeQueued {
+                command_id: "subscription:wait".into(),
+                task_notice: Some(c6_proto::TaskNotice { task_id: "bg2".into(), status: "finished".into(), ..Default::default() }),
+                ..Default::default()
+            }),
+        );
+        events.push(subscription);
+        assert!(report_recorded(&events, "steer", "child", "completed"), "the wait notice replaces ordinary report delivery");
+        events.pop();
         events.push(notice(4, "task:bg2:finished"));
         assert!(report_recorded(&events, "steer", "child", "completed"));
         assert!(!report_recorded(&events, "steer", "different-child", "completed"));
@@ -13864,6 +13901,7 @@ mod notice_tests {
         for phase in ["compile", "test"] {
             actor
                 .send(ActorMsg::Task(c6_tools::TaskEvent {
+                    settled_agent: None,
                     id: "bg1".into(),
                     kind: c6_tools::TaskKind::Shell,
                     description: "widget validation".into(),
@@ -15454,6 +15492,7 @@ mod notice_tests {
         let actor = manager.actor("held").await.unwrap().unwrap();
         let finish = |task: &str, code, output: &str| {
             ActorMsg::Task(c6_tools::TaskEvent {
+                settled_agent: None,
                 id: task.into(),
                 kind: c6_tools::TaskKind::Agent,
                 description: task.into(),
@@ -18686,7 +18725,7 @@ mod steering_wait_tests {
         let ctx = c6_tools::ToolCtx { session: tools, cancel: Default::default(), output: Arc::new(|_| {}), call_id: "steer".into() };
         let output = c6_tools::SendMessage::generic().call(&ctx, serde_json::json!({"to":"child", "message":"Update the summary."})).await;
         assert!(!output.is_error);
-        assert!(output.content.contains("next step"));
+        assert_eq!(output.content, "Sent to child; its reply/report arrives as a notice (task bg1).");
         let started = notices.recv().await.unwrap();
         assert_eq!(started.state, c6_tools::TaskState::Started);
         let Some(ActorMsg::Delegate(input, Some(done))) = child.recv().await else { panic!("expected a report-owning steer") };

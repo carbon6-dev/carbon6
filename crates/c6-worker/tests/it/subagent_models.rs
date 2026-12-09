@@ -268,8 +268,10 @@ async fn a_task_call_runs_its_subagent_on_another_connection() {
     env.main.push(Reply::ToolCalls(vec![("send_message".into(), json!({"to": child.id, "message": "And upstairs?"}).to_string())]));
     env.other.push(Reply::Text("upstairs too".into()));
     env.main.push(Reply::Text("ok".into()));
+    env.main.push_about("upstairs too", Reply::Text("I received the report.".into()));
     env.say(&id, "more").await;
     env.after_turns(&id, 2).await;
+    env.after_turns(&id, 3).await;
     assert_eq!(env.other.requests().len(), 2);
     assert_eq!(env.other.requests()[1]["model"], "claude-sonnet-5-5");
     stop.cancel();

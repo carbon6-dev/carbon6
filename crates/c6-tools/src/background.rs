@@ -79,6 +79,9 @@ pub enum TaskState {
 #[derive(Clone, Debug)]
 pub struct TaskEvent {
     pub id: String,
+    /// For a wait result carrying a subagent's terminal report: the task
+    /// whose ordinary report this replaces, and its terminal state.
+    pub settled_agent: Option<(String, TaskState)>,
     pub kind: TaskKind,
     /// The command, or the subagent's description.
     pub description: String,
@@ -501,6 +504,7 @@ fn proc_event(secrets: &crate::Secrets, id: &str, p: &BackgroundProc, state: Tas
     let output = if state == TaskState::Started { String::new() } else { p.tail(secrets) };
     TaskEvent {
         id: id.to_owned(),
+        settled_agent: None,
         kind: p.kind,
         description: secrets.redact(&p.command),
         state,
@@ -651,6 +655,7 @@ impl Background {
         let id = format!("capability:{run}");
         self.sink.send_observed(
             TaskEvent {
+                settled_agent: None,
                 id: id.clone(),
                 kind: TaskKind::Capability,
                 description: self.secrets.redact(description),
@@ -735,6 +740,7 @@ impl Background {
         task.foreground = false;
         {
             self.sink.send(TaskEvent {
+                settled_agent: None,
                 id,
                 kind: TaskKind::ClaudeCode,
                 description: self.secrets.redact(&task.description),
@@ -819,6 +825,7 @@ impl Background {
         }
         {
             let event = |state| TaskEvent {
+                settled_agent: None,
                 id: id.clone(),
                 kind: TaskKind::ClaudeCode,
                 description: self.secrets.redact(&task.description),
@@ -869,6 +876,7 @@ impl Background {
             task.elapsed = Some(elapsed);
             {
                 sink.send(TaskEvent {
+                    settled_agent: None,
                     id: id.clone(),
                     kind: TaskKind::ClaudeCode,
                     description: self.secrets.redact(&task.description),
@@ -1306,6 +1314,7 @@ impl Background {
         // A report goes to the agent whole (up to the inline limit), not
         // just its end.
         self.sink.send(TaskEvent {
+            settled_agent: None,
             id: id.to_owned(),
             kind: p.kind,
             description: self.secrets.redact(&p.command),
@@ -1579,7 +1588,7 @@ impl Tool for BashOutput {
         ToolSpec {
             name: self.name.into(),
             description: if self.carbon6 {
-                "Shows what one of carbon6's background subagents (started by this server's Task or SendMessage with run_in_background) has done so far, and whether it has finished. Its report arrives as a notice when it finishes; do not poll just to wait. Your own background tasks have their own tool."
+                "Shows what one of carbon6's background subagents (started by this server's Task with run_in_background or continued by SendMessage) has done so far, and whether it has finished. Its report arrives as a notice when it finishes; do not poll just to wait. Your own background tasks have their own tool."
             } else {
                 "Returns new output from a background task (a command or subagent started with run_in_background), and whether it has finished. Optional processes/files/tail inspect a local shell task on demand without consuming output. Tail accepts only a discovered file, defaults to 200 lines and is bounded to 64 KiB. Completion is pushed automatically when notify is true (the default); do not poll just to wait."
             }
@@ -1661,7 +1670,7 @@ impl Tool for KillShell {
         ToolSpec {
             name: self.name.into(),
             description: if self.carbon6 {
-                "Stops one of carbon6's background subagents (started by this server's Task or SendMessage with run_in_background). Its work so far is kept, and SendMessage can continue it. Your own background tasks have their own tool."
+                "Stops one of carbon6's background subagents (started by this server's Task with run_in_background or continued by SendMessage). Its work so far is kept, and SendMessage can continue it. Your own background tasks have their own tool."
             } else {
                 "Stops a background task: a command (with its child processes) or a subagent."
             }
