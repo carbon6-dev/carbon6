@@ -292,8 +292,12 @@ async fn start(
         _ => String::new(),
     };
     let private = from.is_some_and(|s| s.incognito);
-    if private && (t.worktree || !t.ssh.is_empty() || !t.hosts.is_empty() || !acting.is_empty()
-        || t.workers.iter().any(|w| w != "*" && from.is_some_and(|s| w != &s.worker_name)))
+    if private
+        && (t.worktree
+            || !t.ssh.is_empty()
+            || !t.hosts.is_empty()
+            || !acting.is_empty()
+            || t.workers.iter().any(|w| w != "*" && from.is_some_and(|s| w != &s.worker_name)))
     {
         return Err(crate::forbidden("incognito template_start requires a plain template on this worker without SSH or worktrees"));
     }
@@ -440,8 +444,14 @@ pub(crate) async fn start_subagent_with(
     let root = parent.root_id.clone().unwrap_or_else(|| parent.id.clone());
     if limits.max_running != 0 {
         let running = if parent.incognito {
-            st.store.incognito.rows().into_iter().filter(|row| row.root_id.as_deref() == Some(root.as_str())
-                && (matches!(row.status.as_str(), "starting" | "running") || crate::remote::private_pending(st, &row.id)))
+            st.store
+                .incognito
+                .rows()
+                .into_iter()
+                .filter(|row| {
+                    row.root_id.as_deref() == Some(root.as_str())
+                        && (matches!(row.status.as_str(), "starting" | "running") || crate::remote::private_pending(st, &row.id))
+                })
                 .count() as i64
         } else {
             st.store.running_subagents(&root).await?

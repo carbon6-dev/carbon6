@@ -961,7 +961,7 @@ impl Store {
         rows.extend(
             self.incognito.rows().into_iter().filter(|row| row.parent_id.is_none() && realm.is_none_or(|realm| row.realm == realm)),
         );
-        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
         rows.truncate(limit.try_into().unwrap_or(usize::MAX));
         Ok(rows)
     }
@@ -3076,18 +3076,19 @@ pub(crate) mod tests {
         assert_eq!(crate::sessions::ingest(st, worker, child).await.unwrap(), Some(1));
         assert!(st.store.session("private-child").await.unwrap().unwrap().incognito);
         async fn assert_clean(pool: &sqlx::SqlitePool) {
-            for (table, field) in [
-                ("sessions", "id"),
-                ("events", "session_id"),
-                ("commands", "session_id"),
-                ("usage", "session_id"),
-                ("notice_holds", "session_id"),
+            for (table, query) in [
+                ("sessions", "SELECT count(*) FROM sessions WHERE id IN ('private-root', 'private-child')"),
+                ("events", "SELECT count(*) FROM events WHERE session_id IN ('private-root', 'private-child')"),
+                ("commands", "SELECT count(*) FROM commands WHERE session_id IN ('private-root', 'private-child')"),
+                ("usage", "SELECT count(*) FROM usage WHERE session_id IN ('private-root', 'private-child')"),
+                ("notice_holds", "SELECT count(*) FROM notice_holds WHERE session_id IN ('private-root', 'private-child')"),
+                ("decisions", "SELECT count(*) FROM decisions WHERE source IN ('session:private-root', 'session:private-child')"),
+                (
+                    "project_capability_runs",
+                    "SELECT count(*) FROM project_capability_runs WHERE parent_id IN ('private-root', 'private-child') OR child_id IN ('private-root', 'private-child')",
+                ),
             ] {
-                let count: i64 =
-                    sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE {field} IN ('private-root', 'private-child')"))
-                        .fetch_one(pool)
-                        .await
-                        .unwrap();
+                let count: i64 = sqlx::query_scalar(query).fetch_one(pool).await.unwrap();
                 assert_eq!(count, 0, "private records in {table}");
             }
         }

@@ -772,9 +772,11 @@ pub async fn report(st: &HeadState, days: u32, filter: &[String], realm: Option<
             }
             add_bucket(by_day.entry(day.clone()).or_insert_with(|| api::UsageRow { key: day.clone(), name: day, ..Default::default() }));
             let model = c.model.clone();
-            add_bucket(
-                by_model.entry(model.clone()).or_insert_with(|| api::UsageRow { key: model.clone(), name: model, ..Default::default() }),
-            );
+            add_bucket(by_model.entry(model.clone()).or_insert_with(|| api::UsageRow {
+                key: model.clone(),
+                name: model,
+                ..Default::default()
+            }));
         }
     }
     let by_cost = |m: BTreeMap<String, api::UsageRow>, n: usize| {

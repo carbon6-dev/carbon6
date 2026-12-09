@@ -4221,8 +4221,7 @@ pub(crate) async fn session_requires_topology(st: &HeadState, id: &str) -> anyho
     if session.incognito {
         // No durable spec to consult. Until a Started event proves this is
         // a plain session, refuse standalone tools that would bypass a role.
-        return Ok(started_role(&st.store.incognito.events(id, 0, usize::MAX).unwrap_or_default())
-            .is_none_or(|role| !role.is_empty()));
+        return Ok(started_role(&st.store.incognito.events(id, 0, usize::MAX).unwrap_or_default()).is_none_or(|role| !role.is_empty()));
     }
     if original_topology(st, &session).await?.is_some() {
         return Ok(true);

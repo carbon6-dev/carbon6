@@ -239,10 +239,10 @@ async fn attach_once(
         _ => return Ended::Retry(anyhow::anyhow!("expected Welcome from head")),
     };
 
-    if !head_caps.iter().any(|c| c == c6_proto::INCOGNITO_CAPABILITY) {
-        if let Err(error) = worker.sessions.close_all_incognito().await {
-            return Ended::Retry(error.context("closing incognito sessions before attaching to an older head"));
-        }
+    if !head_caps.iter().any(|c| c == c6_proto::INCOGNITO_CAPABILITY)
+        && let Err(error) = worker.sessions.close_all_incognito().await
+    {
+        return Ended::Retry(error.context("closing incognito sessions before attaching to an older head"));
     }
     if let Some(grace) = private_grace.take() {
         grace.cancel();

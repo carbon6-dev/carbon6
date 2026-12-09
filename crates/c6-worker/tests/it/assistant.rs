@@ -370,6 +370,7 @@ async fn head_records_old_worker_origins_without_rewriting_legacy_and_limits_rew
     .unwrap();
     let worker_id = c6_core::WorkerId::new();
     let row = c6_head::store::SessionRow {
+        incognito: false,
         id: "origin-fixture".into(),
         worker_id: worker_id.to_string(),
         ownership_epoch: 0,

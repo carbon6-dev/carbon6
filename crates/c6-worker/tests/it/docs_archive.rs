@@ -65,6 +65,7 @@ impl Env {
     /// the head's durable session rows, not a live worker process.
     async fn session(&self, id: &str, parent: Option<&str>, root: Option<&str>, realm: &str) {
         let row = SessionRow {
+            incognito: false,
             id: id.into(),
             worker_id: c6_core::WorkerId::new().to_string(),
             ownership_epoch: 0,

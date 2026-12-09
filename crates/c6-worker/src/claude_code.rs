@@ -2617,7 +2617,7 @@ impl Process {
             cmd.envs(observer.tools.command_env());
         }
         if let Some(dir) = &private_dir {
-            let config = private_claude_config(dir)?;
+            let config = private_claude_config(dir, &mut cmd)?;
             cmd.env("CLAUDE_CONFIG_DIR", config).env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1").arg("--no-session-persistence");
         }
         if let Some(root) = &output_root {
@@ -4592,9 +4592,24 @@ impl Process {
     }
 }
 
-fn private_claude_config(runtime: &Path) -> std::io::Result<PathBuf> {
+fn private_claude_config(runtime: &Path, cmd: &mut tokio::process::Command) -> std::io::Result<PathBuf> {
     let config = runtime.join("claude-config");
     c6_core::create_private_dir(&config)?;
+    // Keep credentials in their existing secure store, not in the private
+    // transcript/config directory. An empty selection preserves the default
+    // keychain service. Respect command-specific account settings before the
+    // worker environment; OAuth/API tokens already inherit independently.
+    // Verified with the real CLI's auth status on 2.1.314; no credentials,
+    // projects, settings or transcripts are copied into the temporary tree.
+    let inherited = |name: &str| {
+        cmd.as_std()
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.map(std::ffi::OsStr::to_owned))
+            .unwrap_or_else(|| std::env::var_os(name))
+    };
+    let credentials = inherited("CLAUDE_SECURESTORAGE_CONFIG_DIR").or_else(|| inherited("CLAUDE_CONFIG_DIR")).unwrap_or_default();
+    cmd.env("CLAUDE_SECURESTORAGE_CONFIG_DIR", credentials);
     Ok(config)
 }
 
@@ -4606,7 +4621,14 @@ async fn private_claude_config_is_removed_with_the_session_runtime() {
     let id = "synthetic-private";
     journal.prepare_incognito(id).unwrap();
     let runtime = journal.incognito_dir(id).unwrap();
-    let config = private_claude_config(&runtime).unwrap();
+    let mut cmd = tokio::process::Command::new("synthetic-claude");
+    cmd.env("CLAUDE_CONFIG_DIR", "/synthetic/account").env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR");
+    let config = private_claude_config(&runtime, &mut cmd).unwrap();
+    assert_eq!(
+        cmd.as_std().get_envs().find(|(key, _)| *key == "CLAUDE_SECURESTORAGE_CONFIG_DIR").unwrap().1,
+        Some(std::ffi::OsStr::new("/synthetic/account"))
+    );
+    assert_eq!(std::fs::read_dir(&config).unwrap().count(), 0, "no account history copied");
     assert!(config.is_dir());
     let projects = config.join("projects");
     std::fs::create_dir(&projects).unwrap();

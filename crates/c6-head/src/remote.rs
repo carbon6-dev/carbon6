@@ -124,7 +124,10 @@ async fn own_child(st: &HeadState, parent: &SessionRow, to: &str) -> anyhow::Res
             if c.incognito == parent.incognito
                 && c.realm == parent.realm
                 && c.parent_id.as_deref() == Some(parent.id.as_str())
-                && !c.remote_template.is_empty() => Ok(c),
+                && !c.remote_template.is_empty() =>
+        {
+            Ok(c)
+        }
         _ => Err(bad_request(format!("no remote subagent {to:?} was started by this session"))),
     }
 }
@@ -173,7 +176,12 @@ struct PrivateChild {
 }
 
 pub(crate) fn private_register_and_send(
-    st: &HeadState, child: &SessionRow, create_id: &str, input_id: &str, worker: WorkerId, commands: Vec<SessionCommand>,
+    st: &HeadState,
+    child: &SessionRow,
+    create_id: &str,
+    input_id: &str,
+    worker: WorkerId,
+    commands: Vec<SessionCommand>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(child.incognito, "only incognito sessions can use live private dispatch");
     let mut live = st.private_delegations.0.lock().unwrap();
@@ -184,11 +192,14 @@ pub(crate) fn private_register_and_send(
         if !st.store.incognito.get(parent_id).is_some_and(|row| row.incognito && row.realm == child.realm) {
             return Err(crate::forbidden("a private remote subagent requires a live incognito parent in its realm"));
         }
-        live.insert(child.id.clone(), PrivateChild {
-            create_id: create_id.into(),
-            pending: HashMap::from([(input_id.into(), call_id.clone())]),
-            ..Default::default()
-        });
+        live.insert(
+            child.id.clone(),
+            PrivateChild {
+                create_id: create_id.into(),
+                pending: HashMap::from([(input_id.into(), call_id.clone())]),
+                ..Default::default()
+            },
+        );
     }
     st.store.incognito.insert(child.clone());
     if !st.registry.send_incognito(worker, commands) {
@@ -205,10 +216,18 @@ pub(crate) fn private_pending(st: &HeadState, child: &str) -> bool {
 }
 
 fn private_message(
-    st: &HeadState, parent: &SessionRow, child: &SessionRow, id: &str, report_call: &str, delegated_by: &str, text: String,
+    st: &HeadState,
+    parent: &SessionRow,
+    child: &SessionRow,
+    id: &str,
+    report_call: &str,
+    delegated_by: &str,
+    text: String,
 ) -> anyhow::Result<()> {
     let mut live = st.private_delegations.0.lock().unwrap();
-    let entry = live.get_mut(&child.id).filter(|_| st.store.is_incognito(&child.id) && st.store.is_incognito(&parent.id))
+    let entry = live
+        .get_mut(&child.id)
+        .filter(|_| st.store.is_incognito(&child.id) && st.store.is_incognito(&parent.id))
         .ok_or_else(|| bad_request("that incognito delegation is no longer live"))?;
     if entry.pending.len() >= 64 {
         return Err(bad_request("that incognito subagent has too many pending inputs"));
@@ -233,21 +252,26 @@ fn private_report(st: &HeadState, child: &SessionRow, calls: impl IntoIterator<I
         return;
     }
     let Ok(worker) = parent.worker_id.parse() else { return };
-    let commands: Vec<_> = calls.into_iter().collect::<HashSet<_>>().into_iter().map(|call_id| SessionCommand {
-        command_id: format!("subagent:private:{}", Uuid::now_v7()),
-        session_id: parent.id.clone(),
-        ownership_epoch: parent.ownership_epoch as u64,
-        kind: Some(session_command::Kind::DelegationEnded(DelegationEnded {
-            wake: call_id.is_empty(),
-            call_id,
-            child_session_id: child.id.clone(),
-            reason: reason as i32,
-            report: report.into(),
-            digest: if reason == TurnEndReason::Completed { String::new() } else { report.into() },
-            task_notice: Some(c6_worker::task_report_notice(&child.title, &child.id, reason, report)),
-            ..Default::default()
-        })),
-    }).collect();
+    let commands: Vec<_> = calls
+        .into_iter()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(|call_id| SessionCommand {
+            command_id: format!("subagent:private:{}", Uuid::now_v7()),
+            session_id: parent.id.clone(),
+            ownership_epoch: parent.ownership_epoch as u64,
+            kind: Some(session_command::Kind::DelegationEnded(DelegationEnded {
+                wake: call_id.is_empty(),
+                call_id,
+                child_session_id: child.id.clone(),
+                reason: reason as i32,
+                report: report.into(),
+                digest: if reason == TurnEndReason::Completed { String::new() } else { report.into() },
+                task_notice: Some(c6_worker::task_report_notice(&child.title, &child.id, reason, report)),
+                ..Default::default()
+            })),
+        })
+        .collect();
     if !commands.is_empty() {
         st.registry.send_incognito(worker, commands);
     }
@@ -279,22 +303,26 @@ pub(crate) fn private_events(st: &HeadState, id: &str, events: &[SessionEvent]) 
             }
             Some(Kind::TurnEnded(turn)) => {
                 entry.running = false;
-                let start = history.iter().rev().find(|e| e.seq < event.seq && matches!(e.kind, Some(Kind::TurnEnded(_))))
-                    .map_or(0, |e| e.seq);
+                let start =
+                    history.iter().rev().find(|e| e.seq < event.seq && matches!(e.kind, Some(Kind::TurnEnded(_)))).map_or(0, |e| e.seq);
                 let log: Vec<_> = history.iter().filter(|e| e.seq > start && e.seq <= event.seq).cloned().collect();
-                entry.ended = Some((TurnEndReason::try_from(turn.reason).unwrap_or(TurnEndReason::Unspecified), c6_worker::final_assistant_report(&log)));
+                entry.ended = Some((
+                    TurnEndReason::try_from(turn.reason).unwrap_or(TurnEndReason::Unspecified),
+                    c6_worker::final_assistant_report(&log),
+                ));
                 true
             }
             Some(Kind::BackgroundTask(task)) if task.state == "started" && (task.notify || task.kind == "claude_code") => {
                 entry.background.insert(task.task_id.clone());
                 false
             }
-            Some(Kind::BackgroundTask(task)) if task.state != "started" => {
-                entry.background.remove(&task.task_id)
-            }
+            Some(Kind::BackgroundTask(task)) if task.state != "started" => entry.background.remove(&task.task_id),
             _ => false,
         };
-        if should_flush && !entry.running && entry.background.is_empty() && !entry.taken.is_empty()
+        if should_flush
+            && !entry.running
+            && entry.background.is_empty()
+            && !entry.taken.is_empty()
             && let Some((reason, report)) = entry.ended.take()
         {
             let calls = entry.taken.drain().filter_map(|command| entry.pending.remove(&command)).collect::<Vec<_>>();
@@ -324,7 +352,13 @@ pub(crate) fn private_erase_tree(st: &HeadState, id: &str) -> Vec<SessionRow> {
     let removed = st.store.incognito.erase_tree(id);
     for child in &removed {
         if let Some(entry) = live.remove(&child.id) {
-            private_report(st, child, entry.pending.into_values(), TurnEndReason::WorkerRestarted, "The incognito subagent is no longer live.");
+            private_report(
+                st,
+                child,
+                entry.pending.into_values(),
+                TurnEndReason::WorkerRestarted,
+                "The incognito subagent is no longer live.",
+            );
         }
     }
     removed
@@ -1233,11 +1267,24 @@ mod tests {
         private_register_and_send(st, &child, "private-create", "first", remote_worker, vec![create]).unwrap();
         assert!(child_rx.recv().await.is_some());
         let events = [
-            SessionEvent { seq: 1, kind: Some(session_event::Kind::User(c6_proto::UserMessage { command_id: "first".into(), ..Default::default() })), ..Default::default() },
-            SessionEvent { seq: 2, kind: Some(session_event::Kind::TurnEnded(c6_proto::TurnEnded { reason: TurnEndReason::Completed as i32, ..Default::default() })), ..Default::default() },
+            SessionEvent {
+                seq: 1,
+                kind: Some(session_event::Kind::User(c6_proto::UserMessage { command_id: "first".into(), ..Default::default() })),
+                ..Default::default()
+            },
+            SessionEvent {
+                seq: 2,
+                kind: Some(session_event::Kind::TurnEnded(c6_proto::TurnEnded {
+                    reason: TurnEndReason::Completed as i32,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
         ];
         private_events(st, &child.id, &events);
-        let Some(c6_proto::head_msg::Msg::Command(report)) = parent_rx.recv().await.unwrap().unwrap().msg else { panic!("expected live report") };
+        let Some(c6_proto::head_msg::Msg::Command(report)) = parent_rx.recv().await.unwrap().unwrap().msg else {
+            panic!("expected live report")
+        };
         assert_eq!(report.session_id, parent.id);
         let Some(session_command::Kind::DelegationEnded(report)) = report.kind else { panic!("expected delegation report") };
         assert_eq!(report.call_id, "call");

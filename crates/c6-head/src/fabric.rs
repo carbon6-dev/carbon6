@@ -204,12 +204,16 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
                 if crate::sessions::session_requires_topology(st, &session.id).await? {
                     return Err(crate::forbidden("topology sessions cannot use standalone template_start"));
                 }
-                let own = if session.incognito { session.realm.clone() } else {
+                let own = if session.incognito {
+                    session.realm.clone()
+                } else {
                     crate::realms::of_session(st, &target).await?.unwrap_or_else(|| crate::realms::HOME.to_owned())
                 };
                 let realm = params["realm"].as_str().filter(|r| !r.is_empty()).unwrap_or(&own).to_owned();
                 let template = params["template"].as_str().unwrap_or_default();
-                if realm != own && (session.incognito || !crate::grants::may_start(st, &realm, &own, template, &format!("session:{target}")).await) {
+                if realm != own
+                    && (session.incognito || !crate::grants::may_start(st, &realm, &own, template, &format!("session:{target}")).await)
+                {
                     return Err(bad_request(format!("realm {own} may not start {realm}'s template {template:?}; no grant allows it")));
                 }
                 let run = crate::templates::run_for_session(
@@ -333,11 +337,24 @@ fn incognito_session_call(method: &str, params: &Value) -> bool {
 }
 
 fn incognito_memex_read(method: &str) -> bool {
-    matches!(method,
-        "memex.search" | "memex.get" | "memex.related" | "memex.timeline" | "memex.trail" | "memex.claims.list"
-        | "memex.knowledge.list" | "memex.knowledge.page" | "memex.requests.list" | "memex.drafts.get"
-        | "memex.chat.messages" | "memex.chat.thread" | "memex.mail.threads" | "memex.mail.thread"
-        | "memex.calendar.events" | "memex.calendar.busy"
+    matches!(
+        method,
+        "memex.search"
+            | "memex.get"
+            | "memex.related"
+            | "memex.timeline"
+            | "memex.trail"
+            | "memex.claims.list"
+            | "memex.knowledge.list"
+            | "memex.knowledge.page"
+            | "memex.requests.list"
+            | "memex.drafts.get"
+            | "memex.chat.messages"
+            | "memex.chat.thread"
+            | "memex.mail.threads"
+            | "memex.mail.thread"
+            | "memex.calendar.events"
+            | "memex.calendar.busy"
     )
 }
 

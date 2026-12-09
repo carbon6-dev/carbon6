@@ -119,8 +119,11 @@ struct LiveDecision {
 impl LiveDecision {
     async fn available(&self, st: &HeadState) -> bool {
         st.store.session(&self.session).await.ok().flatten().is_some_and(|s| {
-            s.incognito && s.archived == 0 && !matches!(s.status.as_str(), "stopped" | "failed")
-                && s.worker_id == self.worker.to_string() && s.ownership_epoch == self.epoch
+            s.incognito
+                && s.archived == 0
+                && !matches!(s.status.as_str(), "stopped" | "failed")
+                && s.worker_id == self.worker.to_string()
+                && s.ownership_epoch == self.epoch
                 && s.realm == self.decision.realm
         }) && st.registry.connection_stamp(self.worker).live == Some(self.connection)
     }
@@ -148,8 +151,15 @@ fn live_remove(st: &HeadState, id: i64) {
 }
 
 async fn live_cards(st: &HeadState, realm: Option<&str>) -> Vec<LiveDecision> {
-    let ids: Vec<_> = st.live_decisions.0.lock().unwrap().iter()
-        .filter(|(_, c)| realm.is_none_or(|r| r == c.decision.realm)).map(|(id, _)| *id).collect();
+    let ids: Vec<_> = st
+        .live_decisions
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, c)| realm.is_none_or(|r| r == c.decision.realm))
+        .map(|(id, _)| *id)
+        .collect();
     let mut out = Vec::new();
     for id in ids {
         if let Some(card) = live_get(st, id).await {
@@ -161,13 +171,22 @@ async fn live_cards(st: &HeadState, realm: Option<&str>) -> Vec<LiveDecision> {
 }
 
 async fn open_live(
-    st: &HeadState, d: &api::DecisionIn, realm: &str, reference: &str, replaces: &[i64], session: &str,
+    st: &HeadState,
+    d: &api::DecisionIn,
+    realm: &str,
+    reference: &str,
+    replaces: &[i64],
+    session: &str,
 ) -> anyhow::Result<api::Decision> {
     validate_case(d)?;
     if !matches!(reference.split(':').next(), Some("session" | "approval" | "question")) {
         return Err(crate::forbidden("this decision is not available in incognito"));
     }
-    let row = st.store.session(session).await?.filter(|s| s.incognito && s.realm == realm && s.archived == 0)
+    let row = st
+        .store
+        .session(session)
+        .await?
+        .filter(|s| s.incognito && s.realm == realm && s.archived == 0)
         .ok_or_else(|| not_found("no such incognito session"))?;
     let worker = row.worker_id.parse()?;
     let connection = st.registry.connection_stamp(worker).live.ok_or_else(|| bad_request("the session is not connected"))?;
@@ -184,7 +203,9 @@ async fn open_live(
     }
     let id = loop {
         let id = LIVE_ID | (uuid::Uuid::now_v7().as_u128() as i64 & (LIVE_ID - 1));
-        if !cards.contains_key(&id) { break id; }
+        if !cards.contains_key(&id) {
+            break id;
+        }
     };
     if cards.len() >= 1024 {
         return Err(bad_request("too many open incognito requests"));
@@ -197,25 +218,55 @@ async fn open_live(
         context.insert("supersedes".into(), json!(replaces));
     }
     let decision = api::Decision {
-        id, realm: realm.into(), kind: if KINDS.contains(&d.kind.as_str()) { d.kind.clone() } else { "question".into() },
-        title: d.title.trim().into(), document: d.document.trim().into(), presentation: d.presentation.clone(),
-        context: Value::Object(context), source: format!("session:{session}"),
+        id,
+        realm: realm.into(),
+        kind: if KINDS.contains(&d.kind.as_str()) { d.kind.clone() } else { "question".into() },
+        title: d.title.trim().into(),
+        document: d.document.trim().into(),
+        presentation: d.presentation.clone(),
+        context: Value::Object(context),
+        source: format!("session:{session}"),
         priority: if matches!(d.priority.as_str(), "high" | "low") { d.priority.clone() } else { "normal".into() },
-        group: d.group.clone(), options: d.options.clone(), form: d.form.clone(), state: "open".into(), snooze_until: None,
+        group: d.group.clone(),
+        options: d.options.clone(),
+        form: d.form.clone(),
+        state: "open".into(),
+        snooze_until: None,
         // In incognito an answer must come from the console, never a default.
-        deadline: d.deadline, default_answer: None, answer: None, note: String::new(), answered_via: String::new(),
-        answered_at: None, waiting: true, sessions: Vec::new(), count: 1, created_at: now, updated_at: now,
+        deadline: d.deadline,
+        default_answer: None,
+        answer: None,
+        note: String::new(),
+        answered_via: String::new(),
+        answered_at: None,
+        waiting: true,
+        sessions: Vec::new(),
+        count: 1,
+        created_at: now,
+        updated_at: now,
     };
-    for old in replaces { cards.remove(old); }
-    cards.insert(id, LiveDecision { decision: decision.clone(), reference: reference.into(), session: session.into(), worker,
-        epoch: row.ownership_epoch, connection });
+    for old in replaces {
+        cards.remove(old);
+    }
+    cards.insert(
+        id,
+        LiveDecision {
+            decision: decision.clone(),
+            reference: reference.into(),
+            session: session.into(),
+            worker,
+            epoch: row.ownership_epoch,
+            connection,
+        },
+    );
     drop(cards);
     live_changed(st);
     let approval = reference.starts_with("approval:");
     st.notifier.send(crate::notify::Note {
         event: if approval { "approval" } else { "decision" },
         title: "An incognito session needs your attention".into(),
-        priority: "normal", ..Default::default()
+        priority: "normal",
+        ..Default::default()
     });
     Ok(decision)
 }
@@ -325,9 +376,9 @@ async fn open_replacing(
     replaces: &[i64],
 ) -> anyhow::Result<api::Decision> {
     validate_case(d)?;
-    let session = reference.split_once(':').and_then(|(kind, rest)| {
-        matches!(kind, "session" | "approval" | "question").then(|| rest.split(':').next()).flatten()
-    });
+    let session = reference
+        .split_once(':')
+        .and_then(|(kind, rest)| matches!(kind, "session" | "approval" | "question").then(|| rest.split(':').next()).flatten());
     for source in [session, d.source.strip_prefix("session:"), d.context["session"].as_str()].into_iter().flatten() {
         if st.store.is_incognito(source) {
             return open_live(st, d, realm, reference, replaces, source).await;
@@ -678,19 +729,29 @@ pub(crate) async fn live_attention(st: &HeadState, caller: &Caller, id: Option<&
         return Ok(Vec::new());
     }
     let cards = if let Some(id) = id { live_for_session(st, id, caller).await? } else { live_cards(st, caller.listing_realm()).await };
-    Ok(cards.into_iter().map(|c| {
-        let d = c.decision;
-        let mut parts = c.reference.splitn(3, ':');
-        let (kind, call_id) = match (parts.next(), parts.next(), parts.next()) {
-            (Some("approval"), _, Some(call)) => ("approval", Some(call.into())),
-            (Some("question"), _, Some(call)) => ("question", Some(call.into())),
-            _ => ("decision", None),
-        };
-        api::AttentionItem {
-            key: format!("decision:{}", d.id), kind: kind.into(), title: d.title, at: d.updated_at,
-            session_id: Some(c.session), call_id, decision_id: Some(d.id), realm: Some(d.realm), ..Default::default()
-        }
-    }).collect())
+    Ok(cards
+        .into_iter()
+        .map(|c| {
+            let d = c.decision;
+            let mut parts = c.reference.splitn(3, ':');
+            let (kind, call_id) = match (parts.next(), parts.next(), parts.next()) {
+                (Some("approval"), _, Some(call)) => ("approval", Some(call.into())),
+                (Some("question"), _, Some(call)) => ("question", Some(call.into())),
+                _ => ("decision", None),
+            };
+            api::AttentionItem {
+                key: format!("decision:{}", d.id),
+                kind: kind.into(),
+                title: d.title,
+                at: d.updated_at,
+                session_id: Some(c.session),
+                call_id,
+                decision_id: Some(d.id),
+                realm: Some(d.realm),
+                ..Default::default()
+            }
+        })
+        .collect())
 }
 
 pub(crate) fn erase_live(st: &HeadState, ids: &[crate::store::SessionRow]) {
@@ -1109,7 +1170,13 @@ async fn answer_locked(
     get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"))
 }
 
-async fn answer_live(st: &HeadState, card: LiveDecision, a: &api::DecisionAnswer, answer: Value, via: &str) -> anyhow::Result<api::Decision> {
+async fn answer_live(
+    st: &HeadState,
+    card: LiveDecision,
+    a: &api::DecisionAnswer,
+    answer: Value,
+    via: &str,
+) -> anyhow::Result<api::Decision> {
     use c6_proto::session_command::Kind;
     if card.decision.deadline.is_some_and(|at| at <= now_ms()) {
         live_remove(st, card.decision.id);
@@ -1127,19 +1194,30 @@ async fn answer_live(st: &HeadState, card: LiveDecision, a: &api::DecisionAnswer
         }
         "session" => {
             let mut text = answer_heading(&card.decision, AnswerOrigin::Human);
-            if let Some(option) = &a.option { text.push_str(&format!("\nAnswer: {option}")); }
+            if let Some(option) = &a.option {
+                text.push_str(&format!("\nAnswer: {option}"));
+            }
             for (k, v) in &a.values {
                 text.push_str(&format!("\n{k}: {}", v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())));
             }
-            if !a.note.is_empty() { text.push_str(&format!("\nNote: {}", a.note)); }
+            if !a.note.is_empty() {
+                text.push_str(&format!("\nNote: {}", a.note));
+            }
             Kind::Input(c6_proto::UserInput { text, human_origin: true, ..Default::default() })
         }
         _ => return Err(bad_request("invalid incognito decision")),
     };
     if !st.store.session_routable(&card.session, card.worker, card.epoch).await?
-        || !st.registry.send_incognito_on(card.worker, Some(card.connection), vec![c6_proto::SessionCommand {
-            command_id: uuid::Uuid::now_v7().to_string(), session_id: card.session, kind: Some(command), ownership_epoch: card.epoch as u64,
-        }])
+        || !st.registry.send_incognito_on(
+            card.worker,
+            Some(card.connection),
+            vec![c6_proto::SessionCommand {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                session_id: card.session,
+                kind: Some(command),
+                ownership_epoch: card.epoch as u64,
+            }],
+        )
     {
         return Err(bad_request("the incognito session could not receive the answer"));
     }
@@ -1362,7 +1440,7 @@ pub async fn settle_ref(st: &HeadState, reference: &str, state: &str, answer: Va
     if live {
         live_changed(st);
     }
-    if reference.splitn(3, ':').nth(1).is_some_and(|id| st.store.is_incognito(id)) {
+    if reference.split(':').nth(1).is_some_and(|id| st.store.is_incognito(id)) {
         return;
     }
     let open: Vec<i64> = sqlx::query_scalar("SELECT id FROM decisions WHERE ref = ? AND state IN ('open', 'snoozed')")
@@ -1385,7 +1463,10 @@ pub async fn on_events(st: &HeadState, session_id: &str, events: &[SessionEvent]
         for event in events {
             match &event.kind {
                 Some(Kind::Notice(n)) if !n.quiet => st.notifier.send(crate::notify::Note {
-                    event: "notice", title: "An incognito session has a notification".into(), priority: "normal", ..Default::default()
+                    event: "notice",
+                    title: "An incognito session has a notification".into(),
+                    priority: "normal",
+                    ..Default::default()
                 }),
                 _ => {}
             }

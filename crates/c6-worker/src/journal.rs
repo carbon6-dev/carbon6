@@ -1064,19 +1064,19 @@ impl Journal {
     pub(crate) async fn erase_incognito(&self, session_id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(self.is_incognito(session_id), "not an incognito session");
         let mut tx = self.begin_session_write(session_id).await?;
-        for table in [
-            "events",
-            "applied_commands",
-            "claude_turns",
-            "claude_rewinds",
-            "claude_processes",
-            "shell_writers",
-            "aborted_session_moves",
-            "keep_warm_snapshots",
-            "build_folder_archives",
-            "build_folder_places",
+        for query in [
+            "DELETE FROM events WHERE session_id = ?",
+            "DELETE FROM applied_commands WHERE session_id = ?",
+            "DELETE FROM claude_turns WHERE session_id = ?",
+            "DELETE FROM claude_rewinds WHERE session_id = ?",
+            "DELETE FROM claude_processes WHERE session_id = ?",
+            "DELETE FROM shell_writers WHERE session_id = ?",
+            "DELETE FROM aborted_session_moves WHERE session_id = ?",
+            "DELETE FROM keep_warm_snapshots WHERE session_id = ?",
+            "DELETE FROM build_folder_archives WHERE session_id = ?",
+            "DELETE FROM build_folder_places WHERE session_id = ?",
         ] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE session_id = ?")).bind(session_id).execute(&mut *tx).await?;
+            sqlx::query(query).bind(session_id).execute(&mut *tx).await?;
         }
         sqlx::query("DELETE FROM sessions WHERE id = ?").bind(session_id).execute(&mut *tx).await?;
         // Fence even callers that already resolved a writer before close.
@@ -2192,7 +2192,7 @@ mod ownership_tests {
         assert_eq!(journal.set_acked_batch(&[("child".into(), 1, 0), ("public".into(), 1, 0)]).await.unwrap(), 0);
         journal.mark_dormant("child", 0, 1).await.unwrap();
         assert!(journal.session_cursors().await.unwrap().iter().any(|row| row.session_id == "child"));
-        assert_eq!(journal.events_after("private", 0, 10).await.unwrap(), [started.clone()]);
+        assert_eq!(journal.events_after("private", 0, 10).await.unwrap().as_slice(), std::slice::from_ref(&started));
         assert!(journal.import("another", &private, &[started]).await.is_err());
         let persisted: Vec<String> = sqlx::query_scalar("SELECT id FROM sessions").fetch_all(&journal.pool).await.unwrap();
         assert_eq!(persisted, ["public"]);

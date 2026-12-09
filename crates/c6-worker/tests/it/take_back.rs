@@ -69,6 +69,7 @@ impl Fixture {
 
     async fn session(&self, id: &str) {
         let row = SessionRow {
+            incognito: false,
             id: id.into(),
             worker_id: self.worker.to_string(),
             ownership_epoch: 0,

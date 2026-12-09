@@ -213,10 +213,9 @@ pub(crate) async fn reconcile_worker(st: &HeadState, worker: WorkerId, advertise
 pub(crate) async fn reconcile_worker_from(st: &HeadState, worker: WorkerId, advertised: &[String], known: Vec<SessionRow>) {
     let mut lost_root = false;
     for row in known.into_iter().filter(|row| row.worker_id == worker.to_string()) {
-        if !advertised.contains(&row.id) {
-            if crate::sessions::erase_incognito(st, &row.id).await.unwrap_or(false) && row.parent_id.is_none() {
-                lost_root = true;
-            }
+        if !advertised.contains(&row.id) && crate::sessions::erase_incognito(st, &row.id).await.unwrap_or(false) && row.parent_id.is_none()
+        {
+            lost_root = true;
         }
     }
     if lost_root {
