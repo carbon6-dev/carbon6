@@ -160,6 +160,7 @@ pub fn scope(name: &str) -> Option<Scope> {
         "settings.prompts.",
         "settings.subagent_limits.",
         "settings.capability_dedupe_seconds.",
+        "settings.incognito_idle_erase_minutes.",
         "settings.claude_code_tools.",
         "settings.web_search.",
         "settings.decision_clarity.",
