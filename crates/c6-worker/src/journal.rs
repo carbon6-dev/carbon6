@@ -959,10 +959,16 @@ impl Journal {
             .await
             .context("opening incognito journal")?;
         sqlx::migrate!("./migrations").run(&private_pool).await.context("incognito journal migrations")?;
+        // A stable root lets a restarted process clean up, but stays outside
+        // normal state, snapshots and worker backups. Canonicalize the path so
+        // opening the same locked state through an alias still finds it.
+        let canonical = path.canonicalize().context("resolving worker journal path")?;
+        let private_root =
+            std::env::temp_dir().join(format!("carbon6-incognito-{}", c6_core::sha256_hex(canonical.as_os_str().as_encoded_bytes())));
         let journal = Self {
             pool,
             private_pool,
-            private_root: path.with_extension("incognito"),
+            private_root,
             private: RwLock::default(),
             build_folder_lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             #[cfg(test)]
@@ -996,23 +1002,56 @@ impl Journal {
             anyhow::ensure!(dir.is_some(), "incognito session has closed");
             return Ok(());
         }
-        c6_core::create_private_dir(&self.private_root)?;
+        let mut root = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            root.mode(0o700);
+        }
+        match root.create(&self.private_root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => self.validate_incognito_root()?,
+            Err(err) => return Err(err.into()),
+        }
         let dir = tempfile::Builder::new().prefix("session-").tempdir_in(&self.private_root)?;
+        c6_core::create_private_dir(dir.path())?;
         private.insert(session_id.to_owned(), Some(dir));
         Ok(())
     }
 
     /// Only called under the worker state-directory lock, before accepting work.
     pub(crate) async fn sweep_incognito(&self) -> std::io::Result<()> {
+        match self.validate_incognito_root() {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        }
         if let Ok(entries) = std::fs::read_dir(&self.private_root) {
             for dir in entries.flatten() {
-                crate::claude_code::sweep_orphans(&dir.path().join("processes")).await;
+                if dir.file_type().is_ok_and(|ty| ty.is_dir()) {
+                    crate::claude_code::sweep_orphans(&dir.path().join("processes")).await;
+                }
             }
         }
         match std::fs::remove_dir_all(&self.private_root) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => result,
         }
+    }
+
+    fn validate_incognito_root(&self) -> std::io::Result<()> {
+        let metadata = std::fs::symlink_metadata(&self.private_root)?;
+        if !metadata.is_dir() {
+            return Err(std::io::Error::other("incognito runtime root is not a private directory"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o777 != 0o700 {
+                return Err(std::io::Error::other("incognito runtime root permissions are not 0700"));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn incognito_children(&self, session_id: &str) -> anyhow::Result<Vec<String>> {
@@ -2158,6 +2197,12 @@ mod ownership_tests {
         let persisted: Vec<String> = sqlx::query_scalar("SELECT id FROM sessions").fetch_all(&journal.pool).await.unwrap();
         assert_eq!(persisted, ["public"]);
         let runtime = journal.incognito_dir("child").unwrap();
+        assert!(runtime.starts_with(std::env::temp_dir()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(runtime.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        }
         std::fs::write(runtime.join("output"), "incognito").unwrap();
         journal.erase_incognito("child").await.unwrap();
         assert!(!runtime.exists());
@@ -2168,6 +2213,14 @@ mod ownership_tests {
         let restarted = Journal::open(&db).await.unwrap();
         let ids: Vec<_> = restarted.session_cursors().await.unwrap().into_iter().map(|row| row.session_id).collect();
         assert_eq!(ids, ["public"]);
+        drop(journal);
+        // Simulate a crash leaving a runtime directory behind; no sleeps or
+        // actual process destruction needed to exercise the startup sweep.
+        let stale = restarted.private_root.join("session-stale");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("project.jsonl"), "private transcript").unwrap();
+        restarted.sweep_incognito().await.unwrap();
+        assert!(!stale.exists());
     }
 
     #[tokio::test]

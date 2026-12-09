@@ -275,8 +275,11 @@ impl WorkerHub for HubSvc {
         let control_rx = rx.clone();
 
         tokio::spawn(async move {
+            // Capture the old routes before the newly attached worker can
+            // accept any creates. They cannot be in the earlier Hello.
+            let private_before_attach = st.store.incognito.rows();
             let guard = st.registry.attach(worker_id, now_ms(), tx.clone(), hello.capabilities.clone(), &role).await;
-            crate::incognito::reconcile_worker(&st, worker_id, &hello.incognito_sessions).await;
+            crate::incognito::reconcile_worker_from(&st, worker_id, &hello.incognito_sessions, private_before_attach).await;
             if control {
                 let offer = crate::registry::ControlOffer {
                     worker_id,

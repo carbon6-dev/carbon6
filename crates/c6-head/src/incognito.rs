@@ -204,12 +204,29 @@ pub(crate) async fn run(st: Arc<HeadState>) -> anyhow::Result<()> {
 }
 
 /// The new link carries only the private actors still in the worker process.
+#[cfg(test)]
 pub(crate) async fn reconcile_worker(st: &HeadState, worker: WorkerId, advertised: &[String]) {
-    let owned = st.store.incognito.rows();
-    for row in owned.into_iter().filter(|row| row.worker_id == worker.to_string()) {
+    let known = st.store.incognito.rows();
+    reconcile_worker_from(st, worker, advertised, known).await;
+}
+
+pub(crate) async fn reconcile_worker_from(st: &HeadState, worker: WorkerId, advertised: &[String], known: Vec<SessionRow>) {
+    let mut lost_root = false;
+    for row in known.into_iter().filter(|row| row.worker_id == worker.to_string()) {
         if !advertised.contains(&row.id) {
-            let _ = crate::sessions::erase_incognito(st, &row.id).await;
+            if crate::sessions::erase_incognito(st, &row.id).await.unwrap_or(false) && row.parent_id.is_none() {
+                lost_root = true;
+            }
         }
+    }
+    if lost_root {
+        st.notifier.send(crate::notify::Note {
+            event: "failed",
+            title: "Incognito session closed".into(),
+            message: "The worker reconnected without the session. Incognito sessions cannot be resumed after a worker restart.".into(),
+            priority: "normal",
+            ..Default::default()
+        });
     }
     for id in advertised {
         if !st.store.incognito.get(id).is_some_and(|row| row.worker_id == worker.to_string()) {
