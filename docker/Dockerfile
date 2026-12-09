@@ -106,7 +106,15 @@ FROM scratch AS debs
 COPY --from=deb-build /debs/ /
 
 FROM ubuntu:${UBUNTU} AS deb-host
-RUN apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv dbus sudo curl ca-certificates \
- && rm -rf /var/lib/apt/lists/*
+# Mirrors can rotate a package between updating indexes and downloading it.
+# Refresh the indexes on retry instead of repeatedly requesting the stale URL.
+RUN set -eu; for attempt in 1 2 3; do \
+      if apt-get -o Acquire::Retries=3 -o Acquire::http::No-Cache=true -o APT::Update::Error-Mode=any update \
+      && apt-get -o Acquire::Retries=3 install -y --no-install-recommends systemd systemd-sysv dbus sudo curl ca-certificates; then \
+        rm -rf /var/lib/apt/lists/*; exit 0; \
+      fi; \
+      rm -rf /var/lib/apt/lists/*; \
+      if [ "$attempt" -lt 3 ]; then sleep 5; fi; \
+    done; exit 1
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
