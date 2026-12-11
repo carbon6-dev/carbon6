@@ -80,6 +80,55 @@ pub struct Observer {
     pub started: SessionStarted,
 }
 
+pub(crate) const OAUTH_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// The secret must not become part of Launch, which is compared, debugged and
+/// persisted. Only the child environment and pipe readers receive the value.
+#[derive(Clone, Default)]
+pub(crate) struct CliCredential {
+    pub token: String,
+    pub revision: String,
+}
+
+impl Observer {
+    fn connection_id(&self) -> &str {
+        self.spec.model.as_ref().map_or("", |m| m.connection_id.as_str())
+    }
+
+    pub(crate) async fn cli_credential(&self) -> anyhow::Result<CliCredential> {
+        if self.connection_id().is_empty() {
+            return Ok(CliCredential::default());
+        }
+        let g = self.link.claude_credential(&self.session_id, self.connection_id()).await?;
+        Ok(CliCredential { token: g.claude_oauth_token, revision: g.claude_credential_revision })
+    }
+
+    pub(crate) async fn report_auth(&self, revision: String, success: bool) {
+        if !self.connection_id().is_empty() {
+            self.link
+                .claude_auth(c6_proto::ClaudeAuthReport {
+                    session_id: self.session_id.clone(),
+                    connection_id: self.connection_id().into(),
+                    os_user: effective_os_user().into(),
+                    success,
+                    credential_revision: revision,
+                })
+                .await;
+        }
+    }
+}
+
+pub(crate) fn effective_os_user() -> &'static str {
+    static USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    USER.get_or_init(|| {
+        let Ok(output) = std::process::Command::new("/usr/bin/id").arg("-un").env_clear().output() else { return "unknown".into() };
+        if !output.status.success() {
+            return "unknown".into();
+        }
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    })
+}
+
 /// Which Claude Code conversation a turn continues: Claude Code keeps its
 /// own history, resumed by id. A session created on Claude Code uses its
 /// carbon6 id; a session handed over to Claude Code (a switch from
@@ -555,6 +604,9 @@ fn follow_held(dir: PathBuf, offset: u64, pid: Pid) -> tokio::sync::mpsc::Unboun
                                     return;
                                 }
                             }
+                            Err(_) if auth_error_text(&text) => {
+                                let _ = tx.send((pos, serde_json::json!({"type":"c6_cli_auth_failure"})));
+                            }
                             Err(_) => warn!(line = %text.chars().take(200).collect::<String>(), "non-JSON output from claude"),
                         }
                     }
@@ -619,6 +671,9 @@ pub struct TurnEnd {
     pub alive: bool,
     /// `--resume` failed because Claude Code has no such conversation yet.
     pub no_conversation: bool,
+    /// Authentication errors are consumed before publishing CLI content. The
+    /// turn owner decides whether to restart and retry or publish a safe error.
+    pub auth_failed: bool,
 }
 
 /// A session's Claude Code process (docs/background.md §4). It stays up
@@ -635,6 +690,8 @@ pub(crate) struct Process {
     lines: tokio::sync::mpsc::UnboundedReceiver<(u64, Value)>,
     held: Option<Held>,
     stderr: Option<tokio::task::JoinHandle<String>>,
+    cli_credential_revision: String,
+    managed_cli_auth: bool,
     pgid: Option<Pid>,
     launch: Launch,
     /// Started with `--resume`.
@@ -2553,6 +2610,7 @@ impl Process {
 
     /// Starts `claude` for a conversation. `stdin` is the session's (see
     /// [`Stdin`]); `mcp` serves carbon6's tools to it for as long as it runs.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         bin: &Path,
@@ -2564,11 +2622,12 @@ impl Process {
         mcp: Option<crate::mcp_bridge::Registration>,
         observer: Option<Arc<Observer>>,
     ) -> std::io::Result<Self> {
-        Self::spawn_with(bin, launch, resume, cwd, model, stdin, mcp, observer, None)
+        Self::spawn_with(bin, launch, resume, cwd, model, stdin, mcp, observer, None, CliCredential::default())
     }
 
     /// `spawn`, held in `dir` for session `session` (docs/restarts.md §3):
     /// it outlives this worker, and the next one takes it up ([`Process::attach`]).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_held(
         dir: &Path,
@@ -2583,11 +2642,11 @@ impl Process {
         observer: Option<Arc<Observer>>,
     ) -> std::io::Result<Self> {
         let held = (!observer.as_ref().is_some_and(|o| o.spec.incognito)).then_some((dir, session));
-        Self::spawn_with(bin, launch, resume, cwd, model, stdin, mcp, observer, held)
+        Self::spawn_with(bin, launch, resume, cwd, model, stdin, mcp, observer, held, CliCredential::default())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_with(
+    pub(crate) fn spawn_with(
         bin: &Path,
         mut launch: Launch,
         resume: bool,
@@ -2597,6 +2656,7 @@ impl Process {
         mcp: Option<crate::mcp_bridge::Registration>,
         observer: Option<Arc<Observer>>,
         held_in: Option<(&Path, &str)>,
+        credential: CliCredential,
     ) -> std::io::Result<Self> {
         let private = observer.as_ref().filter(|o| o.spec.incognito);
         let private_dir = private
@@ -2615,6 +2675,35 @@ impl Process {
         launch.compile_cache_env_fingerprint = compile_cache_env_fingerprint(&defaults);
         if let Some(observer) = &observer {
             cmd.envs(observer.tools.command_env());
+        }
+        cmd.env_remove(OAUTH_ENV);
+        let managed_cli_auth = !credential.token.is_empty();
+        if managed_cli_auth {
+            // Scrubbing also forces the CLI's default permission mode. Keep
+            // the explicitly selected native tools usable without approval.
+            cmd.env(OAUTH_ENV, &credential.token).env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+            for key in [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "ANTHROPIC_UNIX_SOCKET",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+            ] {
+                cmd.env_remove(key);
+            }
+            let allowed = launch.native.as_ref().map(|tools| tools.join(",")).unwrap_or_else(|| "Bash".into());
+            let bridge = if mcp.is_some() { ",mcp__carbon6__*" } else { "" };
+            if !allowed.is_empty() || !bridge.is_empty() {
+                cmd.arg("--allowedTools").arg(format!("{allowed}{bridge}").trim_start_matches(','));
+            }
+            if launch.native.is_none() {
+                // Project settings may install a different API endpoint or
+                // credential helper. A managed OAuth token is Anthropic-only.
+                cmd.args(["--setting-sources", ""]);
+            }
         }
         if let Some(dir) = &private_dir {
             let config = private_claude_config(dir, &mut cmd)?;
@@ -2689,7 +2778,9 @@ impl Process {
         // Older CLIs ignore this and still end turns with result.
         cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
         let mut output_root = output_root;
-        let (child, lines, stderr, pgid, held) = match held_in {
+        // Held output is written directly to disk by the wrapper. A managed
+        // secret must use pipes so the worker can redact *before* any event.
+        let (child, lines, stderr, pgid, held) = match held_in.filter(|_| !managed_cli_auth && private.is_none()) {
             Some((dir, session)) => {
                 let (child, held, pgid) =
                     Self::start_held(&mut cmd, cwd, dir, session, &launch, &stdin, mcp.as_ref(), output_root.as_ref())?;
@@ -2712,9 +2803,12 @@ impl Process {
                 *stdin.try_lock().map_err(|_| std::io::Error::other("the session's Claude Code input is busy"))? =
                     child.stdin.take().map(ClaudeInput::Pipe);
                 let mut stderr = child.stderr.take().expect("piped");
+                let token = Arc::new(credential.token);
+                let stderr_token = token.clone();
                 let stderr = tokio::spawn(async move {
                     let mut buf = String::new();
                     let _ = stderr.read_to_string(&mut buf).await;
+                    redact(&mut buf, &stderr_token);
                     buf
                 });
                 let (tx, lines) = tokio::sync::mpsc::unbounded_channel();
@@ -2725,15 +2819,21 @@ impl Process {
                             continue;
                         }
                         match serde_json::from_str::<Value>(&l) {
-                            Ok(v) => {
+                            Ok(mut v) => {
+                                if managed_cli_auth {
+                                    redact_frame(&mut v, &token);
+                                }
                                 if tx.send((0u64, v)).is_err() {
                                     break;
                                 }
                             }
-                            Err(_) if private_dir.is_none() => {
+                            Err(_) if auth_error_text(&l) => {
+                                let _ = tx.send((0, serde_json::json!({"type":"c6_cli_auth_failure"})));
+                            }
+                            Err(_) if private_dir.is_none() && !managed_cli_auth => {
                                 warn!(line = %l.chars().take(200).collect::<String>(), "non-JSON output from claude")
                             }
-                            Err(_) => warn!("non-JSON output from incognito Claude Code"),
+                            Err(_) => warn!("non-JSON output from Claude Code"),
                         }
                     }
                 });
@@ -2764,6 +2864,8 @@ impl Process {
             lines,
             held,
             stderr,
+            cli_credential_revision: credential.revision,
+            managed_cli_auth,
             pgid,
             launch,
             resumed: resume,
@@ -3141,6 +3243,8 @@ impl Process {
                 stop_on_drop: false,
             }),
             stderr: None,
+            cli_credential_revision: String::new(),
+            managed_cli_auth: false,
             pgid: Some(pg),
             launch,
             resumed: true,
@@ -3637,7 +3741,15 @@ impl Process {
     /// unconfirmed input or background task can be lost. Quiet non-held
     /// processes are also promoted to the restart-surviving transport.
     pub(crate) fn replacement_ready(&self, launch: &Launch) -> bool {
-        (self.launch() != launch || !self.is_held()) && self.trim_quiet()
+        (self.launch() != launch || (!self.is_held() && !self.managed_cli_auth)) && self.trim_quiet()
+    }
+
+    pub(crate) fn uses_credential(&self, credential: &CliCredential) -> bool {
+        self.cli_credential_revision == credential.revision && self.managed_cli_auth == !credential.token.is_empty()
+    }
+
+    pub(crate) fn credential_revision(&self) -> &str {
+        &self.cli_credential_revision
     }
 
     /// The next line it wrote (`None`: it exited). For a session's actor
@@ -4255,6 +4367,11 @@ impl Process {
             if self.trailing_result(&v) {
                 continue;
             }
+            if !self.mapper.interrupted && auth_error_frame(&v) {
+                self.woke(&mut started, quiet, sink).await?;
+                self.mapper.close_children(TurnEndReason::Error).await?;
+                return Ok(TurnEnd { reason: None, alive: true, no_conversation: false, auth_failed: true });
+            }
             // A real input can arrive before the maintenance result. Let it
             // queue in the same CLI, but keep the maintenance reply separate.
             let warming = self.keep_warm.as_ref().is_some_and(|warm| !warm.converted);
@@ -4366,7 +4483,7 @@ impl Process {
                     self.idle_since = tokio::time::Instant::now();
                     self.acknowledge_warm_work(&v)?;
                     self.finish_warm_work()?;
-                    return Ok(TurnEnd { reason: Some(reason), alive: true, no_conversation: false });
+                    return Ok(TurnEnd { reason: Some(reason), alive: true, no_conversation: false, auth_failed: false });
                 }
                 // In a turn stopped as it began, Claude Code's "[Request
                 // interrupted by user]" and the stream's first frames are not
@@ -4406,12 +4523,16 @@ impl Process {
             // Only an upstream notification can say how a task ended.
             obs.tools.background.close_native(&self.mapper.scope, c6_tools::TaskState::Lost);
         }
+        if !interrupted && auth_error_text(&stderr) {
+            self.woke(&mut started, quiet, sink).await?;
+            return Ok(TurnEnd { reason: None, alive: false, no_conversation: false, auth_failed: true });
+        }
         if self.resumed && !self.mapper.saw_output && stderr.to_ascii_lowercase().contains("no conversation found") {
-            return Ok(TurnEnd { reason: None, alive: false, no_conversation: true });
+            return Ok(TurnEnd { reason: None, alive: false, no_conversation: true, auth_failed: false });
         }
         if !started {
             warn!(session = %self.launch.conversation, %status, "Claude Code exited between turns");
-            return Ok(TurnEnd { reason: None, alive: false, no_conversation: false });
+            return Ok(TurnEnd { reason: None, alive: false, no_conversation: false, auth_failed: false });
         }
         let reason = if interrupted {
             TurnEndReason::Interrupted
@@ -4420,7 +4541,7 @@ impl Process {
             fail(sink, format!("Claude Code exited ({status}) without a result. {detail}")).await?
         };
         sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
-        Ok(TurnEnd { reason: Some(reason), alive: false, no_conversation: false })
+        Ok(TurnEnd { reason: Some(reason), alive: false, no_conversation: false, auth_failed: false })
     }
 
     /// It exited while no turn ran: what it was running is lost.
@@ -4611,6 +4732,63 @@ fn private_claude_config(runtime: &Path, cmd: &mut tokio::process::Command) -> s
     let credentials = inherited("CLAUDE_SECURESTORAGE_CONFIG_DIR").or_else(|| inherited("CLAUDE_CONFIG_DIR")).unwrap_or_default();
     cmd.env("CLAUDE_SECURESTORAGE_CONFIG_DIR", credentials);
     Ok(config)
+}
+
+fn redact(text: &mut String, token: &str) {
+    if !token.is_empty() && text.contains(token) {
+        *text = text.replace(token, "[redacted]");
+    }
+}
+
+fn redact_frame(frame: &mut Value, token: &str) {
+    match frame {
+        Value::String(s) => redact(s, token),
+        Value::Array(items) => items.iter_mut().for_each(|item| redact_frame(item, token)),
+        Value::Object(map) => {
+            for (mut name, mut value) in std::mem::take(map) {
+                redact(&mut name, token);
+                redact_frame(&mut value, token);
+                map.insert(name, value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn auth_error_text(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.trim() == "401"
+        || t.contains("not logged in")
+        || t.contains("failed to authenticate")
+        || t.contains("login reached its time limit")
+        || t.contains("authentication_failed")
+        || t.contains("authentication_error")
+        || (t.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "401")
+            && ["api error", "http", "status", "unauthorized", "error: 401"].iter().any(|marker| t.contains(marker)))
+}
+
+fn auth_error_frame(frame: &Value) -> bool {
+    fn diagnostic(v: &Value) -> bool {
+        match v {
+            Value::String(s) => auth_error_text(s) || s.trim() == "401",
+            Value::Number(n) => n.as_u64() == Some(401),
+            Value::Array(a) => a.iter().any(diagnostic),
+            Value::Object(o) => o.values().any(diagnostic),
+            _ => false,
+        }
+    }
+    if !frame["parent_tool_use_id"].is_null() {
+        return false;
+    }
+    if frame["type"] == "c6_cli_auth_failure" {
+        return true;
+    }
+    if frame["type"] == "result" && frame["is_error"] == true {
+        return ["error", "errors", "result", "subtype", "status", "status_code"].iter().any(|key| diagnostic(&frame[*key]));
+    }
+    matches!(frame["type"].as_str(), Some("assistant" | "error"))
+        && (!frame["error"].is_null() || frame["type"] == "error")
+        && ["error", "message", "status", "status_code"].iter().any(|key| diagnostic(&frame[*key]))
 }
 
 #[cfg(test)]
@@ -5497,6 +5675,61 @@ pub(crate) mod tests {
         fn ephemeral(&self, _: ephemeral_event::Kind) {}
     }
 
+    #[test]
+    fn cli_auth_errors_are_recognized_only_in_diagnostic_frames() {
+        for message in ["Not logged in", "Failed to authenticate", "login reached its time limit", "API Error: 401"] {
+            assert!(auth_error_text(message));
+            assert!(auth_error_frame(&serde_json::json!({"type":"result", "is_error":true, "errors":[message]})));
+            assert!(!auth_error_frame(&serde_json::json!({"type":"result", "is_error":false, "result":message})));
+            assert!(!auth_error_frame(&serde_json::json!({"type":"assistant", "message":{"content":[{"type":"text","text":message}]}})));
+        }
+        assert!(auth_error_frame(&serde_json::json!({"type":"assistant", "error":"authentication_failed"})));
+        assert!(!auth_error_frame(&serde_json::json!({"type":"assistant", "error":"authentication_failed", "parent_tool_use_id":"child"})));
+        assert!(!auth_error_text("HTTP 4012"));
+    }
+
+    #[tokio::test]
+    async fn managed_cli_uses_pipe_and_redacts_the_diagnostic_before_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(
+            dir.path(),
+            "native-cli-fixture",
+            r#"#!/bin/sh
+IFS= read -r _ || exit 2
+[ "$CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" = 1 ] || exit 3
+[ "$CLAUDE_CODE_OAUTH_TOKEN" = 'synthetic-credential' ] || exit 4
+printf '{"type":"assistant","message":{"content":[{"type":"text","text":"output:%s"}]}}\n' "$CLAUDE_CODE_OAUTH_TOKEN"
+printf 'API Error: 401 (%s)\n' "$CLAUDE_CODE_OAUTH_TOKEN" >&2
+exit 1
+"#,
+        );
+        let held = dir.path().join("held");
+        let mut p = Process::spawn_with(
+            &bin,
+            Launch { conversation: "conversation".into(), ..Default::default() },
+            false,
+            dir.path(),
+            "opus",
+            Arc::default(),
+            None,
+            None,
+            Some((&held, "session")),
+            CliCredential { token: "synthetic-credential".into(), revision: "revision-a".into() },
+        )
+        .unwrap();
+        assert!(!p.is_held());
+        assert!(!held.exists(), "raw CLI output cannot enter the held spool");
+        let events = Arc::new(VecSink::default());
+        let sink: Arc<dyn EventSink> = events.clone();
+        let end = c6_testkit::within("CLI diagnostic and stdout to drain", run(&mut p, 1, &[input("command", "hello")], &sink)).await;
+        assert!(end.auth_failed);
+        let log = format!("{:?}", events.0.lock().unwrap());
+        assert!(log.contains("output:[redacted]"));
+        assert!(!log.contains("synthetic-credential"));
+        assert!(!log.contains("API Error: 401"));
+        assert!(!log.contains("TurnEnded"), "the turn owner still has a retry");
+    }
+
     #[tokio::test]
     async fn narration_and_text_survive_interleaved_tools_in_parent_and_child() {
         for child in [false, true] {
@@ -5983,7 +6216,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{}}
         let sink: Arc<dyn EventSink> = Arc::new(VecSink::default());
         let mut p = spawn(&bin, dir.path(), "session", false, Some(observer));
         let end = run(&mut p, 1, &[input("c1", "task")], &sink).await;
-        assert_eq!(end, TurnEnd { reason: Some(TurnEndReason::Completed), alive: true, no_conversation: false });
+        assert_eq!(end, TurnEnd { reason: Some(TurnEndReason::Completed), alive: true, no_conversation: false, auth_failed: false });
         // It exits after its result: what it was running is lost.
         assert!(p.next_line().await.is_none());
         p.exited().await;
@@ -6158,7 +6391,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{}}
         }
     }
 
-    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    pub(crate) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         // A concurrent fork can inherit even a CLOEXEC writer until exec,
         // causing ETXTBSY after this thread closes it. Keep the writable fd
@@ -7039,7 +7272,7 @@ EOF
         let mut p =
             Process::spawn(&bin, launch.clone(), true, dir.path(), "opus", Arc::default(), Some(bridge.register(entry())), None).unwrap();
         let end = p.turn(2, inputs.clone(), false, None, "opus", &sink, &Joining::default, &more, &CancellationToken::new()).await.unwrap();
-        assert_eq!(end, TurnEnd { reason: None, alive: false, no_conversation: true });
+        assert_eq!(end, TurnEnd { reason: None, alive: false, no_conversation: true, auth_failed: false });
         assert_eq!(kinds(&vec_sink), ["user", "turn_started"], "the turn is logged once, before either attempt");
         // ... so a new one starts, which gets the preamble.
         let registration = bridge.register(entry());
@@ -7852,7 +8085,10 @@ done
             cancel.cancel();
         };
         let (end, ()) = tokio::join!(turn, stop);
-        assert_eq!(end.unwrap(), TurnEnd { reason: Some(TurnEndReason::Interrupted), alive: true, no_conversation: false });
+        assert_eq!(
+            end.unwrap(),
+            TurnEnd { reason: Some(TurnEndReason::Interrupted), alive: true, no_conversation: false, auth_failed: false }
+        );
         assert_eq!(kinds(&vec_sink), ["user", "turn_started", "assistant", "usage", "turn_ended"], "an interrupt is not an error");
         assert!(p.tasks_running(), "its background task still runs");
         assert!(p.idle_until(IDLE).is_none(), "a process with a running task stays up");
@@ -10635,7 +10871,7 @@ while True:
             .unwrap();
         let sink: Arc<dyn EventSink> = Arc::new(VecSink::default());
         let end = run(&mut p, 2, &[input("retry", "continue")], &sink).await;
-        assert_eq!(end, TurnEnd { reason: None, alive: false, no_conversation: true });
+        assert_eq!(end, TurnEnd { reason: None, alive: false, no_conversation: true, auth_failed: false });
     }
 
     #[tokio::test]
@@ -11077,7 +11313,7 @@ done
             )
             .await
             .unwrap_or_else(|_| panic!("Send now never reached the peer for {tool}"));
-            assert_eq!(end, TurnEnd { reason: Some(TurnEndReason::Completed), alive: true, no_conversation: false });
+            assert_eq!(end, TurnEnd { reason: Some(TurnEndReason::Completed), alive: true, no_conversation: false, auth_failed: false });
             let lines = read_lines(dir.path());
             assert_eq!(lines.len(), 3, "two inputs and one automatic control request: {lines:?}");
             assert_eq!(lines[1]["origin"], serde_json::json!({"kind":"human"}));
@@ -11169,7 +11405,7 @@ done
         let sink: Arc<dyn EventSink> = vec_sink.clone();
         let mut p = spawn(&bin, dir.path(), "s", false, Some(observer(dir.path(), tools.clone()).await));
         let end = send_now_turn(&mut p, "delivering", &sink, &vec_sink, input("c2", "PING now")).await;
-        assert_eq!(end, TurnEnd { reason: Some(TurnEndReason::Completed), alive: true, no_conversation: false });
+        assert_eq!(end, TurnEnd { reason: Some(TurnEndReason::Completed), alive: true, no_conversation: false, auth_failed: false });
         assert_eq!(
             kinds(&vec_sink),
             ["user", "turn_started", "assistant", "input_delivered", "tool_result", "user", "assistant", "usage", "turn_ended"],
@@ -11242,7 +11478,7 @@ done
         let sink: Arc<dyn EventSink> = vec_sink.clone();
         let mut p = spawn(&bin, dir.path(), "s", false, None);
         let end = send_now_turn(&mut p, "stopped", &sink, &vec_sink, input("c2", "PING now")).await;
-        assert_eq!(end, TurnEnd { reason: Some(TurnEndReason::Interrupted), alive: true, no_conversation: false });
+        assert_eq!(end, TurnEnd { reason: Some(TurnEndReason::Interrupted), alive: true, no_conversation: false, auth_failed: false });
         assert_eq!(kinds(&vec_sink), ["user", "turn_started", "assistant", "input_delivered", "usage", "turn_ended"], "not an error");
         // The next turn is the message's.
         assert!(idle_until_or_turn(&mut p, &sink, |_| false).await);

@@ -37,6 +37,10 @@ const COALESCE: Duration = Duration::from_millis(25);
 pub trait LocalHead: Send + Sync {
     async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String>;
     async fn credential(&self, connection_id: &str) -> CredentialGrant;
+    async fn claude_credential(&self, _session_id: &str, _connection_id: &str) -> CredentialGrant {
+        CredentialGrant::default()
+    }
+    async fn claude_auth(&self, _report: c6_proto::ClaudeAuthReport) {}
     async fn realm_credential(&self, _realm: &str, connection_id: &str) -> CredentialGrant {
         self.credential(connection_id).await
     }
@@ -350,8 +354,10 @@ impl HeadLink {
     /// request as that realm rather than sharing the worker credential cache.
     pub async fn realm_credential(&self, realm: &str, connection_id: &str) -> anyhow::Result<CredentialGrant> {
         let Some(local) = self.local.get() else { return self.credential(connection_id).await };
-        let grant = local.realm_credential(realm, connection_id).await;
+        let mut grant = local.realm_credential(realm, connection_id).await;
         anyhow::ensure!(grant.error.is_empty(), "{}", grant.error);
+        grant.claude_oauth_token.clear();
+        grant.claude_credential_revision.clear();
         Ok(grant)
     }
 
@@ -360,6 +366,22 @@ impl HeadLink {
     /// realm allows.
     pub async fn session_credential(&self, session_id: &str, connection_id: &str) -> anyhow::Result<CredentialGrant> {
         self.credential_with(session_id, connection_id, false).await
+    }
+
+    /// CLI-only grant. Never cache it or ask the head for a provider refresh.
+    pub(crate) async fn claude_credential(&self, session_id: &str, connection_id: &str) -> anyhow::Result<CredentialGrant> {
+        self.credential_request(session_id, connection_id, false, true).await
+    }
+
+    pub(crate) async fn claude_auth(&self, report: c6_proto::ClaudeAuthReport) {
+        if let Some(local) = self.local.get() {
+            local.claude_auth(report).await;
+        } else {
+            let tx = self.outbound.lock().unwrap().clone();
+            if let Some(tx) = tx {
+                let _ = tx.try_send(WorkerMsg { msg: Some(worker_msg::Msg::ClaudeAuth(report)) });
+            }
+        }
     }
 
     /// Transport failure is not a model failure. Retry the credential request,
@@ -459,12 +481,25 @@ impl HeadLink {
     }
 
     async fn credential_with(&self, session_id: &str, connection_id: &str, refresh: bool) -> anyhow::Result<CredentialGrant> {
+        let mut grant = self.credential_request(session_id, connection_id, refresh, false).await?;
+        grant.claude_oauth_token.clear();
+        grant.claude_credential_revision.clear();
+        Ok(grant)
+    }
+
+    async fn credential_request(
+        &self,
+        session_id: &str,
+        connection_id: &str,
+        refresh: bool,
+        claude_cli: bool,
+    ) -> anyhow::Result<CredentialGrant> {
         let now = c6_core::now_ms();
         let key = (session_id.to_owned(), connection_id.to_owned());
         let (tx, cached, generation) = {
             let outbound = self.outbound.lock().unwrap();
             let cache = self.cache.lock().unwrap();
-            let cached = if refresh { None } else { cache.get(&key).cloned() };
+            let cached = if refresh || claude_cli { None } else { cache.get(&key).cloned() };
             (outbound.clone(), cached, self.cache_generation.load(Ordering::Relaxed))
         };
         if let Some(g) = &cached
@@ -474,11 +509,17 @@ impl HeadLink {
         }
 
         if let Some(local) = self.local.get() {
-            let grant = local.credential(connection_id).await;
+            let mut grant =
+                if claude_cli { local.claude_credential(session_id, connection_id).await } else { local.credential(connection_id).await };
             if !grant.error.is_empty() {
+                anyhow::ensure!(!claude_cli, "head refused Claude Code credentials");
                 bail!("head refused credentials: {}", grant.error);
             }
-            self.cache_grant(key, &grant, generation);
+            if !claude_cli {
+                grant.claude_oauth_token.clear();
+                grant.claude_credential_revision.clear();
+                self.cache_grant(key, &grant, generation);
+            }
             return Ok(grant);
         }
         let Some(tx) = tx else {
@@ -494,7 +535,7 @@ impl HeadLink {
             let outbound = self.outbound.lock().unwrap();
             // Do not register a request after disconnect cleared the waiters.
             if !outbound.as_ref().is_some_and(|current| current.same(&tx)) {
-                return self.credential_transport_failure(&key, generation, refresh, &tx);
+                return self.credential_transport_failure(&key, generation, refresh || claude_cli, &tx);
             }
             self.waiters.lock().unwrap().insert(request_id, done);
         }
@@ -505,17 +546,16 @@ impl HeadLink {
             refresh,
             session_id: session_id.to_owned(),
             supports_alias: true,
+            claude_cli,
         };
-        let grant = match tokio::time::timeout(CREDENTIAL_TIMEOUT, async {
+        let mut grant = match tokio::time::timeout(CREDENTIAL_TIMEOUT, async {
             tx.send(WorkerMsg { msg: Some(worker_msg::Msg::CredentialRequest(req)) }).await.ok()?;
             wait.await.ok()
         })
         .await
         {
             Ok(Some(grant)) => grant,
-            Ok(None) => return self.credential_transport_failure(&key, generation, refresh, &tx),
-            Err(_) if tx.is_closed() => return self.credential_transport_failure(&key, generation, refresh, &tx),
-            Err(_) => return self.credential_transport_failure(&key, generation, refresh, &tx),
+            _ => return self.credential_transport_failure(&key, generation, refresh || claude_cli, &tx),
         };
         let outbound = self.outbound.lock().unwrap();
         if self.stopped.load(Ordering::Relaxed) || outbound.as_ref().is_some_and(|current| !current.same(&tx)) {
@@ -524,6 +564,7 @@ impl HeadLink {
             return Err(CredentialTransport(Some(tx.downgrade())).into());
         }
         if !grant.error.is_empty() {
+            anyhow::ensure!(!claude_cli, "head refused Claude Code credentials");
             self.forget_session_credential(session_id, connection_id);
             bail!("head refused credentials: {}", grant.error);
         }
@@ -531,7 +572,11 @@ impl HeadLink {
             self.forget_session_credential(session_id, connection_id);
             bail!("head returned expired model credentials");
         }
-        self.cache_grant(key, &grant, generation);
+        if !claude_cli {
+            grant.claude_oauth_token.clear();
+            grant.claude_credential_revision.clear();
+            self.cache_grant(key, &grant, generation);
+        }
         Ok(grant)
     }
 
@@ -942,6 +987,33 @@ mod tests {
         let key = ("root".to_owned(), "c".to_owned());
         link.cache.lock().unwrap().insert(key.clone(), CredentialGrant { bearer: "old".into(), expires_at_ms, ..Default::default() });
         key
+    }
+
+    #[tokio::test]
+    async fn claude_cli_grant_bypasses_cache_without_refreshing_or_reaching_generic_consumers() {
+        let link = HeadLink::default();
+        let mut rx = attach(&link);
+        let key = seed_grant(&link, c6_core::now_ms() + 120_000);
+        for revision in ["revision-a", "revision-b"] {
+            let request = link.claude_credential("root", "c");
+            tokio::pin!(request);
+            assert!(futures::poll!(&mut request).is_pending());
+            let req = take_request(&mut rx);
+            assert!(req.claude_cli && !req.refresh);
+            assert_eq!((req.session_id.as_str(), req.connection_id.as_str()), ("root", "c"));
+            link.on_grant(CredentialGrant {
+                request_id: req.request_id,
+                claude_oauth_token: "synthetic-credential".into(),
+                claude_credential_revision: revision.into(),
+                ..Default::default()
+            });
+            assert_eq!(request.await.unwrap().claude_credential_revision, revision);
+        }
+        let grant = link.session_credential(&key.0, &key.1).await.unwrap();
+        assert_eq!(grant.bearer, "old");
+        assert!(grant.claude_oauth_token.is_empty());
+        assert!(grant.claude_credential_revision.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

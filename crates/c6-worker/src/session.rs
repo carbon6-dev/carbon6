@@ -8045,6 +8045,7 @@ impl Actor {
             spec: self.spec.clone(),
             started: self.started.clone(),
         });
+        let credential = if self.link.is_connected() { observer.cli_credential().await? } else { Default::default() };
         let mut attempts = Vec::new();
         if let Some(cutoff) = cutoff {
             let mut fork = launch.clone();
@@ -8073,7 +8074,7 @@ impl Actor {
             // survive a worker restart or be ordinarily adopted. Startup
             // rejects an interrupted destructive attempt; the next quiet
             // turn promotes a confirmed branch to held transport.
-            let mut p = match Process::spawn(
+            let mut p = match Process::spawn_with(
                 &bin,
                 launch,
                 resume,
@@ -8082,6 +8083,8 @@ impl Actor {
                 self.claude_stdin.clone(),
                 register(),
                 Some(observer.clone()),
+                None,
+                credential.clone(),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -8625,7 +8628,7 @@ impl Actor {
                 &model.model,
                 &self.started.ssh_target,
             );
-            applicable_secrets(&self.spec, &labels).into_iter().map(|(n, _)| n).collect()
+            applicable_secrets(&self.spec, &labels).into_iter().map(|(n, _)| n).filter(|n| n != crate::claude_code::OAUTH_ENV).collect()
         };
         let claude_settings =
             claude_code.then(|| claude_code_settings(&self.spec, self.hooks.as_ref().map(|h| h.claude_settings()).as_deref()));
@@ -8808,6 +8811,7 @@ impl Actor {
                     &inbox,
                     &sink,
                     &c,
+                    &crate::claude_code::find_claude,
                 )
                 .await;
                 session_tools.set_subagents(None);
@@ -8955,6 +8959,16 @@ async fn maintain_claude_context(
     if cancel.is_cancelled() {
         return Ok(Some(process));
     }
+    let credential = if observer.link.is_connected() {
+        match observer.cli_credential().await {
+            Ok(credential) => credential,
+            Err(_) => return Ok(Some(process)),
+        }
+    } else if process.credential_revision().is_empty() {
+        Default::default()
+    } else {
+        return Ok(Some(process));
+    };
     let launch = desired_launch.unwrap_or_else(|| process.launch().clone());
     if let Err(error) = process.close_for_replacement().await {
         if !error.is::<crate::claude_code::ReplacementBlocked>() {
@@ -8990,18 +9004,7 @@ async fn maintain_claude_context(
         return Ok(None);
     }
     let Some(bin) = crate::claude_code::find_claude() else { return Ok(None) };
-    match crate::claude_code::Process::spawn_held(
-        &claude_dir.join("held"),
-        session,
-        &bin,
-        launch,
-        true,
-        cwd,
-        model,
-        stdin.clone(),
-        register(),
-        Some(observer),
-    ) {
+    match spawn_claude_turn_process(&bin, launch, true, cwd, model, stdin, register(), observer, claude_dir, credential).await {
         Ok(process) => {
             if changed {
                 sink.append(session_event::Kind::Notice(c6_proto::Notice {
@@ -9020,6 +9023,47 @@ async fn maintain_claude_context(
             Ok(None)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_claude_turn_process(
+    bin: &Path,
+    launch: crate::claude_code::Launch,
+    resume: bool,
+    cwd: &Path,
+    model: &str,
+    stdin: &crate::claude_code::Stdin,
+    registration: Option<crate::mcp_bridge::Registration>,
+    observer: Arc<crate::claude_code::Observer>,
+    claude_dir: &Path,
+    credential: crate::claude_code::CliCredential,
+) -> anyhow::Result<crate::claude_code::Process> {
+    let session = observer.session_id.clone();
+    let private = observer.spec.incognito;
+    let record = if private {
+        Some(observer.journal.incognito_dir(&session).context("incognito session has closed")?.join("processes"))
+    } else if !credential.token.is_empty() {
+        Some(claude_dir.to_owned())
+    } else {
+        None
+    };
+    let held = claude_dir.join("held");
+    let mut process = crate::claude_code::Process::spawn_with(
+        bin,
+        launch,
+        resume,
+        cwd,
+        model,
+        stdin.clone(),
+        registration,
+        Some(observer),
+        Some((&held, &session)),
+        credential,
+    )?;
+    if let Some(dir) = record {
+        process.record_in(&dir).await?;
+    }
+    Ok(process)
 }
 
 /// Runs a Claude Code turn on the session's process (docs/background.md
@@ -9046,6 +9090,7 @@ async fn claude_turn(
     inbox: &Arc<Mutex<Inbox>>,
     sink: &Arc<dyn EventSink>,
     cancel: &CancellationToken,
+    find_cli: &(dyn Fn() -> Option<PathBuf> + Send + Sync),
 ) -> anyhow::Result<Option<crate::claude_code::Process>> {
     use crate::claude_code::Process;
     let journal = observer.journal.clone();
@@ -9082,18 +9127,29 @@ async fn claude_turn(
     let mut restarted = false;
     let mut promoted = false;
     let mut admission = None;
+    let mut credential = if process.as_ref().is_none_or(|p| p.trim_quiet()) && observer.link.is_connected() {
+        Some(observer.cli_credential().await)
+    } else {
+        None
+    };
     // Read only while the runtime is held; writing is forbidden until its
     // entire process group is confirmed absent. Missing/unknown transcripts
     // simply defer maintenance, never the user's next turn.
     let private = observer.spec.incognito;
     let trim_path = if private { None } else { process.as_ref().zip(trim.as_ref()).and_then(|(p, trim)| trim.candidate(p, cwd)) };
     let worth_trimming = trim_path.is_some();
-    if let Some(p) = process.take_if(|p| !private && (p.replacement_ready(&launch) || (worth_trimming && p.trim_quiet()))) {
+    if let Some(p) = process.take_if(|p| {
+        p.trim_quiet() && credential.as_ref().is_some_and(|c| c.as_ref().is_ok_and(|c| !p.uses_credential(c)))
+            || (credential.as_ref().is_none_or(Result::is_ok)
+                && (credential.is_some() || p.credential_revision().is_empty())
+                && !private
+                && (p.replacement_ready(&launch) || (worth_trimming && p.trim_quiet())))
+    }) {
         // A reset initializes non-held until its branch is confirmed. Promote
         // that quiet process to restart-surviving transport on its next turn;
         // this alone is not a settings/worker change to announce.
-        restarted = p.launch() != &launch;
-        promoted = !p.is_held();
+        restarted = !private && p.launch() != &launch;
+        promoted = !private && !p.is_held();
         if let Err(e) = p.close_for_replacement().await {
             retirement(e).await?;
             admission = crate::claude_code::replacement_admission(&journal, session, cancel).await?;
@@ -9136,36 +9192,34 @@ async fn claude_turn(
         sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
         Ok(None)
     };
+    if credential.as_ref().is_some_and(Result::is_err) {
+        failed("Could not check Claude Code credentials with the head; try again when it is reachable.".into()).await?;
+        return Ok(process);
+    }
     let (mut p, bin) = match process {
         Some(p) => (p, None),
         None => {
-            let Some(bin) = crate::claude_code::find_claude() else {
+            let Some(bin) = find_cli() else {
                 return failed("Claude Code (`claude`) is not installed on this worker, or not on its PATH. Install it and sign in with `claude auth login`, or set C6_CLAUDE_BIN.".into()).await;
             };
             // Held: it goes on if this worker restarts, and the next one
             // takes it up (docs/restarts.md §3).
-            match Process::spawn_held(
-                &claude_dir.join("held"),
-                session,
+            let credential = credential.take().transpose()?.unwrap_or_default();
+            match spawn_claude_turn_process(
                 &bin,
                 launch.clone(),
                 conversation.resume || promoted,
                 cwd,
                 model,
-                stdin.clone(),
+                stdin,
                 register(),
-                Some(observer.clone()),
-            ) {
-                Ok(mut p) => {
-                    if private {
-                        let dir = journal.incognito_dir(session).context("incognito session has closed")?;
-                        if let Err(e) = p.record_in(&dir.join("processes")).await {
-                            drop(p);
-                            return failed(format!("failed to track incognito Claude Code: {e}")).await;
-                        }
-                    }
-                    (p, Some(bin))
-                }
+                observer.clone(),
+                claude_dir,
+                credential,
+            )
+            .await
+            {
+                Ok(p) => (p, Some(bin)),
                 Err(e) => return failed(format!("failed to start Claude Code: {e}")).await,
             }
         }
@@ -9190,6 +9244,7 @@ async fn claude_turn(
     }
     let preamble = (p.needs_preamble() || (promoted && !conversation.resume)).then_some(conversation.preamble.as_deref()).flatten();
     let mut end = p.turn_admitted(turn, inputs.clone(), false, preamble, model, sink, &feed, &more, cancel, admission).await?;
+    let mut retry_resume = conversation.resume || promoted;
     if end.no_conversation && journal.ownership(session).await?.0 != 0 {
         // A transferred conversation was positively copied before adoption.
         // Falling back to --session-id would silently discard its native
@@ -9204,6 +9259,7 @@ async fn claude_turn(
     if end.no_conversation
         && let Some(bin) = &bin
     {
+        retry_resume = false;
         // The initial inputs already have User/TurnStarted receipts and are
         // replayed below with opened=true. Only unrecorded joining inputs
         // return to the inbox, before fallible cleanup can consume Process.
@@ -9219,18 +9275,13 @@ async fn claude_turn(
         } else {
             None
         };
-        p = match Process::spawn_held(
-            &claude_dir.join("held"),
-            session,
-            bin,
-            launch,
-            false,
-            cwd,
-            model,
-            stdin.clone(),
-            register(),
-            Some(observer.clone()),
-        ) {
+        let next_credential = if observer.link.is_connected() { observer.cli_credential().await } else { Ok(Default::default()) };
+        let next = next_credential.ok();
+        let spawn = async {
+            let next = next.context("Could not check Claude Code credentials with the head")?;
+            spawn_claude_turn_process(bin, launch.clone(), false, cwd, model, stdin, register(), observer.clone(), claude_dir, next).await
+        };
+        p = match spawn.await {
             Ok(p) => p,
             Err(e) => {
                 sink.append(session_event::Kind::Error(ErrorEvent { message: format!("failed to start Claude Code: {e}") })).await?;
@@ -9239,7 +9290,9 @@ async fn claude_turn(
             }
         };
         p.set_turn_cancel(cancel);
-        end = p.turn_admitted(turn, inputs, true, conversation.preamble.as_deref(), model, sink, &feed, &more, cancel, admission).await?;
+        end = p
+            .turn_admitted(turn, inputs.clone(), true, conversation.preamble.as_deref(), model, sink, &feed, &more, cancel, admission)
+            .await?;
         if end.no_conversation {
             sink.append(session_event::Kind::Error(ErrorEvent {
                 message: "Claude Code could not find or create this conversation.".into(),
@@ -9247,6 +9300,80 @@ async fn claude_turn(
             .await?;
             sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
         }
+    }
+    if end.auth_failed {
+        let mut failed_revision = p.credential_revision().to_owned();
+        inbox.lock().unwrap().requeue(p.take_unsent());
+        if let Err(e) = p.close_for_replacement().await {
+            retirement(e).await?;
+        }
+
+        // Keep the original turn and its input receipts. The fresh grant is
+        // deliberately another CLI request, not a provider OAuth refresh.
+        let retry = if cancel.is_cancelled() || inputs.is_empty() {
+            None
+        } else if observer.link.is_connected() {
+            observer.cli_credential().await.ok()
+        } else if failed_revision.is_empty() {
+            Some(Default::default())
+        } else {
+            None
+        };
+        if let Some(credential) = retry
+            && let Some(bin) = find_cli()
+            && let Some(admission) = crate::claude_code::replacement_admission(&journal, session, cancel).await?
+            && let Ok(mut replacement) = spawn_claude_turn_process(
+                &bin,
+                launch,
+                retry_resume,
+                cwd,
+                model,
+                stdin,
+                register(),
+                observer.clone(),
+                claude_dir,
+                credential,
+            )
+            .await
+        {
+            replacement.set_turn_cancel(cancel);
+            failed_revision = replacement.credential_revision().to_owned();
+            let retry_preamble = replacement.needs_preamble().then_some(conversation.preamble.as_deref()).flatten();
+            end = replacement.turn_admitted(turn, inputs, true, retry_preamble, model, sink, &feed, &more, cancel, Some(admission)).await?;
+            if end.auth_failed {
+                inbox.lock().unwrap().requeue(replacement.take_unsent());
+                if let Err(e) = replacement.close_for_replacement().await {
+                    retirement(e).await?;
+                }
+            } else if !end.no_conversation {
+                p = replacement;
+                if end.reason == Some(TurnEndReason::Completed) {
+                    observer.report_auth(failed_revision, true).await;
+                }
+                if end.alive {
+                    return Ok(Some(p));
+                }
+                inbox.lock().unwrap().requeue(p.take_unsent());
+                return Ok(None);
+            }
+        }
+        let interrupted = cancel.is_cancelled();
+        if !interrupted {
+            observer.report_auth(failed_revision, false).await;
+            let user = crate::claude_code::effective_os_user();
+            sink.append(session_event::Kind::Error(ErrorEvent {
+                message: format!("Claude Code needs login on this worker (OS user `{user}`). Renew this connection's CLI token or run `claude auth login` as that user."),
+            })).await?;
+        }
+        sink.append(session_event::Kind::TurnEnded(TurnEnded {
+            turn,
+            reason: if interrupted { TurnEndReason::Interrupted } else { TurnEndReason::Error } as i32,
+        }))
+        .await?;
+        return Ok(None);
+    }
+    if end.reason == Some(TurnEndReason::Completed) {
+        observer.report_auth(p.credential_revision().to_owned(), true).await;
     }
     if idle_input.is_some() && end.reason == Some(TurnEndReason::Completed) {
         sink.append(session_event::Kind::Notice(c6_proto::Notice {
@@ -9600,6 +9727,9 @@ async fn fetch_secrets(link: &HeadLink, session_id: &str, names: &[String]) -> (
     let mut values = Vec::new();
     let mut errors = Vec::new();
     for name in names {
+        if name == crate::claude_code::OAUTH_ENV {
+            continue;
+        }
         match link.session_credential(session_id, &format!("secret:{name}@{session_id}")).await {
             Ok(g) => values.push((name.clone(), g.bearer)),
             Err(e) => errors.push(format!("{name}: {e:#}")),
@@ -16080,6 +16210,115 @@ mod handoff_tests {
     use c6_proto::{AssistantMessage, ContentBlock, Handoff, TurnStarted, Usage, UserMessage, content_block};
 
     use super::*;
+
+    #[tokio::test]
+    async fn claude_auth_retries_the_same_turn_once_and_only_reports_the_final_outcome() {
+        use crate::claude_code::{ClaudeConversation, Launch, Observer, Stdin};
+
+        #[derive(Default)]
+        struct Head {
+            fetches: std::sync::atomic::AtomicUsize,
+            reports: Mutex<Vec<c6_proto::ClaudeAuthReport>>,
+            recovery: bool,
+        }
+        #[async_trait]
+        impl crate::link::LocalHead for Head {
+            async fn call(&self, _: &str, _: serde_json::Value) -> Result<serde_json::Value, String> {
+                Err("unexpected head call".into())
+            }
+            async fn credential(&self, _: &str) -> c6_proto::CredentialGrant {
+                panic!("the CLI never uses a generic grant")
+            }
+            async fn claude_credential(&self, session: &str, connection: &str) -> c6_proto::CredentialGrant {
+                assert_eq!((session, connection), ("session", "test-connection"));
+                let index = self.fetches.fetch_add(1, Ordering::SeqCst);
+                c6_proto::CredentialGrant {
+                    claude_oauth_token: if index != 0 && self.recovery { "synthetic-fresh" } else { "synthetic-stale" }.into(),
+                    claude_credential_revision: format!("revision-{index}"),
+                    ..Default::default()
+                }
+            }
+            async fn claude_auth(&self, report: c6_proto::ClaudeAuthReport) {
+                self.reports.lock().unwrap().push(report);
+            }
+        }
+
+        for recovery in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+            let head = Arc::new(Head { recovery, ..Default::default() });
+            let link = Arc::new(HeadLink::local(head.clone()));
+            let spec = CreateSession { model: Some(model("test-connection", "opus", "claude_code")), ..Default::default() };
+            let started = SessionStarted { tool_profile: crate::claude_code::PROFILE.into(), ..Default::default() };
+            journal.create_session("session", &spec, &ev(1, session_event::Kind::Started(started.clone()))).await.unwrap();
+            let observer = Arc::new(Observer {
+                tools: Arc::new(SessionTools::new(dir.path().to_owned())),
+                journal: journal.clone(),
+                link: link.clone(),
+                session_id: "session".into(),
+                ownership_epoch: 0,
+                spec,
+                started,
+            });
+            let bin = crate::claude_code::tests::script(
+                dir.path(),
+                "retry-cli",
+                r#"#!/bin/sh
+IFS= read -r _ || exit 2
+case "$CLAUDE_CODE_OAUTH_TOKEN" in
+  synthetic-fresh) printf '%s\n' '{"type":"result","subtype":"success","is_error":false}' ;;
+  synthetic-stale) printf '%s\n' '{"type":"result","is_error":true,"result":"Not logged in"}' ;;
+  *) exit 3 ;;
+esac
+while IFS= read -r _; do :; done
+"#,
+            );
+            let conversation = ClaudeConversation { id: "native-conversation".into(), resume: false, preamble: None };
+            let launch = Launch { conversation: conversation.id.clone(), ..Default::default() };
+            let inbox = Arc::new(Mutex::new(Inbox::default()));
+            inbox.lock().unwrap().push(PendingInput { command_id: "one-input".into(), text: "hello".into(), ..Default::default() }, None);
+            let sink: Arc<dyn EventSink> = Arc::new(Writer::new("session".into(), journal.clone(), link, 2));
+            let stdin = Stdin::default();
+            let result = c6_testkit::within(
+                "one native auth retry",
+                claude_turn(
+                    "session",
+                    1,
+                    None,
+                    &conversation,
+                    None,
+                    false,
+                    launch,
+                    dir.path(),
+                    "opus",
+                    &stdin,
+                    &|| None,
+                    observer,
+                    &dir.path().join("claude"),
+                    &inbox,
+                    &sink,
+                    &CancellationToken::new(),
+                    &|| Some(bin.clone()),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_some(), recovery);
+            if let Some(p) = result {
+                p.stop().await;
+            }
+            assert_eq!(head.fetches.load(Ordering::SeqCst), 2);
+            let reports = head.reports.lock().unwrap().clone();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].success, recovery);
+            assert_eq!(reports[0].credential_revision, "revision-1");
+            let (_, events) = journal.load_session("session").await.unwrap().unwrap();
+            assert_eq!(events.iter().filter(|e| matches!(e.kind, Some(session_event::Kind::User(_)))).count(), 1);
+            assert_eq!(events.iter().filter(|e| matches!(e.kind, Some(session_event::Kind::TurnStarted(_)))).count(), 1);
+            assert_eq!(events.iter().filter(|e| matches!(e.kind, Some(session_event::Kind::TurnEnded(_)))).count(), 1);
+            assert_eq!(events.iter().filter(|e| matches!(e.kind, Some(session_event::Kind::Error(_)))).count(), usize::from(!recovery));
+        }
+    }
 
     fn ev(seq: u64, kind: session_event::Kind) -> SessionEvent {
         SessionEvent { seq, ts_ms: 0, kind: Some(kind) }
