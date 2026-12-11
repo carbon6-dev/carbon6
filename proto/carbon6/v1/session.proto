@@ -1063,6 +1063,8 @@ message CredentialRequest {
   string session_id = 4;
   // The worker knows not to cache alias grants across model calls.
   bool supports_alias = 5;
+  // Dedicated request from the session's native Claude CLI launcher.
+  bool claude_cli = 6;
 }
 
 message CredentialGrant {
@@ -1082,4 +1084,16 @@ message CredentialGrant {
   bool is_alias = 11;
   string resolved_connection_name = 12;
   string alias_connection_name = 13;
+  // Process environment only, never a generic model bearer or tool secret.
+  string claude_oauth_token = 14;
+  string claude_credential_revision = 15;
+}
+
+// Best-effort report, not a durable session event. No CLI output or secret.
+message ClaudeAuthReport {
+  string session_id = 1;
+  string connection_id = 2;
+  string os_user = 3;
+  bool success = 4;
+  string credential_revision = 5;
 }

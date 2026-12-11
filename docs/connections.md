@@ -31,6 +31,24 @@ PATCH, omitting it or sending `null` leaves it unchanged; `""` clears it.
 The token is encrypted at rest and never returned. Connection responses indicate
 a configured token with `has_oauth_token: true`.
 
+The head sends the token to the Claude Code CLI for the session, including on
+other workers and in incognito sessions. Incognito sessions on Linux can sign
+in without saving credentials in their temporary Claude configuration. The
+head also uses the token for calls it runs itself, such as Ask, watchers, and
+work notes. With no token set, Claude Code uses the sign-in available to the
+service user on the machine running it.
+
+To rotate a token, save the replacement on the same connection. New processes
+use it immediately. An existing session takes it up at a quiet point between
+turns by restarting and resuming Claude Code rather than interrupting a turn.
+
+If Claude Code rejects authentication, carbon6 restarts the CLI and retries
+the turn once. If authentication still fails, the connection needs login.
+Carbon6 notifies you once for that failure and pauses background calls on the
+connection. Set or replace the token, or run `claude auth login` as the service
+user on the machine named in the notification and use **Retry authentication**
+in connection settings. A successful call clears the needs-login state.
+
 ## Manually switched aliases
 
 An **Alias** is a stable connection name pointing to one real connection. Use

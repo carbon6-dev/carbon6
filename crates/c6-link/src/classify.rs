@@ -11,7 +11,7 @@ impl Message for WorkerMsg {
         match &self.msg {
             None | Some(Msg::Hello(_) | Msg::Ping(_) | Msg::CredentialRequest(_) | Msg::Credit(_) | Msg::ControlOpen(_)) => Class::Control,
             Some(Msg::HeadCall(c)) if c6_proto::is_control_call(&c.method) => Class::Control,
-            Some(Msg::HeadCall(_) | Msg::RpcResponse(_) | Msg::SpecPull(_)) => Class::Interactive,
+            Some(Msg::HeadCall(_) | Msg::RpcResponse(_) | Msg::SpecPull(_) | Msg::ClaudeAuth(_)) => Class::Interactive,
             // Streamed output shares its session's flow with the events that
             // record it: the last delta must never arrive after its message.
             Some(Msg::Events(_) | Msg::Ephemeral(_) | Msg::Rejected(_)) => Class::Durable,
@@ -28,6 +28,7 @@ impl Message for WorkerMsg {
             Some(Msg::Ephemeral(e)) => e.session_id.clone(),
             Some(Msg::Rejected(r)) => r.session_id.clone(),
             Some(Msg::SpecPull(p)) => p.session_id.clone(),
+            Some(Msg::ClaudeAuth(r)) => r.session_id.clone(),
             // Replies keep one order: a caller may depend on it.
             Some(Msg::RpcResponse(_)) => "rpc".into(),
             Some(Msg::HeadCall(_)) => "call".into(),

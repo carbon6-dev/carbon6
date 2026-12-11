@@ -480,3 +480,11 @@ carbon6.v1.TaskNotice 6 string task_id
 carbon6.v1.TaskNotice 7 string wait_command_id
 carbon6.v1.SessionCommand 27 CloseIncognito close_incognito
 carbon6.v1.CreateSession 67 bool incognito
+carbon6.v1.CredentialRequest 6 bool claude_cli
+carbon6.v1.CredentialGrant 14 string claude_oauth_token
+carbon6.v1.CredentialGrant 15 string claude_credential_revision
+carbon6.v1.ClaudeAuthReport 1 string session_id
+carbon6.v1.ClaudeAuthReport 2 string connection_id
+carbon6.v1.ClaudeAuthReport 3 string os_user
+carbon6.v1.ClaudeAuthReport 4 bool success
+carbon6.v1.ClaudeAuthReport 5 string credential_revision

@@ -115,6 +115,7 @@ message WorkerMsg {
     ControlOpen control_open = 12;
     // A session's current derived configuration, if it changed (§5.3).
     SpecPull spec_pull = 13;
+    ClaudeAuthReport claude_auth = 14;
   }
 }
 

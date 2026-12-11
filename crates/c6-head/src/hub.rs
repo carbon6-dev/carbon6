@@ -635,6 +635,7 @@ async fn ordered_work(
                 }
             }
             Some(worker_msg::Msg::Ephemeral(ev)) => sessions::on_ephemeral(&st, worker_id, ev).await,
+            Some(worker_msg::Msg::ClaudeAuth(report)) => sessions::on_claude_auth(&st, worker_id, report).await,
             Some(worker_msg::Msg::Rejected(r)) => {
                 // Rejection can enqueue a Restore and fire triggers. Do not
                 // replay the handler, which is not one atomic operation.

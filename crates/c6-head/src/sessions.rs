@@ -4481,10 +4481,20 @@ pub(crate) async fn may_use_connection(st: &HeadState, s: &SessionRow, conn: &cr
         return Err("no live session".into());
     }
     let root = s.root_id.as_deref().unwrap_or(&s.id);
-    let used = connections_used(st, root).await.map_err(|e| {
-        warn!(session = %s.id, "connections of session: {e:#}");
-        "internal error".to_owned()
-    })?;
+    let used = if s.incognito {
+        st.store
+            .incognito
+            .rows()
+            .into_iter()
+            .filter(|row| row.id == root || row.root_id.as_deref() == Some(root))
+            .map(|row| row.connection_id)
+            .collect()
+    } else {
+        connections_used(st, root).await.map_err(|e| {
+            warn!(session = %s.id, "connections of session: {e:#}");
+            "internal error".to_owned()
+        })?
+    };
     if !crate::realms::available(&conn.realms, &s.realm) {
         return Err(format!("the connection {} is not available to realm {}", conn.name, s.realm));
     }
@@ -4544,6 +4554,11 @@ pub(crate) async fn head_credential(st: &HeadState, realm: &str, connection_id: 
     credential_in(st, None, "head", Some(realm), req).await
 }
 
+pub(crate) async fn head_claude_credential(st: &HeadState, realm: &str, connection_id: &str) -> CredentialGrant {
+    let req = CredentialRequest { connection_id: connection_id.to_owned(), claude_cli: true, ..Default::default() };
+    credential_in(st, None, "head", Some(realm), req).await
+}
+
 async fn credential_in(
     st: &HeadState,
     worker_id: Option<WorkerId>,
@@ -4553,6 +4568,9 @@ async fn credential_in(
 ) -> CredentialGrant {
     let mut grant = CredentialGrant { request_id: req.request_id, connection_id: req.connection_id.clone(), ..Default::default() };
     if let Some(name) = req.connection_id.strip_prefix("secret:") {
+        if req.claude_cli {
+            return refused(grant, worker_name, &req.session_id, "not a Claude Code connection");
+        }
         let Some(worker_id) = worker_id else {
             grant.error = "secrets are for workers' sessions".into();
             return grant;
@@ -4569,6 +4587,9 @@ async fn credential_in(
         }
     };
     let conn = resolved.row;
+    if req.claude_cli && conn.kind != "claude_code" {
+        return refused(grant, worker_name, &req.session_id, "not a Claude Code connection");
+    }
     let provider_id = resolved.resolved_connection_id.as_deref().unwrap_or(&conn.id);
     if worker_id.is_some() && resolved.resolved_connection_id.is_some() && !req.supports_alias {
         return refused(grant, worker_name, &req.session_id, "update this worker to use connection aliases");
@@ -4581,6 +4602,9 @@ async fn credential_in(
     // A pool's calls are spread in the head (pools.rs): it has no credentials.
     if conn.kind == crate::pools::KIND {
         return refused(grant, worker_name, &req.session_id, format!("{} is a pool, which only what runs in the head uses", conn.name));
+    }
+    if req.claude_cli && worker_id.is_some() && req.session_id.is_empty() {
+        return refused(grant, worker_name, &req.session_id, "a Claude CLI credential requires a session");
     }
     let authorized = if let Some(w) = worker_id {
         let asked = if req.session_id.is_empty() {
@@ -4624,6 +4648,17 @@ async fn credential_in(
                 grant.error = format!("ChatGPT sign-in needs attention: {e}");
             }
         }
+    } else if conn.kind == "claude_code" {
+        if req.claude_cli {
+            let Ok(ciphertext) = st.store.claude_code_oauth_token(&conn.id).await else {
+                return refused(grant, worker_name, &req.session_id, "Claude Code credential unavailable");
+            };
+            let Ok(token) = ciphertext.as_deref().map(|k| st.secrets.decrypt(k)).transpose() else {
+                return refused(grant, worker_name, &req.session_id, "Claude Code credential unavailable");
+            };
+            grant.claude_oauth_token = token.unwrap_or_default();
+            grant.claude_credential_revision = claude_credential_revision(ciphertext.as_deref());
+        }
     } else {
         match conn.api_key.as_deref().map(|k| st.secrets.decrypt(k)).transpose() {
             Ok(k) => grant.bearer = k.unwrap_or_default(),
@@ -4646,6 +4681,48 @@ async fn credential_in(
         info!(worker = %worker_name, session = %req.session_id, root = %root, request_id = req.request_id, connection = %conn.id, "credentials given");
     }
     grant
+}
+
+pub(crate) fn claude_credential_revision(ciphertext: Option<&[u8]>) -> String {
+    use sha2::Digest as _;
+    // Use randomized ciphertext rather than a digest of the secret. No key
+    // material crosses the wire in auth reports, and replacing a credential
+    // invalidates reports from any processes still on the previous grant.
+    hex::encode(sha2::Sha256::digest(ciphertext.unwrap_or_default()))
+}
+
+pub(crate) async fn on_claude_auth(st: &HeadState, worker_id: WorkerId, report: c6_proto::ClaudeAuthReport) {
+    if report.credential_revision.len() != 64 || report.session_id.len() > 256 || report.connection_id.len() > 256 {
+        return;
+    }
+    let Ok(s) = live_session(st, worker_id, &report.session_id).await else { return };
+    let Ok(Some(conn)) = st.store.connection(&report.connection_id).await else { return };
+    if conn.kind != "claude_code" || may_use_connection(st, &s, &conn).await.is_err() {
+        return;
+    }
+    let Ok(Some(worker)) = st.store.worker(worker_id).await else { return };
+    if worker.revoked_at.is_some() || !worker_may_use(st, worker_id, &conn.realms).await {
+        return;
+    }
+    let Ok(ciphertext) = st.store.claude_code_oauth_token(&conn.id).await else { return };
+    if report.credential_revision != claude_credential_revision(ciphertext.as_deref()) {
+        return;
+    }
+    // This value is an OS identity, not CLI text. Do not relay arbitrary
+    // diagnostics from a worker into an operator-facing notification.
+    let user = report.os_user.as_str();
+    let user = if !user.is_empty()
+        && user.len() <= 64
+        && !user.starts_with("sk-ant-")
+        && user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+    {
+        user
+    } else {
+        "the worker service user"
+    };
+    use crate::claude_auth::Outcome;
+    let outcome = if report.success { Outcome::Accepted } else { Outcome::Rejected };
+    crate::claude_auth::record(st, &conn.id, &report.credential_revision, outcome, &s.realm, &worker.name, user).await;
 }
 
 /// Whether a worker serves a realm a connection kept to `connection_realms`
@@ -4881,6 +4958,68 @@ mod input_compatibility_tests {
         let policy: api::KeepWarmSettings = serde_json::from_str(spec.keep_warm_json.as_deref().unwrap()).unwrap();
         assert!(!policy.enabled);
         assert_eq!(policy.disabled_connections, ["local"]);
+    }
+
+    #[tokio::test]
+    async fn claude_token_grants_are_scoped_to_the_cli_session_and_realm() {
+        const OAUTH: &str = "sk-ant-oat01-EXAMPLE";
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        assign_worker(st, worker).await;
+        let row = st.store.session("session").await.unwrap().unwrap();
+        let realms = serde_json::to_string(&[row.realm.as_str()]).unwrap();
+        sqlx::query("UPDATE connections SET realms=? WHERE id=?")
+            .bind(&realms)
+            .bind(&row.connection_id)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let ciphertext = st.secrets.encrypt(OAUTH).unwrap();
+        sqlx::query("INSERT INTO claude_code_oauth_tokens (connection_id, ciphertext) VALUES (?, ?)")
+            .bind(&row.connection_id)
+            .bind(&ciphertext)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let req = CredentialRequest {
+            connection_id: row.connection_id.clone(),
+            session_id: row.id.clone(),
+            claude_cli: true,
+            ..Default::default()
+        };
+        let grant = credential(st, worker, req.clone()).await;
+        assert!(grant.error.is_empty());
+        assert!(grant.claude_oauth_token == OAUTH);
+        assert!(grant.bearer.is_empty());
+        assert!(!grant.claude_credential_revision.is_empty());
+        let generic = credential(st, worker, CredentialRequest { claude_cli: false, ..req.clone() }).await;
+        assert!(generic.error.is_empty());
+        assert!(generic.claude_oauth_token.is_empty() && generic.bearer.is_empty());
+        let missing_session = credential(st, worker, CredentialRequest { session_id: String::new(), ..req.clone() }).await;
+        assert!(!missing_session.error.is_empty() && missing_session.claude_oauth_token.is_empty());
+        let wrong_worker = credential(st, WorkerId::new(), req.clone()).await;
+        assert!(!wrong_worker.error.is_empty() && wrong_worker.claude_oauth_token.is_empty());
+        let head_grant = head_claude_credential(st, &row.realm, &row.connection_id).await;
+        assert!(head_grant.claude_oauth_token == OAUTH);
+        assert!(head_credential(st, &row.realm, &row.connection_id).await.claude_oauth_token.is_empty());
+        let other_realm = head_claude_credential(st, "test-forbidden-realm", &row.connection_id).await;
+        assert!(!other_realm.error.is_empty() && other_realm.claude_oauth_token.is_empty());
+        let mut private = row.clone();
+        private.id = "private-example".into();
+        private.incognito = true;
+        st.store.incognito.insert(private.clone());
+        let private_grant = credential(st, worker, CredentialRequest { session_id: private.id, ..req.clone() }).await;
+        assert!(private_grant.error.is_empty() && private_grant.claude_oauth_token == OAUTH);
+        sqlx::query("DELETE FROM claude_code_oauth_tokens WHERE connection_id=?")
+            .bind(&row.connection_id)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let cleared = credential(st, worker, req).await;
+        assert!(cleared.error.is_empty() && cleared.claude_oauth_token.is_empty());
+        assert_ne!(cleared.claude_credential_revision, grant.claude_credential_revision);
+        head.shutdown().await.unwrap();
     }
 
     #[tokio::test]
