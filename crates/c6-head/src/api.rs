@@ -32,6 +32,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/connections", get(list_connections).post(create_connection))
         .route("/api/v1/connections/test", post(test_connection))
         .route("/api/v1/connections/{id}", delete(delete_connection).patch(update_connection))
+        .route("/api/v1/connections/{id}/claude-auth", get(claude_connection_needs_login).post(retry_claude_connection_auth))
         .route("/api/v1/connections/{id}/alias/switch", post(switch_connection_alias))
         .route("/api/v1/connections/{id}/alias/history", get(connection_alias_history))
         .route("/api/v1/connections/{id}/models", get(connection_models))
@@ -965,6 +966,24 @@ async fn update_connection(
         Some(alias) => alias_view(&st, view, alias).await?,
         None => view,
     }))
+}
+
+async fn require_claude_connection(st: &HeadState, id: &str) -> ApiResult<()> {
+    if st.store.connection(id).await?.is_none_or(|c| c.kind != "claude_code") {
+        return Err(crate::not_found("no such Claude Code connection").into());
+    }
+    Ok(())
+}
+
+async fn claude_connection_needs_login(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<Json<bool>> {
+    require_claude_connection(&st, &id).await?;
+    Ok(Json(!crate::claude_auth::status(&st, &id).await?.is_empty()))
+}
+
+async fn retry_claude_connection_auth(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    require_claude_connection(&st, &id).await?;
+    crate::claude_auth::clear(&st, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn switch_connection_alias(
@@ -4711,7 +4730,9 @@ fn refreshes_session_specs(method: &axum::http::Method, path: &str) -> bool {
     if !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
         return false;
     }
-    if matches!(path, "/api/v1/connections/test" | "/api/v1/installs/plan" | "/api/v1/settings/channels/test") {
+    if matches!(path, "/api/v1/connections/test" | "/api/v1/installs/plan" | "/api/v1/settings/channels/test")
+        || path.strip_prefix("/api/v1/connections/").is_some_and(|tail| tail.ends_with("/claude-auth"))
+    {
         return false;
     }
     if path.starts_with("/api/v1/settings/") {
@@ -6191,6 +6212,59 @@ async fn decision_discussion_session(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn claude_auth_routes_report_and_reset_only_one_connection_without_credentials() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let app = router(head.state.clone());
+        let pool = &head.state.store.pool;
+        sqlx::query("INSERT INTO connections (id, name, kind, base_url, created_at) VALUES ('other', 'Other fixture', 'claude_code', '', 0)")
+            .execute(pool)
+            .await
+            .unwrap();
+        for id in ["cc", "other"] {
+            sqlx::query(
+                "INSERT INTO claude_code_auth_failures \
+                 (connection_id, credential_revision, worker, os_user, rejected_at_ms) VALUES (?, ?, '', '', 42)",
+            )
+            .bind(id)
+            .bind(crate::sessions::claude_credential_revision(None))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let call = |method, id, realm_scoped| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(format!("/api/v1/connections/{id}/claude-auth"))
+                    .body(Body::empty())
+                    .unwrap();
+                if realm_scoped {
+                    req.extensions_mut().insert(crate::assistant::InternalCall { caller: Caller::in_realm("home") });
+                }
+                let res = app.oneshot(req).await.unwrap();
+                (res.status(), to_bytes(res.into_body(), 1024).await.unwrap())
+            }
+        };
+        for method in ["GET", "POST"] {
+            assert_eq!(call(method, "cc", true).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(call(method, "api", false).await.0, StatusCode::NOT_FOUND);
+        }
+        let (status, body) = call("GET", "cc", false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), b"true");
+        let (status, body) = call("POST", "cc", false).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(body.is_empty());
+        assert_eq!(call("GET", "cc", false).await.1.as_ref(), b"false");
+        assert_eq!(call("GET", "other", false).await.1.as_ref(), b"true");
+    }
 
     #[tokio::test]
     async fn claude_code_oauth_token_is_write_only_and_can_be_rotated_or_cleared() {

@@ -637,6 +637,14 @@ pub async fn delete_connection(id: String) -> Result<(), String> {
     empty(Request::delete(&format!("/api/v1/connections/{id}")).send().await).await
 }
 
+pub fn claude_connection_needs_login(id: &str) -> LocalBoxFuture<'static, Result<bool, String>> {
+    get_json(format!("/api/v1/connections/{id}/claude-auth"))
+}
+
+pub async fn retry_claude_connection_auth(id: &str) -> Result<(), String> {
+    empty(Request::post(&format!("/api/v1/connections/{id}/claude-auth")).send().await).await
+}
+
 pub fn models(connection_id: String) -> LocalBoxFuture<'static, Result<Vec<String>, String>> {
     get_json(format!("/api/v1/connections/{connection_id}/models"))
 }

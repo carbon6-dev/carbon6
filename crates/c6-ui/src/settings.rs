@@ -2164,6 +2164,45 @@ fn claude_code_token_field(value: RwSignal<String>, placeholder: &'static str) -
 }
 
 #[inline(never)]
+fn claude_code_auth_status(id: String, error: RwSignal<Option<String>>) -> AnyView {
+    let needs_login = RwSignal::new(false);
+    let status = api::claude_connection_needs_login(&id);
+    spawn_local(async move {
+        if let Ok(paused) = status.await {
+            needs_login.set(paused);
+        }
+    });
+    let pending = RwSignal::new(false);
+    let retry = connection_button(
+        BUTTON_QUIET.into(),
+        Some("After fixing sign-in, let the next call try again"),
+        Signal::stored("Retry authentication"),
+        needs_login.into(),
+        pending.into(),
+        Callback::new(move |_| {
+            let id = id.clone();
+            pending.set(true);
+            spawn_local(async move {
+                match api::retry_claude_connection_auth(&id).await {
+                    Ok(()) => {
+                        needs_login.set(false);
+                        error.set(None);
+                    }
+                    Err(e) => error.set(Some(e)),
+                }
+                pending.set(false);
+            });
+        }),
+    );
+    view! {
+        <div class="flex items-center gap-2 text-xs" hidden=move || !needs_login.get()>
+            <span class="text-red-600 dark:text-red-400">"Needs login"</span>
+            {retry}
+        </div>
+    }.into_any()
+}
+
+#[inline(never)]
 fn connection_error(error: RwSignal<Option<String>>) -> AnyView {
     (move || error.get().map(|e| view! { <ErrorBox message=e /> })).into_any()
 }
@@ -2537,6 +2576,7 @@ fn ConnectionRow(
                     {match (c.kind.as_str(), c.has_api_key) { ("alias" | "chatgpt" | "claude_code" | "pool", _) => "", (_, true) => " · key set", _ => " · no key" }}
                     {claude_code.then_some(if has_oauth_token { " · token set" } else { " · worker sign-in" })}
                 </div>
+                {claude_code.then(|| claude_code_auth_status(c.id.clone(), error))}
                 {
                     let id = c.id.clone();
                     move || crate::quota::of(&id).map(|q| view! { <div class="mt-1"><crate::quota::QuotaBars q /></div> })

@@ -31,6 +31,13 @@ PATCH, omitting it or sending `null` leaves it unchanged; `""` clears it.
 The token is encrypted at rest and never returned. Connection responses indicate
 a configured token with `has_oauth_token: true`.
 
+If Claude Code rejects the credential, its connection shows **Needs login**.
+Replace the token or fix the worker's own sign-in, then use **Retry authentication**
+if the connection is still paused. Retry only clears the pause; the next
+normal call actually tries to sign in. The admin operations
+`connections.claude_auth.status` and `connections.claude_auth.retry` expose
+the same check and reset.
+
 The head sends the token to the Claude Code CLI for the session, including on
 other workers and in incognito sessions. Incognito sessions on Linux can sign
 in without saving credentials in their temporary Claude configuration. The
