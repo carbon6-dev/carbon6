@@ -1229,12 +1229,18 @@ mod tests {
         parent.id = "private-parent".into();
         parent.incognito = true;
         parent.realm = "private-realm".into();
+        parent.created_at = c6_core::now_ms();
+        parent.updated_at = parent.created_at;
         let mut child = parent.clone();
         child.id = "private-child".into();
         child.parent_id = Some(parent.id.clone());
         child.parent_call_id = Some("call".into());
         st.store.incognito.insert(parent.clone());
         st.store.incognito.insert(child.clone());
+        // Exercise the same sweep that may run concurrently on the head: this
+        // live fixture must not look idle since the Unix epoch.
+        crate::incognito::sweep(st, c6_core::now_ms()).await;
+        assert!(st.store.incognito.contains(&parent.id));
 
         let args = json!({"session_id": parent.id, "to": child.id});
         assert_eq!(for_session(st, &parent, "continue", &args).await.unwrap()["unarchived"], false);

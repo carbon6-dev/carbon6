@@ -2604,7 +2604,7 @@ fn ConnectionRow(
                 {claude_code.then(|| claude_code_token_field(oauth_token, "Leave blank to keep unchanged"))}
                 {(claude_code && has_oauth_token).then(|| view! {
                     <label class="block text-xs text-muted">
-                        <input type="checkbox" prop:checked=move || clear_oauth_token.get()
+                        <input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || clear_oauth_token.get()
                             on:change=move |ev| clear_oauth_token.set(event_target_checked(&ev)) />
                         " Clear token and use worker sign-in"
                     </label>
