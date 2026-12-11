@@ -114,11 +114,17 @@ impl Observer {
         self.spec.model.as_ref().map_or("", |m| m.connection_id.as_str())
     }
 
+    fn credential_session_id(&self) -> &str {
+        // Match model/secrets authority: the root is already on the head,
+        // whereas this child's Started event may still be waiting to upload.
+        self.spec.delegation.as_ref().map_or(self.session_id.as_str(), |d| d.root_session_id.as_str())
+    }
+
     pub(crate) async fn cli_credential(&self) -> anyhow::Result<CliCredential> {
         if self.connection_id().is_empty() {
             return Ok(CliCredential::default());
         }
-        let g = self.link.claude_credential(&self.session_id, self.connection_id()).await?;
+        let g = self.link.claude_credential(self.credential_session_id(), self.connection_id()).await?;
         Ok(CliCredential { token: g.claude_oauth_token, revision: g.claude_credential_revision })
     }
 
@@ -126,7 +132,7 @@ impl Observer {
         if !self.connection_id().is_empty() {
             self.link
                 .claude_auth(c6_proto::ClaudeAuthReport {
-                    session_id: self.session_id.clone(),
+                    session_id: self.credential_session_id().into(),
                     connection_id: self.connection_id().into(),
                     os_user: effective_os_user().into(),
                     success,
@@ -6495,6 +6501,76 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{}}
             spec: CreateSession::default(),
             started: SessionStarted { cwd: dir.display().to_string(), tool_profile: PROFILE.into(), ..Default::default() },
         })
+    }
+
+    #[tokio::test]
+    async fn cli_credentials_and_auth_reports_use_the_registered_root_before_child_upload() {
+        struct RegisteredRoot {
+            reports: Mutex<Vec<c6_proto::ClaudeAuthReport>>,
+        }
+
+        #[async_trait]
+        impl crate::link::LocalHead for RegisteredRoot {
+            async fn call(&self, _: &str, _: Value) -> Result<Value, String> {
+                panic!("no generic head call")
+            }
+
+            async fn credential(&self, _: &str) -> c6_proto::CredentialGrant {
+                panic!("CLI credentials must not use the generic grant")
+            }
+
+            async fn claude_credential(&self, session: &str, connection: &str) -> c6_proto::CredentialGrant {
+                assert_eq!(connection, "claude-connection");
+                if session != "registered-root" {
+                    return c6_proto::CredentialGrant { error: "no such session on this worker".into(), ..Default::default() };
+                }
+                c6_proto::CredentialGrant {
+                    claude_oauth_token: "synthetic-cli-credential".into(),
+                    claude_credential_revision: "synthetic-revision".into(),
+                    ..Default::default()
+                }
+            }
+
+            async fn claude_auth(&self, report: c6_proto::ClaudeAuthReport) {
+                self.reports.lock().unwrap().push(report);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let head = Arc::new(RegisteredRoot { reports: Mutex::new(Vec::new()) });
+        let tools = Arc::new(c6_tools::SessionTools::new(dir.path().to_owned()));
+        let mut observer = observer(dir.path(), tools).await;
+        let obs = Arc::get_mut(&mut observer).unwrap();
+        obs.link = Arc::new(crate::link::HeadLink::local(head.clone()));
+        obs.spec.model = Some(c6_proto::ModelSpec { connection_id: "claude-connection".into(), ..Default::default() });
+
+        // Only the root exists on the head. A delegated actor can launch
+        // before its Started event is uploaded, including in incognito.
+        for incognito in [false, true] {
+            obs.spec.incognito = incognito;
+            for delegated in [false, true] {
+                obs.session_id = if delegated { "unregistered-child" } else { "registered-root" }.into();
+                obs.spec.delegation = delegated.then(|| c6_proto::Delegation {
+                    root_session_id: "registered-root".into(),
+                    parent_session_id: "unregistered-parent".into(),
+                    ..Default::default()
+                });
+                let credential = obs.cli_credential().await.expect("the registered root authorizes the CLI launch");
+                assert!(credential.token == "synthetic-cli-credential");
+                assert_eq!(credential.revision, "synthetic-revision");
+                for success in [false, true] {
+                    obs.report_auth(credential.revision.clone(), success).await;
+                }
+            }
+        }
+        let reports = head.reports.lock().unwrap();
+        assert_eq!(reports.len(), 8);
+        for (index, report) in reports.iter().enumerate() {
+            assert_eq!(report.session_id, "registered-root", "auth feedback needs the same registered authority as the grant");
+            assert_eq!(report.connection_id, "claude-connection");
+            assert_eq!(report.credential_revision, "synthetic-revision");
+            assert_eq!(report.success, index % 2 == 1);
+        }
     }
 
     #[test]
