@@ -942,10 +942,12 @@ async fn update_connection(
         let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
         crate::store::Store::update_connection_on(&mut tx, &row).await?;
         crate::store::Store::set_claude_code_oauth_token_on(&mut tx, &id, ciphertext.as_deref()).await?;
+        sqlx::query("DELETE FROM claude_code_auth_failures WHERE connection_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(anyhow::Error::from)?;
         tx.commit().await.map_err(anyhow::Error::from)?;
-        if let Err(error) = crate::claude_auth::clear(&st, &id).await {
-            tracing::warn!(%error, "could not reset Claude Code authentication backoff after credential change");
-        }
     } else {
         let mut db = st.store.pool.acquire().await.map_err(anyhow::Error::from)?;
         crate::store::Store::update_connection_on(&mut db, &row).await?;
