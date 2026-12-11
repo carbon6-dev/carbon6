@@ -16243,12 +16243,12 @@ mod handoff_tests {
             }
         }
 
-        for recovery in [false, true] {
+        for (recovery, incognito) in [(false, false), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
             let head = Arc::new(Head { recovery, ..Default::default() });
             let link = Arc::new(HeadLink::local(head.clone()));
-            let spec = CreateSession { model: Some(model("test-connection", "opus", "claude_code")), ..Default::default() };
+            let spec = CreateSession { model: Some(model("test-connection", "opus", "claude_code")), incognito, ..Default::default() };
             let started = SessionStarted { tool_profile: crate::claude_code::PROFILE.into(), ..Default::default() };
             journal.create_session("session", &spec, &ev(1, session_event::Kind::Started(started.clone()))).await.unwrap();
             let observer = Arc::new(Observer {
@@ -16293,7 +16293,7 @@ while IFS= read -r _; do :; done
                     "opus",
                     &stdin,
                     &|| None,
-                    observer,
+                    observer.clone(),
                     &dir.path().join("claude"),
                     &inbox,
                     &sink,
@@ -16304,9 +16304,6 @@ while IFS= read -r _; do :; done
             .await
             .unwrap();
             assert_eq!(result.is_some(), recovery);
-            if let Some(p) = result {
-                p.stop().await;
-            }
             assert_eq!(head.fetches.load(Ordering::SeqCst), 2);
             let reports = head.reports.lock().unwrap().clone();
             assert_eq!(reports.len(), 1);
@@ -16317,6 +16314,46 @@ while IFS= read -r _; do :; done
             assert_eq!(events.iter().filter(|e| matches!(e.kind, Some(session_event::Kind::TurnStarted(_)))).count(), 1);
             assert_eq!(events.iter().filter(|e| matches!(e.kind, Some(session_event::Kind::TurnEnded(_)))).count(), 1);
             assert_eq!(events.iter().filter(|e| matches!(e.kind, Some(session_event::Kind::Error(_)))).count(), usize::from(!recovery));
+            let journal_text = format!("{events:?}");
+            assert!(!journal_text.contains("synthetic-fresh") && !journal_text.contains("synthetic-stale"));
+            if let Some(p) = result {
+                assert!(p.trim_quiet());
+                let conversation = ClaudeConversation { resume: true, ..conversation };
+                let launch = Launch { conversation: conversation.id.clone(), ..Default::default() };
+                inbox
+                    .lock()
+                    .unwrap()
+                    .push(PendingInput { command_id: "rotated-input".into(), text: "again".into(), ..Default::default() }, None);
+                // The old fixture CLI cannot answer a second message. Its next
+                // revision is usable only if a new process starts at this quiet point.
+                let p = c6_testkit::within(
+                    "rotate a quiet native CLI",
+                    claude_turn(
+                        "session",
+                        2,
+                        Some(p),
+                        &conversation,
+                        None,
+                        false,
+                        launch,
+                        dir.path(),
+                        "opus",
+                        &stdin,
+                        &|| None,
+                        observer,
+                        &dir.path().join("claude"),
+                        &inbox,
+                        &sink,
+                        &CancellationToken::new(),
+                        &|| Some(bin.clone()),
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(p.credential_revision(), "revision-2");
+                p.stop().await;
+            }
         }
     }
 
