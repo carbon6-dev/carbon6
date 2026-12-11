@@ -521,6 +521,10 @@ struct HeldMeta {
     token: Option<String>,
     #[serde(default)]
     launch: Launch,
+    #[serde(default)]
+    credential_revision: String,
+    #[serde(default)]
+    managed_cli_auth: bool,
     /// Published before maintenance input reaches the FIFO. Adoption resumes
     /// reading this exchange; an ambiguous write is never sent a second time.
     #[serde(default)]
@@ -1677,6 +1681,8 @@ mod held_stub_tests {
             output_root: None,
             token: None,
             launch: Launch { conversation: "unstarted".into(), ..Default::default() },
+            credential_revision: String::new(),
+            managed_cli_auth: false,
             keep_warm: None,
         };
         let bytes = serde_json::to_vec(&meta).unwrap();
@@ -1708,6 +1714,8 @@ mod held_stub_tests {
             output_root: None,
             token: None,
             launch: launch.clone(),
+            credential_revision: String::new(),
+            managed_cli_auth: false,
             keep_warm: None,
         };
         std::fs::write(alias.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
@@ -2788,12 +2796,12 @@ impl Process {
         // Older CLIs ignore this and still end turns with result.
         cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
         let mut output_root = output_root;
-        // Held output is written directly to disk by the wrapper. A managed
-        // secret must use pipes so the worker can redact *before* any event.
-        let (child, lines, stderr, pgid, held) = match held_in.filter(|_| !managed_cli_auth && private.is_none()) {
+        // The detached held wrapper redacts managed credentials before either
+        // stream reaches disk, including while no worker is around to read it.
+        let (child, lines, stderr, pgid, held) = match held_in.filter(|_| private.is_none()) {
             Some((dir, session)) => {
                 let (child, held, pgid) =
-                    Self::start_held(&mut cmd, cwd, dir, session, &launch, &stdin, mcp.as_ref(), output_root.as_ref())?;
+                    Self::start_held(&mut cmd, cwd, dir, session, &launch, &stdin, mcp.as_ref(), output_root.as_ref(), &credential)?;
                 // Its folder (the guidance file) lives as long as it does.
                 if let Some(root) = output_root.take() {
                     std::mem::forget(root);
@@ -2948,6 +2956,7 @@ impl Process {
         stdin: &Stdin,
         mcp: Option<&crate::mcp_bridge::Registration>,
         output_root: Option<&OutputRoot>,
+        credential: &CliCredential,
     ) -> std::io::Result<(tokio::process::Child, Held, Option<Pid>)> {
         // A finished leader/code file is not group absence. This also checks
         // aliases whose authoritative stream ID differs from storage, and
@@ -3004,6 +3013,8 @@ impl Process {
             output_root: output_root.map(|r| r.0.clone()),
             token: mcp.map(|m| m.token().to_owned()),
             launch: launch.clone(),
+            credential_revision: credential.revision.clone(),
+            managed_cli_auth: !credential.token.is_empty(),
             keep_warm: None,
         };
         let publish = |meta: &HeldMeta| -> std::io::Result<()> {
@@ -3025,12 +3036,46 @@ impl Process {
         let envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> =
             std_cmd.get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect();
         let mut wrapped = c6_tools::process::session_command("/bin/sh");
-        wrapped.arg("-c").arg(r#""$@"; echo $? > "$C6_HELD_CODE""#).arg("sh").arg(&program).args(&args);
+        let wrapper = if credential.token.is_empty() {
+            r#""$@"; echo $? > "$C6_HELD_CODE""#
+        } else {
+            // POSIX awk is available on our Linux/macOS workers. It reads the
+            // secret from its inherited environment, never argv or a file.
+            // Literal substring replacement (not a regex) is sufficient for
+            // the validated ASCII setup-token alphabet. Flush every line so a
+            // live turn is visible before the CLI exits. Both filters belong
+            // to the held process group and outlive the worker along with it.
+            r#"filter='BEGIN { token = ENVIRON["CLAUDE_CODE_OAUTH_TOKEN"] }
+{
+    text = $0; clean = ""
+    while (length(token) && (at = index(text, token))) {
+        clean = clean substr(text, 1, at - 1) "[redacted]"
+        text = substr(text, at + length(token))
+    }
+    print clean text
+    fflush()
+}'
+/usr/bin/awk "$filter" < "$C6_HELD_OUT_PIPE" & out=$!
+/usr/bin/awk "$filter" < "$C6_HELD_ERR_PIPE" >&2 & err=$!
+"$@" > "$C6_HELD_OUT_PIPE" 2> "$C6_HELD_ERR_PIPE"
+code=$?
+wait "$out" || code=1
+wait "$err" || code=1
+echo "$code" > "$C6_HELD_CODE""#
+        };
+        wrapped.arg("-c").arg(wrapper).arg("sh").arg(&program).args(&args);
         for (k, v) in envs {
             match v {
                 Some(v) => wrapped.env(k, v),
                 None => wrapped.env_remove(k),
             };
+        }
+        if !credential.token.is_empty() {
+            for name in ["out.pipe", "err.pipe"] {
+                nix::unistd::mkfifo(&dir.join(name), nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR)
+                    .map_err(std::io::Error::from)?;
+            }
+            wrapped.env("C6_HELD_OUT_PIPE", dir.join("out.pipe")).env("C6_HELD_ERR_PIPE", dir.join("err.pipe"));
         }
         wrapped
             .env("C6_HELD_CODE", dir.join("code"))
@@ -3253,8 +3298,8 @@ impl Process {
                 stop_on_drop: false,
             }),
             stderr: None,
-            cli_credential_revision: String::new(),
-            managed_cli_auth: false,
+            cli_credential_revision: meta.credential_revision,
+            managed_cli_auth: meta.managed_cli_auth,
             pgid: Some(pg),
             launch,
             resumed: true,
@@ -3751,7 +3796,7 @@ impl Process {
     /// unconfirmed input or background task can be lost. Quiet non-held
     /// processes are also promoted to the restart-surviving transport.
     pub(crate) fn replacement_ready(&self, launch: &Launch) -> bool {
-        (self.launch() != launch || (!self.is_held() && !self.managed_cli_auth)) && self.trim_quiet()
+        (self.launch() != launch || !self.is_held()) && self.trim_quiet()
     }
 
     pub(crate) fn uses_credential(&self, credential: &CliCredential) -> bool {
@@ -5699,10 +5744,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn managed_cli_uses_pipe_and_redacts_the_diagnostic_before_mapping() {
+    async fn managed_cli_is_held_and_redacts_before_spooling_or_mapping() {
         let dir = tempfile::tempdir().unwrap();
+        let bins = tempfile::tempdir().unwrap();
         let bin = script(
-            dir.path(),
+            bins.path(),
             "native-cli-fixture",
             r#"#!/bin/sh
 IFS= read -r _ || exit 2
@@ -5710,7 +5756,8 @@ IFS= read -r _ || exit 2
 [ "$CLAUDE_CODE_OAUTH_TOKEN" = 'synthetic-credential' ] || exit 4
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"output:%s"}]}}\n' "$CLAUDE_CODE_OAUTH_TOKEN"
 printf 'API Error: 401 (%s)\n' "$CLAUDE_CODE_OAUTH_TOKEN" >&2
-exit 1
+printf '%s\n' '{"type":"result","is_error":true,"errors":["API Error: 401"]}'
+IFS= read -r _
 "#,
         );
         let held = dir.path().join("held");
@@ -5727,8 +5774,7 @@ exit 1
             CliCredential { token: "synthetic-credential".into(), revision: "revision-a".into() },
         )
         .unwrap();
-        assert!(!p.is_held());
-        assert!(!held.exists(), "raw CLI output cannot enter the held spool");
+        assert!(p.is_held());
         let events = Arc::new(VecSink::default());
         let sink: Arc<dyn EventSink> = events.clone();
         let end = c6_testkit::within("CLI diagnostic and stdout to drain", run(&mut p, 1, &[input("command", "hello")], &sink)).await;
@@ -5738,6 +5784,15 @@ exit 1
         assert!(!log.contains("synthetic-credential"));
         assert!(!log.contains("API Error: 401"));
         assert!(!log.contains("TurnEnded"), "the turn owner still has a retry");
+        c6_testkit::eventually("the redacted held diagnostic", async || {
+            std::fs::read_to_string(held.join("conversation/err")).ok()?.contains("[redacted]").then_some(())
+        })
+        .await;
+        for name in ["out", "err", "meta.json"] {
+            let bytes = std::fs::read(held.join("conversation").join(name)).unwrap();
+            assert!(!bytes.windows(b"synthetic-credential".len()).any(|part| part == b"synthetic-credential"));
+        }
+        p.stop().await;
     }
 
     #[tokio::test]
@@ -10703,6 +10758,8 @@ while True:
             session: "s".into(),
             conversation: "old".into(),
             launch: Launch { conversation: "old".into(), ..Default::default() },
+            credential_revision: String::new(),
+            managed_cli_auth: false,
             pgid,
             keeper: pgid,
             output_root: Some(output_root.clone()),

@@ -570,7 +570,11 @@ impl Store {
             .await?)
     }
 
-    pub(crate) async fn set_claude_code_oauth_token_on(db: &mut sqlx::SqliteConnection, id: &str, ciphertext: Option<&[u8]>) -> anyhow::Result<()> {
+    pub(crate) async fn set_claude_code_oauth_token_on(
+        db: &mut sqlx::SqliteConnection,
+        id: &str,
+        ciphertext: Option<&[u8]>,
+    ) -> anyhow::Result<()> {
         if let Some(ciphertext) = ciphertext {
             sqlx::query(
                 "INSERT INTO claude_code_oauth_tokens (connection_id, ciphertext) VALUES (?, ?) \

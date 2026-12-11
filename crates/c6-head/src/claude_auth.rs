@@ -14,20 +14,13 @@ pub(crate) struct Paused;
 pub(crate) async fn ensure_ready(st: &HeadState, id: &str) -> anyhow::Result<()> {
     // Only read credential metadata. Automated jobs use this before starting
     // a turn; the CLI-specific grant path checks again before spawning.
-    if status(st, id).await?.is_empty() { Ok(()) } else { Err(Paused.into()) }
+    if status(st, id).await? { Err(Paused.into()) } else { Ok(()) }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Outcome {
     Accepted,
     Rejected,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct Status {
-    pub worker: String,
-    pub os_user: String,
-    pub rejected_at_ms: i64,
 }
 
 pub(crate) async fn head_credential(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<c6_proto::CredentialGrant> {
@@ -55,16 +48,16 @@ pub(crate) fn head_os_user() -> &'static str {
     })
 }
 
-pub(crate) async fn status(st: &HeadState, id: &str) -> anyhow::Result<Vec<Status>> {
+pub(crate) async fn status(st: &HeadState, id: &str) -> anyhow::Result<bool> {
     let credential = st.store.claude_code_oauth_token(id).await?;
     let revision = claude_credential_revision(credential.as_deref());
-    Ok(sqlx::query_as(
-        "SELECT worker, os_user, rejected_at_ms FROM claude_code_auth_failures \
-         WHERE connection_id = ? AND credential_revision = ? ORDER BY rejected_at_ms, worker, os_user",
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM claude_code_auth_failures \
+         WHERE connection_id = ? AND credential_revision = ?)",
     )
     .bind(id)
     .bind(revision)
-    .fetch_all(&st.store.pool)
+    .fetch_one(&st.store.pool)
     .await?)
 }
 
@@ -181,9 +174,15 @@ mod tests {
         let local = claude_credential_revision(None);
         record(st, id, &local, Outcome::Rejected, realm, HEAD, "alice").await;
         record(st, id, &local, Outcome::Rejected, realm, "another", "bob").await;
-        let failures = status(st, id).await.unwrap();
+        assert!(status(st, id).await.unwrap());
+        let failures: Vec<(String, String)> =
+            sqlx::query_as("SELECT worker, os_user FROM claude_code_auth_failures WHERE connection_id = ?")
+                .bind(id)
+                .fetch_all(&st.store.pool)
+                .await
+                .unwrap();
         assert_eq!(failures.len(), 1);
-        assert_eq!((&*failures[0].worker, &*failures[0].os_user), (HEAD, "alice"));
+        assert_eq!((&*failures[0].0, &*failures[0].1), (HEAD, "alice"));
         assert!(blocked(st, id, &local).await.unwrap().is_some());
         record(st, id, &local, Outcome::Accepted, realm, "another", "bob").await;
         assert!(blocked(st, id, &local).await.unwrap().is_none());
@@ -196,11 +195,16 @@ mod tests {
         crate::store::Store::set_claude_code_oauth_token_on(&mut tx, id, Some(blob)).await.unwrap();
         tx.commit().await.unwrap();
         record(st, id, &local, Outcome::Rejected, realm, HEAD, "alice").await;
-        assert!(status(st, id).await.unwrap().is_empty());
+        assert!(!status(st, id).await.unwrap());
         let managed = claude_credential_revision(Some(blob));
         record(st, id, &managed, Outcome::Rejected, realm, "worker", "bob").await;
         record(st, id, &local, Outcome::Accepted, realm, HEAD, "alice").await;
         assert!(blocked(st, id, &managed).await.unwrap().is_some());
-        assert_eq!(status(st, id).await.unwrap()[0].worker, "worker");
+        let worker: String = sqlx::query_scalar("SELECT worker FROM claude_code_auth_failures WHERE connection_id = ?")
+            .bind(id)
+            .fetch_one(&st.store.pool)
+            .await
+            .unwrap();
+        assert_eq!(worker, "worker");
     }
 }

@@ -5045,13 +5045,18 @@ mod input_compatibility_tests {
         on_claude_auth(st, WorkerId::new(), report.clone()).await;
         on_claude_auth(st, worker, c6_proto::ClaudeAuthReport { credential_revision: grant.claude_credential_revision, ..report.clone() })
             .await;
-        assert!(crate::claude_auth::status(st, &row.connection_id).await.unwrap().is_empty());
+        assert!(!crate::claude_auth::status(st, &row.connection_id).await.unwrap());
         on_claude_auth(st, worker, report.clone()).await;
-        let status = crate::claude_auth::status(st, &row.connection_id).await.unwrap();
+        assert!(crate::claude_auth::status(st, &row.connection_id).await.unwrap());
+        let status: Vec<(String, String)> = sqlx::query_as("SELECT worker, os_user FROM claude_code_auth_failures WHERE connection_id = ?")
+            .bind(&row.connection_id)
+            .fetch_all(&st.store.pool)
+            .await
+            .unwrap();
         assert_eq!(status.len(), 1);
-        assert_eq!((&*status[0].worker, &*status[0].os_user), ("fixture-worker", "fixture-user"));
+        assert_eq!((&*status[0].0, &*status[0].1), ("fixture-worker", "fixture-user"));
         on_claude_auth(st, worker, c6_proto::ClaudeAuthReport { success: true, ..report }).await;
-        assert!(crate::claude_auth::status(st, &row.connection_id).await.unwrap().is_empty());
+        assert!(!crate::claude_auth::status(st, &row.connection_id).await.unwrap());
         head.shutdown().await.unwrap();
     }
 

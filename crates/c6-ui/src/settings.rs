@@ -2199,7 +2199,8 @@ fn claude_code_auth_status(id: String, error: RwSignal<Option<String>>) -> AnyVi
             <span class="text-red-600 dark:text-red-400">"Needs login"</span>
             {retry}
         </div>
-    }.into_any()
+    }
+    .into_any()
 }
 
 #[inline(never)]

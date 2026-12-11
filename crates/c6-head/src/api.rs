@@ -757,9 +757,9 @@ fn claude_code_oauth_change(st: &HeadState, kind: &str, token: Option<&str>) -> 
         return Ok(Some(None));
     }
     let valid = token.len() <= 4096
-        && token.strip_prefix(CLAUDE_CODE_OAUTH_PREFIX).is_some_and(|suffix| {
-            suffix.len() >= 16 && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        });
+        && token
+            .strip_prefix(CLAUDE_CODE_OAUTH_PREFIX)
+            .is_some_and(|suffix| suffix.len() >= 16 && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
     if !valid {
         return Err(crate::bad_request("oauth_token must be a Claude Code setup-token value without spaces or line breaks"));
     }
@@ -977,7 +977,7 @@ async fn require_claude_connection(st: &HeadState, id: &str) -> ApiResult<()> {
 
 async fn claude_connection_needs_login(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<Json<bool>> {
     require_claude_connection(&st, &id).await?;
-    Ok(Json(!crate::claude_auth::status(&st, &id).await?.is_empty()))
+    Ok(Json(crate::claude_auth::status(&st, &id).await?))
 }
 
 async fn retry_claude_connection_auth(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -6222,10 +6222,12 @@ mod tests {
         let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
         let app = router(head.state.clone());
         let pool = &head.state.store.pool;
-        sqlx::query("INSERT INTO connections (id, name, kind, base_url, created_at) VALUES ('other', 'Other fixture', 'claude_code', '', 0)")
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO connections (id, name, kind, base_url, created_at) VALUES ('other', 'Other fixture', 'claude_code', '', 0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         for id in ["cc", "other"] {
             sqlx::query(
                 "INSERT INTO claude_code_auth_failures \
@@ -6240,11 +6242,8 @@ mod tests {
         let call = |method, id, realm_scoped| {
             let app = app.clone();
             async move {
-                let mut req = Request::builder()
-                    .method(method)
-                    .uri(format!("/api/v1/connections/{id}/claude-auth"))
-                    .body(Body::empty())
-                    .unwrap();
+                let mut req =
+                    Request::builder().method(method).uri(format!("/api/v1/connections/{id}/claude-auth")).body(Body::empty()).unwrap();
                 if realm_scoped {
                     req.extensions_mut().insert(crate::assistant::InternalCall { caller: Caller::in_realm("home") });
                 }

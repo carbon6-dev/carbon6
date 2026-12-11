@@ -9042,8 +9042,6 @@ async fn spawn_claude_turn_process(
     let private = observer.spec.incognito;
     let record = if private {
         Some(observer.journal.incognito_dir(&session).context("incognito session has closed")?.join("processes"))
-    } else if !credential.token.is_empty() {
-        Some(claude_dir.to_owned())
     } else {
         None
     };
@@ -16264,7 +16262,9 @@ mod handoff_tests {
                 dir.path(),
                 "retry-cli",
                 r#"#!/bin/sh
-IFS= read -r _ || exit 2
+IFS= read -r line || exit 2
+uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+printf '{"type":"user","isReplay":true,"uuid":"%s","message":{"role":"user","content":"echo"},"parent_tool_use_id":null}\n' "$uuid"
 case "$CLAUDE_CODE_OAUTH_TOKEN" in
   synthetic-fresh) printf '%s\n' '{"type":"result","subtype":"success","is_error":false}' ;;
   synthetic-stale) printf '%s\n' '{"type":"result","is_error":true,"result":"Not logged in"}' ;;

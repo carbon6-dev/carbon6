@@ -6,6 +6,7 @@
 //! A binary of its own: it sets C6_CLAUDE_BIN.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use c6_api::{Event, EventKind};
 use c6_head::HeadConfig;
@@ -29,6 +30,11 @@ while read -r line; do
   case "$line" in *'"control_request"'*) continue;; esac
   printf '%s\n' '{{"type":"system","subtype":"init"}}'
   printf '{{"type":"user","isReplay":true,"uuid":"%s","message":{{"role":"user","content":"echo"}},"parent_tool_use_id":null}}\n' "$(uuid_of "$line")"
+  if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+    [ "$CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" = 1 ] || exit 3
+    say "credential:$CLAUDE_CODE_OAUTH_TOKEN"
+    printf 'diagnostic:%s\n' "$CLAUDE_CODE_OAUTH_TOKEN" >&2
+  fi
   gate=$(printf '%s' "$line" | sed -n 's/.*LONG \([^"\\]*\).*/\1/p')
   if [ -n "$gate" ]; then
     say "Working."
@@ -55,6 +61,58 @@ fn says(events: &[Event], text: &str) -> bool {
 
 #[tokio::test]
 async fn a_claude_code_turn_goes_on_through_a_worker_restart() {
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let writer = logs.clone();
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || LogWriter(writer.clone()))
+            .finish(),
+    )
+    .unwrap();
+    for token in [None, Some("sk-ant-oat01-fixture_restart_not_a_real_credential")] {
+        restart_turn(token).await;
+        if let Some(token) = token {
+            assert_no_token(&logs.lock().unwrap(), token);
+        }
+    }
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn assert_no_token(bytes: &[u8], token: &str) {
+    assert!(!bytes.windows(token.len()).any(|part| part == token.as_bytes()), "a synthetic credential escaped redaction");
+}
+
+fn assert_state_has_no_token(dir: &Path, token: &str) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            assert_state_has_no_token(&entry.path(), token);
+        } else if kind.is_file() {
+            match std::fs::read(entry.path()) {
+                Ok(bytes) => assert_no_token(&bytes, token),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("could not inspect fixture state: {error}"),
+            }
+        }
+    }
+}
+
+async fn restart_turn(token: Option<&str>) {
     let bins = tempfile::tempdir().unwrap();
     let claude = fake_claude(bins.path());
     // SAFETY: this binary has one test; nothing else reads the variable.
@@ -78,13 +136,18 @@ async fn a_claude_code_turn_goes_on_through_a_worker_restart() {
     let first = held_worker::HeldWorker::start(state.path()).await;
     let cc: Value = http
         .post(format!("{api}/connections"))
-        .json(&json!({"kind": "claude_code", "name": "cc", "base_url": ""}))
+        .json(&json!({"kind": "claude_code", "name": "cc", "base_url": "", "oauth_token": token}))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
+    if let Some(token) = token {
+        assert_no_token(&serde_json::to_vec(&cc).unwrap(), token);
+        let listed = http.get(format!("{api}/connections")).send().await.unwrap().bytes().await.unwrap();
+        assert_no_token(&listed, token);
+    }
     let gate = project.path().join("gate");
     let s: Value = http
         .post(format!("{api}/sessions"))
@@ -99,9 +162,17 @@ async fn a_claude_code_turn_goes_on_through_a_worker_restart() {
     let id = s["id"].as_str().unwrap().to_owned();
     let events = async || -> Vec<Event> { http.get(format!("{api}/sessions/{id}/events")).send().await.unwrap().json().await.unwrap() };
     eventually("Claude Code at work", async || says(&events().await, "Working.").then_some(())).await;
+    if let Some(token) = token {
+        assert_state_has_no_token(state.path(), token);
+        assert_no_token(&serde_json::to_vec(&events().await).unwrap(), token);
+        assert!(says(&events().await, "credential:[redacted]"));
+    }
 
     // The worker goes mid-turn; Claude Code doesn't.
     let second = first.restart().await;
+    if let Some(token) = token {
+        assert_state_has_no_token(state.path(), token);
+    }
 
     // Its turn finishes under the new worker, which shows what it said.
     std::fs::write(&gate, "").unwrap();
@@ -120,6 +191,10 @@ async fn a_claude_code_turn_goes_on_through_a_worker_restart() {
     .await;
     let starts = std::fs::read_to_string(bins.path().join("spawns.txt")).unwrap();
     assert_eq!(starts.lines().count(), 1, "still the same process: {starts}");
+    if let Some(token) = token {
+        assert_no_token(&serde_json::to_vec(&events().await).unwrap(), token);
+        assert_state_has_no_token(state.path(), token);
+    }
     second.stop();
     head.shutdown().await.unwrap();
 }
