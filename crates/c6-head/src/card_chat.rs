@@ -311,6 +311,7 @@ mod protocol_tests {
     async fn claude_once_json_turn_revises_the_card_and_saves_a_plain_text_reply() {
         use std::os::unix::fs::PermissionsExt;
 
+        const TOKEN: &str = "fixture-only-oauth-token";
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("fake-claude");
         let first = json!({"result": json!({"tool":"revise_card","input":{"title":"Revised through ClaudeOnce"}}).to_string(),
@@ -322,6 +323,7 @@ mod protocol_tests {
             format!(
                 r#"#!/bin/sh
 [ "$1" = --version ] && exit 0
+[ "$CLAUDE_CODE_OAUTH_TOKEN" = '{TOKEN}' ] || exit 11
 input=$(cat)
 case "$input" in *'"tool_protocol":"json"'*) ;; *) exit 9 ;; esac
 case "$input" in
@@ -352,6 +354,10 @@ esac
             .execute(&st.store.pool)
             .await
             .unwrap();
+        let ciphertext = st.secrets.encrypt(TOKEN).unwrap();
+        let mut tx = st.store.pool.begin().await.unwrap();
+        crate::store::Store::set_claude_code_oauth_token_on(&mut tx, "cc", Some(&ciphertext)).await.unwrap();
+        tx.commit().await.unwrap();
         st.store
             .set_setting(crate::assistant::SETTING, &json!({"model":{"connection":"cc","model":"fake-model"}}).to_string())
             .await
@@ -378,6 +384,20 @@ esac
         assert_eq!((&*history.messages[1].role, &*history.messages[1].text), ("assistant", "I revised the card title."));
         assert_eq!(history.revisions.len(), 1);
         assert_eq!(history.revisions[0].before["title"], d.title);
+
+        let revision = crate::sessions::claude_credential_revision(Some(&ciphertext));
+        crate::claude_auth::record(
+            st,
+            "cc",
+            &revision,
+            crate::claude_auth::Outcome::Rejected,
+            crate::realms::HOME,
+            "fixture-worker",
+            "fixture-user",
+        )
+        .await;
+        let client = crate::pools::client(st, "cc", crate::realms::HOME, Default::default()).await;
+        assert!(client.err().is_some_and(|e| e.is::<crate::claude_auth::Paused>()));
         assert_eq!(history.revisions[0].after["title"], updated.title);
         assert_eq!(get(st, d.id).await.unwrap(), history);
         head.shutdown().await.unwrap();

@@ -620,6 +620,18 @@ async fn claude_turn(
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
     let inputs: Vec<PendingInput> = std::mem::take(&mut *inbox.lock().unwrap());
+    let g = match crate::claude_auth::head_credential(st, &env.realm, &model.connection_id).await {
+        Ok(g) => g,
+        Err(e) => {
+            for input in &inputs {
+                sink.append(input.event()).await?;
+            }
+            sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, ..Default::default() })).await?;
+            sink.append(session_event::Kind::Error(ErrorEvent { message: e.to_string() })).await?;
+            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+            return Ok(());
+        }
+    };
     let templates = crate::templates::for_subagents(st, &env.realm, "").await;
     let tools = env.tools(templates);
     let session_tools = Arc::new(SessionTools::new(std::env::temp_dir()));
@@ -641,6 +653,8 @@ async fn claude_turn(
     let result = c
         .turn(c6_worker::hosted::HostedTurn {
             bin: st.claude_bin(),
+            oauth_token: g.claude_oauth_token,
+            credential_revision: g.claude_credential_revision.clone(),
             turn,
             inputs,
             session_id: &env.session_id,
@@ -659,6 +673,11 @@ async fn claude_turn(
         })
         .await;
     drop(c);
+    if let Ok(Some(success)) = &result {
+        use crate::claude_auth as auth;
+        let outcome = if *success { auth::Outcome::Accepted } else { auth::Outcome::Rejected };
+        auth::record(st, &model.connection_id, &g.claude_credential_revision, outcome, &env.realm, auth::HEAD, auth::head_os_user()).await;
+    }
     // Closed once idle with no turn since, as a worker's Claude Code is
     // (the next turn starts it again, resuming).
     let (idle, closer) = (c6_worker::claude_code::IDLE, claude.clone());
@@ -669,7 +688,7 @@ async fn claude_turn(
             c.close_if_idle().await;
         }
     });
-    result
+    result.map(|_| ())
 }
 
 /// The head's copy of a conversation's log, for the MCP bridge to match

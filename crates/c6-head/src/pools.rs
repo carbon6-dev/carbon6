@@ -101,9 +101,11 @@ pub async fn client(
         }));
     }
     // Claude Code answers through the `claude` on the head machine.
-    if st.store.connections().await?.iter().any(|c| c.id == connection_id && c.kind == "claude_code") {
+    if st.store.connection(connection_id).await?.is_some_and(|c| c.kind == "claude_code") {
         let bin = st.claude_bin().ok_or_else(|| anyhow::anyhow!("{}", NO_CLAUDE))?;
-        return Ok(c6_llm::activity::track(Box::new(c6_worker::hosted::ClaudeOnce::new(bin)), origin));
+        crate::claude_auth::ensure_ready(st, connection_id).await?;
+        let head = st.arc().ok_or_else(|| anyhow::anyhow!("the head stopped"))?;
+        return Ok(c6_llm::activity::track(Box::new(ClaudeClient { head, bin, realm: realm.into(), id: connection_id.into() }), origin));
     }
     let g = crate::sessions::head_credential(st, realm, connection_id).await;
     anyhow::ensure!(g.error.is_empty(), "{}", g.error);
@@ -114,6 +116,34 @@ pub async fn client(
         client.set_chatgpt_limits_hook(hook);
     }
     Ok(c6_llm::activity::track(client, origin))
+}
+
+struct ClaudeClient {
+    head: Arc<HeadState>,
+    bin: std::path::PathBuf,
+    realm: String,
+    id: String,
+}
+
+#[async_trait::async_trait]
+impl c6_llm::ModelClient for ClaudeClient {
+    async fn stream(&self, req: &c6_llm::ModelRequest) -> Result<c6_llm::EventStream, LlmError> {
+        // Fetch for each call: clients may survive an edit or a rejection.
+        let g =
+            crate::claude_auth::head_credential(&self.head, &self.realm, &self.id).await.map_err(|e| LlmError::Config(e.to_string()))?;
+        let cli = c6_worker::hosted::ClaudeOnce::new(self.bin.clone()).with_token(g.claude_oauth_token);
+        let stream = cli.stream(req).await;
+        use crate::claude_auth as auth;
+        let outcome = match &stream {
+            Ok(_) => Some(auth::Outcome::Accepted),
+            Err(LlmError::Http { status: 401, .. }) => Some(auth::Outcome::Rejected),
+            _ => None,
+        };
+        if let Some(outcome) = outcome {
+            auth::record(&self.head, &self.id, &g.claude_credential_revision, outcome, &self.realm, auth::HEAD, auth::head_os_user()).await;
+        }
+        stream
+    }
 }
 
 struct AliasClient {

@@ -12,7 +12,7 @@ use c6_proto::{ErrorEvent, TurnEndReason, TurnEnded, session_event};
 use c6_tools::{SessionTools, Tool};
 use tokio_util::sync::CancellationToken;
 
-use crate::claude_code::{Launch, Process, Stdin};
+use crate::claude_code::{CliCredential, Launch, Process, Stdin, auth_error_frame, auth_error_text, cli_auth_env, redact};
 pub use crate::mcp_bridge::EventLog;
 use crate::mcp_bridge::{Bridge, Entry};
 
@@ -38,6 +38,10 @@ pub struct HostedClaude {
 pub struct HostedTurn<'a> {
     /// The `claude` to run (none: the one found on this machine).
     pub bin: Option<PathBuf>,
+    /// Managed OAuth credential, or empty to use the head's machine login.
+    pub oauth_token: String,
+    /// Opaque revision; a running CLI cannot be reused after it changes.
+    pub credential_revision: String,
     pub turn: u64,
     pub inputs: Vec<PendingInput>,
     /// The conversation's carbon6 id: also Claude Code's conversation.
@@ -72,8 +76,11 @@ async fn bridge() -> anyhow::Result<&'static Bridge> {
 impl HostedClaude {
     /// Runs one turn, starting Claude Code if it isn't running (or was
     /// started with other tools or instructions and has nothing under way).
-    pub async fn turn(&mut self, t: HostedTurn<'_>) -> anyhow::Result<()> {
+    /// Returns authentication feedback only for completion or an explicit
+    /// authentication rejection, not interruptions or unrelated failures.
+    pub async fn turn(&mut self, t: HostedTurn<'_>) -> anyhow::Result<Option<bool>> {
         self.last_turn = t.turn;
+        let credential = || CliCredential { token: t.oauth_token.clone(), revision: t.credential_revision.clone() };
         let names: Vec<String> = t.tools.iter().map(|x| x.spec().name).collect();
         let launch = Launch {
             conversation: t.session_id.to_owned(),
@@ -88,17 +95,20 @@ impl HostedClaude {
             // Locked down by its own flags: none of Claude Code's tools.
             native: None,
         };
-        if let Some(p) = self.process.take_if(|p| p.launch() != &launch && p.idle_until(std::time::Duration::ZERO).is_some()) {
+        if let Some(p) = self
+            .process
+            .take_if(|p| !p.uses_credential(&credential()) || (p.launch() != &launch && p.idle_until(std::time::Duration::ZERO).is_some()))
+        {
             p.close().await;
         }
-        let failed = async |message: String| -> anyhow::Result<()> {
+        let failed = async |message: String| -> anyhow::Result<Option<bool>> {
             for input in &t.inputs {
                 t.sink.append(input.event()).await?;
             }
             t.sink.append(session_event::Kind::TurnStarted(c6_proto::TurnStarted { turn: t.turn, ..Default::default() })).await?;
             t.sink.append(session_event::Kind::Error(ErrorEvent { message })).await?;
             t.sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: t.turn, reason: TurnEndReason::Error as i32 })).await?;
-            Ok(())
+            Ok(None)
         };
         let bridge = match bridge().await {
             Ok(b) => b,
@@ -129,7 +139,18 @@ impl HostedClaude {
                     )
                     .await;
                 };
-                match Process::spawn(&bin, launch.clone(), t.resume, t.cwd, t.model, self.stdin.clone(), Some(register()), None) {
+                match Process::spawn_with(
+                    &bin,
+                    launch.clone(),
+                    t.resume,
+                    t.cwd,
+                    t.model,
+                    self.stdin.clone(),
+                    Some(register()),
+                    None,
+                    None,
+                    credential(),
+                ) {
                     Ok(p) => (p, Some(bin)),
                     Err(e) => return failed(format!("failed to start Claude Code: {e}")).await,
                 }
@@ -144,17 +165,36 @@ impl HostedClaude {
             && let Some(bin) = &bin
         {
             drop(p);
-            p = match Process::spawn(bin, launch, false, t.cwd, t.model, self.stdin.clone(), Some(register()), None) {
+            p = match Process::spawn_with(
+                bin,
+                launch,
+                false,
+                t.cwd,
+                t.model,
+                self.stdin.clone(),
+                Some(register()),
+                None,
+                None,
+                credential(),
+            ) {
                 Ok(p) => p,
                 Err(e) => return failed(format!("failed to start Claude Code: {e}")).await,
             };
             p.set_turn_cancel(t.cancel);
             end = p.turn(t.turn, t.inputs, true, t.preamble.as_deref(), t.model, t.sink, &feed, &more, t.cancel).await?;
         }
+        if end.auth_failed {
+            if end.alive {
+                p.close().await;
+            }
+            t.sink.append(session_event::Kind::Error(ErrorEvent { message: auth_message() })).await?;
+            t.sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: t.turn, reason: TurnEndReason::Error as i32 })).await?;
+            return Ok(Some(false));
+        }
         if end.alive {
             self.process = Some(p);
         }
-        Ok(())
+        Ok((end.reason == Some(TurnEndReason::Completed)).then_some(true))
     }
 
     /// The last turn it ran.
@@ -185,12 +225,22 @@ impl HostedClaude {
 /// and in an empty folder of its own.
 pub struct ClaudeOnce {
     bin: PathBuf,
+    token: String,
 }
 
 impl ClaudeOnce {
     pub fn new(bin: PathBuf) -> Self {
-        Self { bin }
+        Self { bin, token: String::new() }
     }
+
+    pub fn with_token(mut self, token: String) -> Self {
+        self.token = token;
+        self
+    }
+}
+
+fn auth_message() -> String {
+    "Claude Code could not authenticate on the head. Update the connection's token or run `claude auth login` as the head's OS user, then select Retry authentication in Settings → Connections.".into()
 }
 
 /// The conversation as one prompt: a single message as it is, more as a
@@ -216,6 +266,10 @@ impl c6_llm::ModelClient for ClaudeOnce {
         std::fs::create_dir_all(&dir).map_err(|e| LlmError::Config(format!("making a folder for Claude Code: {e}")))?;
         let mut cmd = c6_tools::process::session_command(&self.bin);
         cmd.args(["-p", "--output-format", "json"]).args(LOCKED_DOWN);
+        cli_auth_env(&mut cmd, &self.token);
+        if !self.token.is_empty() {
+            cmd.args(["--setting-sources", ""]);
+        }
         if !req.model.trim().is_empty() {
             cmd.args(["--model", req.model.trim()]);
         }
@@ -230,20 +284,32 @@ impl c6_llm::ModelClient for ClaudeOnce {
         let result = async {
             let mut child = cmd.spawn().map_err(|e| LlmError::Config(format!("failed to start Claude Code: {e}")))?;
             let mut stdin = child.stdin.take().expect("piped");
-            stdin.write_all(once_prompt(req).as_bytes()).await.map_err(|e| LlmError::Network(format!("writing to Claude Code: {e}")))?;
-            drop(stdin);
-            let out = child.wait_with_output().await.map_err(|e| LlmError::Network(format!("reading Claude Code: {e}")))?;
-            let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-                let err = String::from_utf8_lossy(&out.stderr);
+            let (input, output) = tokio::join!(async move { stdin.write_all(once_prompt(req).as_bytes()).await }, child.wait_with_output());
+            let out = output.map_err(|e| LlmError::Network(format!("reading Claude Code: {e}")))?;
+            let mut err = String::from_utf8_lossy(&out.stderr).into_owned();
+            let result = serde_json::from_slice::<serde_json::Value>(&out.stdout);
+            if result.as_ref().is_ok_and(auth_error_frame) || (!out.status.success() && auth_error_text(&err)) {
+                return Err(LlmError::Http { status: 401, body: auth_message(), retry_after: None });
+            }
+            redact(&mut err, &self.token);
+            let v = result.map_err(|_| {
                 LlmError::Protocol(format!(
                     "Claude Code exited ({}) with no result: {}",
                     out.status,
                     err.trim().chars().take(400).collect::<String>()
                 ))
             })?;
-            let text = v["result"].as_str().unwrap_or_default().to_owned();
+            let mut text = v["result"].as_str().unwrap_or_default().to_owned();
+            if (v["is_error"].as_bool() == Some(true) || !out.status.success()) && auth_error_text(&text) {
+                return Err(LlmError::Http { status: 401, body: auth_message(), retry_after: None });
+            }
+            redact(&mut text, &self.token);
             if v["is_error"].as_bool() == Some(true) || !out.status.success() {
                 return Err(LlmError::Protocol(format!("Claude Code: {}", text.chars().take(400).collect::<String>())));
+            }
+            input.map_err(|e| LlmError::Network(format!("writing to Claude Code: {e}")))?;
+            if !v["result"].is_string() {
+                return Err(LlmError::Protocol("Claude Code exited without a result".into()));
             }
             let n = |k: &str| v["usage"][k].as_u64().unwrap_or(0);
             let usage = Usage {

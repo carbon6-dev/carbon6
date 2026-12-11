@@ -82,6 +82,25 @@ pub struct Observer {
 
 pub(crate) const OAUTH_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
+pub(crate) fn cli_auth_env(cmd: &mut tokio::process::Command, token: &str) {
+    cmd.env_remove(OAUTH_ENV);
+    if !token.is_empty() {
+        cmd.env(OAUTH_ENV, token).env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "ANTHROPIC_UNIX_SOCKET",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ] {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 /// The secret must not become part of Launch, which is compared, debugged and
 /// persisted. Only the child environment and pipe readers receive the value.
 #[derive(Clone, Default)]
@@ -2676,25 +2695,16 @@ impl Process {
         if let Some(observer) = &observer {
             cmd.envs(observer.tools.command_env());
         }
-        cmd.env_remove(OAUTH_ENV);
+        cli_auth_env(&mut cmd, &credential.token);
         let managed_cli_auth = !credential.token.is_empty();
         if managed_cli_auth {
             // Scrubbing also forces the CLI's default permission mode. Keep
             // the explicitly selected native tools usable without approval.
-            cmd.env(OAUTH_ENV, &credential.token).env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
-            for key in [
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_CUSTOM_HEADERS",
-                "ANTHROPIC_UNIX_SOCKET",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-            ] {
-                cmd.env_remove(key);
-            }
-            let allowed = launch.native.as_ref().map(|tools| tools.join(",")).unwrap_or_else(|| "Bash".into());
+            let allowed = launch
+                .native
+                .as_ref()
+                .map(|tools| tools.join(","))
+                .unwrap_or_else(|| if observer.is_some() { "Bash".into() } else { String::new() });
             let bridge = if mcp.is_some() { ",mcp__carbon6__*" } else { "" };
             if !allowed.is_empty() || !bridge.is_empty() {
                 cmd.arg("--allowedTools").arg(format!("{allowed}{bridge}").trim_start_matches(','));
@@ -4734,7 +4744,7 @@ fn private_claude_config(runtime: &Path, cmd: &mut tokio::process::Command) -> s
     Ok(config)
 }
 
-fn redact(text: &mut String, token: &str) {
+pub(crate) fn redact(text: &mut String, token: &str) {
     if !token.is_empty() && text.contains(token) {
         *text = text.replace(token, "[redacted]");
     }
@@ -4755,7 +4765,7 @@ fn redact_frame(frame: &mut Value, token: &str) {
     }
 }
 
-fn auth_error_text(text: &str) -> bool {
+pub(crate) fn auth_error_text(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     t.trim() == "401"
         || t.contains("not logged in")
@@ -4767,7 +4777,7 @@ fn auth_error_text(text: &str) -> bool {
             && ["api error", "http", "status", "unauthorized", "error: 401"].iter().any(|marker| t.contains(marker)))
 }
 
-fn auth_error_frame(frame: &Value) -> bool {
+pub(crate) fn auth_error_frame(frame: &Value) -> bool {
     fn diagnostic(v: &Value) -> bool {
         match v {
             Value::String(s) => auth_error_text(s) || s.trim() == "401",
