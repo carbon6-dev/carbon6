@@ -1773,7 +1773,9 @@ pub fn refresh(st: &HeadState, id: &str) {
     let id = id.to_owned();
     tokio::spawn(async move {
         loop {
-            if let Err(e) = note(&arc, &id).await {
+            if let Err(e) = note(&arc, &id).await
+                && !e.is::<crate::claude_auth::Paused>()
+            {
                 warn!(work = %id, "writing its note: {e:#}");
             }
             let mut w = WRITING.lock().unwrap();
@@ -1820,6 +1822,7 @@ async fn note(st: &HeadState, id: &str) -> anyhow::Result<()> {
     }
     let fallback = fallback.or_else(|| sessions.first().map(|s| (s.connection_id.clone(), s.model.clone())));
     let model = model_for_note(st, &r.realm, ROUTE_LABEL, fallback).await?;
+    crate::claude_auth::ensure_ready(st, &model.0).await?;
     let item = view(st, vec![r]).await?.remove(0);
     let attached = described(st, &item).await?;
     let previous = match &item.fields.note {

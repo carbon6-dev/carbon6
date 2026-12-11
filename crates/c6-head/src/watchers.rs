@@ -716,6 +716,15 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
         info!(watcher = %name, "over its daily budget: skipped");
         return Ok(());
     }
+    let selected_model = model_for(st, &d, &realm, watched.as_ref()).await;
+    if message.is_none()
+        && let Ok((connection, _)) = &selected_model
+        && let Err(e) = crate::claude_auth::ensure_ready(st, connection).await
+    {
+        // Don't create a failed turn or advance the cursor for an automatic
+        // wake; the watcher can read this event on its next wake after retry.
+        return if e.is::<crate::claude_auth::Paused>() { Ok(()) } else { Err(e) };
+    }
     // What the agenda reads.
     let mut values: Vec<(&str, String)> = Vec::new();
     let reason = if matched.is_empty() { "you wrote to it".to_owned() } else { matched.join(", ") };
@@ -812,7 +821,7 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     };
     let input = message.cloned().unwrap_or_else(|| c6_proto::UserMessage { text: shown_input, ..Default::default() });
     append(st, &s.session_id, vec![Kind::TurnStarted(c6_proto::TurnStarted { turn, ..Default::default() }), Kind::User(input)]).await?;
-    let (connection, model) = match model_for(st, &d, &realm, watched.as_ref()).await {
+    let (connection, model) = match selected_model {
         Ok(m) => m,
         Err(e) => {
             end_turn(st, &s, turn, Some(format!("{e:#}"))).await?;

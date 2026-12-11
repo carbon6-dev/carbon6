@@ -207,6 +207,9 @@ pub async fn on_events(st: &HeadState, session_id: &str, events: &[SessionEvent]
     let session = session_id.to_owned();
     tokio::spawn(async move {
         if let Err(e) = check(&arc, &session, seq, reason).await {
+            if e.is::<crate::claude_auth::Paused>() {
+                return;
+            }
             warn!(%session, "checking its goal: {e:#}");
             let _ = set_state(&arc, &session, "needs_you", &format!("the goal check failed: {e:#}")).await;
             if let Ok(Some(s)) = arc.store.session(&session).await {

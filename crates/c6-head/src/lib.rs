@@ -18,6 +18,7 @@ pub mod card_chat;
 pub mod catalog;
 pub mod catchup;
 pub mod claims;
+pub(crate) mod claude_auth;
 pub mod collections;
 pub mod commons;
 pub mod config;

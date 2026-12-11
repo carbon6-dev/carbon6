@@ -1204,7 +1204,9 @@ pub fn refresh(st: &HeadState, id: &str) {
     let id = id.to_owned();
     tokio::spawn(async move {
         loop {
-            if let Err(e) = note(&arc, &id).await {
+            if let Err(e) = note(&arc, &id).await
+                && !e.is::<crate::claude_auth::Paused>()
+            {
                 tracing::warn!(project = %id, "writing its note: {e:#}");
             }
             let mut w = WRITING.lock().unwrap();
@@ -1249,6 +1251,7 @@ async fn note(st: &HeadState, id: &str) -> anyhow::Result<()> {
         }
     }
     let model = crate::work::model_for_note(st, &item.realm, ROUTE_LABEL, fallback).await?;
+    crate::claude_auth::ensure_ready(st, &model.0).await?;
     let phases = phase_list(&item.fields);
     let mut work = String::new();
     for w in &item.work {
