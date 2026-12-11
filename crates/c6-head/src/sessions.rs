@@ -4966,6 +4966,22 @@ mod input_compatibility_tests {
         let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
         let st = &head.state;
         let worker = WorkerId::new();
+        st.store
+            .insert_worker(
+                &crate::store::NewWorker {
+                    id: worker,
+                    name: "fixture-worker",
+                    hostname: "localhost",
+                    os: "test",
+                    arch: "test",
+                    version: "test",
+                    cert_serial: "claude-cli-credential-fixture",
+                },
+                "unused",
+                now_ms(),
+            )
+            .await
+            .unwrap();
         assign_worker(st, worker).await;
         let row = st.store.session("session").await.unwrap().unwrap();
         let realms = serde_json::to_string(&[row.realm.as_str()]).unwrap();
@@ -5019,6 +5035,23 @@ mod input_compatibility_tests {
         let cleared = credential(st, worker, req).await;
         assert!(cleared.error.is_empty() && cleared.claude_oauth_token.is_empty());
         assert_ne!(cleared.claude_credential_revision, grant.claude_credential_revision);
+        let report = c6_proto::ClaudeAuthReport {
+            session_id: row.id,
+            connection_id: row.connection_id.clone(),
+            os_user: "fixture-user".into(),
+            credential_revision: cleared.claude_credential_revision,
+            success: false,
+        };
+        on_claude_auth(st, WorkerId::new(), report.clone()).await;
+        on_claude_auth(st, worker, c6_proto::ClaudeAuthReport { credential_revision: grant.claude_credential_revision, ..report.clone() })
+            .await;
+        assert!(crate::claude_auth::status(st, &row.connection_id).await.unwrap().is_empty());
+        on_claude_auth(st, worker, report.clone()).await;
+        let status = crate::claude_auth::status(st, &row.connection_id).await.unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!((&*status[0].worker, &*status[0].os_user), ("fixture-worker", "fixture-user"));
+        on_claude_auth(st, worker, c6_proto::ClaudeAuthReport { success: true, ..report }).await;
+        assert!(crate::claude_auth::status(st, &row.connection_id).await.unwrap().is_empty());
         head.shutdown().await.unwrap();
     }
 
