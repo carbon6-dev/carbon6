@@ -31,13 +31,6 @@ PATCH, omitting it or sending `null` leaves it unchanged; `""` clears it.
 The token is encrypted at rest and never returned. Connection responses indicate
 a configured token with `has_oauth_token: true`.
 
-If Claude Code rejects the credential, its connection shows **Needs login**.
-Replace the token or fix the worker's own sign-in, then use **Retry authentication**
-if the connection is still paused. Retry only clears the pause; the next
-normal call actually tries to sign in. The admin operations
-`connections.claude_auth.status` and `connections.claude_auth.retry` expose
-the same check and reset.
-
 The head sends the token to the Claude Code CLI for the session, including on
 other workers and in incognito sessions. Incognito sessions on Linux can sign
 in without saving credentials in their temporary Claude configuration. The
@@ -49,12 +42,16 @@ To rotate a token, save the replacement on the same connection. New processes
 use it immediately. An existing session takes it up at a quiet point between
 turns by restarting and resuming Claude Code rather than interrupting a turn.
 
-If Claude Code rejects authentication, carbon6 restarts the CLI and retries
-the turn once. If authentication still fails, the connection needs login.
+If Claude Code rejects authentication during a turn, carbon6 restarts the CLI
+and retries the turn once. If authentication still fails, the connection shows
+**Needs login**.
 Carbon6 notifies you once for that failure and pauses background calls on the
 connection. Set or replace the token, or run `claude auth login` as the service
 user on the machine named in the notification and use **Retry authentication**
-in connection settings. A successful call clears the needs-login state.
+in connection settings. Retry only clears the pause; the next normal call tries
+authentication again. A successful call also clears the needs-login state. The
+admin operations `connections.claude_auth.status` and
+`connections.claude_auth.retry` expose the same check and reset.
 
 ## Manually switched aliases
 
