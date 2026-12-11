@@ -327,6 +327,9 @@ pub struct Connection {
     /// Context window in tokens; none means automatic.
     pub context_window: Option<u64>,
     pub has_api_key: bool,
+    /// Whether a write-only Claude Code OAuth token is configured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_oauth_token: bool,
     /// The connection passes a reasoning effort on to the model.
     #[serde(default)]
     pub supports_effort: bool,
@@ -481,11 +484,11 @@ pub struct PoolMember {
     pub slots: u32,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateConnection {
     /// `openai_compat` (default), `openai`, `anthropic`, `claude_code`
-    /// (runs the worker's own signed-in Claude Code), or `pool` (other
+    /// (runs Claude Code on the worker), or `pool` (other
     /// connections, for what runs in the head: docs/pools.md), or `alias`
     /// (one switchable API account). ChatGPT connections are created by
     /// signing in instead.
@@ -495,6 +498,10 @@ pub struct CreateConnection {
     #[serde(default)]
     pub base_url: String,
     pub api_key: Option<String>,
+    /// Write-only; Claude Code only. An absent, null or empty value uses the worker's own sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("writeOnly" = true)))]
+    pub oauth_token: Option<String>,
     pub default_model: Option<String>,
     /// Context window in tokens (1,024 to 100,000,000); none or 0 means automatic.
     pub context_window: Option<u64>,
@@ -522,10 +529,14 @@ pub struct ConnectionAliasChange {
 }
 
 /// `PATCH /api/v1/connections/{id}`: what changes (what is left out stays).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UpdateConnection {
     pub name: Option<String>,
+    /// Write-only; Claude Code only. Omit or send null to keep it; send "" to clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("writeOnly" = true)))]
+    pub oauth_token: Option<String>,
     /// Context window in tokens; omitted or null leaves it unchanged, 0 restores automatic.
     pub context_window: Option<u64>,
     /// A pool's members, all of them.

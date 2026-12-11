@@ -538,7 +538,7 @@ impl Store {
 
     /// Sets a connection's name, members, optional context window and its
     /// sessions' defaults.
-    pub async fn update_connection(&self, c: &ConnectionRow) -> anyhow::Result<()> {
+    pub(crate) async fn update_connection_on(db: &mut sqlx::SqliteConnection, c: &ConnectionRow) -> anyhow::Result<()> {
         sqlx::query("UPDATE connections SET name = ?, members = ?, context_window = ?, subagent_model = ?, compact_at = ? WHERE id = ?")
             .bind(&c.name)
             .bind(&c.members)
@@ -546,8 +546,43 @@ impl Store {
             .bind(&c.subagent_model)
             .bind(c.compact_at)
             .bind(&c.id)
-            .execute(&self.pool)
+            .execute(db)
             .await?;
+        Ok(())
+    }
+
+    /// The encrypted credential is deliberately not part of ConnectionRow or
+    /// effective_connections, so generic API credential paths cannot use it.
+    pub(crate) async fn claude_code_oauth_token(&self, id: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar(
+            "SELECT t.ciphertext FROM claude_code_oauth_tokens t JOIN connections c ON c.id = t.connection_id \
+             WHERE c.id = ? AND c.kind = 'claude_code'",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn has_claude_code_oauth_token(&self, id: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM claude_code_oauth_tokens WHERE connection_id = ?)")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    pub(crate) async fn set_claude_code_oauth_token_on(db: &mut sqlx::SqliteConnection, id: &str, ciphertext: Option<&[u8]>) -> anyhow::Result<()> {
+        if let Some(ciphertext) = ciphertext {
+            sqlx::query(
+                "INSERT INTO claude_code_oauth_tokens (connection_id, ciphertext) VALUES (?, ?) \
+                 ON CONFLICT(connection_id) DO UPDATE SET ciphertext = excluded.ciphertext",
+            )
+            .bind(id)
+            .bind(ciphertext)
+            .execute(db)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM claude_code_oauth_tokens WHERE connection_id = ?").bind(id).execute(db).await?;
+        }
         Ok(())
     }
 

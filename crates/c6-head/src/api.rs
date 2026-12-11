@@ -674,6 +674,7 @@ fn connection_view(c: crate::store::ConnectionRow) -> api::Connection {
         default_model: c.default_model,
         context_window: c.context_window.map(|n| n as u64),
         has_api_key: c.api_key.is_some(),
+        has_oauth_token: false,
         created_at: c.created_at,
         realms: serde_json::from_str(&c.realms).unwrap_or_default(),
         subagent_model: c.subagent_model,
@@ -704,14 +705,16 @@ async fn list_connections(State(st): State<Arc<HeadState>>, Extension(caller): E
         effective_realms: String,
         effective_base_url: String,
         effective_default_model: Option<String>,
+        has_oauth_token: bool,
     }
     // Authorize and return metadata from the same snapshot: a concurrent
     // switch must not expose a target from a different realm.
     let rows: Vec<Listed> = sqlx::query_as(
         "SELECT c.*, a.target_id, a.target_kind, a.switched_at, e.realms AS effective_realms, e.base_url AS effective_base_url, \
-         e.default_model AS effective_default_model \
+         e.default_model AS effective_default_model, t.connection_id IS NOT NULL AS has_oauth_token \
          FROM connections c JOIN effective_connections e ON e.id = c.id \
-         LEFT JOIN connection_aliases a ON a.alias_id = c.id ORDER BY c.name",
+         LEFT JOIN connection_aliases a ON a.alias_id = c.id \
+         LEFT JOIN claude_code_oauth_tokens t ON t.connection_id = c.id AND c.kind = 'claude_code' ORDER BY c.name",
     )
     .fetch_all(&st.store.pool)
     .await
@@ -721,6 +724,7 @@ async fn list_connections(State(st): State<Arc<HeadState>>, Extension(caller): E
         .filter(|c| caller.realm.as_deref().is_none_or(|r| crate::realms::available(&c.effective_realms, r)))
         .map(|c| {
             let mut view = connection_view(c.row);
+            view.has_oauth_token = c.has_oauth_token;
             if let Some(kind) = &c.target_kind {
                 view.supports_effort = c6_llm::supports_effort(kind, &c.effective_base_url);
                 view.default_model = c.effective_default_model;
@@ -739,6 +743,28 @@ fn connection_actor(caller: &Caller) -> String {
     crate::agent_ops::by(fallback.as_deref().unwrap_or("user"))
 }
 
+const CLAUDE_CODE_OAUTH_PREFIX: &str = "sk-ant-oat01-";
+
+/// `None` means untouched, `Some(None)` means clear. Errors must not quote
+/// the submitted value, even for accidentally pasted API keys or multiline input.
+fn claude_code_oauth_change(st: &HeadState, kind: &str, token: Option<&str>) -> anyhow::Result<Option<Option<Vec<u8>>>> {
+    let Some(token) = token else { return Ok(None) };
+    if kind != "claude_code" {
+        return Err(crate::bad_request("oauth_token is only supported for Claude Code connections"));
+    }
+    if token.is_empty() {
+        return Ok(Some(None));
+    }
+    let valid = token.len() <= 4096
+        && token.strip_prefix(CLAUDE_CODE_OAUTH_PREFIX).is_some_and(|suffix| {
+            suffix.len() >= 16 && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+    if !valid {
+        return Err(crate::bad_request("oauth_token must be a Claude Code setup-token value without spaces or line breaks"));
+    }
+    Ok(Some(Some(st.secrets.encrypt(token)?)))
+}
+
 async fn create_connection(
     State(st): State<Arc<HeadState>>,
     Extension(caller): Extension<Caller>,
@@ -746,6 +772,7 @@ async fn create_connection(
 ) -> ApiResult<Json<api::Connection>> {
     let context_window = checked_context_window(req.context_window)?;
     let kind = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()).unwrap_or("openai_compat");
+    let oauth_token = claude_code_oauth_change(&st, kind, req.oauth_token.as_deref())?.flatten();
     if kind == crate::aliases::KIND {
         let target = req.alias_target_id.as_deref().ok_or_else(|| crate::bad_request("an alias needs a target connection"))?;
         if req.name.trim().is_empty() || req.api_key.is_some() || !req.base_url.trim().is_empty() || !req.members.is_empty() {
@@ -814,9 +841,18 @@ async fn create_connection(
         subagent_model: None,
         compact_at: None,
     };
-    st.store.insert_connection(&row).await?;
+    if let Some(ciphertext) = &oauth_token {
+        let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
+        crate::store::Store::insert_connection_on(&mut tx, &row).await?;
+        crate::store::Store::set_claude_code_oauth_token_on(&mut tx, &row.id, Some(ciphertext)).await?;
+        tx.commit().await.map_err(anyhow::Error::from)?;
+    } else {
+        st.store.insert_connection(&row).await?;
+    }
     st.models.clear();
-    Ok(Json(connection_view(row)))
+    let mut view = connection_view(row);
+    view.has_oauth_token = oauth_token.is_some();
+    Ok(Json(view))
 }
 
 /// The share of the context window a connection may set for compaction.
@@ -859,13 +895,14 @@ async fn create_pool(st: &HeadState, req: &api::CreateConnection) -> anyhow::Res
     Ok(connection_view(row))
 }
 
-/// Renames a connection, or sets a pool's members.
+/// Changes a connection's settings or Claude Code credential.
 async fn update_connection(
     State(st): State<Arc<HeadState>>,
     Path(id): Path<String>,
     Json(req): Json<api::UpdateConnection>,
 ) -> ApiResult<Json<api::Connection>> {
     let c = st.store.connection(&id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such connection".into()))?;
+    let oauth_change = claude_code_oauth_change(&st, &c.kind, req.oauth_token.as_deref())?;
     let name = req.name.as_deref().map(str::trim).unwrap_or(&c.name).to_owned();
     if name.is_empty() {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "name is required".into()));
@@ -901,13 +938,27 @@ async fn update_connection(
         None => c.compact_at,
     };
     let row = crate::store::ConnectionRow { name, members, context_window, subagent_model, compact_at, ..c };
-    st.store.update_connection(&row).await?;
+    if let Some(ciphertext) = &oauth_change {
+        let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
+        crate::store::Store::update_connection_on(&mut tx, &row).await?;
+        crate::store::Store::set_claude_code_oauth_token_on(&mut tx, &id, ciphertext.as_deref()).await?;
+        tx.commit().await.map_err(anyhow::Error::from)?;
+        if let Err(error) = crate::claude_auth::clear(&st, &id).await {
+            tracing::warn!(%error, "could not reset Claude Code authentication backoff after credential change");
+        }
+    } else {
+        let mut db = st.store.pool.acquire().await.map_err(anyhow::Error::from)?;
+        crate::store::Store::update_connection_on(&mut db, &row).await?;
+    }
     st.models.clear();
     if let Some(link) = st.local_link.get() {
         link.forget_connection(&id);
     }
     let row = st.store.connection(&id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such connection".into()))?;
-    let view = connection_view(row);
+    let mut view = connection_view(row);
+    if view.kind == "claude_code" {
+        view.has_oauth_token = st.store.has_claude_code_oauth_token(&id).await?;
+    }
     Ok(Json(match crate::aliases::get(&st.store, &id).await? {
         Some(alias) => alias_view(&st, view, alias).await?,
         None => view,
@@ -6138,6 +6189,99 @@ async fn decision_discussion_session(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn claude_code_oauth_token_is_write_only_and_can_be_rotated_or_cleared() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let app = router(st.clone());
+        let first = format!("{CLAUDE_CODE_OAUTH_PREFIX}fixture_only_first_not_a_credential");
+        let second = format!("{CLAUDE_CODE_OAUTH_PREFIX}fixture_only_second_not_a_credential");
+        let malformed = format!("{first}\n");
+        let path = "/api/v1/connections";
+
+        let call = |method: &'static str, uri: String, body: serde_json::Value| {
+            let app = app.clone();
+            let first = &first;
+            let second = &second;
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                let text = std::str::from_utf8(&body).unwrap();
+                assert!(!text.contains(first.as_str()) && !text.contains(second.as_str()), "response exposed a submitted token");
+                let body: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+                (status, body)
+            }
+        };
+
+        for (kind, bad) in [("claude_code", malformed.as_str()), ("openai_compat", first.as_str())] {
+            let (status, _) = call(
+                "POST",
+                path.into(),
+                json!({"name": "Invalid fixture", "kind": kind, "base_url": "http://example.test", "oauth_token": bad}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let (status, created) = call("POST", path.into(), json!({"name": "Fixture", "kind": "claude_code", "oauth_token": first})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["has_oauth_token"], true);
+        assert_eq!(created["has_api_key"], false);
+        assert!(created.get("oauth_token").is_none());
+        let id = created["id"].as_str().unwrap();
+        let one = format!("{path}/{id}");
+        let encrypted = st.store.claude_code_oauth_token(id).await.unwrap().unwrap();
+        assert!(!encrypted.windows(first.len()).any(|w| w == first.as_bytes()));
+        assert!(st.secrets.decrypt(&encrypted).unwrap() == first);
+
+        let (status, listed) = call("GET", path.into(), serde_json::Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = listed.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap();
+        assert_eq!(listed["has_oauth_token"], true);
+        assert!(listed.get("oauth_token").is_none());
+
+        let (status, _) = call("PATCH", format!("{path}/api"), json!({"oauth_token": ""})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call("PATCH", one.clone(), json!({"name": "Must not change", "oauth_token": malformed})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(st.store.connection(id).await.unwrap().unwrap().name, "Fixture");
+        for patch in [json!({"name": "Renamed fixture"}), json!({"oauth_token": null})] {
+            let (status, updated) = call("PATCH", one.clone(), patch).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(updated["has_oauth_token"], true);
+            assert!(updated.get("oauth_token").is_none());
+            assert!(st.store.claude_code_oauth_token(id).await.unwrap().as_ref() == Some(&encrypted));
+        }
+
+        let (status, updated) = call("PATCH", one.clone(), json!({"oauth_token": second})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["has_oauth_token"], true);
+        let replaced = st.store.claude_code_oauth_token(id).await.unwrap().unwrap();
+        assert!(st.secrets.decrypt(&replaced).unwrap() == second);
+        let (status, cleared) = call("PATCH", one.clone(), json!({"oauth_token": ""})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!cleared["has_oauth_token"].as_bool().unwrap_or(false));
+        assert!(st.store.claude_code_oauth_token(id).await.unwrap().is_none());
+        let (status, listed) = call("GET", path.into(), serde_json::Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = listed.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap();
+        assert!(!listed["has_oauth_token"].as_bool().unwrap_or(false));
+
+        assert_eq!(call("PATCH", one.clone(), json!({"oauth_token": first})).await.0, StatusCode::OK);
+        assert_eq!(call("DELETE", one, serde_json::Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert!(!st.store.has_claude_code_oauth_token(id).await.unwrap(), "deleting a connection must remove its ciphertext");
+    }
 
     #[tokio::test]
     async fn session_list_groups_use_stable_values_and_readable_titles() {

@@ -18,6 +18,19 @@ unchanged; `{"context_window": 0}` restores automatic. Create accepts omitted,
 `null` or 0 as automatic. List, create and update return
 `context_window: null` for automatic.
 
+## Claude Code sign-in
+
+Claude Code runs on the worker. Leave **Claude Code OAuth token** blank at
+creation to use each worker's own sign-in, or enter the token from
+`claude setup-token` to use that credential for the connection. Under **Edit**,
+enter a new token to replace it, or select **Clear token and use worker sign-in**
+to remove it.
+
+In the API, `oauth_token` is accepted only for Claude Code connections. On
+PATCH, omitting it or sending `null` leaves it unchanged; `""` clears it.
+The token is encrypted at rest and never returned. Connection responses indicate
+a configured token with `has_oauth_token: true`.
+
 ## Manually switched aliases
 
 An **Alias** is a stable connection name pointing to one real connection. Use
@@ -69,8 +82,8 @@ to hand an alias to older workers that would cache its target indefinitely.
 **Cold-cache cost:** after a switch, the new account has not cached each
 session's conversation. Its first request reads that session's context again
 at full input cost; switching does not transfer a provider's prompt cache.
-Claude Code sessions use Claude Code's own sign-in, not carbon6 connections,
-so aliases do not switch their accounts.
+Claude Code connections cannot be alias targets, so aliases do not switch
+their accounts.
 
 ## Choosing the window
 

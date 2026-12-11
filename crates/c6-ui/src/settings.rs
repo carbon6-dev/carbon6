@@ -2153,6 +2153,17 @@ fn connection_field(
 }
 
 #[inline(never)]
+fn claude_code_token_field(value: RwSignal<String>, placeholder: &'static str) -> AnyView {
+    connection_field(
+        "Claude Code OAuth token",
+        value,
+        Signal::stored(placeholder),
+        ConnectionInput { kind: Some("password"), autocomplete: Some("off"), ..Default::default() },
+        false,
+    )
+}
+
+#[inline(never)]
 fn connection_error(error: RwSignal<Option<String>>) -> AnyView {
     (move || error.get().map(|e| view! { <ErrorBox message=e /> })).into_any()
 }
@@ -2416,7 +2427,11 @@ fn ConnectionRow(
 ) -> AnyView {
     let pool = c.kind == "pool";
     let alias = c.kind == "alias";
-    let editable = !alias && c.kind != "claude_code";
+    let claude_code = c.kind == "claude_code";
+    let editable = !alias && !claude_code;
+    let has_oauth_token = c.has_oauth_token;
+    let oauth_token = RwSignal::new(String::new());
+    let clear_oauth_token = RwSignal::new(false);
     let context_window = RwSignal::new(c.context_window.map(|n| n.to_string()).unwrap_or_default());
     let subagent_model = RwSignal::new(c.subagent_model.clone().unwrap_or_default());
     let compact_at = RwSignal::new(c.compact_at.map(|n| n.to_string()).unwrap_or_default());
@@ -2442,10 +2457,17 @@ fn ConnectionRow(
         let req = c6_api::UpdateConnection {
             name: None,
             members: pool.then(|| members.get_untracked()),
-            context_window: Some(window),
+            context_window: editable.then_some(window),
             subagent_model: sessions_on.then(|| subagent_model.get_untracked()),
             compact_at: sessions_on.then_some(compact),
+            oauth_token: if clear_oauth_token.get_untracked() {
+                Some(String::new())
+            } else {
+                Some(oauth_token.get_untracked()).filter(|token| !token.is_empty())
+            },
         };
+        oauth_token.set(String::new());
+        clear_oauth_token.set(false);
         spawn_local(async move {
             match api::update_connection(id, req).await {
                 Ok(_) => {
@@ -2513,6 +2535,7 @@ fn ConnectionRow(
                     {c.subagent_model.clone().map(|m| format!(" · subagents: {m}"))}
                     {c.compact_at.map(|n| format!(" · compacts at {n}%"))}
                     {match (c.kind.as_str(), c.has_api_key) { ("alias" | "chatgpt" | "claude_code" | "pool", _) => "", (_, true) => " · key set", _ => " · no key" }}
+                    {claude_code.then_some(if has_oauth_token { " · token set" } else { " · worker sign-in" })}
                 </div>
                 {
                     let id = c.id.clone();
@@ -2520,7 +2543,11 @@ fn ConnectionRow(
                 }
                 <CacheLifetimes id=c.id.clone() />
             </div>
-            {editable.then(|| connection_action(format!("{BUTTON_QUIET} text-muted"), "Edit", None, Callback::new(move |_| editing.update(|e| *e = !*e))))}
+            {(!alias).then(|| connection_action(format!("{BUTTON_QUIET} text-muted"), "Edit", None, Callback::new(move |_| {
+                oauth_token.set(String::new());
+                clear_oauth_token.set(false);
+                editing.update(|e| *e = !*e);
+            })))}
             {chatgpt.then(|| connection_action(format!("{BUTTON_QUIET} text-muted"), "Sign in again", Some("Sign this account in again"),
                 Callback::new(move |_| reauth.update(|r| *r = !*r))))}
             {connection_action(format!("{BUTTON_QUIET} text-muted"), "Test", None, Callback::new(test))}
@@ -2533,6 +2560,14 @@ fn ConnectionRow(
                 {pool.then(|| view! { <PoolMembers members all /> })}
                 {editable.then(|| view! { <ContextWindow value=context_window /> })}
                 {sessions_on.then(|| view! { <SessionDefaults subagent_model compact_at /> })}
+                {claude_code.then(|| claude_code_token_field(oauth_token, "Leave blank to keep unchanged"))}
+                {(claude_code && has_oauth_token).then(|| view! {
+                    <label class="block text-xs text-muted">
+                        <input type="checkbox" prop:checked=move || clear_oauth_token.get()
+                            on:change=move |ev| clear_oauth_token.set(event_target_checked(&ev)) />
+                        " Clear token and use worker sign-in"
+                    </label>
+                })}
                 <div class="flex justify-end">{connection_action(BUTTON.into(), "Save", None, Callback::new(save.clone()))}</div>
             </div>
         })}
@@ -2551,6 +2586,7 @@ fn AddConnection(all: Signal<Vec<Connection>>, on_added: impl Fn() + Copy + Send
     let name = RwSignal::new(String::new());
     let base_url = RwSignal::new(String::new());
     let api_key = RwSignal::new(String::new());
+    let oauth_token = RwSignal::new(String::new());
     let default_model = RwSignal::new(String::new());
     let context_window = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
@@ -2603,15 +2639,17 @@ fn AddConnection(all: Signal<Vec<Connection>>, on_added: impl Fn() + Copy + Send
             };
             CreateConnection {
                 members: if k == "pool" { members.get_untracked() } else { Vec::new() },
+                api_key: (k != "claude_code").then(|| api_key.get_untracked()).filter(|key| !key.is_empty()),
+                oauth_token: (k == "claude_code").then(|| oauth_token.get_untracked()).filter(|token| !token.is_empty()),
                 kind: Some(k),
                 name: n,
                 base_url: base_url.get_untracked(),
-                api_key: Some(api_key.get_untracked()).filter(|k| !k.is_empty()),
                 default_model: Some(default_model.get_untracked()).filter(|m| !m.is_empty()),
                 context_window: window,
                 ..Default::default()
             }
         };
+        oauth_token.set(String::new());
         pending.set(true);
         spawn_local(async move {
             match api::create_connection(req).await {
@@ -2656,11 +2694,14 @@ fn AddConnection(all: Signal<Vec<Connection>>, on_added: impl Fn() + Copy + Send
             <h2 class="font-medium">"Add a connection"</h2>
             <label class="block text-xs text-muted">
                 "Kind"
-                <select class=format!("mt-1 {INPUT}") prop:value=move || kind.get() on:change=move |ev| kind.set(event_target_value(&ev))>
+                <select class=format!("mt-1 {INPUT}") prop:value=move || kind.get() on:change=move |ev| {
+                    oauth_token.set(String::new());
+                    kind.set(event_target_value(&ev));
+                }>
                     <option value="anthropic">"Anthropic API (Claude)"</option>
                     <option value="openai">"OpenAI API (Responses)"</option>
                     <option value="openai_compat">"OpenAI-compatible (Chat Completions: Ollama, vLLM, OpenRouter, …)"</option>
-                    <option value="claude_code">"Claude Code (each worker's own signed-in claude CLI)"</option>
+                    <option value="claude_code">"Claude Code (CLI on the worker)"</option>
                     <option value="pool">"Pool (other connections, for the memex and head-side tasks)"</option>
                     <option value="alias">"Alias (a connection you can switch between accounts)"</option>
                 </select>
@@ -2674,14 +2715,16 @@ fn AddConnection(all: Signal<Vec<Connection>>, on_added: impl Fn() + Copy + Send
             }.into_any())}
             {move || (kind.get() == "claude_code").then(|| view! {
                 <p class="text-sm text-muted">
-                    "Sessions run the official Claude Code CLI on the worker, with its own tools and sign-in (your Claude subscription or API key). Install it on each worker and run "
-                    <code class="font-mono">"claude auth login"</code> " there. No key is stored here."
+                    "Install Claude Code on each worker. Use a connection token or leave it blank to keep each worker's own sign-in."
                 </p>
             })}
             <div class="grid gap-3 @lg/settings:grid-cols-2" class:hidden=providers_hidden>
                 {field("Name", name, by_kind("Anthropic", "OpenAI", "Ollama"), "text")}
-                {field("Base URL", base_url, by_kind("https://api.anthropic.com (default)", "https://api.openai.com/v1 (default)", "http://127.0.0.1:11434/v1"), "url")}
-                {field("API key", api_key, by_kind("sk-ant-…", "sk-…", "optional for local servers"), "password")}
+                {move || (kind.get() == "claude_code").then(|| claude_code_token_field(oauth_token, "Optional · from claude setup-token"))}
+                <div class=move || if kind.get() == "claude_code" { "hidden" } else { "contents" }>
+                    {field("Base URL", base_url, by_kind("https://api.anthropic.com (default)", "https://api.openai.com/v1 (default)", "http://127.0.0.1:11434/v1"), "url")}
+                    {field("API key", api_key, by_kind("sk-ant-…", "sk-…", "optional for local servers"), "password")}
+                </div>
                 <label class="block text-xs text-muted">
                     "Default model (optional)"
                     // The server's models after a test; any name can be typed.
