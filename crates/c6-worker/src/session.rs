@@ -2939,7 +2939,7 @@ impl SessionManager {
         let retired = handle.retired.clone().drop_guard();
         tokio::spawn(async move {
             let _retired = retired;
-            actor.supervise(rx, recovery, close).await;
+            Box::pin(actor.supervise(rx, recovery, close)).await;
         });
         actors.insert(session_id.to_owned(), handle.clone());
         Ok(handle)
@@ -4823,7 +4823,9 @@ impl Actor {
             tokio::select! {
                 biased;
                 _ = close.cancelled() => recoverable = false,
-                _ = self.run(&mut rx, &mut running, &mut recoverable, &gate) => {},
+                // Do not compound the large actor loop's debug poll frame
+                // with inline supervisor and recovery state.
+                _ = Box::pin(self.run(&mut rx, &mut running, &mut recoverable, &gate)) => {},
             }
             gate.active.store(recoverable && !rx.is_closed(), std::sync::atomic::Ordering::Release);
             if let Some((task, cancel)) = running.take() {
@@ -4847,7 +4849,7 @@ impl Actor {
             }
             tokio::select! {
                 _ = close.cancelled() => return,
-                _ = self.recover_supervised(&gate) => {},
+                _ = Box::pin(self.recover_supervised(&gate)) => {},
             }
             // Time spent in deliberate recovery is not mailbox silence.
             gate.probe.lock().unwrap().pending = None;
@@ -5214,7 +5216,7 @@ impl Actor {
                 // An admitted Rewind owns its own safety barrier. It supersedes
                 // this adoption incident, never letting adoption bypass it.
                 adoption = None;
-                if let Err(e) = self.rewind(command_id.clone(), to_seq, restore).await {
+                if let Err(e) = Box::pin(self.rewind(command_id.clone(), to_seq, restore)).await {
                     error!(session = %self.writer.session_id, "rewinding: {e:#}");
                     if !self.runs_claude_code() && !e.is::<StopUnconfirmed>() {
                         // No CLI reset intent to roll back. Preserve the
@@ -6141,7 +6143,7 @@ impl Actor {
                         {
                             Err(anyhow::anyhow!("Wait for the current turn and queued work before changing place"))
                         } else {
-                            self.change_place(&command_id, place).await
+                            Box::pin(self.change_place(&command_id, place)).await
                         };
                         let _ = reply.send(result.map_err(|e| format!("{e:#}")));
                     }
@@ -16208,6 +16210,17 @@ mod handoff_tests {
     use c6_proto::{AssistantMessage, ContentBlock, Handoff, TurnStarted, Usage, UserMessage, content_block};
 
     use super::*;
+
+    #[test]
+    fn actor_supervision_keeps_stack_indirection() {
+        fn future_size<F>(_: impl FnOnce(Actor, mpsc::UnboundedReceiver<ActorMsg>, Arc<RecoveryGate>, CancellationToken) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        // Leave room for actor data, but not inline run/recovery state. This
+        // guards the boundary; reduced-stack integration covers execution.
+        let bytes = future_size(Actor::supervise);
+        assert!(bytes <= 16 * 1024, "actor supervision is {bytes} bytes; keep nested run/recovery state indirect");
+    }
 
     #[tokio::test]
     async fn claude_auth_retries_the_same_turn_once_and_only_reports_the_final_outcome() {

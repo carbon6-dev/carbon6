@@ -1120,25 +1120,33 @@ impl Journal {
         }
     }
 
-    async fn checkout(&self, pool: &SqlitePool, operation: &'static str) -> anyhow::Result<Checkout<'_, PoolConnection<Sqlite>>> {
-        let warned = &self.holders.warned_acquire_episode[std::ptr::eq(pool, &self.private_pool) as usize];
-        let conn = match pool.acquire().await {
-            Ok(conn) => {
-                warned.store(false, Ordering::Relaxed);
-                conn
-            }
-            Err(error) => {
-                let name = self.pool_name(pool);
-                let holders = self.holders_summary();
-                if matches!(&error, sqlx::Error::PoolTimedOut) && !warned.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(pool = name, operation, %holders, "worker journal pool acquisition timed out");
+    fn checkout<'a>(
+        &'a self,
+        pool: &'a SqlitePool,
+        operation: &'static str,
+    ) -> impl std::future::Future<Output = anyhow::Result<Checkout<'a, PoolConnection<Sqlite>>>> + Send + 'a {
+        // This diagnostic wrapper appears in nearly every journal operation.
+        // Keep its acquisition/error state indirect instead of multiplying it
+        // through all branches of the session actor's inline state machine.
+        Box::pin(async move {
+            let warned = &self.holders.warned_acquire_episode[std::ptr::eq(pool, &self.private_pool) as usize];
+            let conn = match pool.acquire().await {
+                Ok(conn) => {
+                    warned.store(false, Ordering::Relaxed);
+                    conn
                 }
-                return Err(
-                    anyhow::Error::new(error).context(format!("{JOURNAL_UNAVAILABLE} acquiring {name} pool for {operation}; {holders}"))
-                );
-            }
-        };
-        Ok(Checkout { conn, hold: self.register_hold(pool, operation) })
+                Err(error) => {
+                    let name = self.pool_name(pool);
+                    let holders = self.holders_summary();
+                    if matches!(&error, sqlx::Error::PoolTimedOut) && !warned.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(pool = name, operation, %holders, "worker journal pool acquisition timed out");
+                    }
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("{JOURNAL_UNAVAILABLE} acquiring {name} pool for {operation}; {holders}")));
+                }
+            };
+            Ok(Checkout { conn, hold: self.register_hold(pool, operation) })
+        })
     }
 
     /// Check the same durable pool used by journal work, not a spare
@@ -1301,30 +1309,32 @@ impl Journal {
         conn.close().await.context("closing journal connection for recovery")
     }
 
-    async fn begin_tracked(
-        &self,
-        pool: &SqlitePool,
+    fn begin_tracked<'a>(
+        &'a self,
+        pool: &'a SqlitePool,
         operation: &'static str,
         immediate: bool,
-    ) -> anyhow::Result<Checkout<'_, Transaction<'static, Sqlite>>> {
-        let Checkout { conn, hold } = self.checkout(pool, operation).await?;
-        // Wait for the writer lock before any reads; a deferred read
-        // snapshot can fail to upgrade without honoring the busy timeout.
-        let statement = immediate.then(|| SqlStr::from_static("BEGIN IMMEDIATE"));
-        let conn = Transaction::<'static, Sqlite>::begin(conn, statement).await.map_err(|err| {
-            let unavailable = err
-                .as_database_error()
-                .and_then(|err| err.code())
-                .and_then(|code| code.parse::<i32>().ok())
-                .is_some_and(|code| matches!(code & 0xff, 5 | 6)); // SQLITE_BUSY / SQLITE_LOCKED, including extended codes.
-            let err = anyhow::Error::new(err);
-            if unavailable {
-                err.context(format!("{JOURNAL_UNAVAILABLE} beginning transaction for {operation}; {}", self.holders_summary()))
-            } else {
-                err
-            }
-        })?;
-        Ok(Checkout { conn, hold })
+    ) -> impl std::future::Future<Output = anyhow::Result<Checkout<'a, Transaction<'static, Sqlite>>>> + Send + 'a {
+        Box::pin(async move {
+            let Checkout { conn, hold } = self.checkout(pool, operation).await?;
+            // Wait for the writer lock before any reads; a deferred read
+            // snapshot can fail to upgrade without honoring the busy timeout.
+            let statement = immediate.then(|| SqlStr::from_static("BEGIN IMMEDIATE"));
+            let conn = Transaction::<'static, Sqlite>::begin(conn, statement).await.map_err(|err| {
+                let unavailable = err
+                    .as_database_error()
+                    .and_then(|err| err.code())
+                    .and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| matches!(code & 0xff, 5 | 6)); // SQLITE_BUSY / SQLITE_LOCKED, including extended codes.
+                let err = anyhow::Error::new(err);
+                if unavailable {
+                    err.context(format!("{JOURNAL_UNAVAILABLE} beginning transaction for {operation}; {}", self.holders_summary()))
+                } else {
+                    err
+                }
+            })?;
+            Ok(Checkout { conn, hold })
+        })
     }
 
     // Used by the child projection module, which lives outside this file.
@@ -2438,6 +2448,23 @@ impl Journal {
 
 #[cfg(test)]
 mod ownership_tests {
+    #[test]
+    fn journal_admission_futures_keep_stack_indirection() {
+        use super::{Journal, SqlitePool};
+
+        fn checkout_size<'a, F>(_: impl FnOnce(&'a Journal, &'a SqlitePool, &'static str) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        fn begin_size<'a, F>(_: impl FnOnce(&'a Journal, &'a SqlitePool, &'static str, bool) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        // Admission is embedded in many actor branches. Its diagnostic/SQLx
+        // state must stay behind one pointer, not multiply through callers.
+        let pointer = std::mem::size_of::<usize>();
+        assert_eq!(checkout_size(Journal::checkout), pointer, "checkout state must stay indirect");
+        assert_eq!(begin_size(Journal::begin_tracked), pointer, "transaction admission state must stay indirect");
+    }
+
     #[tokio::test]
     async fn probe_times_out_on_the_normal_pool_and_names_holders_not_waiters() {
         use super::{Duration, JOURNAL_UNAVAILABLE, Journal, Ordering, PROBE_TIMEOUT};
