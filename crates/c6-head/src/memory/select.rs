@@ -187,6 +187,19 @@ fn summary(m: &api::Memory) -> Value {
 }
 
 async fn retrieve(st: &HeadState, ctx: Context, op: &str, p: &Value) -> anyhow::Result<Value> {
+    // TODO(principles): also permit the pointer in session reads once the
+    // principle store can check the session's visibility. Never follow it here.
+    if op == "read"
+        && ctx.management
+        && let Some(id) = p["id"].as_str()
+    {
+        let mut conn = st.store.pool.acquire().await?;
+        if let Some(m) = get(&mut conn, id, &ctx.realm).await?
+            && let Some(pointer) = m.details.principle_id
+        {
+            return Ok(json!({"id":m.id,"version":m.details.version,"principle_id":pointer}));
+        }
+    }
     let mut notes = Vec::new();
     ctx.scan(st, |m| notes.push(m)).await?;
     let visible: BTreeSet<_> = notes.iter().map(|m| m.id.clone()).collect();

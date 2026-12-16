@@ -52,7 +52,7 @@ fn row(r: &sqlx::sqlite::SqliteRow) -> api::Memory {
             created_by: r.get("created_by"),
             updated_by: r.get("updated_by"),
             created_at: r.get("created_at"),
-            ..serde_json::from_value(fields.clone()).unwrap_or_default()
+            ..serde_json::from_value::<api::MemoryDetails>(fields.clone()).unwrap_or_default()
         },
         id: r.get("id"),
         scope: fields["scope"].as_str().unwrap_or("").to_owned(),
@@ -61,7 +61,14 @@ fn row(r: &sqlx::sqlite::SqliteRow) -> api::Memory {
         enforced_by: fields["enforced_by"].as_str().unwrap_or("").to_owned(),
         updated_at: r.get("updated_at"),
     };
-    metadata(&mut m);
+    if m.details.principle_id.is_some() {
+        // Never expose the old correction on a redirect, including on legacy rows.
+        m.text.clear();
+        m.details.description.clear();
+        m.details.links = None;
+    } else {
+        metadata(&mut m);
+    }
     m
 }
 
@@ -95,7 +102,7 @@ async fn package(st: &HeadState, realm: &str, instance: &str) -> anyhow::Result<
                 continue;
             }
             let mut note = api::Memory {
-                details: api::MemoryDetails { version: 1, ..serde_json::from_value(m.clone())? },
+                details: api::MemoryDetails { version: 1, ..serde_json::from_value::<api::MemoryDetails>(m.clone())? },
                 id: format!("app:{instance}:{n}:{}", c6_core::sha256_hex(m.to_string().as_bytes())),
                 scope: m["scope"].as_str().unwrap_or("").to_owned(),
                 text: m["text"].as_str().unwrap_or("").to_owned(),
