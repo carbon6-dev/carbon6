@@ -271,7 +271,7 @@ async fn background_tasks_notify_the_agent() {
     assert_eq!(running.exit_code, None);
     assert!(running.stdout.text.is_empty() && running.stderr.text.is_empty());
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(mock.requests().len(), 7, "inspecting a running task must not wake the model");
+    assert_eq!(mock.requests().len(), 7, "inspecting a running task must not wake the model: {:?}", events(&s.id).await);
     let r = http.post(format!("{api}/sessions/{}/tasks/bg3/stop", s.id)).send().await.unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::NO_CONTENT);
     requests_with(8).await;

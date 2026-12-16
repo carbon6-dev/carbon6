@@ -86,7 +86,9 @@ async function check(browser, origin, engine) {
       const before = JSON.stringify(note);
       await page.getByText('Review existing notes', { exact: true }).click();
       await page.getByRole('button', { name: 'Prepare proposal', exact: true }).click();
-      await page.getByText('Decision #27 · pending', { exact: true }).waitFor();
+      // The row also contains its Review document link; match its text
+      // without requiring the entire row to contain only the status string.
+      await page.getByText('Decision #27 · pending').waitFor();
       assert.equal(JSON.stringify(note), before, 'preparing cleanup must not mutate notes');
       assert.deepEqual(writes.map(write => write.action), ['edit', 'edit', 'verify', 'archive', 'undo', 'propose']);
       await settle(page);

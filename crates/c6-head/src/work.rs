@@ -2182,7 +2182,7 @@ pub fn spawn_sweeper(st: std::sync::Arc<HeadState>) {
 pub async fn for_session(st: &HeadState, session_id: &str, p: &Value) -> anyhow::Result<Value> {
     // New work, or another work item: by your rule for agents (docs/agent-actions.md).
     if p["action"] == "create" || p["work"].as_str().is_some_and(|w| !w.trim().is_empty()) {
-        return crate::agent_ops::work_tool(st, session_id, p).await;
+        return Box::pin(crate::agent_ops::work_tool(st, session_id, p)).await;
     }
     let ids = holding(st, &format!("session:{session_id}")).await?;
     // Changing or removing a to-do goes by the same rule as on any work
@@ -2200,7 +2200,7 @@ pub async fn for_session(st: &HeadState, session_id: &str, p: &Value) -> anyhow:
             .ok_or_else(|| not_found(format!("no to-do {todo:?} in this session's work; for another work item, give work: its id")))?;
         let mut p = p.clone();
         p["work"] = json!(holder);
-        return crate::agent_ops::work_tool(st, session_id, &p).await;
+        return Box::pin(crate::agent_ops::work_tool(st, session_id, &p)).await;
     }
     if ids.is_empty() {
         return Ok(json!({"work": [], "note": "This session belongs to no work item; the user can add it to one in its header."}));

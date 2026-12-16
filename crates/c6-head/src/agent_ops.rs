@@ -498,7 +498,9 @@ pub async fn for_session(st: &HeadState, session: &str, p: &Value) -> anyhow::Re
     if p["describe"].as_bool() == Some(true) {
         return Ok(json!({"text": serde_json::to_string_pretty(&catalog::describe(op))?}));
     }
-    call(st, op, args, &realm, &root, session).await
+    // Execution can enter the HTTP router synchronously. Keep its state off
+    // both the generic carbon6 tool and the narrow work-tool entry futures.
+    Box::pin(call(st, op, args, &realm, &root, session)).await
 }
 
 /// Runs operation `name` for `session` by the rule (the narrow tools'
@@ -507,7 +509,7 @@ pub async fn call_for(st: &HeadState, session: &str, name: &str, args: Value) ->
     let realm = crate::realms::of_session(st, session).await?.unwrap_or_else(|| crate::realms::HOME.to_owned());
     let root = root_of(st, session).await;
     let op = catalog::find(name).ok_or_else(|| anyhow::anyhow!("no operation {name}"))?;
-    call(st, op, args, &realm, &root, session).await
+    Box::pin(call(st, op, args, &realm, &root, session)).await
 }
 
 /// The `work` tool's `create`, and its actions on a work item other than
@@ -1332,6 +1334,17 @@ fn find_text(query: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_entry_futures_keep_nested_dispatch_bounded() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let args = json!({});
+        let entry = for_session(&head.state, "synthetic-session", &args);
+        let narrow = call_for(&head.state, "synthetic-session", "projects.work", json!({}));
+        for (name, bytes) in [("carbon6", std::mem::size_of_val(&entry)), ("narrow tool", std::mem::size_of_val(&narrow))] {
+            assert!(bytes < 8 * 1024, "{name} catalog entry retains {bytes} bytes inline");
+        }
+    }
 
     /// Every change or delete an agent may make names what it acts on, so
     /// the rule can be applied: a new operation without that fails here.

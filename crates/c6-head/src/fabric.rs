@@ -256,9 +256,11 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             "message" => crate::sessions::message_from(st, &session, &params).await,
             "sessions" => crate::sessions::sessions_for(st, &session, &params).await,
             // The work it belongs to (docs/work.md §4).
-            "work" => crate::work::for_session(st, &target, &params).await,
+            // These dispatchers may poll the head's HTTP router in this same
+            // task. Bound their inline state before entering that nested path.
+            "work" => Box::pin(crate::work::for_session(st, &target, &params)).await,
             // Anything you can do, by your rule for agents (docs/agent-actions.md).
-            "op" => crate::agent_ops::for_session(st, if session.incognito { &session.id } else { &target }, &params).await,
+            "op" => Box::pin(crate::agent_ops::for_session(st, if session.incognito { &session.id } else { &target }, &params)).await,
             // Documents (docs/docs.md §9).
             "doc" => match params["action"].as_str().unwrap_or("") {
                 "archive" | "unarchive" | "archive_many" => crate::docs::archive::for_session(st, &target, &params).await,

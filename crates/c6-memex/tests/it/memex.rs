@@ -112,7 +112,7 @@ async fn memex_round_trip() {
     // 1: a session about client:acme; the agent remembers something.
     mock.push(Reply::ToolCalls(vec![(
         "remember".into(),
-        r#"{"text": "Acme deploys go through the staging gate first", "scope": "client:acme"}"#.into(),
+        r#"{"name": "Acme deployments", "description": "Acme deploys use the staging gate", "text": "Acme deploys go through the staging gate first", "scope": "client:acme"}"#.into(),
     )]));
     mock.push(Reply::Text("Noted. The deployment checklist lives in the ops runbook.".into()));
     let s1 = create(json!(["client:acme"]), "How do Acme deploys work?").await;
@@ -158,7 +158,10 @@ async fn memex_round_trip() {
     // what the knowledge store knows (without repeating them).
     assert!(system.contains("# Memex") && system.contains("# Memory"), "{system}");
     assert!(system.contains("staging gate") && system.contains("Invoices are due"), "{system}");
-    assert_eq!(system.matches("Invoices are due").count(), 1, "not twice: {system}");
+    // A legacy note's fallback name and description can both use its text.
+    // The memex brief must not repeat that note outside the memory index.
+    let (_, brief) = system.split_once("# Memex").expect("the memex brief");
+    assert!(!brief.contains("Invoices are due"), "not repeated in the memex brief: {brief}");
     let found = reqs[requests_before + 1]["messages"].to_string();
     assert!(found.contains("ops runbook") && found.contains(&s1.id), "the agent found session 1: {found}");
     let saved = reqs[requests_before + 2]["messages"].to_string();
@@ -209,7 +212,15 @@ async fn memex_round_trip() {
     // Forgetting a note removes it from the memex.
     let mems: Vec<c6_api::Memory> = http.get(format!("{api}/memories")).send().await.unwrap().json().await.unwrap();
     let acme_note = mems.iter().find(|m| m.text.contains("staging gate")).unwrap();
-    assert!(http.delete(format!("{api}/memories/{}", acme_note.id)).send().await.unwrap().status().is_success());
+    assert!(
+        http.delete(format!("{api}/memories/{}", acme_note.id))
+            .query(&[("version", acme_note.details.version)])
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
     eventually("the note gone from the memex", async || {
         search("staging gate first")
             .await

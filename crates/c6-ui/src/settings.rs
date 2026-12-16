@@ -5470,7 +5470,7 @@ fn MemorySetting() -> impl IntoView {
                 <details class="text-sm">
                     <summary class="cursor-pointer">"Review existing notes"</summary>
                     <p class="text-muted">"Prepare a review document and a decision. Nothing changes until you approve. Undo applies to the entire batch and stops if a changed note has been edited again."</p>
-                    <label><input type="checkbox" on:change=move |e| model_review.set(event_target_checked(&e)) />" Send notes to the assistant model for classification"</label>
+                    <label><input type="checkbox" class=crate::components::CHECKBOX on:change=move |e| model_review.set(event_target_checked(&e)) />" Send notes to the assistant model for classification"</label>
                     <button class=BUTTON_QUIET disabled=move || busy.get() on:click=move |_| {
                         busy.set(true);
                         spawn_local(async move {
@@ -5499,7 +5499,7 @@ fn MemorySetting() -> impl IntoView {
                         }).collect_view().into_any(),
                     })}
                 </details>
-                <label class="text-sm"><input type="checkbox" prop:checked=move || archived.get() on:change=move |e| archived.set(event_target_checked(&e)) />" Show archived notes"</label>
+                <label class="text-sm"><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || archived.get() on:change=move |e| archived.set(event_target_checked(&e)) />" Show archived notes"</label>
                 <p class="text-sm text-muted">
                     "Notes kept across sessions. Each has a scope, one label (host:web1, repo:github.com/acme/app, client:acme) or none for every session; new sessions get the notes for their labels in their instructions. Agents add and correct notes as they learn (remember / forget); you can edit them here."
                 </p>
@@ -5561,7 +5561,7 @@ fn MemorySetting() -> impl IntoView {
                 <select class=INPUT prop:value=move || { let k=details.get().kind; if k.is_empty() { "reference".to_owned() } else { k } } on:change=move |e| details.update(|d| d.kind = event_target_value(&e))>
                     <option value="reference">"Reference"</option><option value="user">"User"</option><option value="project">"Project"</option><option value="feedback">"Feedback"</option>
                 </select>
-                <label><input type="checkbox" prop:checked=move || details.get().pinned.unwrap_or(false) on:change=move |e| details.update(|d| d.pinned=Some(event_target_checked(&e))) />" Pin in session index"</label>
+                <label><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || details.get().pinned.unwrap_or(false) on:change=move |e| details.update(|d| d.pinned=Some(event_target_checked(&e))) />" Pin in session index"</label>
                 {move || editing.get().map(|id|view!{
                     <input class=INPUT placeholder="Evidence for saved version" prop:value=move || evidence.get() on:input=move |e| evidence.set(event_target_value(&e)) />
                     <button class=BUTTON_QUIET on:click=move |_| {
