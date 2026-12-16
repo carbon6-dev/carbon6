@@ -9,6 +9,7 @@ pub mod lines;
 pub mod machines;
 pub mod marks;
 pub mod project_contract;
+pub mod principles;
 pub mod projects;
 pub mod prompts;
 pub mod slides;

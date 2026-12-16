@@ -21,7 +21,7 @@ use tracing::{info, warn};
 use crate::realms::Caller;
 use crate::{HeadState, bad_request, not_found};
 
-const KINDS: [&str; 8] = ["approve", "choose", "confirm", "provide", "question", "dispute", "follow_up", "task"];
+const KINDS: [&str; 9] = ["approve", "choose", "confirm", "provide", "question", "dispute", "follow_up", "task", "principle_proposal"];
 /// How long a tool call waits for approval on the worker (then it is "no").
 const APPROVAL_WAIT_MS: i64 = 60 * 60 * 1000;
 // The routing reference, never caller-supplied display context, determines
@@ -504,6 +504,9 @@ async fn open_replacing(
     .bind(reference)
     .fetch_one(&mut *tx)
     .await?;
+    if reference.starts_with("principle:") {
+        crate::principles::register(&mut tx, realm, d, id, now).await?;
+    }
     for &old in replaces {
         let reason = format!("Replaced by decision #{id}.");
         close_row(&mut tx, old, "superseded", &reason, Some(id)).await?;
@@ -1141,7 +1144,12 @@ async fn answer_locked(
     }
     let mut note = a.note.clone();
     // What waits on it first: if that fails, the decision stays open.
-    if reference.starts_with(crate::fabric::CLEANUP_REFERENCE) {
+    let principle = reference.starts_with("principle:");
+    if principle {
+        if !browser_user || in_review {
+            return Err(crate::forbidden("only the user can answer a principle proposal directly"));
+        }
+    } else if reference.starts_with(crate::fabric::CLEANUP_REFERENCE) {
         if let Some(outcome) = crate::fabric::answer_build_folder_cleanup(st, &d, &reference, option, a, caller).await? {
             if !note.is_empty() {
                 note.push_str("\n\n");
@@ -1165,7 +1173,7 @@ async fn answer_locked(
         // a token named `carbon6`. Unlike the display note it is immutable.
         answer["_browser_note"] = json!(a.note);
     }
-    record_with_reversal(st, id, "answered", &answer, &note, via, reversed).await?;
+    record_with_reversal(st, id, "answered", &answer, &note, via, reversed, principle.then_some((&d, a))).await?;
     info!(decision = id, ?option, via, "decision answered");
     get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"))
 }
@@ -1249,9 +1257,10 @@ fn is_reversal(d: &api::Decision, answer: &Value, note: &str) -> bool {
 }
 
 async fn record(st: &HeadState, id: i64, state: &str, answer: &Value, note: &str, via: &str) -> anyhow::Result<()> {
-    record_with_reversal(st, id, state, answer, note, via, false).await
+    record_with_reversal(st, id, state, answer, note, via, false, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_with_reversal(
     st: &HeadState,
     id: i64,
@@ -1260,8 +1269,22 @@ async fn record_with_reversal(
     note: &str,
     via: &str,
     reversed: bool,
+    principle: Option<(&api::Decision, &api::DecisionAnswer)>,
 ) -> anyhow::Result<()> {
     let now = now_ms();
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some((d, a)) = principle {
+        let current: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM decisions WHERE id=? AND updated_at=? AND state IN ('open','snoozed'))")
+                .bind(id)
+                .bind(d.updated_at)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !current {
+            return Err(crate::conflict("proposal changed; reload before answering"));
+        }
+        crate::principles::decide(&mut tx, d, a, now).await?;
+    }
     sqlx::query(
         "UPDATE decisions SET state = ?, answer = ?, note = CASE WHEN ? = '' THEN note ELSE ? END, answered_via = ?, answered_at = ?, \
          updated_at = MAX(?, updated_at + 1), context = CASE WHEN ? THEN \
@@ -1278,8 +1301,12 @@ async fn record_with_reversal(
     .bind(reversed)
     .bind(now)
     .bind(id)
-    .execute(&st.store.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    if principle.is_some() {
+        st.registry.config_changed();
+    }
     st.registry.bump();
     st.attention.changed();
     if let Ok(Some(d)) = get(st, id).await {

@@ -18,6 +18,7 @@ pub async fn history(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Resul
 pub(crate) fn worker_json(contract: &ProjectContract) -> anyhow::Result<String> {
     let mut worker_contract = contract.clone();
     worker_contract.content.default_topology = None;
+    worker_contract.content.principles.clear(); // Legacy workers deny unknown fields.
     for item in &mut worker_contract.content.capabilities {
         item.value.inputs = effective_inputs(&item.value.inputs);
     }
@@ -59,6 +60,10 @@ fn revision(change: &ContractSet, previous: Option<&ProjectContract>, suggestion
     let empty = ContractContent::default();
     let old = previous.map(|c| &c.content).unwrap_or(&empty);
     let mut content = change.contract.clone();
+    if !content.principles.is_empty() && content.principles != old.principles {
+        return Err(bad_request("change principle references via a principle proposal"));
+    }
+    content.principles.clone_from(&old.principles);
     stamp(&mut content.build_policy.validation, &old.build_policy.validation, &provenance);
     stamp(&mut content.build_policy.environment, &old.build_policy.environment, &provenance);
     stamp(&mut content.build_policy.namespaces, &old.build_policy.namespaces, &provenance);

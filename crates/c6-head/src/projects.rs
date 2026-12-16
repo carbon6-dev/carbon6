@@ -93,7 +93,7 @@ pub async fn title_of(st: &HeadState, realm: &str, id: &str) -> Option<String> {
     load(st, id).await.ok().flatten().filter(|r| r.realm == realm).map(|r| r.fields.title)
 }
 
-async fn history(
+pub(crate) async fn history(
     tx: &mut sqlx::SqliteConnection,
     id: &str,
     version: i64,

@@ -100,6 +100,8 @@ pub struct IntegrationRules {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ContractContent {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principles: Vec<crate::principles::RuleRef>,
     /// Suggested topology for new development sessions; absent means plain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_topology: Option<String>,

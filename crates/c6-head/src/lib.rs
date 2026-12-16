@@ -66,6 +66,7 @@ pub mod packages;
 pub mod pki;
 pub mod pools;
 pub mod project_contract;
+mod principles;
 #[cfg(test)]
 mod project_contract_tests;
 pub mod projects;

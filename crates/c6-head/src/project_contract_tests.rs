@@ -13,6 +13,32 @@ fn human() -> Caller {
     Caller { browser: true, authenticated_browser: true, ..Caller::in_realm(HOME) }
 }
 
+#[tokio::test]
+async fn principle_requires_a_user_and_an_unchanged_contract() {
+    let (_dir, head, _mock, _work) = routing_fixture().await;
+    let st = &head.state;
+    let id = project(st).await;
+    let mut p: c6_api::principles::Proposal = serde_json::from_value(json!({
+        "scope":"project", "scope_ref":id, "statement":"Document public interfaces."
+    }))
+    .unwrap();
+    let card = crate::principles::propose(st, HOME, p.clone(), "api").await.unwrap();
+    let yes = DecisionAnswer { option: Some("Confirm".into()), ..Default::default() };
+    assert!(crate::decisions::answer(st, card.id, &yes, "api").await.is_err());
+    contract::set(st, &id, &change(0, &[]), &human()).await.unwrap();
+    assert!(crate::decisions::answer_as(st, card.id, &yes, "web", Some(&human())).await.is_err());
+    assert_eq!(crate::decisions::get(st, card.id).await.unwrap().unwrap().state, "open");
+    p.expected_contract_version = 1;
+    let fresh = crate::principles::propose(st, HOME, p, "api").await.unwrap();
+    crate::decisions::answer_as(st, fresh.id, &yes, "web", Some(&human())).await.unwrap();
+    let history = contract::history(st, &id, &human()).await.unwrap();
+    assert!(history[0].content.principles.is_empty());
+    assert_eq!(history[1].content.principles.len(), 1);
+    assert!(!serde_json::to_string(&history).unwrap().contains("Document public interfaces"));
+    let next = contract::set(st, &id, &change(2, &[]), &human()).await.unwrap();
+    assert_eq!(next.content.principles, history[1].content.principles);
+}
+
 async fn project(st: &HeadState) -> String {
     crate::projects::create(st, &human(), &ProjectNew { title: "Widget".into(), ..Default::default() }, "you").await.unwrap().id
 }
