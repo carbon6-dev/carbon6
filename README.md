@@ -11,7 +11,9 @@ See [docs/requirements.md](docs/requirements.md) and [docs/architecture.md](docs
 
 Proposed designs: [engineering processes](docs/processes.md) for event-started
 project topologies, and [hierarchical heads](docs/hierarchy.md) for scoped sharing
-and policy improvement between personal and team heads.
+and policy improvement between personal and team heads, and
+[obligations, principles and decisions](docs/obligations-principles-decisions.md)
+for durable hand-offs, corrections that propagate, and reviewed agent choices.
 
 ## What it does
 
