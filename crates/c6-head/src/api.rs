@@ -76,6 +76,9 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/templates/{name}/run", post(run_template))
         .route("/api/v1/memories", get(list_memories).post(create_memory))
         .route("/api/v1/memories/search", get(search_memory))
+        .route("/api/v1/memories/{id}/verify", post(change_memory))
+        .route("/api/v1/memories/{id}/archive", post(change_memory))
+        .route("/api/v1/memories/{id}/undo", post(change_memory))
         .route("/api/v1/memories/{id}", get(read_memory).put(update_memory).delete(delete_memory))
         .route("/api/v1/settings/memory", get(get_memory_settings).put(set_memory_settings))
         .route("/api/v1/automations", get(list_automations).post(create_automation))
@@ -2630,8 +2633,25 @@ async fn read_memory(
     Ok(Json(crate::memory::query(&st, realm, "read", &serde_json::json!({"id":id})).await?))
 }
 
-async fn list_memories(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<Vec<api::Memory>>> {
-    Ok(Json(crate::memory::list(&st, &caller).await?))
+async fn change_memory(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+    Json(p): Json<serde_json::Value>,
+) -> ApiResult<Json<api::Memory>> {
+    if !caller.human_origin(st.auth.required) {
+        return Err(crate::forbidden("only the user may change memory review state").into());
+    }
+    Ok(Json(crate::memory::review::change(&st, &caller, &id, uri.path().rsplit('/').next().unwrap_or_default(), &p).await?))
+}
+
+async fn list_memories(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> ApiResult<Json<Vec<api::Memory>>> {
+    Ok(Json(crate::memory::view(&st, &caller, q.get("archived").is_some_and(|s| s == "true")).await?))
 }
 
 async fn create_memory(
@@ -2659,8 +2679,15 @@ async fn update_memory(
     Ok(Json(crate::memory::put(&st, m, &realm).await?))
 }
 
-async fn delete_memory(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    crate::memory::delete(&st, &id).await?;
+async fn delete_memory(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> ApiResult<StatusCode> {
+    let realm = crate::memory::realm_of(&st, &id).await?.filter(|r| caller.sees(r)).ok_or_else(|| crate::not_found("no such note"))?;
+    let version = q.get("version").and_then(|s| s.parse().ok()).ok_or_else(|| crate::bad_request("version required"))?;
+    crate::memory::delete_checked(&st, &id, &realm, Some(version)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

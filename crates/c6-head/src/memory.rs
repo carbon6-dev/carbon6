@@ -13,6 +13,7 @@ use crate::lists::MEMORY;
 use crate::realms::Caller;
 use crate::{HeadState, bad_request, not_found};
 mod curate;
+pub(crate) mod review;
 mod select;
 pub(crate) use select::{Settings, index, query, session_call};
 
@@ -66,6 +67,10 @@ fn row(r: &sqlx::sqlite::SqliteRow) -> api::Memory {
 
 /// The notes the caller may see.
 pub async fn list(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<api::Memory>> {
+    view(st, caller, false).await
+}
+
+pub(crate) async fn view(st: &HeadState, caller: &Caller, archived: bool) -> anyhow::Result<Vec<api::Memory>> {
     let rows = sqlx::query(
         "SELECT * FROM records WHERE collection = ? AND (? IS NULL OR realm = ?) \
          ORDER BY json_extract(fields, '$.scope'), updated_at DESC",
@@ -75,7 +80,7 @@ pub async fn list(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<api::Me
     .bind(&caller.realm)
     .fetch_all(&st.store.pool)
     .await?;
-    Ok(rows.iter().map(row).filter(active).collect())
+    Ok(rows.iter().map(row).filter(|m| if archived { m.details.archived_at.is_some() } else { active(m) }).collect())
 }
 
 async fn package(st: &HeadState, realm: &str, instance: &str) -> anyhow::Result<Vec<api::Memory>> {
@@ -172,12 +177,20 @@ pub(crate) async fn realm_of(st: &HeadState, id: &str) -> anyhow::Result<Option<
 
 pub async fn delete(st: &HeadState, id: &str) -> anyhow::Result<()> {
     let realm = realm_of(st, id).await?.ok_or_else(|| not_found("no such note"))?;
+    delete_checked(st, id, &realm, None).await
+}
+
+pub(crate) async fn delete_checked(st: &HeadState, id: &str, realm: &str, version: Option<i64>) -> anyhow::Result<()> {
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let m = get(&mut tx, id, realm).await?.filter(active).ok_or_else(|| not_found("no such note"))?;
+    if version.is_some_and(|v| v != m.details.version) {
+        return Err(crate::conflict("note changed; read before deleting"));
+    }
     remove(&mut tx, id, &crate::agent_ops::by("you")).await?;
     tx.commit().await?;
-    if crate::memex::has_memex(&realm) {
+    if crate::memex::has_memex(realm) {
         let params = json!({"source": "memory", "external_id": id});
-        crate::memex::enqueue(st, "memex.delete", crate::memex::in_realm(params, &realm)).await;
+        crate::memex::enqueue(st, "memex.delete", crate::memex::in_realm(params, realm)).await;
     }
     Ok(())
 }

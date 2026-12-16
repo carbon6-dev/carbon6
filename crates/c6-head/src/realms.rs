@@ -189,6 +189,7 @@ pub async fn admit(st: &HeadState, caller: &Caller, method: &Method, path: &str)
         },
         ["decisions", "count" | "stats" | "backfill" | "review-recommended" | "close-stale"] => Ok(()),
         ["decisions", id, ..] => owned("decisions", "decision", (*id).to_owned()).await,
+        ["memories", "search" | "cleanup"] | ["memories", "cleanup", _, "undo"] => Ok(()),
         ["memories", id, ..] => owned("memories", "note", (*id).to_owned()).await,
         ["automations" | "triggers", id, ..] => owned("triggers", "trigger", (*id).to_owned()).await,
         ["workflows", "runs", id, ..] => owned("workflow_runs", "workflow run", (*id).to_owned()).await,

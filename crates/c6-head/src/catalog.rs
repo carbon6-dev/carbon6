@@ -611,14 +611,17 @@ fn build() -> Vec<Op> {
         op!("settings.memex.put", "knowledge", "PUT" "/api/v1/settings/memex", Write, Input::Body(schema::<api::MemexSettings>), "Replaces the memex settings (read them first and keep what should stay).", choices = &[("understanding.connection", "connections.list"), ("drafting.connection", "connections.list"), ("vision.connection", "connections.list"), ("embedding.connection", "connections.list")]),
 
         // Knowledge: memory.
-        op!("memories.list", "knowledge", "GET" "/api/v1/memories", Read, Input::None, "Memory notes sessions start with (by scope)."),
+        op!("memories.list", "knowledge", "GET" "/api/v1/memories", Read, Input::Query(any_object), "Memory notes by scope. archived=true lists archived notes."),
+        op!("memories.verify", "knowledge", "POST" "/api/v1/memories/{id}/verify", Write, Input::Body(any_object), "Verify a version with evidence."),
+        op!("memories.archive", "knowledge", "POST" "/api/v1/memories/{id}/archive", Write, Input::Body(any_object), "Archive a version without deleting its history."),
+        op!("memories.undo", "knowledge", "POST" "/api/v1/memories/{id}/undo", Write, Input::Body(any_object), "Restore a manually archived version."),
         op!("memories.search", "knowledge", "GET" "/api/v1/memories/search", Read, Input::Query(any_object), "Search by q, type, scope and cursor. Empty q browses."),
         op!("memories.read", "knowledge", "GET" "/api/v1/memories/{id}", Read, Input::None, "Read a note by ID or exact name."),
         op!("settings.memory.get", "knowledge", "GET" "/api/v1/settings/memory", Read, Input::None, "Memory index limits and lint mode."),
         op!("settings.memory.put", "knowledge", "PUT" "/api/v1/settings/memory", Write, Input::Body(any_object), "Set index_bytes, pinned_bytes, max_candidates and lint (refuse, warn or off)."),
         op!("memories.create", "knowledge", "POST" "/api/v1/memories", Write, Input::Body(schema::<api::Memory>), "Adds a memory note."),
         op!("memories.update", "knowledge", "PUT" "/api/v1/memories/{id}", Write, Input::Body(schema::<api::Memory>), "Changes a memory note.", choices = &[("id", "memories.list")]),
-        op!("memories.delete", "knowledge", "DELETE" "/api/v1/memories/{id}", Destructive, Input::None, "Deletes a memory note.", choices = &[("id", "memories.list")]),
+        op!("memories.delete", "knowledge", "DELETE" "/api/v1/memories/{id}", Destructive, Input::Query(any_object), "Deletes a memory note; version required.", choices = &[("id", "memories.list")]),
 
         // Automation.
         op!("triggers.list", "automation", "GET" "/api/v1/triggers", Read, Input::None, "Triggers: each an event (schedule, webhook, memex event, record created/updated/deleted, decision opened/answered/expired, session finished/failed/needs_approval), a filter on it (JSONPath conditions), and an action (start a template or workflow, write a record, ask a decision, notify), with how its last runs went."),

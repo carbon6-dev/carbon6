@@ -5432,7 +5432,9 @@ fn RunHistory(id: String) -> impl IntoView {
 /// Settings: memory notes, by scope.
 #[component]
 fn MemorySetting() -> impl IntoView {
-    let list = LocalResource::new(api::memories);
+    let archived = RwSignal::new(false);
+    let evidence = RwSignal::new(String::new());
+    let list = LocalResource::new(move || api::memories(archived.get()));
     let details = RwSignal::new(c6_api::MemoryDetails::default());
     let (scope, text) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
     let editing = RwSignal::new(None::<String>);
@@ -5462,6 +5464,7 @@ fn MemorySetting() -> impl IntoView {
         <section class="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
             <div>
                 <h2 class="font-medium">"Memory"</h2>
+                <label class="text-sm"><input type="checkbox" prop:checked=move || archived.get() on:change=move |e| archived.set(event_target_checked(&e)) />" Show archived notes"</label>
                 <p class="text-sm text-muted">
                     "Notes kept across sessions. Each has a scope, one label (host:web1, repo:github.com/acme/app, client:acme) or none for every session; new sessions get the notes for their labels in their instructions. Agents add and correct notes as they learn (remember / forget); you can edit them here."
                 </p>
@@ -5472,6 +5475,9 @@ fn MemorySetting() -> impl IntoView {
                     Ok(v) if v.is_empty() => view! { <p class="py-2 text-sm text-muted">"No notes yet."</p> }.into_any(),
                     Ok(v) => v.into_iter().map(|m| {
                         let (edit, del) = (m.clone(), m.id.clone());
+                        let id=m.id.clone();
+                        let version=m.details.version;
+                        let inactive=m.details.archived_at.is_some();
                         view! {
                             <div class="flex items-start gap-2 py-2 text-sm">
                                 {if m.scope.is_empty() {
@@ -5488,15 +5494,24 @@ fn MemorySetting() -> impl IntoView {
                                 </div>
                                 {m.session_id.clone().map(|s| view! { <crate::workspace::Go to=crate::workspace::View::session(s) class="shrink-0 text-xs text-muted underline">"by an agent"</crate::workspace::Go> })}
                                 <button class=format!("{BUTTON_QUIET} text-xs") on:click=move |_| {
+                                    let id=id.clone();
+                                    spawn_local(async move {
+                                        match api::review_memory(&id,version,if inactive{"undo"}else{"archive"},"").await {
+                                            Ok(_)=>list.refetch(),Err(e)=>status.set(Some(Err(e)))
+                                        }
+                                    });
+                                }>{if inactive{"Restore"}else{"Archive"}}</button>
+                                <button disabled=inactive class=format!("{BUTTON_QUIET} text-xs") on:click=move |_| {
                                     scope.set(edit.scope.clone());
+                                    evidence.set(String::new());
                                     text.set(edit.text.clone());
                                     details.set(edit.details.clone());
                                     editing.set(Some(edit.id.clone()));
                                 }>"Edit"</button>
-                                <button class=format!("{BUTTON_QUIET} text-xs text-red-600") on:click=move |_| {
+                                <button disabled=inactive class=format!("{BUTTON_QUIET} text-xs text-red-600") on:click=move |_| {
                                     let id = del.clone();
                                     spawn_local(async move {
-                                        let _ = api::delete_memory(id).await;
+                                        if let Err(e)=api::delete_memory(id,version).await{status.set(Some(Err(e)));}
                                         list.refetch();
                                     });
                                 }>"Delete"</button>
@@ -5512,6 +5527,17 @@ fn MemorySetting() -> impl IntoView {
                     <option value="reference">"Reference"</option><option value="user">"User"</option><option value="project">"Project"</option><option value="feedback">"Feedback"</option>
                 </select>
                 <label><input type="checkbox" prop:checked=move || details.get().pinned.unwrap_or(false) on:change=move |e| details.update(|d| d.pinned=Some(event_target_checked(&e))) />" Pin in session index"</label>
+                {move || editing.get().map(|id|view!{
+                    <input class=INPUT placeholder="Evidence for saved version" prop:value=move || evidence.get() on:input=move |e| evidence.set(event_target_value(&e)) />
+                    <button class=BUTTON_QUIET on:click=move |_| {
+                        let id=id.clone();let version=details.get_untracked().version;let proof=evidence.get_untracked();
+                        spawn_local(async move {
+                            match api::review_memory(&id,version,"verify",&proof).await {
+                                Ok(m)=>{details.update(|d|d.version=m.details.version);status.set(Some(Ok("Verified.")));list.refetch();},Err(e)=>status.set(Some(Err(e)))
+                            }
+                        });
+                    }>"Verify saved version"</button>
+                })}
                 <input class=format!("{INPUT} py-1 font-mono text-xs") placeholder="scope: a label, or empty for all" prop:value=move || scope.get()
                     on:input=move |ev| scope.set(event_target_value(&ev)) />
                 <textarea class=format!("{INPUT} min-h-10 text-sm") rows="2" placeholder="e.g. web1 runs Ubuntu 24.04; nginx is managed by docker compose in /srv/web"

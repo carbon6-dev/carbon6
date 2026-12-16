@@ -1585,8 +1585,12 @@ pub async fn rotate_automation(id: String) -> Result<c6_api::Automation, String>
     json(Request::post(&format!("/api/v1/automations/{id}/rotate")).send().await).await
 }
 
-pub fn memories() -> LocalBoxFuture<'static, Result<Vec<c6_api::Memory>, String>> {
-    get_json("/api/v1/memories")
+pub fn memories(archived: bool) -> LocalBoxFuture<'static, Result<Vec<c6_api::Memory>, String>> {
+    get_json(format!("/api/v1/memories?archived={archived}"))
+}
+
+pub async fn review_memory(id: &str, version: i64, action: &str, evidence: &str) -> Result<c6_api::Memory, String> {
+    send_json(Request::post(&format!("/api/v1/memories/{id}/{action}")), &serde_json::json!({"version":version,"evidence":evidence})).await
 }
 
 pub async fn save_memory(m: c6_api::Memory) -> Result<c6_api::Memory, String> {
@@ -1597,8 +1601,8 @@ pub async fn save_memory(m: c6_api::Memory) -> Result<c6_api::Memory, String> {
     }
 }
 
-pub async fn delete_memory(id: String) -> Result<(), String> {
-    empty(Request::delete(&format!("/api/v1/memories/{id}")).send().await).await
+pub async fn delete_memory(id: String, version: i64) -> Result<(), String> {
+    empty(Request::delete(&format!("/api/v1/memories/{id}?version={version}")).send().await).await
 }
 
 /// Your answer for a tool call waiting for approval.
