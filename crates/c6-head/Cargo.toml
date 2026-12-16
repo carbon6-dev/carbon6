@@ -59,6 +59,7 @@ tower-http = { version = "0.7.1", features = ["trace", "compression-br", "compre
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry"] }
 url = "2.5.8"
+unicode-normalization = "0.1.25"
 uuid = { version = "1.28.0", features = ["v4", "v7", "serde"] }
 x509-parser = "0.18.1"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls", "hostname"] }

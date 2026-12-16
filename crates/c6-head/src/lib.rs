@@ -23,6 +23,7 @@ pub mod collections;
 pub mod commons;
 pub mod config;
 mod convert;
+mod corrections;
 mod cron;
 mod decision_backfill;
 mod decision_clarity;
@@ -65,8 +66,8 @@ pub mod operations;
 pub mod packages;
 pub mod pki;
 pub mod pools;
-pub mod project_contract;
 mod principles;
+pub mod project_contract;
 #[cfg(test)]
 mod project_contract_tests;
 pub mod projects;
@@ -489,6 +490,7 @@ async fn start_bound(
     assistant::start(state.clone(), api::router(state.clone())).await?;
     // Watchers take up where they were (docs/watchers.md).
     watchers::spawn(state.clone());
+    corrections::spawn(state.clone());
     liveness::spawn(state.clone());
     tasks.spawn(incognito::run(state.clone()));
     {

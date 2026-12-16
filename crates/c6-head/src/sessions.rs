@@ -3818,6 +3818,9 @@ async fn ingest_batch(
     }
     notify_events(st, &batch.session_id, &ing.events).await;
     crate::watchers::on_events(st, &batch.session_id, subagent, &ing.events).await;
+    if let Err(error) = crate::corrections::observe(st, &batch.session_id, &ing.events).await {
+        tracing::warn!(%error, "could not record principle candidates");
+    }
     crate::memex::on_events(st, &batch.session_id, &ing.events).await;
     crate::decisions::on_events(st, &batch.session_id, &ing.events).await;
     crate::idle::on_activity(st, &batch.session_id, &ing.events).await;

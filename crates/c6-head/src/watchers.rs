@@ -1477,29 +1477,11 @@ pub async fn decided(st: &HeadState, d: &api::Decision, option: Option<&str>) ->
         }
         (Some("directive"), Some("From now on")) => {
             let directive = c["directive"].as_str().unwrap_or("").to_owned();
-            let scope = c["scope"].as_str().unwrap_or("").to_owned();
-            let m = crate::memory::put_as(
-                st,
-                api::Memory { scope: scope.clone(), text: directive.clone(), enforced_by: "review".into(), ..Default::default() },
-                &realm,
-                "you",
-            )
-            .await?;
-            if c["checkable"].as_bool() == Some(true)
-                && let Some(source) = c["watched"].as_str()
-            {
-                crate::decisions::task_card(
-                    st,
-                    source,
-                    "task_propose",
-                    &json!({"title": format!("Add a check for: {}", directive.chars().take(80).collect::<String>()),
-                            "why": "A standard you set; a mechanical check is cheaper and surer than review.",
-                            "prompt": format!("Add a mechanical check (a lint rule, a test or a CI step) that enforces this standard across the codebase, and fix what it finds: {directive}")}),
-                )
-                .await?;
-            }
-            done = "standard".into();
-            set_done(st, finding, &done, &format!("memory:{}", m.id)).await;
+            let source = c["watched"].as_str().ok_or_else(|| crate::bad_request("missing directive source"))?;
+            let proposal = serde_json::from_value(json!({"scope":"session","scope_ref":source,"statement":directive,
+                "evidence_refs":[format!("decision:{}",d.id)]}))?;
+            let card = crate::principles::propose(st, &realm, proposal, "watcher").await?;
+            set_done(st, finding, "proposed", &format!("decision:{}", card.id)).await;
             return Ok(());
         }
         // `Allow` remains accepted for already-open cards using the old label.

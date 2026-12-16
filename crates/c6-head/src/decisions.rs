@@ -1173,7 +1173,7 @@ async fn answer_locked(
         // a token named `carbon6`. Unlike the display note it is immutable.
         answer["_browser_note"] = json!(a.note);
     }
-    record_with_reversal(st, id, "answered", &answer, &note, via, reversed, principle.then_some((&d, a))).await?;
+    record_with_reversal(st, id, "answered", &answer, &note, via, reversed, (principle || reversed).then_some((&d, a))).await?;
     info!(decision = id, ?option, via, "decision answered");
     get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"))
 }
@@ -1273,6 +1273,10 @@ async fn record_with_reversal(
 ) -> anyhow::Result<()> {
     let now = now_ms();
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some((d, _)) = principle.filter(|_| reversed) {
+        crate::corrections::reversal(&mut tx, d, answer, now).await?;
+    }
+    let principle = principle.filter(|(d, _)| d.kind == "principle_proposal");
     if let Some((d, a)) = principle {
         let current: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM decisions WHERE id=? AND updated_at=? AND state IN ('open','snoozed'))")

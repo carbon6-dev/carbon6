@@ -261,6 +261,7 @@ pub const PER_REALM: &[&str] = &[
     "memory",
     crate::incognito::IDLE_ERASE_SETTING,
     crate::project_contract::CAPABILITY_DEDUPE_SECONDS,
+    "principles",
     "session_suggestions",
     "web_search",
     "assistant",

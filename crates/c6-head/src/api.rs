@@ -99,6 +99,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/settings/brief", get(get_brief).put(put_brief))
         .route("/api/v1/settings/subagent-limits", get(get_subagent_limits).put(put_subagent_limits))
         .route("/api/v1/settings/capability-dedupe-seconds", get(get_capability_dedupe_seconds).put(put_capability_dedupe_seconds))
+        .route("/api/v1/settings/principles", get(crate::corrections::get).put(crate::corrections::put))
         .route("/api/v1/settings/incognito-idle-erase-minutes", get(get_incognito_idle_erase_minutes).put(put_incognito_idle_erase_minutes))
         .route("/api/v1/settings/claude-code-tools", get(get_claude_code_tools).put(put_claude_code_tools))
         .route("/api/v1/settings/secrets/{name}", put(put_secret).delete(delete_secret))
@@ -1842,6 +1843,7 @@ fn per_realm_key(name: &str) -> ApiResult<&'static str> {
         "assistant" => Ok(crate::assistant::SETTING),
         "subagent-limits" => Ok(crate::sessions::SUBAGENT_LIMITS),
         "capability-dedupe-seconds" => Ok(crate::project_contract::CAPABILITY_DEDUPE_SECONDS),
+        "principles" => Ok("principles"),
         "incognito-idle-erase-minutes" => Ok(crate::incognito::IDLE_ERASE_SETTING),
         "claude-code-tools" => Ok(crate::sessions::CLAUDE_CODE_TOOLS),
         "brief" => Ok(crate::memex::BRIEF),
