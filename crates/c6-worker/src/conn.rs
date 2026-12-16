@@ -189,6 +189,20 @@ async fn attach_once(
     for capability in LINK_CAPABILITIES {
         capabilities.push((*capability).into());
     }
+    let degraded = worker.journal_health.lock().unwrap().as_ref().is_some_and(|health| health.degraded_since_ms.is_some());
+    // Cursors optimize event replay; they are not needed to attach. In
+    // particular a stalled worker needs the link to report why it is stuck.
+    let sessions = if degraded {
+        Vec::new()
+    } else {
+        match worker.journal.session_cursors().await {
+            Ok(cursors) => cursors,
+            Err(error) => {
+                warn!(%error, "attaching without journal cursors; unacknowledged events will replay");
+                Vec::new()
+            }
+        }
+    };
     let hello = Hello {
         protocol_version: c6_core::PROTOCOL_VERSION,
         version: c6_core::build().into(),
@@ -197,10 +211,7 @@ async fn attach_once(
         arch: c6_core::host_arch().into(),
         capabilities,
         incognito_sessions: worker.journal.incognito_ids(),
-        sessions: match worker.journal.session_cursors().await {
-            Ok(cursors) => cursors,
-            Err(e) => return Ended::Retry(e.context("reading journal")),
-        },
+        sessions,
     };
     // Fence queued automatic work on reconnect too, not just Worker::open.
     // Active turns/native work continue; new dispatch waits for this attach.
@@ -228,8 +239,8 @@ async fn attach_once(
             // One transaction for every session's position, before the
             // uploader reads what the head still lacks.
             let acks: Vec<_> = w.acks.iter().map(|a| (a.session_id.clone(), a.seq, a.ownership_epoch)).collect();
-            if let Err(e) = worker.journal.set_acked_batch(&acks).await {
-                return Ended::Retry(e.context("recording acks"));
+            if let Err(error) = worker.journal.set_acked_batch(&acks).await {
+                warn!(%error, "could not record attach acknowledgments; unacknowledged events will replay");
             }
             state.send_replace(ConnState::Attached { worker_name: w.worker_name, head_version: w.head_version });
             (w.capabilities, w.control_token, w.config_rev)
@@ -324,7 +335,8 @@ async fn attach_once(
                         return Ended::Retry(anyhow::anyhow!("data stream stalled: no credit from the head for {}s", DATA_STALL.as_secs()));
                     }
                 }
-                if tx.push(WorkerMsg { msg: Some(worker_msg::Msg::Ping(Ping { nonce, last_rtt_us, liveness })) }).is_err() {
+                let journal_health = worker.journal_health.lock().unwrap().clone();
+                if tx.push(WorkerMsg { msg: Some(worker_msg::Msg::Ping(Ping { nonce, last_rtt_us, liveness, journal_health })) }).is_err() {
                     return Ended::Retry(anyhow::anyhow!("outbound stream closed"));
                 }
                 continue;

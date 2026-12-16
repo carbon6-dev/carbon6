@@ -89,7 +89,7 @@ impl SyntheticPeer {
     }
 
     async fn ping(&mut self, nonce: u64, liveness: Option<SessionLivenessReport>) {
-        self.tx.send(WorkerMsg { msg: Some(worker_msg::Msg::Ping(Ping { nonce, last_rtt_us: 0, liveness })) }).await.unwrap();
+        self.tx.send(WorkerMsg { msg: Some(worker_msg::Msg::Ping(Ping { nonce, liveness, ..Default::default() })) }).await.unwrap();
         within("the head to acknowledge the injected ping", async {
             loop {
                 let msg = self.rx.message().await.unwrap().expect("synthetic peer disconnected");

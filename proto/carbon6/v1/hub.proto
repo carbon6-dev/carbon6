@@ -239,6 +239,18 @@ message Ping {
   uint32 last_rtt_us = 2;
   // Absent on older workers. An omitted session is unknown, not stopped.
   SessionLivenessReport liveness = 3;
+  // Absent on older workers or before the first write probe completes.
+  JournalHealth journal_health = 4;
+}
+
+message JournalHealth {
+  // Unset means the latest write probe succeeded.
+  optional int64 degraded_since_ms = 1;
+  optional string last_error = 2;
+  string holders = 3;
+  // Latest watchdog restart recorded in this worker's state directory.
+  optional int64 restarted_at_ms = 4;
+  bool restart_guard = 5;
 }
 
 message SessionLivenessReport {

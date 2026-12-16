@@ -47,6 +47,40 @@ does not lose work. Model silence and non-resource recovery have separate bounds
 tool is not model silence, however long the tool takes. Missing reports from
 older workers are unknown, never evidence that their actors died.
 
+### Worker journal health
+
+An attached worker can still be unable to write its journal. A watchdog
+runs independently of the link and attempts a bounded write in the same
+durable SQLite pool used by sessions. A separate connection could succeed
+even when all of the worker's normal pool connections are stuck. A failed
+probe starts a degraded episode; a successful probe clears it. Slow holds
+and acquisition timeouts log the static operation names and checkout ages,
+not journal data. A worker can reconnect without cursor acknowledgments
+while the journal is stalled; unacknowledged events replay in sequence.
+
+Machines and `GET /api/v1/liveness` report the episode start, last error,
+pool holders, last watchdog restart and whether the restart guard is active.
+Missing telemetry means unknown, not healthy. The head sends a notification
+on degradation, after a watchdog restart is reported on reattach, and when
+the restart guard engages. It keeps commands rejected because of journal
+pool unavailability pending for re-delivery after a healthy report. The
+same durable command IDs are used so a replay does not duplicate input.
+
+Set overrides in `journal-watchdog.json` in the worker state directory and
+restart the worker to apply them. Omitted keys use these defaults:
+
+| Setting | Default |
+| --- | ---: |
+| `journal_hold_warn_seconds` | 60 |
+| `journal_probe_seconds` | 15 |
+| `journal_stall_restart_seconds` | 120 |
+| `journal_restart_max_per_hour` | 3 |
+| `journal_restart_enabled` | `true` |
+
+The time settings must be positive. Disabling automatic restart leaves
+diagnostics, probes and degraded notifications on. See [restarts](restarts.md#journal-watchdog-restart)
+for the service-manager exit and loop guard.
+
 ### Head and update reconnects
 
 A head restart is not a worker restart. Active worker actors, model streams,

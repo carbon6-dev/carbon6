@@ -244,3 +244,28 @@ Each step is tested with a worker that really restarts mid-work (the chaos tests
    - **Wait counts:** a foreground command cut short by Update now or the drain deadline is lost (stopped, as before). Remote subagents waiting on this worker don't count as holding the update.
    - **Ask:** the head's Claude Code is not held.
    - **Mixed output:** a held process's output from before and after a restart isn't merged into one turn in the transcript. The rest of the interrupted turn shows as a turn of its own.
+
+## Journal watchdog restart
+
+After 120 seconds of consecutive failed journal write probes by default,
+the worker logs the last error and current journal holders, flushes queued
+ephemeral output on a best-effort basis, and exits with code **76**. It does
+not wait for normal shutdown steps that need the stalled journal. The
+replacement resumes from committed journal state; this is not a guarantee
+that writes already blocked on the old worker reached disk.
+
+The Linux system and user worker units already use `Restart=on-failure` and
+`KillMode=process`. The macOS Homebrew worker service already uses launchd
+`KeepAlive` with `SuccessfulExit=false`. Both restart after exit 76; launchd
+cleans up the worker process group, which held processes have left. Held
+processes use the same survival and adoption path as other worker restarts.
+Unsupervised `c6w run` exits with the same code but needs an outside launcher
+to start it again.
+
+Before requesting a restart the worker records it in `journal-restarts.json`
+in its state directory. The default limit is three watchdog restarts in a
+rolling hour. At the limit (or if the file cannot safely be read or written),
+the worker stays degraded for the rest of that episode, keeps probing and
+reports the guard to the head. A successful probe clears the episode, not the
+recorded restart history. See [worker journal health](liveness.md#worker-journal-health)
+for the local settings and alerts.

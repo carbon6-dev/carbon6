@@ -19,6 +19,7 @@ pub mod hosted;
 pub mod identity;
 pub mod imports;
 pub mod journal;
+pub mod journal_watchdog;
 mod keep_warm;
 pub mod link;
 mod machines;
@@ -108,6 +109,7 @@ pub struct Worker {
     pub identity: Identity,
     pub state_dir: PathBuf,
     pub journal: Arc<journal::Journal>,
+    journal_health: Mutex<Option<c6_proto::JournalHealth>>,
     pub link: Arc<link::HeadLink>,
     pub sessions: session::SessionManager,
     pub terminals: pty::Terminals,
@@ -197,6 +199,7 @@ impl Worker {
             identity,
             state_dir: state_dir.to_owned(),
             journal,
+            journal_health: Mutex::default(),
             link,
             sessions,
             terminals: pty::Terminals::default(),

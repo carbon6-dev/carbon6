@@ -64,6 +64,7 @@ enum Command {
 /// rolled back): it exits with the restart code once its runtime has shut
 /// down.
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static JOURNAL_RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -72,6 +73,12 @@ fn main() -> anyhow::Result<()> {
     // foreground commands and Claude Code processes it doesn't hold stop
     // with it; held background commands go on (docs/restarts.md).
     rt.shutdown_timeout(std::time::Duration::from_secs(10));
+    if JOURNAL_RESTART.load(std::sync::atomic::Ordering::SeqCst) {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(c6_worker::journal_watchdog::EXIT_CODE);
+    }
     if RESTART.load(std::sync::atomic::Ordering::SeqCst) {
         restart();
     }
@@ -150,7 +157,19 @@ async fn run() -> anyhow::Result<()> {
                 }
                 token.cancel();
             });
-            match conn::run(worker.clone(), state_tx, stop).await {
+            let connection = tokio::select! {
+                biased;
+                watchdog = c6_worker::journal_watchdog::run(&worker) => {
+                    stop.cancel();
+                    watchdog?;
+                    // Normal link shutdown can itself need the journal. Do not
+                    // await it when the write path is the reason for exiting.
+                    JOURNAL_RESTART.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
+                result = conn::run(worker.clone(), state_tx, stop.clone()) => result,
+            };
+            match connection {
                 // This version was rolled back: the previous one runs after a restart.
                 Err(e) if e.is::<c6_worker::update::RolledBack>() => {
                     eprintln!("{e}");
