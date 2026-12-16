@@ -204,6 +204,21 @@ pub const DEFAULTS: &[Prompt] = &[
         default: "Session {{child}} needs attention: {{reason}}. Its recorded work is preserved. Open the session to continue or restart it; check for surviving work before restarting.",
     },
     Prompt {
+        name: "worker.journal_degraded_notification",
+        description: "User notification when a worker journal becomes unavailable. Substitution: {{worker}}.",
+        default: "The journal on {{worker}} is unavailable. Queued commands will wait and retry when the journal is healthy. Check the worker’s journal diagnostics on the Machines page.",
+    },
+    Prompt {
+        name: "worker.journal_restarted_notification",
+        description: "User notification when the journal watchdog has restarted a worker. Substitution: {{worker}}.",
+        default: "The journal watchdog restarted {{worker}}. Check the Machines page for the current journal status before restarting anything yourself.",
+    },
+    Prompt {
+        name: "worker.journal_loop_guard_notification",
+        description: "User notification when automatic journal recovery has stopped to prevent a restart loop. Substitution: {{worker}}.",
+        default: "The journal watchdog stopped automatically restarting {{worker}} to prevent a restart loop. Check the worker’s journal diagnostics on the Machines page before restarting it yourself.",
+    },
+    Prompt {
         name: "session.liveness_stall",
         description: "Wake to the owner of a stalled background process. Substitutions: {{child}}, {{task}}, {{kind}}, {{since}}, {{evidence}}.",
         default: "Background task {{task}} has shown no progress since {{since}}. Evidence: {{evidence}}\nThe process is still running; this is not a task result. Check what it is waiting for and decide whether to keep it running or stop it. Do not poll it or launch duplicate work.",

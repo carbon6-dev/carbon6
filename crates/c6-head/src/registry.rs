@@ -9,6 +9,8 @@ use c6_proto::{HeadMsg, SessionCommand, head_msg};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::journal_watchdog::{Alert, Journal, Pulse};
+
 /// What the head sends a worker: control first, session data scheduled
 /// fairly behind it (docs/control-plane.md).
 pub type HeadTx = c6_link::Outbox<Result<HeadMsg, tonic::Status>>;
@@ -37,6 +39,7 @@ pub struct LiveWorker {
     /// Wakes the connection task to send newly queued commands. All durable
     /// command delivery goes through that one task, which keeps it in order.
     deliver: Arc<Notify>,
+    journal: watch::Sender<Pulse>,
 }
 
 /// A worker's control stream, offered in `Welcome` and waiting for the
@@ -56,6 +59,8 @@ pub struct ControlOffer {
 
 pub struct Registry {
     conns: Mutex<HashMap<WorkerId, LiveWorker>>,
+    /// Retain the last evidence and episode markers across worker reconnects.
+    journals: Mutex<HashMap<WorkerId, Journal>>,
     /// Configuration revision (lazy_specs_v1): rises with every change that
     /// would have refreshed sessions. Starts at the boot time in ms, so a
     /// restarted head never goes back below what workers have seen.
@@ -87,6 +92,7 @@ pub struct ConnGuard<'a> {
     pub conn_id: u64,
     pub cancel: CancellationToken,
     pub deliver: Arc<Notify>,
+    pub(crate) journal: watch::Receiver<Pulse>,
     rpc_waiters: RpcWaiters,
 }
 
@@ -127,6 +133,7 @@ impl Registry {
     pub fn new(shutdown: CancellationToken) -> Self {
         Self {
             conns: Mutex::default(),
+            journals: Mutex::default(),
             config_rev: AtomicU64::new(c6_core::now_ms().max(0) as u64),
             control_offers: Mutex::default(),
             offered: Notify::new(),
@@ -150,6 +157,7 @@ impl Registry {
         let cancel = self.shutdown.child_token();
         let deliver = Arc::new(Notify::new());
         let rpc_waiters = RpcWaiters::default();
+        let (journal_tx, journal) = watch::channel(Pulse::default());
         let live = LiveWorker {
             conn_id,
             connected_since: now,
@@ -161,6 +169,7 @@ impl Registry {
             tx,
             rpc_waiters: rpc_waiters.clone(),
             deliver: deliver.clone(),
+            journal: journal_tx,
         };
         let mut conns = self.conns.lock().unwrap();
         self.last_attach.lock().unwrap().insert(worker_id, conn_id);
@@ -169,7 +178,7 @@ impl Registry {
         }
         drop(conns);
         self.bump();
-        ConnGuard { registry: self, worker_id, conn_id, cancel, deliver, rpc_waiters }
+        ConnGuard { registry: self, worker_id, conn_id, cancel, deliver, rpc_waiters, journal }
     }
 
     /// Asks the worker's connection (if any) to deliver pending commands.
@@ -322,16 +331,60 @@ impl Registry {
         }
     }
 
-    pub fn heartbeat(&self, worker_id: WorkerId, conn_id: u64, now: i64, rtt_us: Option<u32>) {
+    pub(crate) fn heartbeat(
+        &self,
+        worker_id: WorkerId,
+        conn_id: u64,
+        now: i64,
+        rtt_us: Option<u32>,
+        journal_health: Option<c6_proto::JournalHealth>,
+    ) -> Vec<Alert> {
         let mut conns = self.conns.lock().unwrap();
-        if let Some(c) = conns.get_mut(&worker_id).filter(|c| c.conn_id == conn_id) {
-            c.last_seen = now;
-            if rtt_us.is_some() {
-                c.rtt_us = rtt_us;
-            }
+        let Some(c) = conns.get_mut(&worker_id).filter(|c| c.conn_id == conn_id && !c.cancel.is_cancelled()) else {
+            return Vec::new();
+        };
+        c.last_seen = now;
+        if rtt_us.is_some() {
+            c.rtt_us = rtt_us;
         }
+        let alerts = journal_health.map_or_else(Vec::new, |health| {
+            c.journal.send_modify(|pulse| {
+                pulse.generation += 1;
+                pulse.degraded = health.degraded_since_ms.is_some();
+            });
+            self.journals.lock().unwrap().entry(worker_id).or_default().observe(conn_id, now, health)
+        });
         drop(conns);
         self.bump();
+        alerts
+    }
+
+    pub(crate) fn journal_health(&self, worker: WorkerId, conn_id: Option<u64>) -> Option<c6_api::WorkerJournalHealth> {
+        let journals = self.journals.lock().unwrap();
+        let (observed_conn, health) = journals.get(&worker)?.report.as_ref()?;
+        conn_id.is_none_or(|id| id == *observed_conn).then(|| health.clone())
+    }
+
+    pub(crate) fn journal_snapshot(&self) -> Vec<serde_json::Value> {
+        let conns = self.conns.lock().unwrap();
+        let journals = self.journals.lock().unwrap();
+        let mut rows = journals.iter().collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|(id, _)| id.to_string());
+        rows.into_iter()
+            .filter_map(|(worker, journal)| {
+                let (conn, health) = journal.report.as_ref()?;
+                Some(serde_json::json!({
+                    "worker_id": worker.to_string(),
+                    "connected": conns.get(worker).is_some_and(|c| c.conn_id == *conn && !c.cancel.is_cancelled()),
+                    "observed_at_ms": health.observed_at_ms,
+                    "degraded_since_ms": health.degraded_since_ms,
+                    "last_error": health.last_error,
+                    "holders": health.holders,
+                    "restarted_at_ms": health.restarted_at_ms,
+                    "restart_guard": health.restart_guard,
+                }))
+            })
+            .collect()
     }
 
     /// Drops a worker's connection, if any (used on revoke).
@@ -455,6 +508,26 @@ mod tests {
         assert_eq!(reg.get(id).unwrap().conn_id, second.conn_id);
         drop(second);
         assert!(reg.get(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn journal_observations_are_fenced_and_alerts_survive_reconnect() {
+        let reg = Registry::new(CancellationToken::new());
+        let id = WorkerId::new();
+        let tx = HeadTx::new().0;
+        let first = reg.attach(id, 1, tx.clone(), vec![], "worker").await;
+        let degraded = c6_proto::JournalHealth { degraded_since_ms: Some(2), ..Default::default() };
+        assert_eq!(reg.heartbeat(id, first.conn_id, 2, None, Some(degraded.clone())), [Alert::Degraded]);
+        let second = reg.attach(id, 3, tx, vec![], "worker").await;
+        assert!(reg.heartbeat(id, first.conn_id, 4, None, Some(Default::default())).is_empty());
+        assert!(reg.journal_health(id, Some(second.conn_id)).is_none());
+        assert_eq!(reg.journal_snapshot()[0]["connected"], false);
+        assert!(reg.heartbeat(id, second.conn_id, 5, None, Some(degraded)).is_empty());
+        assert!(second.journal.borrow().degraded);
+        assert_eq!(reg.journal_snapshot()[0]["connected"], true);
+        assert_eq!(reg.journal_health(id, Some(second.conn_id)).unwrap().observed_at_ms, 5);
+        drop(second);
+        assert_eq!(reg.journal_health(id, None).unwrap().observed_at_ms, 5);
     }
 
     #[tokio::test]

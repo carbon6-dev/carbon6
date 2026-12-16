@@ -849,7 +849,7 @@ pub async fn snapshot(st: &HeadState) -> anyhow::Result<Value> {
             "keep_warm_next_ms": e.and_then(|e| (e.report.keep_warm_next_ms > 0).then_some(e.report.keep_warm_next_ms)),
         })
     }).collect();
-    Ok(json!({"incidents": incidents, "sessions": evidence, "idle": idle}))
+    Ok(json!({"incidents": incidents, "sessions": evidence, "idle": idle, "worker_journals": st.registry.journal_snapshot()}))
 }
 
 #[cfg(test)]

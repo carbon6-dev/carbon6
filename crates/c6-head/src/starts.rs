@@ -441,6 +441,7 @@ mod tests {
             realms: Vec::new(),
             labels: labels.iter().map(|l| (*l).to_owned()).collect(),
             guardian_warning: None,
+            journal_health: None,
         }
     }
 

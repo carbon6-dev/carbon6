@@ -1,0 +1,183 @@
+//! Worker journal observations and connection-local command recovery.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use c6_api::WorkerJournalHealth;
+use c6_core::WorkerId;
+use c6_proto::JournalHealth;
+use tokio::time::Instant;
+
+use crate::HeadState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alert {
+    Degraded,
+    Restarted,
+    LoopGuard,
+}
+
+#[derive(Default)]
+pub(crate) struct Journal {
+    pub(crate) report: Option<(u64, WorkerJournalHealth)>,
+    latest_restart: Option<i64>,
+}
+
+impl Journal {
+    /// Kept across reattachments so a reconnect is not a new incident.
+    pub(crate) fn observe(&mut self, conn: u64, now: i64, health: JournalHealth) -> Vec<Alert> {
+        let old = self.report.as_ref().map(|(_, h)| h);
+        let mut alerts = Vec::new();
+        if health.degraded_since_ms.is_some() && health.degraded_since_ms != old.and_then(|h| h.degraded_since_ms) {
+            alerts.push(Alert::Degraded);
+        }
+        if let Some(at) = health.restarted_at_ms.filter(|at| self.latest_restart.is_none_or(|last| *at > last)) {
+            self.latest_restart = Some(at);
+            alerts.push(Alert::Restarted);
+        }
+        if health.restart_guard && !old.is_some_and(|h| h.restart_guard) {
+            alerts.push(Alert::LoopGuard);
+        }
+        self.report = Some((
+            conn,
+            WorkerJournalHealth {
+                observed_at_ms: now,
+                degraded_since_ms: health.degraded_since_ms,
+                last_error: health.last_error,
+                holders: health.holders,
+                restarted_at_ms: health.restarted_at_ms,
+                restart_guard: health.restart_guard,
+            },
+        ));
+        alerts
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Pulse {
+    pub(crate) generation: u64,
+    pub(crate) degraded: bool,
+}
+
+/// The lane retains its normal delivery cursor, but cannot advance it while
+/// the journal is degraded. After a rejection, require affirmative evidence
+/// newer than the rejection observation, not simply the last known good ping.
+#[derive(Default)]
+pub(crate) struct Replay {
+    deferred: BTreeSet<i64>,
+    last_rejection: Option<(u64, Instant)>,
+}
+
+impl Replay {
+    pub(crate) fn defer(&mut self, seq: i64, pulse: Pulse, now: Instant) {
+        self.deferred.insert(seq);
+        self.last_rejection = Some((pulse.generation, now + Duration::from_secs(15)));
+    }
+
+    /// Before any explicit health report, older workers can only tell us
+    /// about journal trouble by rejecting commands. Retry on a bounded delay.
+    pub(crate) fn legacy_retry_at(&self, pulse: Pulse) -> Option<Instant> {
+        if pulse.generation == 0 { self.last_rejection.map(|(_, at)| at) } else { None }
+    }
+
+    pub(crate) fn ready(&self, pulse: Pulse, now: Instant) -> bool {
+        !pulse.degraded
+            && self.last_rejection.is_none_or(|(generation, at)| pulse.generation > generation || (pulse.generation == 0 && now >= at))
+    }
+
+    pub(crate) fn oldest(&self) -> Option<i64> {
+        self.deferred.first().copied()
+    }
+
+    pub(crate) fn sent(&mut self, seq: i64) {
+        self.deferred.remove(&seq);
+        if self.deferred.is_empty() {
+            self.last_rejection = None;
+        }
+    }
+}
+
+pub(crate) fn recoverable(reason: &str) -> bool {
+    let reason = reason.strip_prefix("worker error: ").unwrap_or(reason);
+    reason.starts_with("worker journal unavailable: acquiring ")
+        || reason.starts_with("worker journal unavailable: beginning transaction ")
+        || reason == "pool timed out while waiting for an open connection"
+}
+
+pub(crate) async fn notify(st: &HeadState, worker: WorkerId, alerts: Vec<Alert>) {
+    let row = st.store.worker(worker).await.ok().flatten();
+    let id = worker.to_string();
+    let name = row.as_ref().map(|row| row.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&id);
+    let labels: Vec<String> = row.as_ref().and_then(|row| serde_json::from_str(&row.labels).ok()).unwrap_or_default();
+    for alert in alerts {
+        let (title, prompt, priority) = match alert {
+            Alert::Degraded => ("Worker journal unavailable", "worker.journal_degraded_notification", "high"),
+            Alert::Restarted => ("Worker restarted by journal watchdog", "worker.journal_restarted_notification", "normal"),
+            Alert::LoopGuard => ("Worker journal watchdog stopped restarting", "worker.journal_loop_guard_notification", "high"),
+        };
+        let template = crate::prompts::get(st, prompt, crate::realms::HOME).await;
+        st.notifier.send(crate::notify::Note {
+            event: "machine",
+            title: format!("{title}: {name}"),
+            message: c6_api::prompts::fill(&template, &[("worker", name)]),
+            priority,
+            labels: labels.clone(),
+            path: Some("/machines".into()),
+            ..Default::default()
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicates_alerts_and_rearms_on_new_episodes() {
+        let mut journal = Journal::default();
+        let degraded = JournalHealth { degraded_since_ms: Some(10), restarted_at_ms: Some(9), restart_guard: true, ..Default::default() };
+        assert_eq!(journal.observe(1, 10, degraded.clone()), [Alert::Degraded, Alert::Restarted, Alert::LoopGuard]);
+        assert!(journal.observe(1, 11, degraded.clone()).is_empty());
+        assert!(journal.observe(2, 12, JournalHealth::default()).is_empty());
+        assert_eq!(
+            journal.observe(2, 13, JournalHealth { degraded_since_ms: Some(13), ..degraded.clone() }),
+            [Alert::Degraded, Alert::LoopGuard]
+        );
+        assert_eq!(journal.observe(3, 14, JournalHealth { restarted_at_ms: Some(14), ..Default::default() }), [Alert::Restarted]);
+    }
+
+    #[test]
+    fn waits_for_fresh_healthy_evidence_and_keeps_only_rejected_sequences() {
+        let now = Instant::now();
+        let mut replay = Replay::default();
+        let pulse = |generation, degraded| Pulse { generation, degraded };
+        replay.defer(20, pulse(1, false), now);
+        replay.defer(12, pulse(1, false), now);
+        replay.defer(20, pulse(1, false), now);
+        assert!(!replay.ready(pulse(1, false), now));
+        assert!(!replay.ready(pulse(2, true), now));
+        assert!(replay.ready(pulse(3, false), now));
+        assert_eq!(replay.oldest(), Some(12));
+        replay.sent(12);
+        assert_eq!(replay.oldest(), Some(20));
+        replay.sent(20);
+        assert_eq!(replay.oldest(), None);
+    }
+
+    #[test]
+    fn legacy_fallback_is_delayed_and_normal_errors_are_not_retried() {
+        let now = Instant::now();
+        let mut replay = Replay::default();
+        let absent = Pulse::default();
+        replay.defer(1, absent, now);
+        assert!(!replay.ready(absent, now));
+        assert!(replay.ready(absent, replay.legacy_retry_at(absent).unwrap()));
+        assert!(recoverable("pool timed out while waiting for an open connection"));
+        assert!(recoverable("worker journal unavailable: acquiring durable pool for create"));
+        assert!(recoverable("worker error: worker journal unavailable: acquiring durable pool for create"));
+        assert!(recoverable("worker journal unavailable: beginning transaction for create"));
+        assert!(!recoverable("worker journal unavailable: probe timed out running SQLite"));
+        assert!(!recoverable("Rewind could not be confirmed: worker journal unavailable: acquiring durable pool"));
+        assert!(!recoverable("unknown session"));
+    }
+}

@@ -349,7 +349,16 @@ async fn serve_worker(
     }
     let stop = guard.cancel.child_token();
     let _stop = stop.clone().drop_guard();
-    let mut lane = tokio::spawn(ordered_work(st.clone(), worker_id, tx.clone(), hello.clone(), guard.deliver.clone(), stop, pending));
+    let mut lane = tokio::spawn(ordered_work(
+        st.clone(),
+        worker_id,
+        tx.clone(),
+        hello.clone(),
+        guard.deliver.clone(),
+        guard.journal.clone(),
+        stop,
+        pending,
+    ));
     // Credentials authorize durable session rows, not uploaded events. Never
     // put them behind reconnect's spec refresh/command replay or event effects
     // (which can themselves wait for a worker RPC). Replies belong to this
@@ -430,9 +439,13 @@ async fn serve_worker(
                 if let Some(us) = rtt {
                     window.rtt(Duration::from_micros(us.into()));
                 }
-                st.registry.heartbeat(worker_id, guard.conn_id, now_ms(), rtt);
+                let alerts = st.registry.heartbeat(worker_id, guard.conn_id, now_ms(), rtt, p.journal_health);
                 // The control lane: ahead of every queued session message.
                 let _ = tx.push(Ok(head(head_msg::Msg::Pong(Pong { nonce: p.nonce, want_full_liveness: want_full }))));
+                if !alerts.is_empty() {
+                    let st = st.clone();
+                    tokio::spawn(async move { crate::journal_watchdog::notify(&st, worker_id, alerts).await });
+                }
             }
             worker_msg::Msg::Hello(_) => warn!(worker = %worker_id, "duplicate Hello ignored"),
             worker_msg::Msg::ControlOpen(_) => warn!(worker = %worker_id, "ControlOpen on the attach stream ignored"),
@@ -552,6 +565,7 @@ async fn ordered_work(
     tx: HeadTx,
     hello: Hello,
     deliver: Arc<tokio::sync::Notify>,
+    mut journal: tokio::sync::watch::Receiver<crate::journal_watchdog::Pulse>,
     stop: CancellationToken,
     mut pending: mpsc::UnboundedReceiver<worker_msg::Msg>,
 ) -> Result<(), Status> {
@@ -561,6 +575,8 @@ async fn ordered_work(
     // Highest command seq sent on this connection; a new connection starts
     // over, and the worker ignores commands it already applied.
     let mut delivered = 0;
+    let mut replay = crate::journal_watchdog::Replay::default();
+    let mut journal_paused = false;
     deliver.notify_one();
     let mut redeliver_at = None;
     loop {
@@ -569,8 +585,9 @@ async fn ordered_work(
         if stop.is_cancelled() {
             return Ok(());
         }
+        let retry_at = redeliver_at.or_else(|| journal_paused.then(|| replay.legacy_retry_at(*journal.borrow())).flatten());
         let redeliver = async {
-            match redeliver_at {
+            match retry_at {
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }
@@ -578,6 +595,10 @@ async fn ordered_work(
         let msg = tokio::select! {
             _ = stop.cancelled() => return Ok(()),
             _ = tx.closed() => return Ok(()),
+            change = journal.changed(), if journal_paused => {
+                if change.is_err() { return Ok(()); }
+                None
+            },
             _ = redeliver => None,
             _ = deliver.notified() => None,
             msg = pending.recv() => match msg {
@@ -591,7 +612,29 @@ async fn ordered_work(
         match msg {
             None => {
                 redeliver_at = None;
-                match deliver_pending(&st, worker_id, &mut delivered, &tx, &capabilities).await {
+                journal_paused = !replay.ready(*journal.borrow_and_update(), tokio::time::Instant::now());
+                if journal_paused {
+                    continue;
+                }
+                let writable = || !journal.borrow().degraded;
+                let result = async {
+                    // Replay only rejected rows; later pending commands may
+                    // already be running or queued on the worker.
+                    while let Some(seq) = replay.oldest() {
+                        let mut cursor = seq - 1;
+                        if !deliver_pending_while(&st, worker_id, &mut cursor, seq, &tx, &capabilities, writable).await? {
+                            return Ok(false);
+                        }
+                        if cursor < seq {
+                            // Journal degraded mid-scan; keep the retry.
+                            return Ok(true);
+                        }
+                        replay.sent(seq);
+                    }
+                    deliver_pending_while(&st, worker_id, &mut delivered, i64::MAX, &tx, &capabilities, writable).await
+                }
+                .await;
+                match result {
                     Ok(true) => {}
                     Ok(false) => return Ok(()),
                     Err(e) => {
@@ -602,6 +645,11 @@ async fn ordered_work(
                             redeliver_at = Some(tokio::time::Instant::now() + Duration::from_millis(250));
                         }
                     }
+                }
+                // A newer pulse may have stopped the delivery scan. Do not
+                // consume it here: a quick healthy update must also wake us.
+                if journal.has_changed().unwrap_or(false) {
+                    journal_paused = true;
                 }
             }
             Some(worker_msg::Msg::Events(batch)) => {
@@ -637,6 +685,15 @@ async fn ordered_work(
             Some(worker_msg::Msg::Ephemeral(ev)) => sessions::on_ephemeral(&st, worker_id, ev).await,
             Some(worker_msg::Msg::ClaudeAuth(report)) => sessions::on_claude_auth(&st, worker_id, report).await,
             Some(worker_msg::Msg::Rejected(r)) => {
+                if crate::journal_watchdog::recoverable(&r.reason) && !st.store.is_incognito(&r.session_id) {
+                    let pulse = *journal.borrow();
+                    let seq = retry_sqlite_busy(|| st.store.pending_rejected_seq(worker_id, &r)).await.map_err(attach_error)?;
+                    if let Some(seq) = seq.filter(|seq| *seq <= delivered) {
+                        replay.defer(seq, pulse, tokio::time::Instant::now());
+                        journal_paused = true;
+                    }
+                    continue;
+                }
                 // Rejection can enqueue a Restore and fire triggers. Do not
                 // replay the handler, which is not one atomic operation.
                 if let Err(e) = sessions::on_rejected(&st, worker_id, r).await {
@@ -720,6 +777,7 @@ async fn refresh_attached_specs(
 
 /// Sends pending commands newer than `delivered`, in order. Ok(false) if the
 /// stream closed.
+#[cfg(test)]
 async fn deliver_pending(
     st: &HeadState,
     worker_id: WorkerId,
@@ -727,12 +785,31 @@ async fn deliver_pending(
     tx: &HeadTx,
     capabilities: &[String],
 ) -> anyhow::Result<bool> {
-    loop {
-        let rows = st.store.pending_commands(worker_id, *delivered).await.map_err(command_read_error)?;
+    deliver_pending_while(st, worker_id, delivered, i64::MAX, tx, capabilities, || true).await
+}
+
+async fn deliver_pending_while(
+    st: &HeadState,
+    worker_id: WorkerId,
+    delivered: &mut i64,
+    through_seq: i64,
+    tx: &HeadTx,
+    capabilities: &[String],
+    writable: impl Fn() -> bool,
+) -> anyhow::Result<bool> {
+    while *delivered < through_seq && writable() {
+        let rows = st.store.pending_commands_through(worker_id, *delivered, through_seq).await.map_err(command_read_error)?;
         if rows.is_empty() {
+            if through_seq != i64::MAX {
+                // The exact retry row was already acked or no longer routable.
+                *delivered = through_seq;
+            }
             return Ok(true);
         }
         for row in rows {
+            if !writable() {
+                return Ok(true);
+            }
             let mut cmd = c6_proto::decode_stored_command(&row.data)?;
             cmd.ownership_epoch = row.ownership_epoch as u64;
             if cmd.ownership_epoch != 0 && !capabilities.iter().any(|c| c == c6_proto::SESSION_MOVE_CAPABILITY) {
@@ -849,6 +926,9 @@ async fn deliver_pending(
                 // capabilities while the previous delivery task is exiting.
                 sessions::prepare_worker_input(capabilities, input);
             }
+            if !writable() {
+                return Ok(true);
+            }
             if let Some(mut refresh) = refresh {
                 sessions::prepare_worker_subagents(capabilities, &mut refresh)?;
                 if tx.send(Ok(head(head_msg::Msg::Command(refresh)))).await.is_err() {
@@ -861,6 +941,7 @@ async fn deliver_pending(
             *delivered = row.seq;
         }
     }
+    Ok(true)
 }
 
 fn head(msg: head_msg::Msg) -> HeadMsg {
@@ -1098,6 +1179,61 @@ mod tests {
         drop(inbound);
         drop(outbound);
         head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn journal_retry_only_sends_the_matching_pending_command() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ? WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        for id in ["journal-retry", "already-sent"] {
+            let cmd = c6_proto::SessionCommand {
+                command_id: id.into(),
+                session_id: "session".into(),
+                kind: Some(session_command::Kind::Input(Default::default())),
+                ..Default::default()
+            };
+            st.store
+                .enqueue_command(&crate::store::NewCommand {
+                    id,
+                    session_id: "session",
+                    worker_id: worker,
+                    data: cmd.encode_to_vec(),
+                    text: None,
+                })
+                .await
+                .unwrap();
+        }
+        let rejection = c6_proto::CommandRejected {
+            command_id: "journal-retry".into(),
+            session_id: "session".into(),
+            ownership_epoch: 1,
+            reason: "worker journal unavailable: acquiring durable pool for insert".into(),
+        };
+        assert!(st.store.pending_rejected_seq(worker, &rejection).await.unwrap().is_none());
+        let rejection = c6_proto::CommandRejected { ownership_epoch: 0, ..rejection };
+        let seq = st.store.pending_rejected_seq(worker, &rejection).await.unwrap().unwrap();
+        let (tx, mut rx) = HeadTx::new();
+        let mut cursor = seq - 1;
+        assert!(deliver_pending_while(st, worker, &mut cursor, seq, &tx, &[], || false).await.unwrap());
+        assert_eq!(cursor, seq - 1);
+        assert!(rx.try_recv().is_err());
+        assert!(deliver_pending_while(st, worker, &mut cursor, seq, &tx, &[], || true).await.unwrap());
+        assert_eq!(cursor, seq);
+        loop {
+            let Some(head_msg::Msg::Command(cmd)) = rx.try_recv().unwrap().unwrap().msg else { panic!("expected command") };
+            if !cmd.command_id.is_empty() {
+                assert_eq!(cmd.command_id, "journal-retry");
+                break;
+            }
+        }
+        assert!(rx.try_recv().is_err(), "later pending commands were already sent");
+        assert_eq!(st.store.pending_commands(worker, 0).await.unwrap().len(), 2, "retry is not a terminal rejection");
     }
 
     #[tokio::test]

@@ -684,9 +684,7 @@ fn spawn_tasks<S: HeadRef + 'static>(
 }
 
 pub async fn inventory(st: &HeadState, caller: &crate::realms::Caller) -> anyhow::Result<Vec<Machine>> {
-    let workers = crate::api::workers_snapshot(st).await?;
-    let visible: Vec<_> =
-        workers.into_iter().filter(|w| caller.realm.as_deref().is_none_or(|r| crate::realms::serves(&w.realms, r))).collect();
+    let visible = crate::api::workers_for(st, caller).await?;
     let observations: HashMap<_, _> =
         st.machines.latest.lock().unwrap().iter().map(|(id, s)| (id.clone(), (s.sample.clone(), s.warnings.clone()))).collect();
     let observation = |id: &str| observations.get(id).cloned().unwrap_or_default();

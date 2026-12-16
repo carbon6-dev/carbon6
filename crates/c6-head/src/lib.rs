@@ -45,6 +45,7 @@ pub mod idle;
 pub mod imports;
 mod incognito;
 pub mod instances;
+mod journal_watchdog;
 pub mod kitjobs;
 pub mod knowledge;
 pub mod lines;

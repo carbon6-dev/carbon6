@@ -269,6 +269,21 @@ pub struct Worker {
     /// Recent critical disk pressure reported by the worker, without path details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardian_warning: Option<String>,
+    /// Journal watchdog evidence from the current attachment, or the last
+    /// report if the worker is offline. Absent for workers without evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_health: Option<WorkerJournalHealth>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkerJournalHealth {
+    pub observed_at_ms: UnixMs,
+    pub degraded_since_ms: Option<UnixMs>,
+    pub last_error: Option<String>,
+    pub holders: String,
+    pub restarted_at_ms: Option<UnixMs>,
+    pub restart_guard: bool,
 }
 
 /// `PUT /api/v1/workers/{id}/labels`.
@@ -4882,7 +4897,7 @@ pub struct Channel {
 
 /// Events a channel can carry: (name, description).
 pub const NOTIFY_EVENTS: [(&str, &str); 15] = [
-    ("machine", "a machine has low disk space, sustained low memory, or a new OOM kill"),
+    ("machine", "a machine has low disk space, sustained low memory, a new OOM kill, or worker journal trouble"),
     ("approval", "a tool call waits for your approval (with Allow / Deny links)"),
     ("decision", "something needs your decision (with a link to answer, when it has options)"),
     ("failed", "a turn ended with an error"),

@@ -2458,13 +2458,45 @@ impl Store {
 
     /// Pending commands for a worker after `after_seq`, in delivery order.
     pub async fn pending_commands(&self, worker_id: WorkerId, after_seq: i64) -> anyhow::Result<Vec<CommandRow>> {
-        Ok(sqlx::query_as("SELECT c.* FROM commands c WHERE c.worker_id = ? AND c.state = 'pending' AND c.seq > ? \
+        self.pending_commands_through(worker_id, after_seq, i64::MAX).await
+    }
+
+    pub(crate) async fn pending_commands_through(
+        &self,
+        worker_id: WorkerId,
+        after_seq: i64,
+        through_seq: i64,
+    ) -> anyhow::Result<Vec<CommandRow>> {
+        Ok(sqlx::query_as("SELECT c.* FROM commands c WHERE c.worker_id = ? AND c.state = 'pending' AND c.seq > ? AND c.seq <= ? \
             AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id = c.session_id AND (s.worker_id <> c.worker_id OR s.ownership_epoch <> c.ownership_epoch)) \
             AND NOT EXISTS(SELECT 1 FROM session_moves m WHERE m.session_id = c.session_id AND m.state NOT IN ('done', 'failed')) ORDER BY c.seq LIMIT 500")
             .bind(worker_id.to_string())
             .bind(after_seq)
+            .bind(through_seq)
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    /// The exact still-routable command that a worker deferred before its
+    /// journal could record a receipt. No rejection state is written.
+    pub(crate) async fn pending_rejected_seq(
+        &self,
+        worker_id: WorkerId,
+        rejection: &c6_proto::CommandRejected,
+    ) -> anyhow::Result<Option<i64>> {
+        let Ok(epoch) = i64::try_from(rejection.ownership_epoch) else { return Ok(None) };
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT c.seq FROM commands c JOIN sessions s ON s.id = c.session_id \
+             WHERE c.id = ? AND c.session_id = ? AND c.worker_id = ? AND c.ownership_epoch = ? AND c.state = 'pending' \
+             AND s.worker_id = c.worker_id AND s.ownership_epoch = c.ownership_epoch AND ",
+            without_active_session_move!(),
+        ))
+        .bind(&rejection.command_id)
+        .bind(&rejection.session_id)
+        .bind(worker_id.to_string())
+        .bind(epoch)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     /// Inputs not yet applied (or rejected) for a session, oldest first.

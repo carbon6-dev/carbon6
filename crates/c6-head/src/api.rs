@@ -531,6 +531,7 @@ pub async fn workers_snapshot(st: &HeadState) -> anyhow::Result<Vec<api::Worker>
                 (None, None) => api::WorkerStatus::Offline,
             };
             let guardian_warning = r.revoked_at.is_none().then(|| st.machines.guardian_warning(id)).flatten();
+            let journal_health = r.revoked_at.is_none().then(|| st.registry.journal_health(id, live.as_ref().map(|l| l.conn_id))).flatten();
             Some(api::Worker {
                 id: id.0,
                 name: r.name,
@@ -548,6 +549,7 @@ pub async fn workers_snapshot(st: &HeadState) -> anyhow::Result<Vec<api::Worker>
                 realms: serde_json::from_str(&r.realms).unwrap_or_default(),
                 labels: serde_json::from_str(&r.labels).unwrap_or_default(),
                 guardian_warning,
+                journal_health,
             })
         })
         .collect())
@@ -558,10 +560,18 @@ async fn list_workers(State(st): State<Arc<HeadState>>, Extension(caller): Exten
 }
 
 /// The workers a caller may use: a realm's, those serving it.
-async fn workers_for(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<api::Worker>> {
+pub(crate) async fn workers_for(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<api::Worker>> {
     let mut workers = workers_snapshot(st).await?;
     if let Some(realm) = &caller.realm {
         workers.retain(|w| crate::realms::serves(&w.realms, realm));
+        for worker in &mut workers {
+            // A realm can see the state of the machines serving it, but not
+            // the host-local process/path evidence behind a lock incident.
+            if let Some(health) = &mut worker.journal_health {
+                health.last_error = None;
+                health.holders.clear();
+            }
+        }
     }
     Ok(workers)
 }
