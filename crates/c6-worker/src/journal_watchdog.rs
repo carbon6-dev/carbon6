@@ -137,12 +137,7 @@ pub async fn run(worker: &Worker) -> Result<()> {
         interval.tick().await;
         worker.journal.warn_long_holds(Duration::from_secs(settings.journal_hold_warn_seconds));
         let restart = observation
-            .sample(
-                async { Ok(worker.journal.probe().await?) },
-                || (Instant::now(), c6_core::now_ms()),
-                || worker.journal.holders_summary(),
-                &settings,
-            )
+            .sample(worker.journal.probe(), || (Instant::now(), c6_core::now_ms()), || worker.journal.holders_summary(), &settings)
             .await;
         if restart {
             let allowed = match &mut history {

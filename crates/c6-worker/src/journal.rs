@@ -2434,6 +2434,16 @@ mod ownership_tests {
         }
         journal.warn_long_holds(Duration::from_secs(1));
         assert!(journal.holders.warned_long_episode.load(Ordering::Relaxed));
+        {
+            let acquire = journal.checkout(&journal.pool, "waiting_reader");
+            tokio::pin!(acquire);
+            assert!(futures::poll!(&mut acquire).is_pending());
+            tokio::time::advance(Duration::from_secs(60)).await;
+            let error = acquire.await.err().expect("checkout should time out");
+            assert!(matches!(error.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::PoolTimedOut)));
+            assert!(error.to_string().contains("durable held_writer held="));
+            assert!(journal.holders.warned_acquire_episode[0].load(Ordering::Relaxed));
+        }
         tokio::time::resume();
 
         holder.rollback().await.unwrap();
@@ -2443,6 +2453,7 @@ mod ownership_tests {
         assert!(journal.holders_summary().contains("no tracked holders"));
         journal.probe_with_timeout(Duration::from_secs(30)).await.unwrap();
         assert!(!journal.holders.warned_probe_episode.load(Ordering::Relaxed));
+        assert!(!journal.holders.warned_acquire_episode[0].load(Ordering::Relaxed));
     }
 
     #[tokio::test]
