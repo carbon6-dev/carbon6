@@ -338,7 +338,7 @@ impl Journal {
             )
             .bind(&after)
             .bind(&after)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.checkout(&self.pool, "backfill_target_index_candidates").await?)
             .await?;
             if ids.is_empty() {
                 break;

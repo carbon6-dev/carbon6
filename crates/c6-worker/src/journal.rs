@@ -49,6 +49,7 @@ struct Holders {
     active: Mutex<BTreeMap<u64, Holder>>,
     warned_long_episode: AtomicBool,
     warned_probe_episode: AtomicBool,
+    warned_acquire_episode: [AtomicBool; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -1088,7 +1089,7 @@ impl Journal {
 
     /// In-process diagnostics, safe to call even if both pools are stalled.
     /// An unavailable permit with no named holder can be SQLx acquiring,
-    /// draining or closing a connection, or a direct checkout in a child module.
+    /// draining or closing a connection.
     pub fn holders_summary(&self) -> String {
         let mut summary = format!(
             "durable idle={}/{}; incognito idle={}/{}",
@@ -1121,9 +1122,23 @@ impl Journal {
     }
 
     async fn checkout(&self, pool: &SqlitePool, operation: &'static str) -> anyhow::Result<Checkout<'_, PoolConnection<Sqlite>>> {
-        let conn = pool.acquire().await.with_context(|| {
-            format!("{JOURNAL_UNAVAILABLE} acquiring {} pool for {operation}; {}", self.pool_name(pool), self.holders_summary())
-        })?;
+        let warned = &self.holders.warned_acquire_episode[std::ptr::eq(pool, &self.private_pool) as usize];
+        let conn = match pool.acquire().await {
+            Ok(conn) => {
+                warned.store(false, Ordering::Relaxed);
+                conn
+            }
+            Err(error) => {
+                let name = self.pool_name(pool);
+                let holders = self.holders_summary();
+                if matches!(&error, sqlx::Error::PoolTimedOut) && !warned.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(pool = name, operation, %holders, "worker journal pool acquisition timed out");
+                }
+                return Err(
+                    anyhow::Error::new(error).context(format!("{JOURNAL_UNAVAILABLE} acquiring {name} pool for {operation}; {holders}"))
+                );
+            }
+        };
         Ok(Checkout { conn, hold: self.register_hold(pool, operation) })
     }
 

@@ -29,7 +29,7 @@ impl Journal {
             FROM sessions s JOIN resource_target_state t ON t.session_id = s.id AND t.checkpoint_seq = s.last_seq
             LEFT JOIN session_ownership o ON o.session_id = s.id ORDER BY s.id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.checkout(&self.pool, "resource_scope_owners").await?)
         .await?;
         let states: BTreeMap<String, (Option<String>, bool, bool)> =
             rows.into_iter().map(|row| (row.get("id"), (row.get("root"), row.get("delegated"), row.get("blocked")))).collect();
@@ -48,7 +48,9 @@ impl Journal {
     }
 
     pub(crate) async fn resource_session_ids(&self) -> anyhow::Result<Vec<String>> {
-        Ok(sqlx::query_scalar("SELECT id FROM sessions ORDER BY id").fetch_all(&self.pool).await?)
+        Ok(sqlx::query_scalar("SELECT id FROM sessions ORDER BY id")
+            .fetch_all(&mut *self.checkout(&self.pool, "resource_session_ids").await?)
+            .await?)
     }
 
     #[cfg(test)]
@@ -65,7 +67,7 @@ impl Journal {
     ) -> anyhow::Result<Vec<Reference>> {
         // Pressure-time attribution reads only the append-maintained bounded
         // index, never command/event history or potentially large session specs.
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_tracked(&self.pool, "resource_target_references_with_archives", false).await?;
         let rows = sqlx::query(
             "SELECT s.id, s.last_seq, t.root, t.delegated, t.last_event_ms,
                     t.repository, t.local, t.known, t.checkpoint_seq, t.worker_id,
@@ -95,6 +97,8 @@ impl Journal {
         {
             indexed.entry(row.get("session_id")).or_default().insert(PathBuf::from(row.get::<String, _>("path")), row.get("last_used_ms"));
         }
+        tx.commit().await?;
+
         let mut sessions = BTreeMap::new();
         for row in rows {
             let id: String = row.get("id");
@@ -117,8 +121,6 @@ impl Journal {
             };
             sessions.insert(id, session);
         }
-        tx.commit().await?;
-
         let mut refs = BTreeMap::<(PathBuf, String), Reference>::new();
         for (id, source) in &sessions {
             let owner = if source.delegated {
