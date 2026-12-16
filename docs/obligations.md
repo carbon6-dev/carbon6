@@ -160,7 +160,8 @@ prompt for optional narrative about what changed; the narrative cannot settle a
 wait and is no longer the source of status. In `c6-ui/src/session.rs`, reuse the
 existing session strip and waiting/detail rows: count and a compact expandable
 list with links. No new page or component library; measure the existing Brotli
-seal (~6 KB headroom) and keep the strip count/link only if needed.
+assets and report raw/Brotli deltas. Size is tracked, not gated; preserve the
+shared-UI manifest/seal integrity checks.
 
 ## Tests and landing order
 

@@ -134,7 +134,7 @@ at the common renderer and adds version-content copying at publication surfaces.
 Implementing-agent process: **no cargo, make, trunk, Docker builds, test suites,
 provider calls or evals run**. Direct `rustfmt`, `node --check` and `git diff
 --check` are syntax/format checks only. Integration must build, run the tests and
-check `scripts/ui-size.sh`; no claim is made about a measured size budget.
+run `scripts/ui-size.sh`; size is tracked, not gated.
 
 Written tests:
 
@@ -154,13 +154,13 @@ Written tests:
 
 At the implementation handoff, remaining verification was Rust type checking/clippy, all unit/browser suites,
 clipboard policies on non-Chromium/insecure origins, touch/visual placement, and
-compressed UI budget. Native terminal selection behavior was inspected in the
+compressed UI measurements. Native terminal selection behavior was inspected in the
 bridge/vendor, not exercised against a live shell. No live head/workers touched.
 
 ## Integration verification
 
 The final Linux Docker release build measures **11,646,920 raw / 2,908,644 Brotli
-bytes**, within both existing size allowances; no budget increase is needed.
+bytes**. These are tracked measurements, not size gates or growth-approval rules.
 Native and WASM Clippy and `make check` pass after correcting the slide-copy
 view expression and using a consistent `&str` for JSON source encoding.
 All 96 JavaScript unit tests and 14 motion VM checks pass. Production-WASM

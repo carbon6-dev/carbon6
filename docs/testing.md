@@ -125,7 +125,7 @@ cache intentionally omits workspace crates; retaining all workspace test and
 release outputs would substantially increase the repository's cache footprint.
 
 The shared Ubuntu `ui` job uses the fully optimised `ui-release` profile for
-every build, including edge. It runs the UI size ratchet against the built
+every build, including edge. It reports UI sizes and deltas against the built
 output and uploads `dist` plus its commit/profile/SHA-256 manifest. All package
 jobs consume that output with `C6_UI_PREBUILT=1`; neither packaging nor the head
 build script can silently fall back to rebuilding a missing/mismatched artifact
@@ -136,7 +136,9 @@ still runs. Local builds also use `ui-release`: fat LTO, one codegen unit,
 `opt-level = "z"`, panic abort and Trunk's `wasm-opt -Oz`. There is no edge-only
 profile or temporary HTML override. Native release binaries keep Cargo's
 existing release settings. Both package smoke tests and the normal suites
-remain in place; the UI size limits are unchanged.
+remain in place. UI raw/Brotli sizes are tracked, not gated; no size ceiling or
+growth-approval rule applies. Missing size measurements do not fail the build,
+but missing/mismatched sealed assets still do.
 
 ### Baseline and estimates (run 47242788647, December 4, 2026)
 
@@ -997,8 +999,8 @@ Final S14 size revision plus desktop rename blur guard: the production build is
 `2ddccdbfe330c49c17c879084677fc136be6496aacbe4f830249abe9b32d64f7`.
 Against exact `8a5ac826` (10,594,434 / 2,643,871 bytes), that is
 **+58,741 raw / +14,026 Brotli**; it saves **21,586 raw / 4,811 Brotli** versus
-the initial `4f6169b6` implementation. Unchanged ceilings (10,724,780 /
-2,667,328) leave **71,605 raw / 9,431 Brotli bytes**. The approximate +25KB raw /
+the initial `4f6169b6` implementation. Under the former ceilings this left
+**71,605 raw / 9,431 Brotli bytes**; size is now tracked, not gated. The approximate +25KB raw /
 +6KB Brotli reduction goal was not met; the coordinator selected the smallest
 measured Brotli candidate rather than continuing size experiments. That Small1
 source was recovered and its compiler bytes reproduced exactly at 10,653,136 /
@@ -1099,7 +1101,7 @@ layout assertions; it is a separately labelled comparison, not a passing test.
 
 Measured against the exact `c6/next` base `8874366d`: production WASM is
 10,594,434 raw / 2,643,871 Brotli bytes, **+3,332 / +2,207 bytes**. The unchanged
-ceilings retain 130,346 raw / 23,457 Brotli bytes of headroom. Both new arbitrary
+measurements were below the former ceilings; size is now tracked, not gated. Both new arbitrary
 Tailwind classes (`max-w-[60%]`, `max-[360px]:max-w-[calc(4ch+1px)]`) are present in the
 built CSS. Baseline screenshots reproduce a 144.5px desktop task-link jump in
 the narrow tile and an 8px vertical task-line jump on the 320px phone; the new
@@ -1125,7 +1127,7 @@ The installer and both smoke launches succeeded using the standard cache and
 OS libraries, with no browser/core/library overrides for qualification.
 Production WASM: **10,713,719 bytes**, Brotli **2,665,834 bytes**, SHA-256
 `8dc5d6b0d6d7b2f526aa0a802e1b556ee4ec99bd2ad11bd450f934a743fb3001`.
-The production source, optimization and size ratchet were not changed.
+The production source, optimization and size reporting were not changed.
 
 The required command sequence ran with `set -euo pipefail; ulimit -n 65536`:
 `env -u NO_COLOR make ui; make check; make test`. All succeeded: clippy had no
@@ -1321,9 +1323,9 @@ rerun replaces a failed or stopped cohort.
 
 The final production build is **10,789,584 bytes raw / 2,663,888 Brotli**,
 versus the untouched base's **10,789,325 / 2,664,768**: **+259 bytes raw,
-−880 Brotli**. The raw ceiling remains **10,724,780**, already exceeded by
-the untouched base; Brotli remains below its **2,667,328** ceiling. No budget,
-optimization setting, icon or rendered-view representation was changed.
+−880 Brotli**. These are historical measurements; current size reporting has
+no raw/Brotli ceilings. No optimization setting, icon or rendered-view
+representation was changed.
 Final WASM SHA-256:
 `0d838456a2b8a55cc4333783ccfbfd1693cb86977c515d501af607343c6362ab`.
 

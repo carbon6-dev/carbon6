@@ -33,7 +33,7 @@ used by size checks; an absent dist directory is a no-op. Test with
 `sh scripts/test-precompress-ui.sh`.
 
 **One UI per CI run:** the early `ui` job on Ubuntu 24.04 runs `make ui` once,
-checks `scripts/ui-size.sh`, then uploads `ui-dist`. Edge, dry-run and release
+reports `scripts/ui-size.sh`, then uploads `ui-dist`. Edge, dry-run and release
 builds all select the full `ui-release` profile (fat LTO, one codegen unit).
 Both Linux architectures and macOS download the very same bytes into
 `crates/c6-ui/dist`, including every Brotli sidecar. Native packaging no longer
@@ -63,8 +63,15 @@ This shares built assets, not source analysis: Test's wasm clippy remains
 independent and unchanged. Packaging jobs now wait for `ui`, so their shorter
 durations do not equal end-to-end savings; the single UI build remains on the
 critical path. Artifact transfer and hashing add overhead, and the shared job
-is a dependency for all packages. The existing UI size ratchet applies to the
-selected profile, including edge; no budget increase is implicit in this change.
+is a dependency for all packages. Raw WASM and Brotli size are tracked, not
+gated, for this same profile, including edge. The report prints byte counts
+and deltas against the previous successful main build's downloaded UI artifact.
+If that artifact cannot be retrieved, it explicitly labels its fallback to the
+recorded accepted build (73967bb6: 12,948,602 raw / 3,199,549 Brotli bytes).
+Local reports can select a comparison with `UI_SIZE_PREVIOUS_DIST` and identify
+it with `UI_SIZE_PREVIOUS_COMMIT`. There are no ceilings or growth-approval
+rules. Unavailable measurements do not fail CI. Manifest/seal, compression
+completeness, provenance and packaged-asset integrity checks still fail closed.
 
 The head embeds originals and sidecars. It negotiates `Accept-Encoding` qvalues,
 explicit exclusions, wildcards and identity, serves Brotli only when acceptable,

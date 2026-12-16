@@ -286,7 +286,7 @@ Tests inject process trees, samples and timestamps: transport and queries,
 filtering, attribution, retention/downsampling, warning episodes, admission
 hold/release and head inventory. UI shaping tests cover empty/single/constant
 series and chart domains. Verify workspace/native and wasm clippy, production
-Docker UI and size budget, and one final full test after rebasing. Visual checks
+Docker UI and non-gating size report, and one final full test after rebasing. Visual checks
 use only a scratch head and worker at ports 18690/18691, desktop and 390px,
 light and dark; never the user's live services or state directories.
 

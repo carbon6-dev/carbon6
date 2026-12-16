@@ -582,8 +582,8 @@ and sizes describe that rejected experiment, not the final baseline.
 | Raw | 10,594,434 | 10,626,832 | +32,398 | 97,948 |
 | Brotli | 2,643,871 | 2,654,634 | +10,763 | 12,694 |
 
-Ceilings remain 10,724,780 raw / 2,667,328 Brotli. No size budget was raised,
-and no icons, classes or application features were removed to fit it.
+These historical sizes are tracked, not gated. There are no current raw/Brotli
+ceilings; no icons, classes or application features need removal to fit a limit.
 
 ## Original verification and size (before pre-merge follow-up)
 
@@ -644,9 +644,9 @@ proof. No WebKit or forced-autosize-fallback browser cohort was run for S15.
 | Raw | 10,594,434 | 10,628,749 | +34,315 | 96,031 |
 | Brotli | 2,643,871 | 2,648,890 | +5,019 | 18,438 |
 
-The change fits within the starting approximately 130 KB raw / 23 KB Brotli
-headroom. Final ceilings remain 10,724,780 raw / 2,667,328 Brotli. No icons or
-Tailwind classes were removed to make the budget fit.
+The change fit within the former approximately 130 KB raw / 23 KB Brotli
+headroom. These table columns are historical: size is now tracked, not gated.
+No icons or Tailwind classes were removed to fit a limit.
 
 ## Final confirmation, evidence, and historical series
 
@@ -725,7 +725,7 @@ Final checks used `set -euo pipefail; ulimit -n 65536` in each shell:
   see `ablation/final-base-build.log`. The isolated build cache was selected
   with `CARGO_TARGET_DIR`, not profile or optimization changes.
 - Fresh `make check` after that UI build passed warning-free, including test
-  lint and the actual final UI size ratchet; see
+  lint and the actual final UI size report; see
   `ablation/final-confirmed-check.log`. The earlier overlapping check saw the
   rejected candidate's old dist; its size output is not the final size.
 - Final baseline `make test`: **1,268 passed, two skipped**, 439.350 s test
@@ -764,7 +764,8 @@ byte-identical; see `ablation/final-dist-comparison.txt`.
 | Raw | 10,594,434 | 10,594,434 | **0** | 10,724,780 | **130,346** |
 | Brotli | 2,643,871 | 2,643,871 | **0** | 2,667,328 | **23,457** |
 
-No budget increase was needed. There is no new WebKit, physical-device,
+The ceiling/headroom columns above record the former policy, not current gates;
+size is now tracked only. There is no new WebKit, physical-device,
 forced-autosize, hardware-INP or independent-clock-arrival evidence. Final
 verification ran after the exclusive measurement slot ended, not as a new
 performance cohort. All evidence remains local under `/tmp/s15-bg/`.

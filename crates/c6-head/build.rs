@@ -9,6 +9,8 @@ fn main() {
     let placeholder = std::env::var("C6_UI_PLACEHOLDER").as_deref() == Ok("1");
     let prebuilt = std::env::var("C6_UI_PREBUILT").as_deref() == Ok("1");
     assert!(!(placeholder && prebuilt), "placeholder and prebuilt UI modes are mutually exclusive");
+    // This is an integrity gate, not a size gate. scripts/ui-size.sh only
+    // reports measurements; byte growth must never prevent embedding a UI.
     if prebuilt || placeholder {
         println!("cargo:rerun-if-changed=../c6-ui/ui-manifest.json");
         println!("cargo:rerun-if-changed=../../scripts/ui-artifact.py");

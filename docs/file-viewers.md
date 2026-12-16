@@ -71,6 +71,8 @@ licensed, served from the same origin and loaded only by their renderer.
 `scripts/ui-size.sh` measures wasm and its Brotli sibling, not lazy JS; report
 both wasm size and separately shipped vendor assets so lazy loading is not a
 hidden base-bundle increase.
+Size is tracked, not gated; growth does not fail builds or require a budget
+increase. Shared-UI manifest/seal integrity checks remain mandatory.
 
 The shipped lazy vendors are highlight.js 11.12.0 (common grammars, BSD-3-Clause,
 129,254 bytes) and Mermaid 11.17.2 (MIT, 3,572,661 bytes). Their licenses live
@@ -97,6 +99,6 @@ negatives), CSV/TSV, JSON pointers/JSONL, diff parsing/word changes, ANSI/log
 severity, renderer dispatch and the SVG image-only invariant. Download tests
 cover allowlisted MIME, nosniff and hostile filenames. Targeted tests run while
 developing; after rebase run the full suite once. Check workspace and wasm
-clippy, Docker release UI and size budget, then inspect a scratch head at
+clippy, Docker release UI and non-gating size report, then inspect a scratch head at
 18190/18191 in desktop/mobile light/dark with mixed-format mock replies.
 Never use the live head or its workers for verification.

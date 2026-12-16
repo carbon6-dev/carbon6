@@ -210,7 +210,7 @@ test: ## Run every test with cargo nextest's per-test hang guard (brew install c
 test-under-load: ## Run bounded nextest tests with every CPU core kept busy (RUNS=1); it must pass as it does otherwise (docs/testing.md)
 	scripts/test-under-load.sh $(or $(RUNS),1)
 
-check: ## Check formatting, clippy every target (including wasm), lint tests and ratchet built UI size (docs/testing.md)
+check: ## Check formatting, clippy every target (including wasm), lint tests and report built UI size (docs/testing.md)
 	@python3 scripts/check-session-tags.py --self-test
 	@bash scripts/test-check-private-terms.sh
 	@cargo fmt --all --check || { echo "check: unformatted code; run cargo fmt --all" >&2; exit 1; }

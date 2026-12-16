@@ -88,6 +88,9 @@ jobs:
     needs: meta
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read # previous successful main UI, for non-gating size deltas
     env:
       UI_CARGO_PROFILE: ui-release
     steps:
@@ -98,10 +101,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ui-${{ env.UI_CARGO_PROFILE }}
+      - name: Read previous accepted UI for size reporting (best effort)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          previous=$(gh run list --workflow ci.yml --branch main --event push --status success --limit 1 --json databaseId,headSha 2>/dev/null) || previous='[]'
+          run=$(printf '%s' "$previous" | jq -r '.[0].databaseId // empty')
+          sha=$(printf '%s' "$previous" | jq -r '.[0].headSha // empty')
+          if [ -n "$run" ] && gh run download "$run" --name ui-dist --dir "$RUNNER_TEMP/previous-ui"; then
+            echo "UI_SIZE_PREVIOUS_DIST=$RUNNER_TEMP/previous-ui/dist" >> "$GITHUB_ENV"
+            echo "UI_SIZE_PREVIOUS_COMMIT=$sha" >> "$GITHUB_ENV"
+          else
+            echo 'Previous UI artifact unavailable; size reporting will use recorded measurements.'
+          fi
       - name: Build and seal the shared UI
         run: |
           python3 scripts/test-ui-artifact.py
           python3 scripts/test-wait-ui-artifact.py
+          python3 scripts/test-ui-size.py
           rm -rf crates/c6-ui/dist
           make ui
           scripts/ui-size.sh

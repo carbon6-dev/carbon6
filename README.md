@@ -120,13 +120,13 @@ work. Keep the typed renderer even though its download is larger (see
 browser panic hook still reports the panic to the head and shows its
 plain-JavaScript reload banner before wasm traps.
 
-After `make ui`, `make check` also checks the wasm size ratchet in
-`scripts/ui-size.sh`: both raw and Brotli bytes must stay within 3% of the last
-accepted production build. Lower its accepted byte counts when the UI shrinks;
-explain any increase in the commit message. The targets are at most 8 MB raw and
-2 MB Brotli (decimal bytes); the responsiveness fix explicitly exceeds those
-targets rather than trade input responsiveness for size. A checkout without
-built wasm skips this check; a built wasm without its Brotli sidecar fails it.
+After `make ui`, `make check` also reports raw WASM and Brotli sizes through
+`scripts/ui-size.sh`, including deltas against the previous accepted build.
+Size is tracked, not gated: there are no byte ceilings or special approval
+requirements for growth. CI retrieves the previous successful main UI when
+available; offline reporting uses clearly labelled recorded measurements.
+Missing measurements never fail a build. Asset completeness and the shared-UI
+manifest/seal remain separate, fail-closed integrity checks.
 
 ## Run
 

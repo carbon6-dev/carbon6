@@ -232,9 +232,9 @@ precompression (unrelated to dynamic JSON compression):
 
 Final versus preview: **+2,829,823 raw bytes (+37.3%) and +755,151 Brotli bytes
 (+41.2%)**. This is an explicit responsiveness/download tradeoff; cold download
-and compilation may be worse. The size ratchet keeps its 3% tolerance and now
-uses the measured final bytes. The 8 MB raw / 2 MB Brotli targets remain goals,
-not grounds to restore a demonstrated runtime regression.
+and compilation may be worse. These byte counts remain historical measurements.
+Size is now tracked, not gated: reports show raw/Brotli bytes and deltas, without
+ceilings or growth-approval rules. Manifest/seal integrity checks remain required.
 
 Final wasm SHA256:
 `209975722177a57552d9dc439890f87bba6d813f6648b7ce35f3a5acf43349cc`.
@@ -277,7 +277,7 @@ index, transaction or poll-loop change is included here.
 ## Verification, artifacts and limitations
 
 - `env -u NO_COLOR make check`: formatting, native/all-target and wasm clippy,
-  test lint, and the built size ratchet pass without warnings.
+  test lint, and the built size report complete without warnings.
 - `env -u NO_COLOR make ui`: production build and static precompression pass.
 - `env -u NO_COLOR make test`: 1,084 workspace tests pass, two intentionally
   skipped; the two slow integration tests also pass. No failed-test rerun was
@@ -312,7 +312,7 @@ refactor is deliberately not mixed into this demonstrated settings regression.
 Branch `c6/q3-ring-render`, explicitly based on `c6/next` at `8d0079b9`, not
 upstream/main. This follow-up changes only the shared desktop SessionRing and
 its CSS, plus tests/documentation. No transcript algorithm, icons, header,
-image preview, settings, dependencies, size budgets or migrations change.
+image preview, settings, dependencies, measured sizes or migrations change.
 
 ### Change and hypothesis results
 
@@ -445,7 +445,7 @@ deliberate block. rAF intervals spanning the start boundary are excluded too.
 | Raw | 10,513,126 | 10,514,419 | +1,293 bytes |
 | Brotli | 2,613,011 | 2,613,554 | +543 bytes |
 
-The accepted size ceilings are unchanged; both builds pass `scripts/ui-size.sh`.
+Both builds were measured with `scripts/ui-size.sh`; size is tracked, not gated.
 The fixed-arc and motion overrides are verified through computed production CSS,
 and the animating SVG has a 24×24 compositor layer with the active-transform
 reason. All eight native ring tests and eleven motion JS unit tests pass.
@@ -574,8 +574,8 @@ validated. Native Chromium headless evidence is not a substitute for those.
 `env -u NO_COLOR make ui`, `make check`, and `make test` pass. The native suite
 reports **1,113 passed, two intentionally skipped**; the eight native ring tests
 pass. The production WASM is **10,515,173 raw / 2,614,072 Brotli bytes**, a delta
-of **+754 / +518 bytes** from the fixed-arc baseline. The size ratchet and
-8MB/2MB goals are unchanged. SHA-256:
+of **+754 / +518 bytes** from the fixed-arc baseline. These are tracked
+measurements, not build gates. SHA-256:
 `ec22ef43850575d387e4427743d806159336f8619b294f7a7a2b5fb69b5e9299`.
 
 Follow-up evidence stays under `/tmp/q3-ring/breath/`: pinned `fixed-dist` and
@@ -591,7 +591,7 @@ that the fixed arc proved an overall speedup.
 Investigation base: `c6/next` at `235fae5c`, not `upstream/main`. Evidence,
 commands, pinned artifacts, and read-only ops questions are under
 `/tmp/n5-webkit/`. This investigation does not change production optimization,
-panic strategy, or the WASM size ratchet; a clean rerun is not evidence that an
+panic strategy, or WASM size reporting; a clean rerun is not evidence that an
 intermittent crash has been repaired. The later S2 test-engine comparison below
 supersedes treating the old WebKit 2123 trap as a current accepted test limitation.
 
@@ -710,8 +710,8 @@ Production `make ui` measurements, with the existing Brotli quality-11 hook:
 | Shared typed icon boundary | 10,692,720 | 2,656,541 | 20,999 / 9,293 |
 | Shared response-decoding futures | 10,676,549 | 2,637,469 | 16,171 / 19,072 |
 
-The size ceilings stay **10,724,780 raw / 2,667,328 Brotli**. These savings
-leave 29,859 Brotli bytes of room, so more savings are needed.
+These savings are tracked measurements, not headroom beneath a build ceiling.
+Raw and Brotli growth does not fail a build or require a budget increase.
 The existing native icon tests cover every path at every size; production
 browser checks include the component gallery in both themes, desktop/phone
 and Chromium/WebKit, plus live snapshot/transcript and retained-node checks
@@ -730,8 +730,9 @@ its normal mode still checks delayed mutation failure and draft recovery.
 ## S8: whole-module WASM savings — November 7, 2026
 
 The exact starting point is `c6/next` **7035ec6b**, not main. Production
-`make ui` initially fails the unchanged **10,724,780 raw / 2,667,328 Brotli**
-ceilings: raw is 64,545 bytes over and Brotli has just 2,560 bytes of room.
+`make ui` initially failed the former **10,724,780 raw / 2,667,328 Brotli**
+ceilings: raw was 64,545 bytes over and Brotli had 2,560 bytes of room.
+These are historical observations; current size reporting is non-gating.
 Measurements use the locked UI profile, Binaryen 123 and Brotli quality 11;
 names-kept diagnostic files are never counted as production downloads.
 
@@ -842,10 +843,9 @@ remounts and conditional Work/Projects lists. Held responses preserve the
 baseline's serial same-owner fetching; a disposed owner's late error cannot
 replace fresh remounted content. No stronger cancellation guarantee is claimed.
 
-Combined production savings are **205,079 raw / 26,605 Brotli bytes**, leaving
-**140,534 raw / 29,165 Brotli bytes** under the unchanged ceilings. Both
-requested headroom goals are met, with more than 100 KiB raw and 20 KiB Brotli
-remaining. A separate pending approximately 25 KB raw change is not included
+Combined production savings are **205,079 raw / 26,605 Brotli bytes**. The
+historical headroom goals were met; current size reports track deltas without
+gating a build. A separate pending approximately 25 KB raw change is not included
 in these measurements. No further size trials are needed for this target.
 
 Final verification runs `env -u NO_COLOR make ui`, `make check`, then
