@@ -102,7 +102,10 @@ pub fn WorkerPage(id: String) -> impl IntoView {
                 <h1 class="min-w-0 break-words text-lg font-semibold [overflow-wrap:anywhere]">{move || worker().map(|w| w.name).unwrap_or_default()}</h1>
                 {move || worker().map(|w| {
                     let online = w.status == WorkerStatus::Online;
-                    view! { <span class=if online { "text-xs text-emerald-600" } else { "text-xs text-muted" }>{if online { "online" } else { "offline" }}</span> }
+                    view! {
+                        <span class=if online { "text-xs text-emerald-600" } else { "text-xs text-muted" }>{if online { "online" } else { "offline" }}</span>
+                        {crate::machines::journal_badge(&w)}
+                    }
                 })}
                 <span class="flex-1"></span>
                 <TabButton tab label="Resources" value="resources" />
@@ -319,6 +322,7 @@ fn WorkerRow(w: Worker, now: RwSignal<i64>, error: RwSignal<Option<String>>) -> 
                         <crate::workspace::Go to=crate::workspace::View::Memex class="rounded bg-violet-100 px-1.5 text-[11px] text-violet-800 dark:bg-violet-950 dark:text-violet-300">"memex"</crate::workspace::Go>
                     })}
                 </div>
+                {crate::machines::journal_badge(&w)}
             </td>
             <td class="px-3 py-2 text-zinc-600 dark:text-zinc-400"><crate::components::CopyButton text=w.hostname.clone() label="Copy hostname" />{w.hostname}</td>
             <td class="px-3 py-2 text-zinc-600 dark:text-zinc-400">{format!("{}/{}", w.os, w.arch)}</td>

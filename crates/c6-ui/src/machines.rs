@@ -311,6 +311,7 @@ fn MachineCard(machine: Signal<Machine>, selected: RwSignal<String>) -> impl Int
                 <p class="break-words text-xs text-red-700 dark:text-red-400">"Update "{machine_update_summary(u)}</p>
             }))}
             {move || machine.with(|m| (!m.warnings.is_empty()).then(|| view! { <span class="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900 dark:bg-amber-950 dark:text-amber-300" role="status">{icon(Icon::TriangleAlert, Size::S14)}{format!("{} warning{}", m.warnings.len(), if m.warnings.len() == 1 { "" } else { "s" })}</span> }))}
+            {move || machine.with(|m| m.worker.as_ref().and_then(journal_badge))}
             <div class="space-y-2">{["CPU", "Memory", "Fullest disk"].into_iter().map(|label| view! {
                 <div><div class="flex justify-between gap-2 text-xs"><span class="shrink-0 text-muted">{label}</span><span class="min-w-0 break-all text-right">{move || machine.with(|m| m.last_sample.as_ref().map(|s| match label {
                     "CPU" => format!("{:.0}% · {} cores", s.cpu_percent, s.cpu_count),
@@ -330,6 +331,45 @@ fn MachineCard(machine: Signal<Machine>, selected: RwSignal<String>) -> impl Int
         {move || machine.with(|m| m.guardian.iter().cloned().map(guardian_episode).collect_view())}
         </div>
     }
+}
+
+pub(crate) fn journal_badge(worker: &c6_api::Worker) -> Option<impl IntoView + use<>> {
+    let health = worker.journal_health.as_ref()?;
+    let online = worker.status == c6_api::WorkerStatus::Online;
+    let degraded = health.degraded_since_ms.is_some();
+    let (label, style) = if degraded {
+        ("Journal degraded", "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300")
+    } else if health.restarted_at_ms.is_some() {
+        ("Restarted by journal watchdog", "bg-sky-100 text-sky-900 dark:bg-sky-950 dark:text-sky-300")
+    } else {
+        return None;
+    };
+    Some(view! {
+        <span class=format!("inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium {style}") role="status">
+            {degraded.then(|| icon(Icon::TriangleAlert, Size::S14))}{label}{(!online).then_some(" (last report)")}
+        </span>
+    })
+}
+
+fn journal_details(worker: &c6_api::Worker) -> Option<impl IntoView + use<>> {
+    let health = worker.journal_health.as_ref()?;
+    let degraded = health.degraded_since_ms.is_some();
+    let stale = worker.status != c6_api::WorkerStatus::Online;
+    Some(view! {
+        <section aria-label="Journal health" class="space-y-1 rounded-md border border-zinc-200 p-2 text-xs dark:border-zinc-800">
+            <h3 class=if degraded { "font-medium text-amber-700 dark:text-amber-400" } else { "font-medium" }>
+                {if degraded { "Journal degraded" } else { "Journal healthy" }}{stale.then_some(" (last report)")}
+            </h3>
+            <dl class="space-y-1">
+                <div><dt class="inline text-muted">"Reported at: "</dt><dd class="inline">{crate::when::full(health.observed_at_ms)}</dd></div>
+                {health.degraded_since_ms.map(|at| view! { <div><dt class="inline text-muted">"Degraded since: "</dt><dd class="inline">{crate::when::full(at)}</dd></div> })}
+                {health.last_error.clone().filter(|s| !s.is_empty()).map(|error| view! { <div><dt class="inline text-muted">"Last error: "</dt><dd class="inline whitespace-pre-wrap break-all">{error}</dd></div> })}
+                {(!health.holders.is_empty()).then(|| view! { <div><dt class="inline text-muted">"Journal holders: "</dt><dd class="inline whitespace-pre-wrap break-all">{health.holders.clone()}</dd></div> })}
+                {health.restarted_at_ms.map(|at| view! { <div><dt class="inline text-muted">"Last watchdog restart: "</dt><dd class="inline">{crate::when::full(at)}</dd></div> })}
+                {health.restart_guard.then(|| view! { <div><dt class="inline text-muted">"Restart guard: "</dt><dd class="inline">"Automatic restart blocked for this stall"</dd></div> })}
+            </dl>
+        </section>
+    })
 }
 
 fn guardian_episode(episode: MachineGuardian) -> impl IntoView {
@@ -414,6 +454,7 @@ fn MachineInfo(machine: Machine) -> impl IntoView {
             <span class="font-mono">{machine.id.clone()}</span><crate::components::CopyButton text=machine.id.clone() label="Copy machine ID" />
             <crate::components::CopyButton text=machine.version.clone().unwrap_or_default() label="Copy version" />
         </div>
+        {machine.worker.as_ref().and_then(journal_details)}
         {update.map(|update| view! { <dl class="text-xs">
             <dt class="text-muted">"Version / update"</dt><dd class="break-words">{machine.version.unwrap_or_else(|| "unknown".into())}" · "{update}</dd>
         </dl> })}
