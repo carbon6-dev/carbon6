@@ -75,7 +75,9 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/templates", get(all_templates))
         .route("/api/v1/templates/{name}/run", post(run_template))
         .route("/api/v1/memories", get(list_memories).post(create_memory))
-        .route("/api/v1/memories/{id}", put(update_memory).delete(delete_memory))
+        .route("/api/v1/memories/search", get(search_memory))
+        .route("/api/v1/memories/{id}", get(read_memory).put(update_memory).delete(delete_memory))
+        .route("/api/v1/settings/memory", get(get_memory_settings).put(set_memory_settings))
         .route("/api/v1/automations", get(list_automations).post(create_automation))
         .route("/api/v1/automations/{id}", axum::routing::patch(update_automation).delete(delete_automation))
         .route("/api/v1/automations/{id}/run", post(run_automation))
@@ -2596,6 +2598,36 @@ async fn put_templates(
     crate::templates::check(&templates)?;
     st.store.set_setting(crate::templates::TEMPLATES, &serde_json::to_string(&templates).map_err(anyhow::Error::from)?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_memory_settings(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<Json<crate::memory::Settings>> {
+    Ok(Json(crate::memory::Settings::load(&st, &caller.realm_for_new(None)?).await?))
+}
+
+async fn set_memory_settings(State(st): State<Arc<HeadState>>, Json(s): Json<crate::memory::Settings>) -> ApiResult<StatusCode> {
+    s.check()?;
+    st.store.set_setting("memory", &serde_json::to_string(&s).map_err(anyhow::Error::from)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn search_memory(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(crate::memory::query(&st, caller.realm_for_new(q.get("realm").map(String::as_str))?, "search", &serde_json::json!(q)).await?))
+}
+
+async fn read_memory(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let realm = crate::memory::realm_of(&st, &id).await?.filter(|r| caller.sees(r)).unwrap_or(caller.realm_for_new(None)?);
+    Ok(Json(crate::memory::query(&st, realm, "read", &serde_json::json!({"id":id})).await?))
 }
 
 async fn list_memories(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<Vec<api::Memory>>> {

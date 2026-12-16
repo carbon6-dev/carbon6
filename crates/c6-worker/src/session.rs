@@ -9643,6 +9643,58 @@ fn yes() -> bool {
 /// scope matches its labels (most specific first, newest first, within a
 /// budget), and how to keep them current.
 pub(crate) fn memory_section(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>]) -> String {
+    memory_prompt(spec, labels, tools, "")
+}
+
+fn memory_prompt(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>], prefix: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&spec.memories_json)
+        && let Some(template) = v["template"].as_str()
+    {
+        let available = ["memory_search", "memory_read", "remember", "forget"]
+            .iter()
+            .filter_map(|name| {
+                tools
+                    .iter()
+                    .find(|t| c6_tools::tool_allowed(&[name.to_string()], &t.spec().name))
+                    .map(|t| format!("{prefix}{}", t.spec().name))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let labels = c6_api::labels::display_labels(labels).join(", ");
+        let mut out = String::from("\n\n# Memory\n\n");
+        let mut rest = template;
+        while let Some((before, tail)) = rest.split_once("{{") {
+            out.push_str(before);
+            let Some((key, after)) = tail.split_once("}}") else {
+                out.push_str("{{");
+                rest = tail;
+                break;
+            };
+            match key {
+                "labels" => out.push_str(&labels),
+                "tools" => out.push_str(&available),
+                "index" | "pinned" => out.push_str(v[key].as_str().unwrap_or_default()),
+                _ => out.push_str(&format!("{{{{{key}}}}}")),
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        out.push('\n');
+        if v["unavailable"] == true {
+            out.push_str("Memory index unavailable. ");
+        } else if v["eligible"] == 0 {
+            out.push_str("No matching notes. ");
+        } else if let Some(more) = v["more"].as_u64().filter(|n| *n > 0) {
+            out.push_str(&format!("{more} more notes. "));
+        }
+        if has_tool(tools, "memory_search") {
+            out.push_str(&format!("Use {prefix}memory_search with words or an empty query to browse.\n"));
+        } else {
+            out.push_str("Search disabled. See Settings → Memory.\n");
+        }
+        return out;
+    }
+    // Old head or journal: preserve the previous prompt byte-for-byte.
     const BUDGET: usize = 8000;
     #[derive(serde::Deserialize)]
     struct Note {
@@ -9853,6 +9905,8 @@ fn builtin_tools(
     // Deliverables for the Outputs panel; memory across sessions.
     tools.push(Arc::new(c6_tools::Publish::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::Remember::new(profile == ToolProfile::Claude)));
+    tools.push(Arc::new(c6_tools::memory::Retrieve(true)));
+    tools.push(Arc::new(c6_tools::memory::Retrieve(false)));
     tools.push(Arc::new(c6_tools::Forget::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::Notify::new(profile == ToolProfile::Claude)));
     // Questions for the user, for later (never stop to ask).
@@ -10218,8 +10272,8 @@ fn claude_code_system_prompt(spec: &CreateSession, labels: &[String], tools: &[A
 /// task cards, decisions, and the memex brief.
 fn claude_code_guidance(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>]) -> String {
     let mut out = CLAUDE_CODE_INTRO.to_owned();
-    if has_tool(tools, "remember") || has_tool(tools, "forget") {
-        out.push_str(&memory_section(spec, labels, tools));
+    if spec.memories_json.starts_with('{') || has_tool(tools, "remember") || has_tool(tools, "forget") {
+        out.push_str(&memory_prompt(spec, labels, tools, "mcp__carbon6__"));
     }
     if has_tool(tools, "task_propose") && has_tool(tools, "task_withdraw") {
         let guidance = spec_prompt(spec, "session.task_cards", "");
@@ -10697,7 +10751,15 @@ impl c6_tools::HeadCaller for SessionHead {
         // on whose behalf realm-wide helpers normally act.
         let caller = if matches!(
             method,
-            "session.batches" | "session.template_start" | "session.decision" | "session.decision_withdraw" | "session.updates"
+            "session.batches"
+                | "session.template_start"
+                | "session.decision"
+                | "session.decision_withdraw"
+                | "session.updates"
+                | "session.memory_read"
+                | "session.memory_search"
+                | "session.memory_remember"
+                | "session.memory_forget"
         ) {
             &self.session_id
         } else {

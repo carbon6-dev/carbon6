@@ -612,6 +612,10 @@ fn build() -> Vec<Op> {
 
         // Knowledge: memory.
         op!("memories.list", "knowledge", "GET" "/api/v1/memories", Read, Input::None, "Memory notes sessions start with (by scope)."),
+        op!("memories.search", "knowledge", "GET" "/api/v1/memories/search", Read, Input::Query(any_object), "Search by q, type, scope and cursor. Empty q browses."),
+        op!("memories.read", "knowledge", "GET" "/api/v1/memories/{id}", Read, Input::None, "Read a note by ID or exact name."),
+        op!("settings.memory.get", "knowledge", "GET" "/api/v1/settings/memory", Read, Input::None, "Memory index limits and lint mode."),
+        op!("settings.memory.put", "knowledge", "PUT" "/api/v1/settings/memory", Write, Input::Body(any_object), "Set index_bytes, pinned_bytes, max_candidates and lint (refuse, warn or off)."),
         op!("memories.create", "knowledge", "POST" "/api/v1/memories", Write, Input::Body(schema::<api::Memory>), "Adds a memory note."),
         op!("memories.update", "knowledge", "PUT" "/api/v1/memories/{id}", Write, Input::Body(schema::<api::Memory>), "Changes a memory note.", choices = &[("id", "memories.list")]),
         op!("memories.delete", "knowledge", "DELETE" "/api/v1/memories/{id}", Destructive, Input::None, "Deletes a memory note.", choices = &[("id", "memories.list")]),

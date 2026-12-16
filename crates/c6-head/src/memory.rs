@@ -12,6 +12,8 @@ use sqlx::Row;
 use crate::lists::MEMORY;
 use crate::realms::Caller;
 use crate::{HeadState, bad_request, not_found};
+mod select;
+pub(crate) use select::{Settings, index, query, session_call};
 
 pub const MAX_TEXT: usize = 2000;
 
@@ -75,20 +77,8 @@ pub async fn list(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<api::Me
     Ok(rows.iter().map(row).filter(active).collect())
 }
 
-/// Legacy session payload. Never discard entries before checking scope.
-pub async fn for_sessions(st: &HeadState, realm: &str) -> anyhow::Result<String> {
-    let rows = sqlx::query("SELECT * FROM records WHERE collection = ? AND realm = ? ORDER BY id")
-        .bind(MEMORY)
-        .bind(realm)
-        .fetch_all(&st.store.pool)
-        .await?;
-    Ok(serde_json::to_string(&rows.iter().map(row).filter(active).collect::<Vec<_>>())?)
-}
-
-/// The notes for a new session: its realm's, and, for an app instance's
-/// session, the notes its package ships (docs/apps.md §5.3).
-pub async fn for_sessions_of(st: &HeadState, realm: &str, instance: &str) -> anyhow::Result<String> {
-    let mut notes: Vec<api::Memory> = serde_json::from_str(&for_sessions(st, realm).await?)?;
+async fn package(st: &HeadState, realm: &str, instance: &str) -> anyhow::Result<Vec<api::Memory>> {
+    let mut notes: Vec<api::Memory> = Vec::new();
     if !instance.is_empty()
         && let Some(i) = crate::instances::get(&st.store.pool, realm, instance).await?
     {
@@ -113,7 +103,7 @@ pub async fn for_sessions_of(st: &HeadState, realm: &str, instance: &str) -> any
             }
         }
     }
-    Ok(serde_json::to_string(&notes)?)
+    Ok(notes)
 }
 
 fn check(m: &api::Memory) -> anyhow::Result<()> {
@@ -298,6 +288,101 @@ async fn upsert(tx: &mut sqlx::SqliteConnection, input: &api::Memory, realm: &st
     };
     history(tx, id, version, if version == 1 { "create" } else { "update" }, &fields, by, now).await?;
     crate::throughput::settings_guard::attributed(tx, realm, MEMORY).await
+}
+
+async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select::Context, op: &str, p: &Value) -> anyhow::Result<Value> {
+    let realm = &session.realm;
+    let request = p["request_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad_request("request_id required"))?;
+    let digest = c6_core::sha256_hex(&serde_json::to_vec(&(op, p))?);
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let current: Option<crate::store::SessionRow> =
+        sqlx::query_as("SELECT * FROM sessions WHERE id=? AND worker_id=? AND realm=? AND ownership_epoch=?")
+            .bind(&session.id)
+            .bind(&session.worker_id)
+            .bind(realm)
+            .bind(session.ownership_epoch)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if current.is_none_or(|s| s.all_labels() != session.all_labels() || s.instance != session.instance) {
+        return Err(crate::conflict("session changed"));
+    }
+    if let Some((hash, result)) =
+        sqlx::query_as::<_, (String, String)>("SELECT digest,result FROM memory_requests WHERE session_id=? AND request_id=?")
+            .bind(&session.id)
+            .bind(request)
+            .fetch_optional(&mut *tx)
+            .await?
+    {
+        if hash != digest {
+            return Err(crate::conflict("request id reused"));
+        }
+        return Ok(serde_json::from_str(&result)?);
+    }
+    let by = format!("session:{}", session.id);
+    let replacement = p[if op == "forget" { "id" } else { "replaces" }].as_str().filter(|id| !id.is_empty());
+    let mut m = if let Some(id) = replacement {
+        let old = get(&mut tx, id, realm).await?.filter(|m| active(m) && ctx.allowed(&m.scope)).ok_or_else(|| not_found("no such note"))?;
+        if Some(old.details.version) != p["version"].as_i64() {
+            return Err(crate::conflict("read the note and retry with its current version"));
+        }
+        if !old.enforced_by.is_empty() {
+            return Err(crate::forbidden("change standards through watcher review"));
+        }
+        old
+    } else {
+        if op == "forget" || ["name", "description"].iter().any(|k| p[*k].as_str().is_none_or(|s| s.trim().is_empty())) {
+            return Err(bad_request("a new note needs name and description; forget needs id"));
+        }
+        api::Memory { id: uuid::Uuid::now_v7().simple().to_string()[20..].into(), ..Default::default() }
+    };
+    let version = m.details.version + 1;
+    if op == "forget" {
+        remove(&mut tx, &m.id, &by).await?;
+    } else {
+        m.text = p["text"].as_str().unwrap_or_default().trim().into();
+        if let Some(scope) = p["scope"].as_str() {
+            m.scope = scope.trim().into();
+        }
+        if !ctx.allowed(&m.scope) {
+            return Err(crate::forbidden("scope is not a session label"));
+        }
+        let d = &mut m.details;
+        for (key, dst) in [("name", &mut d.name), ("description", &mut d.description), ("type", &mut d.kind)] {
+            if let Some(s) = p[key].as_str() {
+                *dst = s.trim().into();
+            }
+        }
+        d.pinned = p["pinned"].as_bool();
+        d.links = serde_json::from_value(p["links"].clone())?;
+        for id in d.links.iter().flatten() {
+            if !get(&mut tx, id, realm).await?.is_some_and(|m| active(&m) && ctx.allowed(&m.scope)) {
+                return Err(not_found("no such linked note"));
+            }
+        }
+        upsert(&mut tx, &m, realm, &by, Some(&session.id)).await?;
+    }
+    let result = json!({"id":m.id,"version":version,"operation":op});
+    sqlx::query("INSERT INTO memory_requests(session_id,request_id,digest,result) VALUES(?,?,?,?)")
+        .bind(&session.id)
+        .bind(request)
+        .bind(digest)
+        .bind(result.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    project(st, realm, &m, op == "forget").await;
+    Ok(result)
+}
+
+async fn project(st: &HeadState, realm: &str, m: &api::Memory, delete: bool) {
+    if crate::memex::has_memex(realm) {
+        let (method, params) = if delete {
+            ("memex.delete", json!({"source":"memory","external_id":m.id}))
+        } else {
+            ("memex.ingest", json!(crate::memex::memory_item(&m.id, &m.scope, &m.text)))
+        };
+        crate::memex::enqueue(st, method, crate::memex::in_realm(params, realm)).await;
+    }
 }
 
 async fn remove(tx: &mut sqlx::SqliteConnection, id: &str, by: &str) -> anyhow::Result<()> {

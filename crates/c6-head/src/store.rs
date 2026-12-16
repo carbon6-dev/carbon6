@@ -258,6 +258,7 @@ pub async fn check_upgrade(path: &Path) -> anyhow::Result<c6_core::upgrade::Repo
 /// Settings each realm may set for itself; where it hasn't, root's applies
 /// (docs/realms-ux.md §9). A realm's own is kept as `<key>@<realm>`.
 pub const PER_REALM: &[&str] = &[
+    "memory",
     crate::incognito::IDLE_ERASE_SETTING,
     crate::project_contract::CAPABILITY_DEDUPE_SECONDS,
     "session_suggestions",

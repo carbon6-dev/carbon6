@@ -262,6 +262,9 @@ fn class_of(op: &Op, args: &Value) -> Class {
 
 /// An operation's class for agents.
 pub fn class(op: &Op) -> Class {
+    if op.name.starts_with("memories.") && op.effect != Effect::Read {
+        return Class::Never;
+    }
     // How carbon6 behaves (settings and lists) is yours to change.
     if op.effect != Effect::Read && (op.name.starts_with("settings.") || op.name.contains(".settings.")) {
         return Class::Never;
@@ -613,6 +616,11 @@ async fn project_id(st: &HeadState, realm: &str, project: &str) -> anyhow::Resul
 
 /// Runs `op` for a session family after the rule says it may.
 async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, root: &str, session: &str) -> anyhow::Result<Value> {
+    if let Some(action @ ("list" | "read" | "search")) = op.name.strip_prefix("memories.") {
+        let row = st.store.session(session).await?.ok_or_else(|| crate::not_found("no such session"))?;
+        let p = if action == "search" && args["query"].is_object() { &args["query"] } else { &args };
+        return crate::memory::session_call(st, &row, action, p).await;
+    }
     // Mutations can retain session input directly, via a decision, or in a
     // non-incognito template/workflow. The generic catalog cannot inherit
     // session lifetime into all of those downstream operations.

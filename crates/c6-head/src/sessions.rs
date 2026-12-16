@@ -844,6 +844,7 @@ async fn session_spec(
         None
     };
     let mut config = session_config(st, row, contract.as_ref()).await?;
+    config.memories_json = crate::memory::index(st, row, project.as_deref(), selected.or(journal_topology.as_deref())).await;
     materialize_runtime_settings(&mut config, project.as_deref(), selected.or(journal_topology.as_deref()));
     let mut spec = CreateSession {
         incognito: row.incognito,
@@ -954,7 +955,6 @@ async fn session_config(
         // Its realm's secrets, and root's it has none of.
         secrets_json: serde_json::to_string(&st.store.secrets_for(&row.realm).await?)?,
         web_search_json: st.store.setting_for(WEB_SEARCH, &row.realm).await?.unwrap_or_default(),
-        memories_json: crate::memory::for_sessions_of(st, &row.realm, &row.instance).await?,
         policies_json: with_builtin_policies(st, st.store.setting_in(POLICIES, &row.realm, &row.instance).await?.unwrap_or_default()).await,
         // This is the session's saved routing cap, not a newly selected
         // route. Refresh must not widen a delegated session's authority.
@@ -1019,6 +1019,7 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
                     let (project, contract) = session_project(st, row, None).await?;
                     let mut spec = session_config(st, row, contract.as_ref()).await?;
                     let topology = refresh_topology(st, row, &mut spec).await?;
+                    spec.memories_json = crate::memory::index(st, row, project.as_deref(), topology.as_deref()).await;
                     materialize_runtime_settings(&mut spec, project.as_deref(), topology.as_deref());
                     Ok::<_, anyhow::Error>(spec)
                 })
@@ -4158,6 +4159,10 @@ async fn refresh_topology(st: &HeadState, row: &SessionRow, spec: &mut CreateSes
 /// Local Tasks were created by the worker. Walk only local delegations to
 /// the head-created spec that owns their frozen topology, not a live project
 /// default, a side chat's parent, or a remote template's caller.
+pub(crate) async fn memory_topology(st: &HeadState, session: &SessionRow) -> anyhow::Result<Option<String>> {
+    Ok(original_topology(st, session).await?.map(|(_, spec)| journal_topology(&spec)).transpose()?.map(|t| t.id))
+}
+
 async fn original_topology(st: &HeadState, session: &SessionRow) -> anyhow::Result<Option<(String, CreateSession)>> {
     let mut row = session.clone();
     let mut seen = std::collections::HashSet::new();

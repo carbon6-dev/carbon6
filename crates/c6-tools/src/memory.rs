@@ -22,6 +22,45 @@ pub type MemorySink = tokio::sync::mpsc::UnboundedSender<MemoryChange>;
 
 const MAX_TEXT: usize = 2000;
 
+async fn request(ctx: &ToolCtx, method: &str, mut input: Value) -> ToolOutput {
+    let Some(head) = ctx.session.head() else { return ToolOutput::err("memory is unavailable") };
+    if !input.is_object() {
+        return ToolOutput::err("expected a memory request");
+    }
+    input["request_id"] = json!(ctx.call_id);
+    match head.call(method, input).await {
+        Ok(v) => ToolOutput::ok(v.to_string()),
+        Err(e) => ToolOutput::err(e),
+    }
+}
+
+pub struct Retrieve(pub bool);
+#[async_trait]
+impl Tool for Retrieve {
+    fn spec(&self) -> ToolSpec {
+        let (name, description, properties) = if self.0 {
+            (
+                "memory_search",
+                "Search eligible memory notes, or browse with an empty query.",
+                json!({"q":{"type":"string"},"scope":{"type":"string"},"type":{"type":"string"},"cursor":{"type":"string"}}),
+            )
+        } else {
+            ("memory_read", "Read one memory note by ID or exact name.", json!({"id":{"type":"string"},"name":{"type":"string"}}))
+        };
+        ToolSpec {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({"type":"object","properties":properties,"additionalProperties":false}),
+        }
+    }
+    fn concurrency(&self) -> Concurrency {
+        Concurrency::Shared
+    }
+    async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
+        request(ctx, if self.0 { "session.memory_search" } else { "session.memory_read" }, input).await
+    }
+}
+
 fn new_id() -> String {
     let mut b = [0u8; 6];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -53,6 +92,11 @@ impl Tool for Remember {
                 .into(),
             parameters: json!({"type": "object", "properties": {
                 "text": {"type": "string", "description": "The note: one fact, self-contained"},
+                "name":{"type":"string","maxLength":60,"description":"Required on create"},
+                "description":{"type":"string","maxLength":150,"description":"Required on create: when to retrieve it"},
+                "type":{"type":"string","enum":["reference","user","project","feedback"]},
+                "version":{"type":"integer","description":"Required with replaces"},
+                "links":{"type":"array","items":{"type":"string"}},"pinned":{"type":"boolean"},
                 "scope": {"type": "string", "description": "A label, or empty for every session"},
                 "replaces": {"type": "string", "description": "The id of a note this one replaces"}
             }, "required": ["text"], "additionalProperties": false}),
@@ -72,6 +116,9 @@ impl Tool for Remember {
         let scope = input["scope"].as_str().unwrap_or("").trim().to_owned();
         if scope.contains(char::is_whitespace) || scope.contains(',') {
             return ToolOutput::err("scope is a single label (or empty)");
+        }
+        if ctx.session.head().is_some() {
+            return request(ctx, "session.memory_remember", input).await;
         }
         let id = input["replaces"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned).unwrap_or_else(new_id);
         let change = MemoryChange { op: "remember".into(), id: id.clone(), scope: scope.clone(), text: text.to_owned() };
@@ -99,7 +146,7 @@ impl Tool for Forget {
             name: if self.claude { "Forget" } else { "forget" }.into(),
             description: "Removes a memory note that is wrong or no longer true, by its id (shown in brackets in the Memory section)."
                 .into(),
-            parameters: json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"], "additionalProperties": false}),
+            parameters: json!({"type": "object", "properties": {"id": {"type": "string"},"version":{"type":"integer"}}, "required": ["id","version"], "additionalProperties": false}),
         }
     }
 
@@ -110,6 +157,9 @@ impl Tool for Forget {
     async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
         let Some(sink) = ctx.session.memory() else { return ToolOutput::err("memory is not available here") };
         let Some(id) = input["id"].as_str().map(str::trim).filter(|i| !i.is_empty()) else { return ToolOutput::err("id is required") };
+        if ctx.session.head().is_some() {
+            return request(ctx, "session.memory_forget", input).await;
+        }
         let change = MemoryChange { op: "forget".into(), id: id.to_owned(), scope: String::new(), text: String::new() };
         if sink.send(change).is_err() {
             return ToolOutput::err("memory is not available here");

@@ -55,8 +55,8 @@ async fn memory_carries_across_sessions() {
 
     let wid = worker.identity.meta.worker_id.0;
     mock.push(Reply::ToolCalls(vec![
-        ("remember".into(), r#"{"text":"Acme's database listens on port 5433.","scope":"client:acme"}"#.into()),
-        ("forget".into(), format!(r#"{{"id":"{py_id}"}}"#)),
+        ("remember".into(), r#"{"name":"Database","description":"Where the database listens","text":"Acme's database listens on port 5433.","scope":"client:acme"}"#.into()),
+        ("forget".into(), format!(r#"{{"id":"{py_id}","version":1}}"#)),
     ]));
     mock.push(Reply::Text("Noted.".into()));
     let start = |prompt: &str| {
@@ -68,13 +68,13 @@ async fn memory_carries_across_sessions() {
     start("set up").await;
     eventually("first session", async || (mock.requests().len() == 2).then_some(())).await;
     let system = mock.requests()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
-    assert!(system.contains("# Memory") && system.contains("(client:acme) Acme's staging is at staging.acme.test."), "{system}");
-    assert!(system.contains("(all) The user likes short answers.") && !system.contains("Use uv"), "{system}");
+    assert!(system.contains("# Memory") && system.contains("Acme's staging"), "{system}");
+    assert!(system.contains("The user likes short answers.") && !system.contains("Use uv"), "{system}");
 
     // The agent's changes reach the head.
     let notes: serde_json::Value = eventually("notes updated", async || {
         let n: serde_json::Value = http.get(format!("{api}/memories")).send().await.ok()?.json().await.ok()?;
-        (n.to_string().contains("port 5433") && !n.to_string().contains("Use uv")).then_some(n)
+        (n.to_string().contains("port 5433") && n.to_string().contains("Use uv")).then_some(n)
     })
     .await;
     let new = notes.as_array().unwrap().iter().find(|n| n["text"].as_str().unwrap().contains("5433")).unwrap();
@@ -86,7 +86,7 @@ async fn memory_carries_across_sessions() {
     start("next").await;
     eventually("second session", async || (mock.requests().len() == 3).then_some(())).await;
     let system = mock.requests()[2]["messages"][0]["content"].as_str().unwrap().to_owned();
-    assert!(system.contains("Acme's database listens on port 5433."), "{system}");
+    assert!(system.contains("Where the database listens") && !system.contains("port 5433"), "{system}");
 
     stop.cancel();
     head.shutdown().await.unwrap();
