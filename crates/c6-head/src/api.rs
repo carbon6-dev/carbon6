@@ -76,6 +76,8 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/templates/{name}/run", post(run_template))
         .route("/api/v1/memories", get(list_memories).post(create_memory))
         .route("/api/v1/memories/search", get(search_memory))
+        .route("/api/v1/memories/cleanup", get(memory_reviews).post(propose_memory_review))
+        .route("/api/v1/memories/cleanup/{batch}/undo", post(undo_memory_review))
         .route("/api/v1/memories/{id}/verify", post(change_memory))
         .route("/api/v1/memories/{id}/archive", post(change_memory))
         .route("/api/v1/memories/{id}/undo", post(change_memory))
@@ -2631,6 +2633,42 @@ async fn read_memory(
 ) -> ApiResult<Json<serde_json::Value>> {
     let realm = crate::memory::realm_of(&st, &id).await?.filter(|r| caller.sees(r)).unwrap_or(caller.realm_for_new(None)?);
     Ok(Json(crate::memory::query(&st, realm, "read", &serde_json::json!({"id":id})).await?))
+}
+
+async fn memory_reviews(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+    if !caller.human_origin(st.auth.required) {
+        return Err(crate::forbidden("user review only").into());
+    }
+    let rows = sqlx::query_as::<_, (String, String, String, Option<i64>)>(
+        "SELECT id,doc,state,decision FROM memory_reviews WHERE realm=? ORDER BY updated_at DESC",
+    )
+    .bind(caller.realm_for_new(None)?)
+    .fetch_all(&st.store.pool)
+    .await
+    .map_err(anyhow::Error::from)?;
+    Ok(Json(serde_json::json!(rows)))
+}
+
+async fn propose_memory_review(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Json(p): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !caller.human_origin(st.auth.required) {
+        return Err(crate::forbidden("user review only").into());
+    }
+    Ok(Json(crate::memory::review::propose(&st, &caller.realm_for_new(None)?, p["use_model"] == true).await?))
+}
+
+async fn undo_memory_review(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(batch): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !caller.human_origin(st.auth.required) {
+        return Err(crate::forbidden("user review only").into());
+    }
+    Ok(Json(crate::memory::review::apply_batch(&st, &caller.realm_for_new(None)?, &batch, None).await?))
 }
 
 async fn change_memory(

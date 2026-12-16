@@ -5435,6 +5435,9 @@ fn MemorySetting() -> impl IntoView {
     let archived = RwSignal::new(false);
     let evidence = RwSignal::new(String::new());
     let list = LocalResource::new(move || api::memories(archived.get()));
+    let reviews = LocalResource::new(api::memory_reviews);
+    let model_review = RwSignal::new(false);
+    let busy = RwSignal::new(false);
     let details = RwSignal::new(c6_api::MemoryDetails::default());
     let (scope, text) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
     let editing = RwSignal::new(None::<String>);
@@ -5464,6 +5467,38 @@ fn MemorySetting() -> impl IntoView {
         <section class="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
             <div>
                 <h2 class="font-medium">"Memory"</h2>
+                <details class="text-sm">
+                    <summary class="cursor-pointer">"Review existing notes"</summary>
+                    <p class="text-muted">"Prepare a review document and a decision. Nothing changes until you approve. Undo applies to the entire batch and stops if a changed note has been edited again."</p>
+                    <label><input type="checkbox" on:change=move |e| model_review.set(event_target_checked(&e)) />" Send notes to the assistant model for classification"</label>
+                    <button class=BUTTON_QUIET disabled=move || busy.get() on:click=move |_| {
+                        busy.set(true);
+                        spawn_local(async move {
+                            match api::memory_cleanup(None,model_review.get_untracked()).await {
+                                Ok(_)=>{reviews.refetch();status.set(Some(Ok("Review ready.")));},Err(e)=>status.set(Some(Err(e)))
+                            }
+                            busy.set(false);
+                        });
+                    }>"Prepare proposal"</button>
+                    <button class=BUTTON_QUIET on:click=move |_| {reviews.refetch();list.refetch();}>"Refresh"</button>
+                    {move || reviews.get().map(|r|match r{
+                        Err(e)=>view!{<ErrorBox message=e />}.into_any(),
+                        Ok(v)=>v.into_iter().map(|(batch,id,state,decision)|{
+                            let applied=state=="applied";
+                            view!{<div class="flex items-center gap-2">
+                                <crate::workspace::Go to=crate::workspace::View::Docs { id, target: None } class="underline">"Review document"</crate::workspace::Go>
+                                {format!("Decision #{} · {state}",decision.unwrap_or_default())}
+                                {applied.then(||view!{<button class=BUTTON_QUIET on:click=move |_| {
+                                    let batch=batch.clone();spawn_local(async move {
+                                        match api::memory_cleanup(Some(&batch),false).await {
+                                            Ok(_)=>{reviews.refetch();list.refetch();status.set(Some(Ok("Batch restored.")));},Err(e)=>status.set(Some(Err(e)))
+                                        }
+                                    });
+                                }>"Undo batch"</button>})}
+                            </div>}
+                        }).collect_view().into_any(),
+                    })}
+                </details>
                 <label class="text-sm"><input type="checkbox" prop:checked=move || archived.get() on:change=move |e| archived.set(event_target_checked(&e)) />" Show archived notes"</label>
                 <p class="text-sm text-muted">
                     "Notes kept across sessions. Each has a scope, one label (host:web1, repo:github.com/acme/app, client:acme) or none for every session; new sessions get the notes for their labels in their instructions. Agents add and correct notes as they learn (remember / forget); you can edit them here."

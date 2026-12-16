@@ -1585,6 +1585,15 @@ pub async fn rotate_automation(id: String) -> Result<c6_api::Automation, String>
     json(Request::post(&format!("/api/v1/automations/{id}/rotate")).send().await).await
 }
 
+pub type MemoryReview = (String, String, String, Option<i64>);
+pub fn memory_reviews() -> LocalBoxFuture<'static, Result<Vec<MemoryReview>, String>> {
+    get_json("/api/v1/memories/cleanup")
+}
+pub async fn memory_cleanup(undo: Option<&str>, use_model: bool) -> Result<serde_json::Value, String> {
+    let suffix = undo.map(|id| format!("/{id}/undo")).unwrap_or_default();
+    send_json(Request::post(&format!("/api/v1/memories/cleanup{suffix}")), &serde_json::json!({"use_model":use_model})).await
+}
+
 pub fn memories(archived: bool) -> LocalBoxFuture<'static, Result<Vec<c6_api::Memory>, String>> {
     get_json(format!("/api/v1/memories?archived={archived}"))
 }

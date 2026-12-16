@@ -419,7 +419,7 @@ pub async fn get(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<Doc> {
 
 /// Serializes writes and mirror enqueueing for a document. Weak entries do
 /// not keep locks alive after their last user finishes.
-async fn write_lock(st: &HeadState, realm: &str, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+pub(crate) async fn write_lock(st: &HeadState, realm: &str, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
     let lock = {
         let mut writes = st.docs.writes.lock().unwrap();
         writes.retain(|_, lock| lock.strong_count() != 0);

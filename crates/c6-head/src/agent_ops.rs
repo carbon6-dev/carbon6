@@ -262,7 +262,7 @@ fn class_of(op: &Op, args: &Value) -> Class {
 
 /// An operation's class for agents.
 pub fn class(op: &Op) -> Class {
-    if op.name.starts_with("memories.") && op.effect != Effect::Read {
+    if op.name.starts_with("memories.") && (op.effect != Effect::Read || op.name == "memories.reviews") {
         return Class::Never;
     }
     // How carbon6 behaves (settings and lists) is yours to change.

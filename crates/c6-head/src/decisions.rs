@@ -1333,6 +1333,12 @@ async fn act(
         (Some("line"), Some(_), Some(_)) => crate::lines::decided(st, d, option).await?,
         (Some("agentop"), Some(_), Some(_)) => crate::agent_ops::decided(st, d, option).await?,
         (Some("watch"), Some(_), Some(_)) => crate::watchers::decided(st, d, option).await?,
+        (Some("memory"), Some(batch), Some(digest)) => {
+            if !matches!(origin, AnswerOrigin::Human) {
+                return Err(crate::forbidden("memory cleanup requires the user's answer"));
+            }
+            crate::memory::review::decided(st, d, batch, digest, option).await?;
+        }
         (Some("workflow"), Some(run), Some(step)) => {
             if !crate::workflows::decide(st, run, step, option == Some("Go ahead")).await? {
                 return Err(bad_request("that step is not waiting any more"));
