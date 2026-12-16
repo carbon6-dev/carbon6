@@ -12,9 +12,9 @@ use crate::HeadState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Alert {
-    Degraded,
-    Restarted,
-    LoopGuard,
+    Degraded(i64),
+    Restarted(i64),
+    LoopGuard(i64),
 }
 
 #[derive(Default)]
@@ -28,15 +28,18 @@ impl Journal {
     pub(crate) fn observe(&mut self, conn: u64, now: i64, health: JournalHealth) -> Vec<Alert> {
         let old = self.report.as_ref().map(|(_, h)| h);
         let mut alerts = Vec::new();
-        if health.degraded_since_ms.is_some() && health.degraded_since_ms != old.and_then(|h| h.degraded_since_ms) {
-            alerts.push(Alert::Degraded);
+        if let Some(since) = health.degraded_since_ms {
+            let previous_episode = old.and_then(|h| h.degraded_since_ms);
+            if previous_episode != Some(since) {
+                alerts.push(Alert::Degraded(since));
+            }
+            if health.restart_guard && (previous_episode != Some(since) || !old.is_some_and(|h| h.restart_guard)) {
+                alerts.push(Alert::LoopGuard(since));
+            }
         }
         if let Some(at) = health.restarted_at_ms.filter(|at| self.latest_restart.is_none_or(|last| *at > last)) {
             self.latest_restart = Some(at);
-            alerts.push(Alert::Restarted);
-        }
-        if health.restart_guard && !old.is_some_and(|h| h.restart_guard) {
-            alerts.push(Alert::LoopGuard);
+            alerts.push(Alert::Restarted(at));
         }
         self.report = Some((
             conn,
@@ -104,18 +107,42 @@ pub(crate) fn recoverable(reason: &str) -> bool {
         || reason == "pool timed out while waiting for an open connection"
 }
 
+async fn claim_alert(pool: &sqlx::SqlitePool, worker: &str, kind: &str, episode: i64) -> sqlx::Result<bool> {
+    let result = sqlx::query("INSERT OR IGNORE INTO worker_journal_alerts (worker_id, kind, episode_ms) VALUES (?, ?, ?)")
+        .bind(worker)
+        .bind(kind)
+        .bind(episode)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 pub(crate) async fn notify(st: &HeadState, worker: WorkerId, alerts: Vec<Alert>) {
     let row = st.store.worker(worker).await.ok().flatten();
     let id = worker.to_string();
     let name = row.as_ref().map(|row| row.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&id);
     let labels: Vec<String> = row.as_ref().and_then(|row| serde_json::from_str(&row.labels).ok()).unwrap_or_default();
     for alert in alerts {
-        let (title, prompt, priority) = match alert {
-            Alert::Degraded => ("Worker journal unavailable", "worker.journal_degraded_notification", "high"),
-            Alert::Restarted => ("Worker restarted by journal watchdog", "worker.journal_restarted_notification", "normal"),
-            Alert::LoopGuard => ("Worker journal watchdog stopped restarting", "worker.journal_loop_guard_notification", "high"),
+        let (kind, episode, title, prompt, priority) = match alert {
+            Alert::Degraded(since) => ("degraded", since, "Worker journal unavailable", "worker.journal_degraded_notification", "high"),
+            Alert::Restarted(at) => {
+                ("restart", at, "Worker restarted by journal watchdog", "worker.journal_restarted_notification", "normal")
+            }
+            Alert::LoopGuard(since) => {
+                ("guard", since, "Worker journal watchdog stopped restarting", "worker.journal_loop_guard_notification", "high")
+            }
         };
         let template = crate::prompts::get(st, prompt, crate::realms::HOME).await;
+        // Claim before sending. A replacement head observing the same
+        // episode must not notify again, even if the worker reattaches.
+        match claim_alert(st.store.pool(), &id, kind, episode).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::warn!(%worker, %error, kind, "could not record worker journal notification");
+                continue;
+            }
+        }
         st.notifier.send(crate::notify::Note {
             event: "machine",
             title: format!("{title}: {name}"),
@@ -132,18 +159,37 @@ pub(crate) async fn notify(st: &HeadState, worker: WorkerId, alerts: Vec<Alert>)
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn episode_claim_survives_a_head_restart() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = SqliteConnectOptions::new().filename(dir.path().join("head.db")).create_if_missing(true);
+        let pool = SqlitePoolOptions::new().connect_with(options.clone()).await.unwrap();
+        sqlx::query("CREATE TABLE workers (id TEXT PRIMARY KEY)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO workers (id) VALUES ('worker')").execute(&pool).await.unwrap();
+        sqlx::query(include_str!("../migrations/0095_worker_journal_alerts.sql")).execute(&pool).await.unwrap();
+        assert!(claim_alert(&pool, "worker", "degraded", 10).await.unwrap());
+        pool.close().await;
+
+        let pool = SqlitePoolOptions::new().connect_with(options).await.unwrap();
+        assert!(!claim_alert(&pool, "worker", "degraded", 10).await.unwrap());
+        assert!(claim_alert(&pool, "worker", "guard", 10).await.unwrap());
+        assert!(claim_alert(&pool, "worker", "degraded", 20).await.unwrap());
+    }
+
     #[test]
     fn deduplicates_alerts_and_rearms_on_new_episodes() {
         let mut journal = Journal::default();
         let degraded = JournalHealth { degraded_since_ms: Some(10), restarted_at_ms: Some(9), restart_guard: true, ..Default::default() };
-        assert_eq!(journal.observe(1, 10, degraded.clone()), [Alert::Degraded, Alert::Restarted, Alert::LoopGuard]);
+        assert_eq!(journal.observe(1, 10, degraded.clone()), [Alert::Degraded(10), Alert::LoopGuard(10), Alert::Restarted(9)]);
         assert!(journal.observe(1, 11, degraded.clone()).is_empty());
         assert!(journal.observe(2, 12, JournalHealth::default()).is_empty());
         assert_eq!(
             journal.observe(2, 13, JournalHealth { degraded_since_ms: Some(13), ..degraded.clone() }),
-            [Alert::Degraded, Alert::LoopGuard]
+            [Alert::Degraded(13), Alert::LoopGuard(13)]
         );
-        assert_eq!(journal.observe(3, 14, JournalHealth { restarted_at_ms: Some(14), ..Default::default() }), [Alert::Restarted]);
+        assert_eq!(journal.observe(3, 14, JournalHealth { restarted_at_ms: Some(14), ..Default::default() }), [Alert::Restarted(14)]);
     }
 
     #[test]

@@ -517,7 +517,7 @@ mod tests {
         let tx = HeadTx::new().0;
         let first = reg.attach(id, 1, tx.clone(), vec![], "worker").await;
         let degraded = c6_proto::JournalHealth { degraded_since_ms: Some(2), ..Default::default() };
-        assert_eq!(reg.heartbeat(id, first.conn_id, 2, None, Some(degraded.clone())), [Alert::Degraded]);
+        assert_eq!(reg.heartbeat(id, first.conn_id, 2, None, Some(degraded.clone())), [Alert::Degraded(2)]);
         let second = reg.attach(id, 3, tx, vec![], "worker").await;
         assert!(reg.heartbeat(id, first.conn_id, 4, None, Some(Default::default())).is_empty());
         assert!(reg.journal_health(id, Some(second.conn_id)).is_none());
