@@ -4,10 +4,12 @@
 //! disconnect or crash never loses one. It is a cache: the head's copy is
 //! authoritative once acknowledged.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -15,8 +17,9 @@ use c6_proto::{CreateSession, SessionEvent, session_event};
 use futures::TryStreamExt;
 use prost::Message;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Connection, Row, Sqlite, Transaction};
+use sqlx::{Connection, Row, SqlStr, Sqlite, SqliteConnection, Transaction, pool::PoolConnection};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 #[path = "journal_target_index.rs"]
 mod target_index;
@@ -37,9 +40,72 @@ impl std::fmt::Display for StopUnconfirmed {
 
 impl std::error::Error for StopUnconfirmed {}
 
+const JOURNAL_UNAVAILABLE: &str = "worker journal unavailable:";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Holders {
+    next: AtomicU64,
+    active: Mutex<BTreeMap<u64, Holder>>,
+    warned_long_episode: AtomicBool,
+    warned_probe_episode: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct Holder {
+    pool: &'static str,
+    operation: &'static str,
+    since: Instant,
+}
+
+struct Hold<'a> {
+    holders: &'a Holders,
+    id: u64,
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.holders.active.lock().unwrap().remove(&self.id);
+    }
+}
+
+struct Checkout<'a, C> {
+    // Drop the SQLx lease/transaction before forgetting its attribution.
+    conn: C,
+    hold: Hold<'a>,
+}
+
+impl<C: Deref<Target = SqliteConnection>> Deref for Checkout<'_, C> {
+    type Target = SqliteConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl<C: DerefMut<Target = SqliteConnection>> DerefMut for Checkout<'_, C> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+impl Checkout<'_, Transaction<'static, Sqlite>> {
+    async fn commit(self) -> sqlx::Result<()> {
+        let Self { conn, hold: _hold } = self;
+        conn.commit().await
+    }
+
+    #[cfg(test)]
+    async fn rollback(self) -> sqlx::Result<()> {
+        let Self { conn, hold: _hold } = self;
+        conn.rollback().await
+    }
+}
+
 pub struct Journal {
     pool: SqlitePool,
     private_pool: SqlitePool,
+    holders: Holders,
     private_root: PathBuf,
     // A closed ID remains routed away from disk even if a late write or ack
     // arrives after its actor has been retired.
@@ -62,7 +128,9 @@ pub struct Journal {
 
 impl Journal {
     pub(crate) async fn guardian_episodes(&self) -> anyhow::Result<Option<Vec<u8>>> {
-        Ok(sqlx::query_scalar("SELECT state FROM guardian_episodes WHERE singleton = 1").fetch_optional(&self.pool).await?)
+        Ok(sqlx::query_scalar("SELECT state FROM guardian_episodes WHERE singleton = 1")
+            .fetch_optional(&mut *self.checkout(&self.pool, "guardian_episodes").await?)
+            .await?)
     }
 
     pub(crate) async fn save_guardian_episodes(&self, state: &[u8]) -> anyhow::Result<()> {
@@ -70,7 +138,7 @@ impl Journal {
             "INSERT INTO guardian_episodes (singleton, state) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET state = excluded.state",
         )
         .bind(state)
-        .execute(&self.pool)
+        .execute(&mut *self.checkout(&self.pool, "save_guardian_episodes").await?)
         .await?;
         Ok(())
     }
@@ -203,7 +271,9 @@ impl c6_tools::ShellOwner for ShellOwner {
         .bind(&self.root_session_id)
         .bind(&self.session_id)
         .bind(&self.root_session_id)
-        .execute(self.journal.pool_for(&self.session_id))
+        .execute(
+            &mut *self.journal.checkout(self.journal.pool_for(&self.session_id), "shell_reserve").await.map_err(std::io::Error::other)?,
+        )
         .await
         .map_err(std::io::Error::other)?;
         if inserted.rows_affected() != 1 {
@@ -217,7 +287,13 @@ impl c6_tools::ShellOwner for ShellOwner {
             .bind(local_pgid)
             .bind(reservation)
             .bind(&self.session_id)
-            .execute(self.journal.pool_for(&self.session_id))
+            .execute(
+                &mut *self
+                    .journal
+                    .checkout(self.journal.pool_for(&self.session_id), "shell_launched")
+                    .await
+                    .map_err(std::io::Error::other)?,
+            )
             .await
             .map_err(std::io::Error::other)?;
         if updated.rows_affected() != 1 {
@@ -230,7 +306,13 @@ impl c6_tools::ShellOwner for ShellOwner {
         sqlx::query("DELETE FROM shell_writers WHERE writer_id = ? AND session_id = ? AND pgid IS NULL")
             .bind(reservation)
             .bind(&self.session_id)
-            .execute(self.journal.pool_for(&self.session_id))
+            .execute(
+                &mut *self
+                    .journal
+                    .checkout(self.journal.pool_for(&self.session_id), "shell_not_launched")
+                    .await
+                    .map_err(std::io::Error::other)?,
+            )
             .await
             .map_err(std::io::Error::other)?;
         Ok(())
@@ -250,7 +332,7 @@ impl Journal {
     /// Called before credential resolution / request dispatch, so a failed
     /// foreground call cannot leave an older prefix eligible for a warm ping.
     pub async fn clear_keep_warm_snapshot(&self, session_id: &str, epoch: u64) -> anyhow::Result<()> {
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "clear_keep_warm_snapshot").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         sqlx::query("DELETE FROM keep_warm_snapshots WHERE session_id = ?").bind(session_id).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -260,7 +342,7 @@ impl Journal {
     pub async fn save_keep_warm_snapshot(&self, session_id: &str, snapshot: &KeepWarmSnapshot, epoch: u64) -> anyhow::Result<()> {
         let data = serde_json::to_string(snapshot)?;
         let generation = uuid::Uuid::now_v7().to_string();
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "save_keep_warm_snapshot").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         sqlx::query(
             "INSERT INTO keep_warm_snapshots (session_id, call_ms, connection_id, generation, ready, data) VALUES (?, ?, ?, ?, ?, ?)
@@ -282,7 +364,7 @@ impl Journal {
     pub async fn load_keep_warm_snapshot(&self, session_id: &str) -> anyhow::Result<Option<KeepWarmSnapshot>> {
         let data: Option<String> = sqlx::query_scalar("SELECT data FROM keep_warm_snapshots WHERE session_id = ? AND data IS NOT NULL")
             .bind(session_id)
-            .fetch_optional(self.pool_for(session_id))
+            .fetch_optional(&mut *self.checkout(self.pool_for(session_id), "load_keep_warm_snapshot").await?)
             .await?;
         data.map(|data| serde_json::from_str(&data).map_err(Into::into)).transpose()
     }
@@ -292,7 +374,7 @@ impl Journal {
     pub async fn keep_warm_call_ms(&self, session_id: &str) -> anyhow::Result<Option<i64>> {
         Ok(sqlx::query_scalar("SELECT call_ms FROM keep_warm_snapshots WHERE session_id = ? AND ready = 1 AND data IS NOT NULL")
             .bind(session_id)
-            .fetch_optional(self.pool_for(session_id))
+            .fetch_optional(&mut *self.checkout(self.pool_for(session_id), "keep_warm_call_ms").await?)
             .await?)
     }
 
@@ -300,7 +382,7 @@ impl Journal {
     /// them, never to a newer foreground request replacing this snapshot.
     pub async fn update_keep_warm_usage(&self, session_id: &str, snapshot: &KeepWarmSnapshot, epoch: u64) -> anyhow::Result<()> {
         let data = serde_json::to_string(snapshot)?;
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "update_keep_warm_usage").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         sqlx::query("UPDATE keep_warm_snapshots SET data = ?, ready = ? WHERE session_id = ? AND call_ms = ? AND connection_id = ? AND data IS NOT NULL")
             .bind(data)
@@ -315,7 +397,7 @@ impl Journal {
     }
 
     pub async fn invalidate_keep_warm_request(&self, session_id: &str, snapshot: &KeepWarmSnapshot, epoch: u64) -> anyhow::Result<()> {
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "invalidate_keep_warm_request").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         sqlx::query("DELETE FROM keep_warm_snapshots WHERE session_id = ? AND call_ms = ? AND connection_id = ?")
             .bind(session_id)
@@ -337,7 +419,7 @@ impl Journal {
         epoch: u64,
     ) -> anyhow::Result<String> {
         let generation = uuid::Uuid::now_v7().to_string();
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "reserve_keep_warm_snapshot").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         sqlx::query(
             "INSERT INTO keep_warm_snapshots (session_id, call_ms, connection_id, generation, data) VALUES (?, ?, ?, ?, NULL)
@@ -364,7 +446,7 @@ impl Journal {
         epoch: u64,
     ) -> anyhow::Result<bool> {
         let data = serde_json::to_string(snapshot)?;
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "complete_keep_warm_snapshot").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         let updated = sqlx::query("UPDATE keep_warm_snapshots SET data = ?, ready = ? WHERE session_id = ? AND generation = ?")
             .bind(data)
@@ -380,7 +462,7 @@ impl Journal {
     }
 
     pub async fn invalidate_keep_warm_generation(&self, session_id: &str, generation: &str, epoch: u64) -> anyhow::Result<()> {
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "invalidate_keep_warm_generation").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         sqlx::query("DELETE FROM keep_warm_snapshots WHERE session_id = ? AND generation = ?")
             .bind(session_id)
@@ -405,7 +487,7 @@ impl Journal {
         .bind(session_id)
         .bind(session_id)
         .bind(session_id)
-        .fetch_all(self.pool_for(session_id))
+        .fetch_all(&mut *self.checkout(self.pool_for(session_id), "shell_writer_sources").await?)
         .await?)
     }
 
@@ -418,7 +500,7 @@ impl Journal {
         )
         .bind(session_id)
         .bind(session_id)
-        .fetch_all(self.pool_for(session_id))
+        .fetch_all(&mut *self.checkout(self.pool_for(session_id), "confirm_shell_writers_stopped").await?)
         .await?;
         for row in rows {
             let task: String = row.get("task_id");
@@ -434,7 +516,7 @@ impl Journal {
             );
             sqlx::query("UPDATE shell_writers SET absent = 1 WHERE writer_id = ?")
                 .bind(row.get::<String, _>("writer_id"))
-                .execute(self.pool_for(session_id))
+                .execute(&mut *self.checkout(self.pool_for(session_id), "confirm_shell_writers_stopped").await?)
                 .await?;
         }
         Ok(())
@@ -443,11 +525,11 @@ impl Journal {
     /// Record a legacy held-process cleanup barrier, even if its incarnation
     /// is no longer active. Live actors must use track_claude_process_owned.
     pub async fn track_claude_process(&self, session_id: &str, pgid: i32) -> anyhow::Result<()> {
-        track_claude_process_in(&mut *self.pool_for(session_id).acquire().await?, session_id, pgid).await
+        track_claude_process_in(&mut *self.checkout(self.pool_for(session_id), "track_claude_process").await?, session_id, pgid).await
     }
 
     pub async fn track_claude_process_owned(&self, session_id: &str, pgid: i32, epoch: u64) -> anyhow::Result<()> {
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "track_claude_process_owned").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         track_claude_process_in(&mut tx, session_id, pgid).await?;
         tx.commit().await?;
@@ -457,7 +539,7 @@ impl Journal {
     pub async fn claude_processes(&self, session_id: &str) -> anyhow::Result<Vec<i32>> {
         let groups = sqlx::query_scalar::<_, i64>("SELECT pgid FROM claude_processes WHERE session_id = ? ORDER BY pgid")
             .bind(session_id)
-            .fetch_all(self.pool_for(session_id))
+            .fetch_all(&mut *self.checkout(self.pool_for(session_id), "claude_processes").await?)
             .await?;
         groups
             .into_iter()
@@ -476,7 +558,7 @@ impl Journal {
         let rows = sqlx::query_as::<_, (i64, String)>(
             "SELECT pgid, session_id FROM shell_writers WHERE pgid > 0 AND absent = 0 UNION SELECT pgid, session_id FROM claude_processes WHERE pgid > 0",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.checkout(&self.pool, "machine_process_roots").await?)
         .await?;
         Ok(rows.into_iter().filter_map(|(pid, session)| u32::try_from(pid).ok().map(|pid| (pid, session))).collect())
     }
@@ -487,7 +569,7 @@ impl Journal {
     async fn backfill_build_folder_places(&self) -> anyhow::Result<()> {
         const BUDGET: i64 = 256;
         const PAGE: i64 = 64;
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tracked(&self.pool, "backfill_build_folder_places", true).await?;
         let sessions = sqlx::query("SELECT s.id, s.last_seq, CASE WHEN length(s.spec) <= 65536 THEN s.spec END AS spec FROM sessions s LEFT JOIN build_folder_places p ON p.session_id = s.id WHERE p.session_id IS NULL OR (p.checkpoint_seq < s.last_seq AND p.backfill_blocked = 0) ORDER BY COALESCE(p.checkpoint_seq, 0), s.id LIMIT 256")
             .fetch_all(&mut *tx).await?;
         let mut remaining = BUDGET;
@@ -553,7 +635,7 @@ impl Journal {
         const LIMIT: i64 = 256;
         self.backfill_build_folder_places().await?;
         let rows = sqlx::query("SELECT s.id, s.last_seq, s.last_activity, a.archived_at_ms, p.checkpoint_seq, p.known, p.cwd, p.repository, p.worker_id, p.local FROM sessions s LEFT JOIN build_folder_archives a ON a.session_id = s.id LEFT JOIN build_folder_places p ON p.session_id = s.id ORDER BY s.last_activity DESC LIMIT ?")
-            .bind(LIMIT + 1).fetch_all(&self.pool).await?;
+            .bind(LIMIT + 1).fetch_all(&mut *self.checkout(&self.pool, "build_folder_places").await?).await?;
         let mut partial = rows.len() > LIMIT as usize;
         let mut places = Vec::new();
         for row in rows.into_iter().take(LIMIT as usize) {
@@ -586,7 +668,7 @@ impl Journal {
             });
         }
         let retained = sqlx::query("SELECT a.session_id, a.archived_at_ms, a.last_used_ms, p.known, p.cwd, p.repository, p.worker_id, p.local FROM build_folder_archives a LEFT JOIN build_folder_places p ON p.session_id = a.session_id WHERE (p.known = 0 OR p.local = 1 OR a.cwd != '' OR p.session_id IS NULL) AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = a.session_id) LIMIT 257")
-            .fetch_all(&self.pool).await?;
+            .fetch_all(&mut *self.checkout(&self.pool, "build_folder_places").await?).await?;
         partial |= retained.len() > LIMIT as usize;
         for row in retained.into_iter().take(LIMIT as usize) {
             if row.get::<Option<bool>, _>("known") != Some(true) {
@@ -616,7 +698,7 @@ impl Journal {
     /// child can have a separate worktree, be remote, or outlive journal trim.
     pub(crate) async fn set_build_folder_archives(&self, worker: &str, states: &[(String, Option<i64>)]) -> anyhow::Result<()> {
         let (places, _) = self.build_folder_places(worker).await?;
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tracked(&self.pool, "set_build_folder_archives", true).await?;
         for (session, archived) in states {
             sqlx::query("INSERT INTO build_folder_archives (session_id, archived_at_ms) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET archived_at_ms = excluded.archived_at_ms")
                 .bind(session).bind(archived).execute(&mut *tx).await?;
@@ -639,7 +721,7 @@ impl Journal {
 
     pub(crate) async fn build_folder_active_sessions(&self) -> anyhow::Result<Vec<String>> {
         Ok(sqlx::query_scalar("SELECT session_id FROM shell_writers WHERE absent = 0 UNION SELECT session_id FROM claude_processes UNION SELECT id FROM sessions WHERE open_turn IS NOT NULL OR open_tasks > 0")
-            .fetch_all(&self.pool).await?)
+            .fetch_all(&mut *self.checkout(&self.pool, "build_folder_active_sessions").await?).await?)
     }
 
     /// Only callers that observed ESRCH may retire a cleanup barrier.
@@ -647,7 +729,7 @@ impl Journal {
         sqlx::query("DELETE FROM claude_processes WHERE session_id = ? AND pgid = ?")
             .bind(session_id)
             .bind(pgid)
-            .execute(self.pool_for(session_id))
+            .execute(&mut *self.checkout(self.pool_for(session_id), "untrack_claude_process").await?)
             .await?;
         Ok(())
     }
@@ -656,7 +738,7 @@ impl Journal {
         let data: Option<String> = sqlx::query_scalar("SELECT data FROM claude_turns WHERE session_id = ? AND seq = ?")
             .bind(session_id)
             .bind(seq as i64)
-            .fetch_optional(self.pool_for(session_id))
+            .fetch_optional(&mut *self.checkout(self.pool_for(session_id), "claude_turn").await?)
             .await?;
         data.map(|s| serde_json::from_str(&s).map_err(Into::into)).transpose()
     }
@@ -672,7 +754,7 @@ impl Journal {
         boundary: &crate::claude_code::Boundary,
         epoch: u64,
     ) -> anyhow::Result<()> {
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "record_claude_turn_owned").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         sqlx::query("INSERT OR REPLACE INTO claude_turns (session_id, seq, data) VALUES (?, ?, ?)")
             .bind(session_id)
@@ -687,7 +769,7 @@ impl Journal {
     pub async fn claude_rewind(&self, session_id: &str) -> anyhow::Result<Option<(crate::claude_code::Reset, u64)>> {
         let row = sqlx::query("SELECT data, applied_seq FROM claude_rewinds WHERE session_id = ?")
             .bind(session_id)
-            .fetch_optional(self.pool_for(session_id))
+            .fetch_optional(&mut *self.checkout(self.pool_for(session_id), "claude_rewind").await?)
             .await?;
         row.map(|r| Ok((serde_json::from_str(&r.get::<String, _>("data"))?, r.get::<i64, _>("applied_seq") as u64))).transpose()
     }
@@ -698,7 +780,7 @@ impl Journal {
 
     pub async fn prepare_claude_rewind_owned(&self, session_id: &str, reset: &crate::claude_code::Reset, epoch: u64) -> anyhow::Result<()> {
         let _ownership = self.claude_rewind_ownership.lock().await;
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "prepare_claude_rewind_owned").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         let mut reset = reset.clone();
         // An actor can be initializing while the manager admits an explicit
@@ -741,7 +823,7 @@ impl Journal {
         epoch: u64,
     ) -> anyhow::Result<bool> {
         let _ownership = self.claude_rewind_ownership.lock().await;
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "authorize_claude_rewind_retry_owned").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         // Dispatch's receipt check can race a failure committing on the
         // actor. Never resurrect an authorization already consumed by it.
@@ -794,7 +876,7 @@ impl Journal {
         retries: &[String],
         epoch: u64,
     ) -> anyhow::Result<(bool, Vec<String>)> {
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "fail_claude_rewind_owned").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         let row = sqlx::query("SELECT data FROM claude_rewinds WHERE session_id = ? AND command_id = ? AND applied_seq = 0")
             .bind(session_id)
@@ -857,10 +939,18 @@ impl Journal {
 
     pub async fn command_rejection(&self, command_id: &str) -> anyhow::Result<Option<String>> {
         let query = "SELECT rejection FROM applied_commands WHERE command_id = ?";
-        if let Some(reason) = sqlx::query_scalar(query).bind(command_id).fetch_optional(&self.private_pool).await? {
+        if let Some(reason) = sqlx::query_scalar(query)
+            .bind(command_id)
+            .fetch_optional(&mut *self.checkout(&self.private_pool, "command_rejection").await?)
+            .await?
+        {
             return Ok(reason);
         }
-        Ok(sqlx::query_scalar(query).bind(command_id).fetch_optional(&self.pool).await?.flatten())
+        Ok(sqlx::query_scalar(query)
+            .bind(command_id)
+            .fetch_optional(&mut *self.checkout(&self.pool, "command_rejection").await?)
+            .await?
+            .flatten())
     }
 
     /// Confirm one reset and every retry authorized before its confirmation
@@ -873,7 +963,7 @@ impl Journal {
 
     pub async fn append_rewind_owned(&self, session_id: &str, event: &SessionEvent, epoch: u64) -> anyhow::Result<u64> {
         let Some(session_event::Kind::Rewound(rewound)) = &event.kind else { anyhow::bail!("Expected a rewind confirmation") };
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "append_rewind_owned").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         let data =
             sqlx::query_scalar::<_, String>("SELECT data FROM claude_rewinds WHERE session_id = ? AND command_id = ? AND applied_seq = 0")
@@ -968,6 +1058,7 @@ impl Journal {
         let journal = Self {
             pool,
             private_pool,
+            holders: Holders::default(),
             private_root,
             private: RwLock::default(),
             build_folder_lifecycle: Arc::new(tokio::sync::RwLock::new(())),
@@ -982,6 +1073,96 @@ impl Journal {
 
     fn pool_for(&self, session_id: &str) -> &SqlitePool {
         if self.is_incognito(session_id) { &self.private_pool } else { &self.pool }
+    }
+
+    fn pool_name(&self, pool: &SqlitePool) -> &'static str {
+        if std::ptr::eq(pool, &self.private_pool) { "incognito" } else { "durable" }
+    }
+
+    fn register_hold(&self, pool: &SqlitePool, operation: &'static str) -> Hold<'_> {
+        let id = self.holders.next.fetch_add(1, Ordering::Relaxed);
+        let holder = Holder { pool: self.pool_name(pool), operation, since: Instant::now() };
+        self.holders.active.lock().unwrap().insert(id, holder);
+        Hold { holders: &self.holders, id }
+    }
+
+    /// In-process diagnostics, safe to call even if both pools are stalled.
+    /// An unavailable permit with no named holder can be SQLx acquiring,
+    /// draining or closing a connection, or a direct checkout in a child module.
+    pub fn holders_summary(&self) -> String {
+        let mut summary = format!(
+            "durable idle={}/{}; incognito idle={}/{}",
+            self.pool.num_idle(),
+            self.pool.size(),
+            self.private_pool.num_idle(),
+            self.private_pool.size()
+        );
+        let now = Instant::now();
+        let active = self.holders.active.lock().unwrap();
+        if active.is_empty() {
+            summary.push_str("; no tracked holders");
+        }
+        for h in active.values() {
+            use std::fmt::Write as _;
+            let _ = write!(summary, "; {} {} held={}ms", h.pool, h.operation, now.saturating_duration_since(h.since).as_millis());
+        }
+        summary
+    }
+
+    /// Warn with every holder once per episode of continuously observed long
+    /// holds. Waiters are not holders; no session data enters diagnostics.
+    pub fn warn_long_holds(&self, threshold: Duration) {
+        let now = Instant::now();
+        let long = self.holders.active.lock().unwrap().values().any(|h| now.saturating_duration_since(h.since) >= threshold);
+        let already_warned = self.holders.warned_long_episode.swap(long, Ordering::Relaxed);
+        if long && !already_warned {
+            tracing::warn!(threshold_ms = threshold.as_millis() as u64, holders = %self.holders_summary(), "long worker journal checkout");
+        }
+    }
+
+    async fn checkout(&self, pool: &SqlitePool, operation: &'static str) -> anyhow::Result<Checkout<'_, PoolConnection<Sqlite>>> {
+        let conn = pool.acquire().await.with_context(|| {
+            format!("{JOURNAL_UNAVAILABLE} acquiring {} pool for {operation}; {}", self.pool_name(pool), self.holders_summary())
+        })?;
+        Ok(Checkout { conn, hold: self.register_hold(pool, operation) })
+    }
+
+    /// Check the same durable pool used by journal work, not a spare
+    /// connection. Bound queueing and SQL together; the normal 60-second
+    /// acquisition and 30-second SQLite busy timeouts are too long here.
+    pub async fn probe(&self) -> anyhow::Result<()> {
+        self.probe_with_timeout(PROBE_TIMEOUT).await
+    }
+
+    async fn probe_with_timeout(&self, timeout: Duration) -> anyhow::Result<()> {
+        let result = self.probe_once(Instant::now() + timeout).await;
+        let already_warned = self.holders.warned_probe_episode.swap(result.is_err(), Ordering::Relaxed);
+        if let Err(error) = &result
+            && !already_warned
+        {
+            // The error carries the all-holder snapshot taken at failure.
+            tracing::warn!(error = %format_args!("{error:#}"), "worker journal probe failed");
+        }
+        result
+    }
+
+    async fn probe_once(&self, deadline: Instant) -> anyhow::Result<()> {
+        let mut conn = tokio::time::timeout_at(deadline, self.checkout(&self.pool, "probe"))
+            .await
+            .with_context(|| format!("{JOURNAL_UNAVAILABLE} probe timed out acquiring durable pool; {}", self.holders_summary()))??;
+        // A single autocommitted write observes SQLite's real FULL/WAL commit
+        // path without touching session data. Toggle a bit to force a change
+        // without unbounded growth. A late commit after timeout is harmless.
+        let write = sqlx::query(
+            "INSERT INTO journal_probe (singleton, generation) VALUES (1, 0)
+             ON CONFLICT(singleton) DO UPDATE SET generation = 1 - journal_probe.generation",
+        )
+        .execute(&mut *conn);
+        tokio::time::timeout_at(deadline, write)
+            .await
+            .with_context(|| format!("{JOURNAL_UNAVAILABLE} probe timed out running SQLite; {}", self.holders_summary()))?
+            .with_context(|| format!("{JOURNAL_UNAVAILABLE} probe SQLite error; {}", self.holders_summary()))?;
+        Ok(())
     }
 
     pub(crate) fn is_incognito(&self, session_id: &str) -> bool {
@@ -1057,13 +1238,13 @@ impl Journal {
     pub(crate) async fn incognito_children(&self, session_id: &str) -> anyhow::Result<Vec<String>> {
         Ok(sqlx::query_scalar("SELECT session_id FROM resource_target_state WHERE parent_session_id = ?")
             .bind(session_id)
-            .fetch_all(&self.private_pool)
+            .fetch_all(&mut *self.checkout(&self.private_pool, "incognito_children").await?)
             .await?)
     }
 
     pub(crate) async fn erase_incognito(&self, session_id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(self.is_incognito(session_id), "not an incognito session");
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "erase_incognito").await?;
         for query in [
             "DELETE FROM events WHERE session_id = ?",
             "DELETE FROM applied_commands WHERE session_id = ?",
@@ -1102,39 +1283,63 @@ impl Journal {
     pub(crate) async fn recover_connection(&self) -> anyhow::Result<()> {
         #[cfg(test)]
         self.check_injected_recovery_error().await?;
-        self.pool
-            .acquire()
-            .await
-            .context("checking out journal connection for recovery")?
-            .close()
-            .await
-            .context("closing journal connection for recovery")
+        let Checkout { conn, hold: _hold } = self.checkout(&self.pool, "recover_connection").await?;
+        conn.close().await.context("closing journal connection for recovery")
     }
 
-    async fn begin_write(&self) -> sqlx::Result<Transaction<'_, Sqlite>> {
+    async fn begin_tracked(
+        &self,
+        pool: &SqlitePool,
+        operation: &'static str,
+        immediate: bool,
+    ) -> anyhow::Result<Checkout<'_, Transaction<'static, Sqlite>>> {
+        let Checkout { conn, hold } = self.checkout(pool, operation).await?;
         // Wait for the writer lock before any reads; a deferred read
         // snapshot can fail to upgrade without honoring the busy timeout.
-        self.pool.begin_with("BEGIN IMMEDIATE").await
+        let statement = immediate.then(|| SqlStr::from_static("BEGIN IMMEDIATE"));
+        let conn = Transaction::<'static, Sqlite>::begin(conn, statement).await.map_err(|err| {
+            let unavailable = err
+                .as_database_error()
+                .and_then(|err| err.code())
+                .and_then(|code| code.parse::<i32>().ok())
+                .is_some_and(|code| matches!(code & 0xff, 5 | 6)); // SQLITE_BUSY / SQLITE_LOCKED, including extended codes.
+            let err = anyhow::Error::new(err);
+            if unavailable {
+                err.context(format!("{JOURNAL_UNAVAILABLE} beginning transaction for {operation}; {}", self.holders_summary()))
+            } else {
+                err
+            }
+        })?;
+        Ok(Checkout { conn, hold })
     }
 
-    async fn begin_session_write(&self, session_id: &str) -> sqlx::Result<Transaction<'_, Sqlite>> {
-        self.pool_for(session_id).begin_with("BEGIN IMMEDIATE").await
+    // Used by the child projection module, which lives outside this file.
+    async fn begin_write(&self) -> anyhow::Result<Checkout<'_, Transaction<'static, Sqlite>>> {
+        self.begin_tracked(&self.pool, "backfill_target_index", true).await
+    }
+
+    async fn begin_session_write(
+        &self,
+        session_id: &str,
+        operation: &'static str,
+    ) -> anyhow::Result<Checkout<'_, Transaction<'static, Sqlite>>> {
+        self.begin_tracked(self.pool_for(session_id), operation, true).await
     }
 
     /// Missing rows denote legacy epoch zero, with no move in progress.
     pub async fn ownership(&self, session_id: &str) -> anyhow::Result<(u64, bool, String)> {
-        ownership_in(&mut *self.pool_for(session_id).acquire().await?, session_id).await
+        ownership_in(&mut *self.checkout(self.pool_for(session_id), "ownership").await?, session_id).await
     }
 
     pub async fn check_ownership(&self, session_id: &str, epoch: u64) -> anyhow::Result<()> {
-        check_ownership_in(&mut *self.pool_for(session_id).acquire().await?, session_id, epoch).await
+        check_ownership_in(&mut *self.checkout(self.pool_for(session_id), "check_ownership").await?, session_id, epoch).await
     }
 
     /// Freeze the current incarnation. The transaction serializes the
     /// open-turn and pending-rewind checks with append and rewind preparation.
     pub async fn block_ownership(&self, session_id: &str, epoch: u64, move_id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(!move_id.is_empty(), "missing move ID for session {session_id}");
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "block_ownership").await?;
         let current = ownership_in(&mut tx, session_id).await?;
         ensure_epoch(session_id, current.0, epoch)?;
         anyhow::ensure!(
@@ -1178,14 +1383,14 @@ impl Journal {
     /// Cheap preflight for source freeze, before it stops any local writers.
     /// block_ownership checks again inside the transaction that sets the fence.
     pub async fn move_aborted(&self, session_id: &str, epoch: u64, move_id: &str) -> anyhow::Result<bool> {
-        move_aborted_in(&mut *self.pool_for(session_id).acquire().await?, session_id, epoch, move_id).await
+        move_aborted_in(&mut *self.checkout(self.pool_for(session_id), "move_aborted").await?, session_id, epoch, move_id).await
     }
 
     /// Record the decision even if the source has not received the freeze
     /// yet. A delayed freeze can never set its fence after this commits.
     pub async fn abort_source_move(&self, session_id: &str, epoch: u64, move_id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(!move_id.is_empty(), "missing move ID for session {session_id}");
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "abort_source_move").await?;
         let current = ownership_in(&mut tx, session_id).await?;
         ensure_epoch(session_id, current.0, epoch)?;
         anyhow::ensure!(!current.1 || current.2 == move_id, "session {session_id} is blocked by another move");
@@ -1202,7 +1407,7 @@ impl Journal {
     /// at a higher epoch. Never invalidate an already-active adoption.
     pub async fn abort_target_move(&self, session_id: &str, epoch: u64, move_id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(!move_id.is_empty(), "missing move ID for session {session_id}");
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "abort_target_move").await?;
         let current = ownership_in(&mut tx, session_id).await?;
         anyhow::ensure!(
             current.0 != epoch || current.1 || current.2 != move_id,
@@ -1215,7 +1420,7 @@ impl Journal {
 
     pub async fn activate_ownership(&self, session_id: &str, epoch: u64, move_id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(!move_id.is_empty(), "missing move ID for session {session_id}");
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "activate_ownership").await?;
         let current = ownership_in(&mut tx, session_id).await?;
         ensure_epoch(session_id, current.0, epoch)?;
         anyhow::ensure!(current.2 == move_id, "move ID mismatch for session {session_id}");
@@ -1232,14 +1437,19 @@ impl Journal {
 
     pub async fn is_applied(&self, command_id: &str) -> anyhow::Result<bool> {
         let query = "SELECT 1 FROM applied_commands WHERE command_id = ?";
-        if sqlx::query(query).bind(command_id).fetch_optional(&self.private_pool).await?.is_some() {
+        if sqlx::query(query).bind(command_id).fetch_optional(&mut *self.checkout(&self.private_pool, "is_applied").await?).await?.is_some()
+        {
             return Ok(true);
         }
-        Ok(sqlx::query(query).bind(command_id).fetch_optional(&self.pool).await?.is_some())
+        Ok(sqlx::query(query).bind(command_id).fetch_optional(&mut *self.checkout(&self.pool, "is_applied").await?).await?.is_some())
     }
 
     pub async fn has_session(&self, session_id: &str) -> anyhow::Result<bool> {
-        Ok(sqlx::query("SELECT 1 FROM sessions WHERE id = ?").bind(session_id).fetch_optional(self.pool_for(session_id)).await?.is_some())
+        Ok(sqlx::query("SELECT 1 FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&mut *self.checkout(self.pool_for(session_id), "has_session").await?)
+            .await?
+            .is_some())
     }
 
     /// Local children own receipts here; template children's obligations
@@ -1249,7 +1459,7 @@ impl Journal {
             "SELECT id, spec FROM sessions WHERE dormant = 0
              AND NOT EXISTS (SELECT 1 FROM session_ownership WHERE session_id = id AND blocked != 0)",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.checkout(&self.pool, "local_subagent_ids").await?)
         .await?;
         let mut ids = Vec::new();
         for row in rows {
@@ -1268,7 +1478,7 @@ impl Journal {
         } else {
             anyhow::ensure!(!self.is_incognito(session_id), "incognito mode cannot change");
         }
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "create_session").await?;
         check_ownership_in(&mut tx, session_id, 0).await?;
         let now = c6_core::now_ms();
         sqlx::query("INSERT INTO sessions (id, spec, created_at, last_activity) VALUES (?, ?, ?, ?)")
@@ -1293,8 +1503,10 @@ impl Journal {
     }
 
     pub async fn append_owned(&self, session_id: &str, event: &SessionEvent, epoch: u64) -> anyhow::Result<()> {
-        let mut tx =
-            self.begin_session_write(session_id).await.with_context(|| format!("starting append of seq {} to {session_id}", event.seq))?;
+        let mut tx = self
+            .begin_session_write(session_id, "append_owned")
+            .await
+            .with_context(|| format!("starting append of seq {} to {session_id}", event.seq))?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         append_in(&mut tx, session_id, event).await?;
         tx.commit().await?;
@@ -1310,7 +1522,7 @@ impl Journal {
                 && matches!(&notice.kind, Some(session_event::Kind::NoticeQueued(_)))),
             "expected task end and notice"
         );
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "append_task_notice_owned").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         for event in events {
             append_in(&mut tx, session_id, event).await?;
@@ -1329,7 +1541,10 @@ impl Journal {
                 && inputs.iter().all(|event| matches!(event.kind, Some(session_event::Kind::User(_)))),
             "expected initial User events followed by TurnStarted"
         );
-        let mut tx = self.begin_session_write(session_id).await.with_context(|| format!("starting turn append to {session_id}"))?;
+        let mut tx = self
+            .begin_session_write(session_id, "append_turn_owned")
+            .await
+            .with_context(|| format!("starting turn append to {session_id}"))?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         for event in events {
             append_in(&mut tx, session_id, event).await?;
@@ -1340,7 +1555,7 @@ impl Journal {
     }
 
     pub async fn load_session(&self, session_id: &str) -> anyhow::Result<Option<(CreateSession, Vec<SessionEvent>)>> {
-        let mut tx = self.pool_for(session_id).begin().await?;
+        let mut tx = self.begin_tracked(self.pool_for(session_id), "load_session", false).await?;
         let loaded = load_session_in(&mut tx, session_id).await?;
         tx.commit().await?;
         Ok(loaded)
@@ -1349,7 +1564,7 @@ impl Journal {
     /// Actor startup must bind its writer to the same snapshot as the spec
     /// and history. A blocked incarnation is an error, not a cache miss.
     pub async fn load_session_owned(&self, session_id: &str) -> anyhow::Result<Option<(CreateSession, Vec<SessionEvent>, u64)>> {
-        let mut tx = self.pool_for(session_id).begin().await?;
+        let mut tx = self.begin_tracked(self.pool_for(session_id), "load_session_owned", false).await?;
         let current = ownership_in(&mut tx, session_id).await?;
         ensure_unblocked(session_id, &current)?;
         let loaded = load_session_in(&mut tx, session_id).await?;
@@ -1360,7 +1575,8 @@ impl Journal {
     pub(crate) async fn known_move_folders(&self, local_worker: &str) -> anyhow::Result<Vec<std::path::PathBuf>> {
         let mut folders = std::collections::BTreeSet::new();
         {
-            let mut specs = sqlx::query_scalar::<_, Vec<u8>>("SELECT spec FROM sessions").fetch(&self.pool);
+            let mut conn = self.checkout(&self.pool, "known_move_folders").await?;
+            let mut specs = sqlx::query_scalar::<_, Vec<u8>>("SELECT spec FROM sessions").fetch(&mut *conn);
             while let Some(data) = specs.try_next().await? {
                 if let Ok(spec) = CreateSession::decode(data.as_slice())
                     && spec.ssh_target.is_empty()
@@ -1380,7 +1596,8 @@ impl Journal {
         let mut session = String::new();
         let mut initial_owner = None::<String>;
         let mut pending = std::collections::BTreeSet::new();
-        let mut events = sqlx::query("SELECT session_id, data FROM events ORDER BY session_id, seq").fetch(&self.pool);
+        let mut conn = self.checkout(&self.pool, "known_move_folders").await?;
+        let mut events = sqlx::query("SELECT session_id, data FROM events ORDER BY session_id, seq").fetch(&mut *conn);
         while let Some(row) = events.try_next().await? {
             let sid: String = row.get("session_id");
             if sid != session {
@@ -1435,20 +1652,20 @@ impl Journal {
         anyhow::ensure!(!self.is_incognito(session), "incognito history cannot be moved");
         let bytes: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(length(data)), 0) FROM events WHERE session_id = ?")
             .bind(session)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *self.checkout(&self.pool, "check_move_history_size").await?)
             .await?;
         anyhow::ensure!(u64::try_from(bytes).is_ok_and(|n| n < limit), "session history exceeds the move size limit");
         Ok(())
     }
 
     pub async fn events_after(&self, session_id: &str, after: u64, limit: u32) -> anyhow::Result<Vec<SessionEvent>> {
-        events_after_in(&mut *self.pool_for(session_id).acquire().await?, session_id, after, limit).await
+        events_after_in(&mut *self.checkout(self.pool_for(session_id), "events_after").await?, session_id, after, limit).await
     }
 
     /// Like events_after, but rejects a stale uploader cursor. A frozen
     /// source must still upload its last events and receive their acks.
     pub async fn events_after_owned(&self, session_id: &str, after: u64, limit: u32, epoch: u64) -> anyhow::Result<Vec<SessionEvent>> {
-        let mut tx = self.pool_for(session_id).begin().await?;
+        let mut tx = self.begin_tracked(self.pool_for(session_id), "events_after_owned", false).await?;
         ensure_epoch(session_id, ownership_in(&mut tx, session_id).await?.0, epoch)?;
         let events = events_after_in(&mut tx, session_id, after, limit).await?;
         tx.commit().await?;
@@ -1466,8 +1683,8 @@ impl Journal {
              UNION ALL
              SELECT id, last_seq, epoch FROM session_ownership CROSS JOIN sessions ON session_id = id
              WHERE blocked != 0 AND dormant = 1 AND last_seq <= acked_seq";
-        let mut rows = sqlx::query(query).fetch_all(&self.pool).await?;
-        rows.extend(sqlx::query(query).fetch_all(&self.private_pool).await?);
+        let mut rows = sqlx::query(query).fetch_all(&mut *self.checkout(&self.pool, "session_cursors").await?).await?;
+        rows.extend(sqlx::query(query).fetch_all(&mut *self.checkout(&self.private_pool, "session_cursors").await?).await?);
         Ok(rows
             .iter()
             .map(|r| c6_proto::SessionCursor {
@@ -1484,7 +1701,7 @@ impl Journal {
         if self.is_incognito(session_id) {
             return Ok(()); // Reconnect must still advertise a fully acknowledged private child.
         }
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "mark_dormant").await?;
         check_ownership_in(&mut tx, session_id, epoch).await?;
         sqlx::query("UPDATE sessions SET dormant = 1 WHERE id = ? AND last_seq = ? AND open_turn IS NULL AND open_tasks = 0")
             .bind(session_id)
@@ -1498,14 +1715,14 @@ impl Journal {
     pub(crate) async fn clear_dormant(&self, session_id: &str) -> anyhow::Result<()> {
         sqlx::query("UPDATE sessions SET dormant = 0 WHERE id = ? AND dormant = 1")
             .bind(session_id)
-            .execute(self.pool_for(session_id))
+            .execute(&mut *self.checkout(self.pool_for(session_id), "clear_dormant").await?)
             .await?;
         Ok(())
     }
 
     pub(crate) async fn dormant_backfill_done(&self) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar::<_, i64>("SELECT 1 FROM journal_backfills WHERE name = 'dormant-subagents'")
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.checkout(&self.pool, "dormant_backfill_done").await?)
             .await?
             .is_some())
     }
@@ -1523,7 +1740,7 @@ impl Journal {
              ORDER BY s.id LIMIT 128",
         )
         .bind(after)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.checkout(&self.pool, "dormant_backfill_page").await?)
         .await?;
         let next = rows.last().map(|row| row.get::<String, _>("id"));
         let mut children = Vec::new();
@@ -1537,7 +1754,9 @@ impl Journal {
     }
 
     pub(crate) async fn finish_dormant_backfill(&self) -> anyhow::Result<()> {
-        sqlx::query("INSERT OR IGNORE INTO journal_backfills (name) VALUES ('dormant-subagents')").execute(&self.pool).await?;
+        sqlx::query("INSERT OR IGNORE INTO journal_backfills (name) VALUES ('dormant-subagents')")
+            .execute(&mut *self.checkout(&self.pool, "finish_dormant_backfill").await?)
+            .await?;
         Ok(())
     }
 
@@ -1545,8 +1764,8 @@ impl Journal {
     pub async fn unacked(&self) -> anyhow::Result<Vec<Cursor>> {
         let query = "SELECT id, last_seq, acked_seq, COALESCE(epoch, 0) AS epoch
              FROM sessions LEFT JOIN session_ownership ON session_id = id WHERE last_seq > acked_seq";
-        let mut rows = sqlx::query(query).fetch_all(&self.pool).await?;
-        rows.extend(sqlx::query(query).fetch_all(&self.private_pool).await?);
+        let mut rows = sqlx::query(query).fetch_all(&mut *self.checkout(&self.pool, "unacked").await?).await?;
+        rows.extend(sqlx::query(query).fetch_all(&mut *self.checkout(&self.private_pool, "unacked").await?).await?);
         Ok(rows
             .iter()
             .map(|r| Cursor {
@@ -1567,7 +1786,7 @@ impl Journal {
             changed.as_mut().enable();
             let seq: Option<i64> = sqlx::query_scalar("SELECT acked_seq FROM sessions WHERE id = ?")
                 .bind(session_id)
-                .fetch_optional(self.pool_for(session_id))
+                .fetch_optional(&mut *self.checkout(self.pool_for(session_id), "wait_for_first_ack").await?)
                 .await?;
             if seq != Some(0) {
                 // A missing local row is not proof of ownership; the caller
@@ -1583,7 +1802,7 @@ impl Journal {
     }
 
     pub async fn set_acked_owned(&self, session_id: &str, seq: u64, epoch: u64) -> anyhow::Result<()> {
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "set_acked_owned").await?;
         ensure_epoch(session_id, ownership_in(&mut tx, session_id).await?.0, epoch)?;
         sqlx::query("UPDATE sessions SET acked_seq = MAX(acked_seq, MIN(?, last_seq)) WHERE id = ?")
             .bind(i64::try_from(seq).context("acknowledgment sequence exceeds SQLite INTEGER range")?)
@@ -1607,7 +1826,7 @@ impl Journal {
             if !acks.iter().any(|(id, _, _)| self.is_incognito(id) == private) {
                 continue;
             }
-            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            let mut tx = self.begin_tracked(pool, "set_acked_batch", true).await?;
             for (session_id, seq, epoch) in acks {
                 if self.is_incognito(session_id) != private {
                     continue;
@@ -1633,7 +1852,7 @@ impl Journal {
     pub async fn import(&self, session_id: &str, spec: &CreateSession, events: &[SessionEvent]) -> anyhow::Result<()> {
         anyhow::ensure!(!spec.incognito && !self.is_incognito(session_id), "incognito history cannot be restored or moved");
         let warm = spec.keep_warm_snapshot_json.as_deref().map(serde_json::from_str::<KeepWarmSnapshot>).transpose()?;
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "import").await?;
         check_ownership_in(&mut tx, session_id, 0).await?;
         import_in(&mut tx, session_id, spec, events, warm.as_ref()).await?;
         tx.commit().await?;
@@ -1653,7 +1872,7 @@ impl Journal {
         anyhow::ensure!(!move_id.is_empty(), "missing move ID for session {session_id}");
         anyhow::ensure!(!spec.incognito && !self.is_incognito(session_id), "incognito history cannot be restored or moved");
         let warm = spec.keep_warm_snapshot_json.as_deref().map(serde_json::from_str::<KeepWarmSnapshot>).transpose()?;
-        let mut tx = self.begin_session_write(session_id).await?;
+        let mut tx = self.begin_session_write(session_id, "import_owned").await?;
         anyhow::ensure!(
             !move_aborted_in(&mut tx, session_id, epoch, move_id).await?,
             "move {move_id} was aborted for session {session_id}"
@@ -1684,7 +1903,7 @@ impl Journal {
     /// Drops sessions that are fully synced, not mid-turn, and idle since
     /// `before_ms` (except `keep`). The head can restore them on demand.
     pub async fn trim(&self, before_ms: i64, keep: &[String]) -> anyhow::Result<usize> {
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tracked(&self.pool, "trim", true).await?;
         let rows = sqlx::query(
             "SELECT id FROM sessions WHERE acked_seq = last_seq AND open_turn IS NULL AND last_activity < ?
              AND NOT EXISTS (SELECT 1 FROM session_ownership WHERE session_id = id)",
@@ -1716,7 +1935,7 @@ impl Journal {
     /// earlier build could trim a live session). Without this, the head's
     /// redelivered input would be taken as already applied.
     pub async fn drop_orphans(&self) -> anyhow::Result<u64> {
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tracked(&self.pool, "drop_orphans", true).await?;
         let events =
             sqlx::query("DELETE FROM events WHERE session_id NOT IN (SELECT id FROM sessions)").execute(&mut *tx).await?.rows_affected();
         sqlx::query("DELETE FROM applied_commands WHERE session_id NOT IN (SELECT id FROM sessions)").execute(&mut *tx).await?;
@@ -1731,7 +1950,7 @@ impl Journal {
             "SELECT id FROM sessions WHERE open_tasks > 0
              AND NOT EXISTS (SELECT 1 FROM session_ownership WHERE session_id = id AND blocked != 0)",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.checkout(&self.pool, "sessions_with_open_tasks").await?)
         .await?;
         Ok(rows.iter().map(|r| r.get("id")).collect())
     }
@@ -1739,7 +1958,10 @@ impl Journal {
     /// Cached sessions active since the cutoff, whose notice logs may
     /// need recovery. Filter here so older sessions' logs aren't read.
     pub async fn recent_session_ids(&self, since_ms: i64) -> anyhow::Result<Vec<String>> {
-        let rows = sqlx::query("SELECT id FROM sessions WHERE last_activity >= ?").bind(since_ms).fetch_all(&self.pool).await?;
+        let rows = sqlx::query("SELECT id FROM sessions WHERE last_activity >= ?")
+            .bind(since_ms)
+            .fetch_all(&mut *self.checkout(&self.pool, "recent_session_ids").await?)
+            .await?;
         Ok(rows.iter().map(|r| r.get("id")).collect())
     }
 
@@ -1751,7 +1973,7 @@ impl Journal {
              AND NOT EXISTS (SELECT 1 FROM session_ownership WHERE session_id = id AND blocked != 0)",
         )
         .bind(since_ms)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.checkout(&self.pool, "recent_unblocked_session_ids").await?)
         .await?;
         Ok(rows.iter().map(|r| r.get("id")).collect())
     }
@@ -1762,7 +1984,7 @@ impl Journal {
             "SELECT id, last_seq, open_turn FROM sessions WHERE open_turn IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM session_ownership WHERE session_id = id AND blocked != 0)",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.checkout(&self.pool, "open_turns").await?)
         .await?;
         Ok(rows.iter().map(|r| (r.get("id"), r.get::<i64, _>("last_seq") as u64, r.get::<i64, _>("open_turn") as u64)).collect())
     }
@@ -2170,6 +2392,71 @@ impl Journal {
 
 #[cfg(test)]
 mod ownership_tests {
+    #[tokio::test]
+    async fn probe_times_out_on_the_normal_pool_and_names_holders_not_waiters() {
+        use super::{Duration, JOURNAL_UNAVAILABLE, Journal, Ordering, PROBE_TIMEOUT};
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();
+        let holder = journal.begin_tracked(&journal.pool, "held_writer", true).await.unwrap();
+        let private = journal.checkout(&journal.private_pool, "held_reader").await.unwrap();
+
+        // Only the simulated time spent waiting for a known held permit is
+        // paused; the real SQLite worker need not run during this interval.
+        tokio::time::pause();
+        for _ in 0..2 {
+            let probe = journal.probe();
+            tokio::pin!(probe);
+            assert!(futures::poll!(&mut probe).is_pending());
+            tokio::time::advance(PROBE_TIMEOUT).await;
+            let error = probe.await.unwrap_err().to_string();
+            assert!(error.starts_with(JOURNAL_UNAVAILABLE), "{error}");
+            assert!(error.contains("probe timed out acquiring durable pool"), "{error}");
+            assert!(error.contains("durable held_writer held="), "{error}");
+            assert!(error.contains("incognito held_reader held="), "{error}");
+            assert!(!error.contains("durable probe held="), "{error}");
+            assert!(journal.holders.warned_probe_episode.load(Ordering::Relaxed));
+        }
+        journal.warn_long_holds(Duration::from_secs(1));
+        assert!(journal.holders.warned_long_episode.load(Ordering::Relaxed));
+        tokio::time::resume();
+
+        holder.rollback().await.unwrap();
+        drop(private);
+        journal.warn_long_holds(Duration::from_secs(1));
+        assert!(!journal.holders.warned_long_episode.load(Ordering::Relaxed));
+        assert!(journal.holders_summary().contains("no tracked holders"));
+        journal.probe_with_timeout(Duration::from_secs(30)).await.unwrap();
+        assert!(!journal.holders.warned_probe_episode.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn probe_really_commits_and_classifies_sqlite_write_errors() {
+        use super::{Connection, Duration, JOURNAL_UNAVAILABLE, Journal, SqliteConnectOptions, SqliteConnection};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let journal = Journal::open(&path).await.unwrap();
+        let test_timeout = Duration::from_secs(30);
+        journal.probe_with_timeout(test_timeout).await.unwrap();
+        let mut reader = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path).read_only(true)).await.unwrap();
+        let generation = "SELECT generation FROM journal_probe WHERE singleton = 1";
+        assert_eq!(sqlx::query_scalar::<_, i64>(generation).fetch_one(&mut reader).await.unwrap(), 0);
+        journal.probe_with_timeout(test_timeout).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>(generation).fetch_one(&mut reader).await.unwrap(), 1);
+
+        sqlx::query("CREATE TRIGGER reject_probe BEFORE UPDATE ON journal_probe BEGIN SELECT RAISE(ABORT, 'injected probe fault'); END")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        let error = journal.probe_with_timeout(test_timeout).await.unwrap_err();
+        assert!(error.to_string().starts_with(JOURNAL_UNAVAILABLE));
+        assert!(format!("{error:#}").contains("injected probe fault"));
+        assert!(error.downcast_ref::<sqlx::Error>().is_some());
+        assert_eq!(sqlx::query_scalar::<_, i64>(generation).fetch_one(&mut reader).await.unwrap(), 1);
+        assert!(journal.holders_summary().contains("no tracked holders"));
+    }
+
     #[tokio::test]
     async fn incognito_history_uses_memory_and_reconnect_cursors_disappear_after_close_or_restart() {
         use super::{CreateSession, Journal, SessionEvent, session_event};
