@@ -274,3 +274,8 @@ provider-spending evaluations.
 
 Tests follow docs/testing.md: deterministic, with mock models, injected clocks
 and synthetic projects; no provider-spending evaluations.
+
+## Implementation designs
+
+- [Obligations](obligations.md): durable transitions, delivery and status.
+- [Principles with recall](principles.md): correction, recall and review receipts.
