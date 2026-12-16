@@ -96,6 +96,8 @@ impl Tool for Remember {
                 "description":{"type":"string","maxLength":150,"description":"Required on create: when to retrieve it"},
                 "type":{"type":"string","enum":["reference","user","project","feedback"]},
                 "version":{"type":"integer","description":"Required with replaces"},
+                "allow_status_like":{"type":"boolean","description":"Explicit exception for durable facts containing revisions or versions"},
+                "distinct_reason":{"type":"string","description":"Why a possible duplicate is a separate fact"},
                 "links":{"type":"array","items":{"type":"string"}},"pinned":{"type":"boolean"},
                 "scope": {"type": "string", "description": "A label, or empty for every session"},
                 "replaces": {"type": "string", "description": "The id of a note this one replaces"}

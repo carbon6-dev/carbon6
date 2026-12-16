@@ -12,6 +12,7 @@ use sqlx::Row;
 use crate::lists::MEMORY;
 use crate::realms::Caller;
 use crate::{HeadState, bad_request, not_found};
+mod curate;
 mod select;
 pub(crate) use select::{Settings, index, query, session_call};
 
@@ -294,6 +295,7 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
     let realm = &session.realm;
     let request = p["request_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad_request("request_id required"))?;
     let digest = c6_core::sha256_hex(&serde_json::to_vec(&(op, p))?);
+    let settings = Settings::load(st, realm).await?;
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
     let current: Option<crate::store::SessionRow> =
         sqlx::query_as("SELECT * FROM sessions WHERE id=? AND worker_id=? AND realm=? AND ownership_epoch=?")
@@ -336,6 +338,7 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
         api::Memory { id: uuid::Uuid::now_v7().simple().to_string()[20..].into(), ..Default::default() }
     };
     let version = m.details.version + 1;
+    let mut warning = None;
     if op == "forget" {
         remove(&mut tx, &m.id, &by).await?;
     } else {
@@ -359,9 +362,14 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
                 return Err(not_found("no such linked note"));
             }
         }
+        if m.details.kind.is_empty() {
+            m.details.kind = "reference".into();
+        }
+        check(&m)?;
+        warning = curate::check_write(&mut tx, realm, &m, p, &settings).await?;
         upsert(&mut tx, &m, realm, &by, Some(&session.id)).await?;
     }
-    let result = json!({"id":m.id,"version":version,"operation":op});
+    let result = json!({"id":m.id,"version":version,"operation":op,"warning":warning});
     sqlx::query("INSERT INTO memory_requests(session_id,request_id,digest,result) VALUES(?,?,?,?)")
         .bind(&session.id)
         .bind(request)
