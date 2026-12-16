@@ -283,6 +283,141 @@ async fn call_id_for(entry: &Entry, tool: &str, input: &Value) -> String {
 mod tests {
     use super::*;
 
+    struct MemoryHead {
+        state: Arc<c6_head::HeadState>,
+        worker: c6_core::WorkerId,
+    }
+
+    #[async_trait::async_trait]
+    impl c6_tools::HeadCaller for MemoryHead {
+        async fn call(&self, method: &str, mut params: Value) -> Result<Value, String> {
+            params["session_id"] = json!("memory-mcp");
+            c6_head::fabric::handle(&self.state, self.worker, method, params).await.map_err(|e| e.to_string())
+        }
+    }
+
+    struct MemoryCalls(Vec<c6_proto::SessionEvent>);
+
+    #[async_trait::async_trait]
+    impl EventLog for MemoryCalls {
+        async fn events(&self, _: &str) -> Vec<c6_proto::SessionEvent> {
+            self.0.clone()
+        }
+    }
+
+    /// Read tools remain usable through Claude Code's actual MCP transport even
+    /// when remember/forget and the legacy write sink are not installed.
+    #[tokio::test]
+    async fn memory_reads_cross_the_mcp_bridge_without_write_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = c6_head::start(c6_head::HeadConfig {
+            data_dir: dir.path().join("head"),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            claude_bin: Some(dir.path().join("no-claude-here")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        let worker = c6_core::WorkerId(uuid::Uuid::new_v4());
+        sqlx::query("INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm,labels) VALUES('memory-mcp',?,'Memory read','','','m','idle',1,1,'home','[\"repo:notes\"]')")
+            .bind(worker.to_string()).execute(st.store.pool()).await.unwrap();
+        let note = c6_head::memory::put(
+            st,
+            c6_api::Memory { text: "Synthetic database listens on port 5433.".into(), scope: "repo:notes".into(), ..Default::default() },
+            "home",
+        )
+        .await
+        .unwrap();
+        let hidden = c6_head::memory::put(
+            st,
+            c6_api::Memory { text: "Hidden synthetic reference".into(), scope: "repo:other".into(), ..Default::default() },
+            "home",
+        )
+        .await
+        .unwrap();
+        let foreign = c6_head::memory::put(st, c6_api::Memory { text: "Foreign synthetic reference".into(), ..Default::default() }, "root")
+            .await
+            .unwrap();
+        let calls = [
+            ("memory_read", json!({"id":note.id})),
+            ("memory_search", json!({"q":"5433"})),
+            ("memory_read", json!({"id":hidden.id})),
+            ("memory_read", json!({"id":foreign.id})),
+        ];
+        let events = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, input))| c6_proto::SessionEvent {
+                kind: Some(session_event::Kind::Assistant(c6_proto::AssistantMessage {
+                    blocks: vec![c6_proto::ContentBlock {
+                        block: Some(content_block::Block::ToolUse(c6_proto::ToolUse {
+                            id: format!("memory-call-{i}"),
+                            name: format!("mcp__carbon6__{name}"),
+                            input_json: input.to_string(),
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .collect();
+        let session = Arc::new(SessionTools::new(dir.path().to_owned()));
+        session.set_head(Some(Arc::new(MemoryHead { state: st.clone(), worker })));
+        let bridge = Bridge::start().await.unwrap();
+        let registration = bridge.register(Entry {
+            session_id: "memory-mcp".into(),
+            session,
+            tools: vec![Arc::new(c6_tools::memory::Retrieve(false)), Arc::new(c6_tools::memory::Retrieve(true))],
+            cancel: Default::default(),
+            journal: Arc::new(MemoryCalls(events)),
+            matched: Default::default(),
+            policies: None,
+            instructions: "Read eligible memory notes.".into(),
+            core: vec![],
+        });
+        let http = reqwest::Client::new();
+        let list: Value = http
+            .post(&registration.url)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert!(tools.iter().all(|t| matches!(t["name"].as_str(), Some("memory_read" | "memory_search"))));
+        for (i, (name, input)) in calls.iter().enumerate() {
+            let result: Value = http
+                .post(&registration.url)
+                .json(&json!({"jsonrpc":"2.0","id":i+2,"method":"tools/call","params":{"name":name,"arguments":input}}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(result["result"]["isError"], i >= 2, "{result}");
+            if i < 2 {
+                let content = result["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(content.contains(note.id.as_str()));
+                if i == 0 {
+                    assert!(content.contains("5433"));
+                }
+            }
+        }
+        let notes = c6_head::memory::list(st, &c6_head::realms::Caller::in_realm("home")).await.unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|n| n.details.version == 1 && n.details.archived_at.is_none()));
+        head.shutdown().await.unwrap();
+    }
+
     /// The tools chosen as core are marked to load up front in Claude Code's
     /// prompt; the others wait behind its tool search.
     #[tokio::test]

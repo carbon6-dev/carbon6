@@ -504,6 +504,246 @@ pub async fn enforced_by(st: &HeadState, realm: &str, watcher: &str, labels: &[S
 mod trial_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn upgrade_keeps_legacy_records_and_history_byte_for_byte() {
+        use std::borrow::Cow;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        let old = sqlx::migrate::Migrator {
+            migrations: Cow::Owned(crate::store::MIGRATOR.iter().filter(|m| m.version <= 95).cloned().collect()),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        old.run(&pool).await.unwrap();
+        for i in 0..137 {
+            let fields = format!("{{\"text\":\"Legacy synthetic note {i}.\", \"scope\":\"repo:notes\"}}");
+            sqlx::query("INSERT INTO records(id,realm,collection,fields,version,created_by,updated_by,created_at,updated_at) VALUES(?,?,'memory',?,3,'you','you',11,22)")
+                .bind(format!("legacy-{i:03}")).bind(crate::realms::HOME).bind(&fields).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO record_history(record_id,version,op,fields,changed_by,changed_at) VALUES(?,3,'update',?,'you',22)")
+                .bind(format!("legacy-{i:03}"))
+                .bind(&fields)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let snapshot = |pool: sqlx::SqlitePool| async move {
+            let records: Vec<(String, String, i64, String, String, i64, i64)> = sqlx::query_as(
+                "SELECT id,fields,version,created_by,updated_by,created_at,updated_at FROM records WHERE collection='memory' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let history: Vec<(String, i64, String, String, String, i64)> = sqlx::query_as(
+                    "SELECT record_id,version,op,fields,changed_by,changed_at FROM record_history WHERE record_id IN (SELECT id FROM records WHERE collection='memory') ORDER BY record_id,version",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            (records, history)
+        };
+        let before = snapshot(pool.clone()).await;
+        pool.close().await;
+        let store = crate::store::Store::open(&path).await.unwrap();
+        assert_eq!(snapshot(store.pool.clone()).await, before);
+        let rows = sqlx::query("SELECT * FROM records WHERE collection='memory'").fetch_all(&store.pool).await.unwrap();
+        for r in &rows {
+            let note = row(r);
+            assert!(active(&note) && note.details.provisional);
+            assert_eq!(note.details.version, 3);
+        }
+        assert_eq!(snapshot(store.pool.clone()).await, before, "reading fallback metadata must not persist it");
+        store.pool.close().await;
+        let reopened = crate::store::Store::open(&path).await.unwrap();
+        assert_eq!(snapshot(reopened.pool.clone()).await, before);
+        reopened.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn memory_settings_http_writes_only_the_requested_realm() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let http = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{}/api/v1/settings/memory", head.ui_addrs[0].port());
+        let settings = Settings { index_bytes: 1234, ..Default::default() };
+        let response = http.put(format!("{url}?realm=home")).header("x-c6-page", "true").json(&settings).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(Settings::load(st, crate::realms::HOME).await.unwrap().index_bytes, 1234);
+        for realm in [crate::realms::ROOT, crate::realms::COMMONS] {
+            assert_eq!(Settings::load(st, realm).await.unwrap().index_bytes, Settings::default().index_bytes);
+        }
+        let response = http.get(format!("{url}?realm=home")).header("x-c6-page", "true").send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap()["index_bytes"], 1234);
+        // A realm browser omits ?realm; its write must still be realm-local.
+        let settings = Settings { index_bytes: 2345, ..Default::default() };
+        let response = http.put(&url).header("x-c6-realm", "home").json(&settings).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(Settings::load(st, crate::realms::HOME).await.unwrap().index_bytes, 2345);
+        for realm in [crate::realms::ROOT, crate::realms::COMMONS] {
+            assert_eq!(Settings::load(st, realm).await.unwrap().index_bytes, Settings::default().index_bytes);
+        }
+        let denied = http.get(format!("{url}?realm=root")).header("x-c6-realm", "home").send().await.unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_approval_is_version_bound_atomic_replayable_and_undoable() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let realm = crate::realms::HOME;
+        let caller = Caller::in_realm(realm);
+        let human = Caller { browser: true, ..caller.clone() };
+        for id in ["cleanup-a", "cleanup-b"] {
+            put(st, api::Memory { id: id.into(), text: "Merged abc1234; CI passed run #27".into(), ..Default::default() }, realm)
+                .await
+                .unwrap();
+        }
+        let before = list(st, &caller).await.unwrap();
+        let proposal = review::propose(st, realm, false).await.unwrap();
+        assert_eq!(list(st, &caller).await.unwrap(), before, "proposing must never mutate a note");
+        let batch = proposal["batch"].as_str().unwrap();
+        let decision = proposal["decision"].as_i64().unwrap();
+        let digest: String =
+            sqlx::query_scalar("SELECT digest FROM memory_reviews WHERE id=?").bind(batch).fetch_one(&st.store.pool).await.unwrap();
+        assert!(review::apply_batch(st, realm, batch, Some((decision, "wrong-digest"))).await.is_err());
+        assert_eq!(list(st, &caller).await.unwrap(), before);
+        // A changed later item must roll back even earlier items in the batch.
+        review::change(st, &caller, "cleanup-b", "verify", &json!({"version":1,"evidence":"Synthetic inspection"})).await.unwrap();
+        assert!(review::apply_batch(st, realm, batch, Some((decision, &digest))).await.is_err());
+        let unchanged = list(st, &caller).await.unwrap();
+        assert_eq!(unchanged.len(), 2);
+        assert_eq!(unchanged.iter().find(|m| m.id == "cleanup-a").unwrap().details.version, 1);
+        let edited = review::propose(st, realm, false).await.unwrap();
+        let edited_batch = edited["batch"].as_str().unwrap();
+        let edited_digest: String =
+            sqlx::query_scalar("SELECT digest FROM memory_reviews WHERE id=?").bind(edited_batch).fetch_one(&st.store.pool).await.unwrap();
+        let ops = serde_json::from_value(json!({"ops":[{"op":"insert","markdown":"Changed after review"}]})).unwrap();
+        crate::docs::apply(st, realm, edited["doc"].as_str().unwrap(), &ops, "you", None).await.unwrap();
+        let error =
+            review::apply_batch(st, realm, edited_batch, Some((edited["decision"].as_i64().unwrap(), &edited_digest))).await.unwrap_err();
+        assert!(error.to_string().contains("document changed"));
+        assert_eq!(list(st, &caller).await.unwrap(), unchanged);
+        let fresh = review::propose(st, realm, false).await.unwrap();
+        let id = fresh["decision"].as_i64().unwrap();
+        assert!(
+            crate::decisions::answer(st, id, &api::DecisionAnswer { option: Some("Apply".into()), ..Default::default() }, "agent")
+                .await
+                .is_err(),
+            "agents must not approve cleanup"
+        );
+        crate::decisions::answer_as(
+            st,
+            id,
+            &api::DecisionAnswer { option: Some("Apply".into()), ..Default::default() },
+            "browser",
+            Some(&human),
+        )
+        .await
+        .unwrap();
+        assert!(list(st, &caller).await.unwrap().is_empty());
+        let batch = fresh["batch"].as_str().unwrap();
+        let digest: String =
+            sqlx::query_scalar("SELECT digest FROM memory_reviews WHERE id=?").bind(batch).fetch_one(&st.store.pool).await.unwrap();
+        review::apply_batch(st, realm, batch, Some((id, &digest))).await.unwrap();
+        review::apply_batch(st, realm, batch, None).await.unwrap();
+        let restored = list(st, &caller).await.unwrap();
+        assert_eq!(restored.len(), 2);
+        assert!(restored.iter().all(|m| m.text == before[0].text));
+        let versions: Vec<_> = restored.iter().map(|m| m.details.version).collect();
+        review::apply_batch(st, realm, batch, None).await.unwrap();
+        assert_eq!(list(st, &caller).await.unwrap().iter().map(|m| m.details.version).collect::<Vec<_>>(), versions);
+        let rejected = review::propose(st, realm, false).await.unwrap();
+        crate::decisions::answer_as(
+            st,
+            rejected["decision"].as_i64().unwrap(),
+            &api::DecisionAnswer { option: Some("Reject".into()), ..Default::default() },
+            "browser",
+            Some(&human),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list(st, &caller).await.unwrap(), restored);
+        assert!(mock.requests().is_empty());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_writes_are_scoped_versioned_linted_and_replayable() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let session = st.store.session("session").await.unwrap().unwrap();
+        let mut p = json!({"request_id":"status", "name":"Release record", "description":"A completed release",
+            "text":"Merged abc1234; CI passed run #27", "scope":"repo:notes"});
+        let err = session_call(st, &session, "remember", &p).await.unwrap_err();
+        assert!(err.to_string().contains("Put status"), "{err:#}");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_requests").fetch_one(&st.store.pool).await.unwrap();
+        assert_eq!(count, 0, "refused writes must not consume request IDs");
+        p["allow_status_like"] = json!(true);
+        let saved = session_call(st, &session, "remember", &p).await.unwrap();
+        assert_eq!(saved["version"], 1);
+        assert_eq!(session_call(st, &session, "remember", &p).await.unwrap(), saved);
+        p["text"] = json!("A different body");
+        assert!(session_call(st, &session, "remember", &p).await.unwrap_err().to_string().contains("request id reused"));
+        p["request_id"] = json!("duplicate");
+        assert!(session_call(st, &session, "remember", &p).await.unwrap_err().to_string().contains("Possible duplicate"));
+        p["distinct_reason"] = json!("A separately maintained reference");
+        let separate = session_call(st, &session, "remember", &p).await.unwrap();
+        assert_ne!(separate["id"], saved["id"]);
+        p["request_id"] = json!("replace");
+        p["replaces"] = saved["id"].clone();
+        p["version"] = json!(0);
+        assert!(session_call(st, &session, "remember", &p).await.unwrap_err().to_string().contains("current version"));
+        p["version"] = json!(1);
+        assert_eq!(session_call(st, &session, "remember", &p).await.unwrap()["version"], 2);
+        let read = session_call(st, &session, "read", &json!({"id":saved["id"]})).await.unwrap();
+        assert!(read.to_string().contains("A different body"));
+        let search = session_call(st, &session, "search", &json!({"q":"different"})).await.unwrap();
+        assert!(search.to_string().contains(saved["id"].as_str().unwrap()));
+        for (n, scope) in [("wrong-label", "repo:other"), ("forged-project", "project:forged")] {
+            p["request_id"] = json!(n);
+            p["replaces"] = Value::Null;
+            p["scope"] = json!(scope);
+            assert!(session_call(st, &session, "remember", &p).await.is_err());
+        }
+        let other =
+            put(st, api::Memory { text: "Private synthetic reference".into(), ..Default::default() }, crate::realms::ROOT).await.unwrap();
+        assert!(session_call(st, &session, "read", &json!({"id":other.id})).await.is_err());
+        let mut incognito = session.clone();
+        incognito.incognito = true;
+        assert!(session_call(st, &incognito, "remember", &p).await.is_err());
+        assert!(mock.requests().is_empty(), "memory operations must not call a provider");
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reviewed_note_changes_require_versions_and_verification_evidence() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let caller = Caller::in_realm(crate::realms::HOME);
+        let original =
+            put(st, api::Memory { text: "Use disposable fixtures for tests.".into(), ..Default::default() }, crate::realms::HOME)
+                .await
+                .unwrap();
+        let id = &original.id;
+        assert!(review::change(st, &caller, id, "verify", &json!({"version":1})).await.is_err());
+        let verified =
+            review::change(st, &caller, id, "verify", &json!({"version":1,"evidence":"Read the synthetic fixture"})).await.unwrap();
+        assert_eq!(verified.details.version, 2);
+        assert!(verified.details.last_verified_at.is_some());
+        assert!(review::change(st, &caller, id, "archive", &json!({"version":1})).await.is_err());
+        let archived = review::change(st, &caller, id, "archive", &json!({"version":2})).await.unwrap();
+        assert!(archived.details.archived_at.is_some());
+        assert!(list(st, &caller).await.unwrap().is_empty());
+        let restored = review::change(st, &caller, id, "undo", &json!({"version":3})).await.unwrap();
+        assert_eq!(restored.text, original.text);
+        assert_eq!(restored.details.version, 4);
+        assert!(active(&restored));
+        assert!(mock.requests().is_empty());
+        head.shutdown().await.unwrap();
+    }
+
     #[test]
     fn unicode_limits_and_provisional_cues() {
         let mut m = api::Memory { text: "界".repeat(MAX_TEXT), ..Default::default() };

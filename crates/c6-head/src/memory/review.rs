@@ -6,6 +6,61 @@ use std::collections::BTreeMap;
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn model_review_only_applies_validated_metadata_after_a_human_answer() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let realm = crate::realms::HOME;
+        let caller = Caller { browser: true, ..Caller::in_realm(realm) };
+        st.store
+            .set_setting(crate::assistant::SETTING, &json!({"model":{"connection":"api","model":"synthetic-review"}}).to_string())
+            .await
+            .unwrap();
+        // A pre-upgrade note has no persisted retrieval metadata. New notes
+        // already get metadata at creation and do not need this backfill.
+        sqlx::query("INSERT INTO records(id,realm,collection,fields,created_by,updated_by,created_at,updated_at) VALUES('model-review-note',?,'memory',?,'you','you',1,1)")
+            .bind(realm).bind(json!({"text":"Use a disposable fixture.","scope":""}).to_string())
+            .execute(&st.store.pool).await.unwrap();
+        let saved = list(st, &caller).await.unwrap().remove(0);
+        assert!(saved.details.provisional);
+        mock.push(c6_testkit::Reply::Text(
+            json!({"notes":[{"id":saved.id,"name":"Disposable fixtures",
+            "description":"Before an integration test","type":"reference","class":"durable","reason":"A reusable testing convention"}]})
+            .to_string(),
+        ));
+        let proposal = propose(st, realm, true).await.unwrap();
+        assert_eq!(list(st, &caller).await.unwrap(), vec![saved.clone()]);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["model"], "synthetic-review");
+        assert!(requests[0].to_string().contains("Use a disposable fixture."));
+        crate::decisions::answer_as(
+            st,
+            proposal["decision"].as_i64().unwrap(),
+            &api::DecisionAnswer { option: Some("Apply".into()), ..Default::default() },
+            "browser",
+            Some(&caller),
+        )
+        .await
+        .unwrap();
+        let notes = list(st, &caller).await.unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].text, saved.text, "classification must not rewrite the body");
+        assert_eq!(notes[0].details.name, "Disposable fixtures");
+        assert_eq!(notes[0].details.version, 2);
+        // Malformed model replies fall back to a reviewable plan, not writes.
+        mock.push(c6_testkit::Reply::Text("not JSON".into()));
+        let fallback = propose(st, realm, true).await.unwrap();
+        let manifest: String = sqlx::query_scalar("SELECT manifest FROM memory_reviews WHERE id=?")
+            .bind(fallback["batch"].as_str().unwrap())
+            .fetch_one(&st.store.pool)
+            .await
+            .unwrap();
+        assert!(manifest.contains("Fallback classification"));
+        assert_eq!(list(st, &caller).await.unwrap(), notes);
+        head.shutdown().await.unwrap();
+    }
+
     #[test]
     fn malformed_classification_and_protected_notes() {
         let mut m = api::Memory { id: "a".into(), text: "Merged abc1234".into(), ..Default::default() };

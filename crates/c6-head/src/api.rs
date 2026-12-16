@@ -2609,12 +2609,20 @@ async fn get_memory_settings(
     State(st): State<Arc<HeadState>>,
     Extension(caller): Extension<Caller>,
 ) -> ApiResult<Json<crate::memory::Settings>> {
-    Ok(Json(crate::memory::Settings::load(&st, &caller.realm_for_new(None)?).await?))
+    let asked = crate::store::SETTINGS_REALM.try_with(Clone::clone).ok();
+    Ok(Json(crate::memory::Settings::load(&st, &caller.realm_for_new(asked.as_deref())?).await?))
 }
 
-async fn set_memory_settings(State(st): State<Arc<HeadState>>, Json(s): Json<crate::memory::Settings>) -> ApiResult<StatusCode> {
+async fn set_memory_settings(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Json(s): Json<crate::memory::Settings>,
+) -> ApiResult<StatusCode> {
     s.check()?;
-    st.store.set_setting("memory", &serde_json::to_string(&s).map_err(anyhow::Error::from)?).await?;
+    let asked = crate::store::SETTINGS_REALM.try_with(Clone::clone).ok();
+    let realm = caller.realm_for_new(asked.as_deref())?;
+    let text = serde_json::to_string(&s).map_err(anyhow::Error::from)?;
+    crate::store::SETTINGS_REALM.scope(realm, st.store.set_setting("memory", &text)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

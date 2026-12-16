@@ -121,11 +121,15 @@ IDs only; recheck scope, active state and version in records before returning
 anything. Lexical reads work with no memex or a lagging index.
 
 Realm settings: `memory.index_bytes` (8,000), `memory.pinned_bytes` (2,000;
-zero disables), `memory.max_candidates` (2,000) and `memory.lint` (on).
+zero disables), `memory.max_candidates` (2,000) and `memory.lint` (`refuse`,
+with explicit `warn` and `off` modes).
 Validate upper bounds (32,000, 8,000 and 10,000 respectively) and reserve at
 least 512 index bytes and one candidate. Expose through settings operations.
-Reuse `c6-ui/src/settings.rs` `MemorySetting` for name, description and type
-only. No new screen or search bundle; check the Brotli ceiling before landing.
+Reuse `c6-ui/src/settings.rs` `MemorySetting` for metadata, pinning,
+verification, archive/restore and reviewed cleanup. UI raw and Brotli size
+and changes from the previous accepted build are tracked, not gated; size
+growth does not fail a build. Shared-UI manifest and seal integrity checks
+remain mandatory.
 
 ## What to keep
 

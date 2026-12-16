@@ -102,6 +102,7 @@ jobs:
         with:
           key: ui-${{ env.UI_CARGO_PROFILE }}
       - name: Read previous accepted UI for size reporting (best effort)
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

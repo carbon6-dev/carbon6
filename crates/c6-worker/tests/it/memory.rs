@@ -49,12 +49,15 @@ async fn memory_carries_across_sessions() {
     };
     assert_eq!(note(json!({"text": "", "scope": ""})).await.status(), reqwest::StatusCode::BAD_REQUEST);
     note(json!({"text": "The user likes short answers.", "scope": ""})).await;
-    note(json!({"text": "Acme's staging is at staging.acme.test.", "scope": "client:acme"})).await;
+    let staging: serde_json::Value =
+        note(json!({"text": "Acme's staging is at staging.acme.test.", "scope": "client:acme"})).await.json().await.unwrap();
     let py: serde_json::Value = note(json!({"text": "Use uv for Python.", "scope": "python"})).await.json().await.unwrap();
     let py_id = py["id"].as_str().unwrap().to_owned();
 
     let wid = worker.identity.meta.worker_id.0;
     mock.push(Reply::ToolCalls(vec![
+        ("memory_read".into(), json!({"id":staging["id"]}).to_string()),
+        ("memory_search".into(), json!({"q":"staging"}).to_string()),
         ("remember".into(), r#"{"name":"Database","description":"Where the database listens","text":"Acme's database listens on port 5433.","scope":"client:acme"}"#.into()),
         ("forget".into(), format!(r#"{{"id":"{py_id}","version":1}}"#)),
     ]));
@@ -70,6 +73,11 @@ async fn memory_carries_across_sessions() {
     let system = mock.requests()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
     assert!(system.contains("# Memory") && system.contains("Acme's staging"), "{system}");
     assert!(system.contains("The user likes short answers.") && !system.contains("Use uv"), "{system}");
+    let requests = mock.requests();
+    let tool_results: Vec<_> = requests[1]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(tool_results.len(), 4);
+    assert!(tool_results[0].to_string().contains("staging.acme.test"));
+    assert!(tool_results[1].to_string().contains(staging["id"].as_str().unwrap()));
 
     // The agent's changes reach the head.
     let notes: serde_json::Value = eventually("notes updated", async || {

@@ -12162,6 +12162,27 @@ mod route_tool_tests {
     }
 
     #[tokio::test]
+    async fn memory_index_template_only_advertises_installed_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        for names in [vec!["Read"], vec!["memory_read", "memory_search"], vec!["remember", "forget"]] {
+            let spec = CreateSession {
+                tools: names.iter().map(|s| (*s).into()).collect(),
+                memories_json: serde_json::json!({"template":"Custom {{tools}} {{index}} {{pinned}}", "index":"[note] Fixture reference\n",
+                    "pinned":"", "eligible":1, "more":0})
+                .to_string(),
+                ..spec()
+            };
+            let built = build_tools(&spec, dir.path(), ToolProfile::Generic, &[], &[]).await;
+            let prompt = memory_section(&spec, &[], &built.tools);
+            assert!(prompt.contains("Custom") && prompt.contains("Fixture reference"));
+            for name in ["memory_read", "memory_search", "remember", "forget"] {
+                assert_eq!(prompt.contains(name), names.contains(&name), "{names:?}: {prompt}");
+            }
+            assert_eq!(prompt.contains("Search disabled"), !names.contains(&"memory_search"));
+        }
+    }
+
+    #[tokio::test]
     async fn tool_lists_filter_tool_guidance_in_a_real_memex_brief() {
         let dir = tempfile::tempdir().unwrap();
         let head = c6_head::start(c6_head::HeadConfig {

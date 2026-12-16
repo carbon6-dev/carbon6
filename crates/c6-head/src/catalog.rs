@@ -165,6 +165,7 @@ pub fn scope(name: &str) -> Option<Scope> {
         "settings.web_search.",
         "settings.decision_clarity.",
         "settings.decision_backfill.",
+        "settings.memory.",
         "settings.brief.",
         "settings.assistant.",
         "settings.own.",
@@ -1000,11 +1001,6 @@ pub fn list_schema(key: &str) -> Option<Value> {
         "work" => schema::<api::work::WorkFields>(),
         "projects" => schema::<api::projects::ProjectFields>(),
         "deck_themes" => schema::<api::slides::DeckTheme>(),
-        "memory" => json!({"type": "object", "required": ["text"], "properties": {
-            "scope": {"type": "string", "description": "One label, or empty: every session"},
-            "text": {"type": "string", "maxLength": 2000},
-            "session_id": {"type": ["string", "null"], "description": "The session that wrote it"}
-        }}),
         _ => return None,
     })
 }

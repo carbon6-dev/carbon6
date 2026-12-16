@@ -277,6 +277,53 @@ pub(crate) async fn session_call(st: &HeadState, row: &SessionRow, op: &str, p: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn index_caps_do_not_hide_eligible_notes_from_paginated_retrieval() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let session = st.store.session("session").await.unwrap().unwrap();
+        let mut tx = st.store.pool.begin().await.unwrap();
+        for i in 0..181 {
+            let scope = if i < 150 { "repo:other" } else { "repo:notes" };
+            let fields = json!({"name":format!("Reference {i:03}"),"description":"Where to read the synthetic reference",
+                "type":"reference","text":format!("Synthetic body {i}"),"scope":scope});
+            sqlx::query("INSERT INTO records(id,realm,collection,fields,created_by,updated_by,created_at,updated_at) VALUES(?,'home','memory',?,'you','you',1,1)")
+                .bind(format!("page-{i:03}")).bind(fields.to_string()).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let settings = Settings { max_candidates: 2, index_bytes: 512, ..Default::default() };
+        crate::store::SETTINGS_REALM
+            .scope("home".to_owned(), st.store.set_setting("memory", &serde_json::to_string(&settings).unwrap()))
+            .await
+            .unwrap();
+        crate::prompts::set(st, "session.memory", "Custom memory {{index}} {{tools}}").await.unwrap();
+        let index: Value = serde_json::from_str(&index(st, &session, None, None).await).unwrap();
+        assert_eq!(index["eligible"], 31);
+        assert_eq!(index["more"], 29);
+        assert_eq!(index["template"], "Custom memory {{index}} {{tools}}");
+        assert!(!index["index"].as_str().unwrap().contains("Synthetic body"));
+        let mut ids = BTreeSet::new();
+        let mut p = json!({"q":"synthetic"});
+        loop {
+            let page = session_call(st, &session, "search", &p).await.unwrap();
+            for note in page["notes"].as_array().unwrap() {
+                assert_eq!(note["scope"], "repo:notes");
+                assert!(ids.insert(note["id"].as_str().unwrap().to_owned()), "no duplicated page entries");
+            }
+            if page["next_cursor"].is_null() {
+                break;
+            }
+            p["cursor"] = page["next_cursor"].clone();
+        }
+        assert_eq!(ids.len(), 31, "all eligible notes remain discoverable beyond the index cap");
+        assert!(session_call(st, &session, "read", &json!({"id":"page-000"})).await.is_err());
+        let read = session_call(st, &session, "read", &json!({"name":"Reference 180"})).await.unwrap();
+        assert_eq!(read["text"], "Synthetic body 180");
+        assert!(mock.requests().is_empty());
+        head.shutdown().await.unwrap();
+    }
+
     #[test]
     fn eligible_before_caps_and_rank() {
         let ctx = Context { labels: vec!["project:forged".into()], terms: words("CI"), ..Default::default() };
