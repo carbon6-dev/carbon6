@@ -1,3 +1,4 @@
+-- Versioned principles follow the passive obligations projection.
 CREATE TABLE principles (
  realm TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL,
  scope TEXT NOT NULL, scope_ref TEXT NOT NULL, payload TEXT NOT NULL,

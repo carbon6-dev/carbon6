@@ -1,3 +1,4 @@
+-- Shadow counts and explicitly opted-in correction drafts.
 CREATE TABLE principle_turns (
  realm TEXT NOT NULL, session TEXT NOT NULL, seq INTEGER NOT NULL, pending TEXT,
  drift_at INTEGER, drift_seq INTEGER, drift_text TEXT, PRIMARY KEY(realm,session)

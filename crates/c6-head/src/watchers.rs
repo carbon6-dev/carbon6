@@ -1477,11 +1477,31 @@ pub async fn decided(st: &HeadState, d: &api::Decision, option: Option<&str>) ->
         }
         (Some("directive"), Some("From now on")) => {
             let directive = c["directive"].as_str().unwrap_or("").to_owned();
-            let source = c["watched"].as_str().ok_or_else(|| crate::bad_request("missing directive source"))?;
-            let proposal = serde_json::from_value(json!({"scope":"session","scope_ref":source,"statement":directive,
-                "evidence_refs":[format!("decision:{}",d.id)]}))?;
-            let card = crate::principles::propose(st, &realm, proposal, "watcher").await?;
-            set_done(st, finding, "proposed", &format!("decision:{}", card.id)).await;
+            // This landing is non-cutover: existing watcher answers retain
+            // their memory/check behavior, independently of correction drafts.
+            let scope = c["scope"].as_str().unwrap_or("").to_owned();
+            let m = crate::memory::put_as(
+                st,
+                api::Memory { scope: scope.clone(), text: directive.clone(), enforced_by: "review".into(), ..Default::default() },
+                &realm,
+                "you",
+            )
+            .await?;
+            if c["checkable"].as_bool() == Some(true)
+                && let Some(source) = c["watched"].as_str()
+            {
+                crate::decisions::task_card(
+                    st,
+                    source,
+                    "task_propose",
+                    &json!({"title": format!("Add a check for: {}", directive.chars().take(80).collect::<String>()),
+                            "why": "A standard you set; a mechanical check is cheaper and surer than review.",
+                            "prompt": format!("Add a mechanical check (a lint rule, a test or a CI step) that enforces this standard across the codebase, and fix what it finds: {directive}")}),
+                )
+                .await?;
+            }
+            done = "standard".into();
+            set_done(st, finding, &done, &format!("memory:{}", m.id)).await;
             return Ok(());
         }
         // `Allow` remains accepted for already-open cards using the old label.
@@ -2053,6 +2073,28 @@ pub fn spawn(st: std::sync::Arc<HeadState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn from_now_on_retains_legacy_memory_and_check_card() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let realm = crate::realms::HOME;
+        let mut d = legacy_review(
+            json!({"what":"directive","directive":"Document public APIs.","scope":"repo:notes","checkable":true,"watched":"session"}),
+            &["Audit now", "From now on"],
+        );
+        d.realm = realm.into();
+        decided(st, &d, Some("From now on")).await.unwrap();
+        let notes = crate::memory::list(st, &crate::realms::Caller::in_realm(realm)).await.unwrap();
+        assert!(notes.iter().any(|m| m.text == "Document public APIs." && m.enforced_by == "review"));
+        let cards: Vec<(String, String)> = sqlx::query_as("SELECT kind,title FROM decisions").fetch_all(&st.store.pool).await.unwrap();
+        assert!(cards.iter().any(|(kind, title)| kind == "task" && title.contains("Add a check for:")));
+        assert!(!cards.iter().any(|(kind, _)| kind == "principle_proposal"));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM principles").fetch_one(&st.store.pool).await.unwrap();
+        assert_eq!(count, 0);
+        assert!(mock.requests().is_empty());
+        head.shutdown().await.unwrap();
+    }
 
     fn legacy_review(context: Value, labels: &[&str]) -> api::Decision {
         api::Decision {

@@ -61,7 +61,8 @@ pub(crate) async fn settings(st: &HeadState, realm: &str) -> anyhow::Result<Sett
     Ok(st.store.setting_for("principles", realm).await?.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default())
 }
 pub(crate) async fn get(State(st): State<Arc<HeadState>>, Extension(c): Extension<Caller>) -> ApiResult<Json<Settings>> {
-    Ok(Json(settings(&st, &c.realm_for_new(None)?).await?))
+    let asked = crate::store::SETTINGS_REALM.try_with(Clone::clone).ok();
+    Ok(Json(settings(&st, &c.realm_for_new(asked.as_deref())?).await?))
 }
 pub(crate) async fn put(
     State(st): State<Arc<HeadState>>,
@@ -71,7 +72,8 @@ pub(crate) async fn put(
     if !c.human_origin(st.auth.required) {
         return Err(crate::forbidden("only the user can enable detection").into());
     }
-    let realm = c.realm_for_new(None)?;
+    let asked = crate::store::SETTINGS_REALM.try_with(Clone::clone).ok();
+    let realm = c.realm_for_new(asked.as_deref())?;
     for id in s.enabled_projects.iter().chain(s.overrides.keys()).chain(s.product_project.iter()) {
         if !crate::projects::load(&st, id).await?.is_some_and(|p| p.realm == realm) {
             return Err(crate::not_found("no such project").into());
@@ -81,7 +83,7 @@ pub(crate) async fn put(
     if text.len() > 65536 || !(1..=365).contains(&s.drift_days) || !(0..=100).contains(&s.fallback_per_hour) {
         return Err(crate::bad_request("invalid correction limits").into());
     }
-    st.store.set_setting("principles", &text).await?;
+    crate::store::SETTINGS_REALM.scope(realm, st.store.set_setting("principles", &text)).await?;
     Ok(Json(s))
 }
 
@@ -161,6 +163,7 @@ pub(crate) async fn observe(st: &HeadState, id: &str, events: &[SessionEvent]) -
                 } else if matches(&t, &phrases.drift, false)
                     && let Some((old, at, prior)) = drift.replace((seq, now, body.clone()))
                     && now - at <= cfg.drift_days * 86400000
+                    && (!enabled || !prior.is_empty())
                 {
                     ("drift", vec![old, seq], json!([prior, body]))
                 } else {
@@ -176,6 +179,10 @@ pub(crate) async fn observe(st: &HeadState, id: &str, events: &[SessionEvent]) -
                     continue;
                 };
                 let Some(h) = pending.take() else { continue };
+                // An opt-in must not promote an exchange observed in shadow mode.
+                if enabled && h["text"].as_str().is_none_or(str::is_empty) {
+                    continue;
+                }
                 let Some(reply) = plain(t) else { continue };
                 if h["project"] != json!(pid) {
                     continue;
@@ -235,21 +242,44 @@ pub(crate) async fn observe(st: &HeadState, id: &str, events: &[SessionEvent]) -
     Ok(())
 }
 
-pub(crate) async fn reversal(db: &mut sqlx::SqliteConnection, d: &c6_api::Decision, answer: &Value, now: i64) -> anyhow::Result<()> {
+// Resolve settings and authoritative membership before the caller takes its
+// write transaction. Never acquire another pool lease inside that transaction.
+pub(crate) async fn reversal_project(st: &HeadState, d: &c6_api::Decision) -> anyhow::Result<Option<String>> {
+    let source = d.context["session"].as_str().or_else(|| d.source.strip_prefix("session:")).unwrap_or_default();
+    let pid = match st.store.session(source).await? {
+        Some(s) if s.realm == d.realm && !s.incognito => project(st, source).await?,
+        Some(_) => return Ok(None),
+        None => d.context["project"].as_str().map(str::to_owned),
+    };
+    let cfg = settings(st, &d.realm).await?;
+    let Some(pid) = pid.filter(|p| cfg.enabled_projects.contains(p)) else { return Ok(None) };
+    Ok(crate::projects::load(st, &pid).await?.filter(|p| p.realm == d.realm).map(|_| pid))
+}
+
+pub(crate) async fn reversal(
+    db: &mut sqlx::SqliteConnection,
+    d: &c6_api::Decision,
+    answer: &Value,
+    now: i64,
+    enabled_project: Option<&str>,
+) -> anyhow::Result<()> {
     let source = d.context["session"].as_str().or_else(|| d.source.strip_prefix("session:")).unwrap_or_default();
     let key = format!("decision:{}:{}", d.id, d.updated_at);
-    let evidence =
-        json!({"session":source,"project":d.context["project"],"trigger":"reversal","old":d.answer,"new":answer,"event_refs":[key]});
+    let evidence = json!({"session":source,"project":enabled_project,"trigger":"reversal","old":d.answer,"new":answer,"event_refs":[key]});
     if evidence.to_string().len() <= 8192 {
-        sqlx::query("INSERT OR IGNORE INTO principle_candidates(realm,source,event_key,trigger,evidence,project,at,status) VALUES(?,?,?,'reversal',?,?,?,'queued')")
-            .bind(&d.realm).bind(source).bind(key).bind(evidence.to_string()).bind(d.context["project"].as_str()).bind(now).execute(db).await?;
+        sqlx::query("INSERT OR IGNORE INTO principle_candidates(realm,source,event_key,trigger,evidence,project,at,status) VALUES(?,?,?,'reversal',?,?,?,?)")
+            .bind(&d.realm).bind(source).bind(key).bind(enabled_project.map(|_| evidence.to_string()))
+            .bind(enabled_project).bind(now).bind(if enabled_project.is_some() { "queued" } else { "shadow" }).execute(db).await?;
     }
     Ok(())
 }
 
 async fn process(st: &HeadState, realm: &str, source: &str, mut evidence: Value) -> anyhow::Result<(&'static str, Option<i64>)> {
     let cfg = settings(st, realm).await?;
-    let session = st.store.session(source).await?.filter(|s| s.realm == realm && !s.incognito);
+    let session = st.store.session(source).await?;
+    if session.as_ref().is_some_and(|s| s.realm != realm || s.incognito) {
+        return Ok(("stale", None));
+    }
     let pid = if session.is_some() { project(st, source).await? } else { evidence["project"].as_str().map(str::to_owned) };
     let Some(pid) = pid.filter(|id| cfg.enabled_projects.contains(id)) else { return Ok(("shadow", None)) };
     let Some(project) = crate::projects::load(st, &pid).await?.filter(|p| p.realm == realm) else { return Ok(("stale", None)) };
@@ -346,6 +376,166 @@ pub(crate) fn spawn(st: Arc<HeadState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn user(seq: u64, text: &str, human_origin: bool) -> SessionEvent {
+        SessionEvent {
+            seq,
+            kind: Some(Kind::User(c6_proto::UserMessage { text: text.into(), human_origin, ..Default::default() })),
+            ..Default::default()
+        }
+    }
+
+    fn assistant(seq: u64, text: &str) -> SessionEvent {
+        SessionEvent {
+            seq,
+            kind: Some(Kind::Assistant(c6_proto::AssistantMessage {
+                blocks: vec![c6_proto::ContentBlock { block: Some(Block::Text(text.into())), ..Default::default() }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    async fn enable(st: &HeadState, pid: &str) {
+        let cfg = Settings { enabled_projects: vec![pid.into()], ..Default::default() };
+        let text = serde_json::to_string(&cfg).unwrap();
+        crate::store::SETTINGS_REALM.scope(crate::realms::HOME.into(), st.store.set_setting("principles", &text)).await.unwrap();
+    }
+
+    async fn fixture_project(st: &HeadState) -> String {
+        let caller = Caller::in_realm(crate::realms::HOME);
+        let p = crate::projects::create(
+            st,
+            &caller,
+            &c6_api::projects::ProjectNew { title: "Synthetic project".into(), ..Default::default() },
+            "you",
+        )
+        .await
+        .unwrap();
+        crate::projects::add_session(st, &p.id, "session", "you").await.unwrap();
+        p.id
+    }
+
+    #[tokio::test]
+    async fn shadow_exchanges_and_reversals_never_become_drafts_after_opt_in() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let realm = crate::realms::HOME;
+        let pid = fixture_project(st).await;
+        let cfg = settings(st, realm).await.unwrap();
+        assert!(cfg.enabled_projects.is_empty());
+        assert!(!cfg.fallback);
+        let before = st.notifier.sent_count();
+        let events = [user(1, "Keep the API stable.", true), assistant(2, "You're right, I will.")];
+        observe(st, "session", &events).await.unwrap();
+        observe(st, "session", &events).await.unwrap();
+        observe(st, "session", &[user(3, "Yes, and document it.", false), assistant(4, "Agreed.")]).await.unwrap();
+        observe(st, "session", &[user(5, "\"Yes, and document it.\"", true), assistant(6, "Agreed.")]).await.unwrap();
+        let d = c6_api::Decision { id: 42, realm: realm.into(), context: json!({"session":"session","project":pid}), ..Default::default() };
+        assert!(reversal_project(st, &d).await.unwrap().is_none());
+        let mut tx = st.store.pool.begin().await.unwrap();
+        reversal(&mut tx, &d, &json!({"option":"No"}), 1, None).await.unwrap();
+        tx.commit().await.unwrap();
+        // A user turn seen while off must not be upgraded by a later assistant turn.
+        observe(st, "session", &[user(7, "Keep it stable.", true)]).await.unwrap();
+        enable(st, &pid).await;
+        observe(st, "session", &[assistant(8, "Agreed.")]).await.unwrap();
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT status,evidence FROM principle_candidates ORDER BY event_key").fetch_all(&st.store.pool).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r == &("shadow".into(), None)));
+        assert!(!drain(st).await.unwrap());
+        assert!(mock.requests().is_empty());
+        assert_eq!(st.notifier.sent_count(), before);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM decisions").fetch_one(&st.store.pool).await.unwrap();
+        assert_eq!(count, 0);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opted_in_project_drafts_only_proposals_and_rechecks_opt_out_and_incognito() {
+        let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let realm = crate::realms::HOME;
+        let pid = fixture_project(st).await;
+        sqlx::query("UPDATE sessions SET connection_id='api',model='mock' WHERE id='session'").execute(&st.store.pool).await.unwrap();
+        let evidence = json!({"session":"session","project":pid,"trigger":"concession","exchange":["Keep it stable.","Agreed."],"event_refs":["event:session:1","event:session:2"]});
+        assert_eq!(process(st, realm, "session", evidence.clone()).await.unwrap(), ("shadow", None));
+        enable(st, &pid).await;
+        mock.push(c6_testkit::Reply::Text(json!({"scope":"project","scope_ref":pid,"statement":"Keep public APIs stable."}).to_string()));
+        let (status, card) = process(st, realm, "session", evidence.clone()).await.unwrap();
+        assert_eq!(status, "proposed");
+        let card = crate::decisions::get(st, card.unwrap()).await.unwrap().unwrap();
+        assert_eq!(card.state, "open");
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM principles WHERE card=?").bind(card.id).fetch_one(&st.store.pool).await.unwrap();
+        assert_eq!(state, "proposed");
+        let project = crate::projects::load(st, &pid).await.unwrap().unwrap();
+        assert!(project.fields.contract_history.is_empty());
+        assert_eq!(mock.requests().len(), 1);
+        mock.push(c6_testkit::Reply::Text(
+            json!({"scope":"all_agents","scope_ref":realm,"statement":"Never accept model-created global rules."}).to_string(),
+        ));
+        assert_eq!(process(st, realm, "session", evidence.clone()).await.unwrap(), ("invalid", None));
+        let count = mock.requests().len();
+        let mut fallback = evidence.clone();
+        fallback["trigger"] = json!("fallback");
+        assert_eq!(process(st, realm, "session", fallback).await.unwrap(), ("disabled", None));
+        let mut private = st.store.session("session").await.unwrap().unwrap();
+        private.incognito = true;
+        st.store.incognito.insert(private);
+        assert_eq!(process(st, realm, "session", evidence.clone()).await.unwrap(), ("stale", None));
+        observe(st, "session", &[user(10, "Yes, and document it.", true)]).await.unwrap();
+        let turns: i64 = sqlx::query_scalar("SELECT count(*) FROM principle_turns").fetch_one(&st.store.pool).await.unwrap();
+        assert_eq!(turns, 0);
+        crate::store::SETTINGS_REALM.scope(realm.into(), st.store.set_setting("principles", "{}")).await.unwrap();
+        assert_eq!(process(st, realm, "session", evidence).await.unwrap(), ("stale", None));
+        assert_eq!(mock.requests().len(), count);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn detection_settings_http_require_a_human_and_write_only_the_selected_realm() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pid = fixture_project(st).await;
+        let url = format!("http://{}/api/v1", head.ui_addrs[0]);
+        let cfg = json!({"enabled_projects":[pid]});
+        let token = st.store.create_api_token("synthetic", Some(crate::realms::HOME)).await.unwrap().token.unwrap();
+        let denied = st.http.put(format!("{url}/settings/principles")).bearer_auth(&token).json(&cfg).send().await.unwrap();
+        assert_eq!(denied.status(), axum::http::StatusCode::FORBIDDEN);
+        let link = st.store.create_login_link().await.unwrap();
+        let login = st.http.post(format!("{url}/auth/link")).json(&json!({"token":link})).send().await.unwrap();
+        assert_eq!(login.status(), axum::http::StatusCode::NO_CONTENT);
+        let cookie = login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        let updated = st
+            .http
+            .put(format!("{url}/settings/principles"))
+            .header("cookie", cookie)
+            .header("x-c6-realm", crate::realms::HOME)
+            .json(&cfg)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), axum::http::StatusCode::OK);
+        assert_eq!(settings(st, crate::realms::HOME).await.unwrap().enabled_projects, vec![pid]);
+        assert!(settings(st, crate::realms::ROOT).await.unwrap().enabled_projects.is_empty());
+        assert!(settings(st, crate::realms::COMMONS).await.unwrap().enabled_projects.is_empty());
+        let response = st.http.get(format!("{url}/settings/principles?realm=home")).header("cookie", cookie).send().await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap()["enabled_projects"], cfg["enabled_projects"]);
+        let cross = st
+            .http
+            .put(format!("{url}/settings/principles?realm=commons"))
+            .header("cookie", cookie)
+            .header("x-c6-realm", crate::realms::HOME)
+            .json(&cfg)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross.status(), axum::http::StatusCode::FORBIDDEN);
+        head.shutdown().await.unwrap();
+    }
     #[test]
     fn literal_openings_and_boundaries() {
         let p = Phrases::default();

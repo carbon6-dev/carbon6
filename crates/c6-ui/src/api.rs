@@ -2232,6 +2232,14 @@ pub fn project_lines(id: String) -> LocalBoxFuture<'static, Result<c6_api::lines
     get_json(format!("/api/v1/projects/{}/lines", enc(&id)))
 }
 
+pub fn project_principles(id: String) -> LocalBoxFuture<'static, Result<Vec<serde_json::Value>, String>> {
+    get_json(format!("/api/v1/projects/{}/principles", enc(&id)))
+}
+
+pub async fn propose_principle(proposal: &c6_api::principles::Proposal) -> Result<c6_api::Decision, String> {
+    send_json(Request::post("/api/v1/principles/propose"), proposal).await
+}
+
 use c6_api::topology::{Batch, Topology};
 
 fn topology_url(realm: &str, path: &str) -> String {

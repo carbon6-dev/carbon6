@@ -599,6 +599,7 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
         && !reference.starts_with("contract:")
         && !reference.starts_with("line:")
         && !reference.starts_with("topology:")
+        && !reference.starts_with("principle:")
         && !reference.starts_with("settings-proposal:");
     st.notifier.send(crate::notify::Note {
         event: "decision",
@@ -1272,9 +1273,11 @@ async fn record_with_reversal(
     principle: Option<(&api::Decision, &api::DecisionAnswer)>,
 ) -> anyhow::Result<()> {
     let now = now_ms();
+    let reversal_project =
+        if let Some((d, _)) = principle.filter(|_| reversed) { crate::corrections::reversal_project(st, d).await? } else { None };
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
     if let Some((d, _)) = principle.filter(|_| reversed) {
-        crate::corrections::reversal(&mut tx, d, answer, now).await?;
+        crate::corrections::reversal(&mut tx, d, answer, now, reversal_project.as_deref()).await?;
     }
     let principle = principle.filter(|(d, _)| d.kind == "principle_proposal");
     if let Some((d, a)) = principle {
@@ -2748,6 +2751,13 @@ mod tests {
         assert!(final_answer.answered_at.is_some());
         assert_eq!(reversal(final_answer.clone()), final_answer.answered_at);
         assert_eq!(stats(st, &user).await.unwrap()["reversed"], 1);
+        let candidate: (String, Option<String>) =
+            sqlx::query_as("SELECT status,evidence FROM principle_candidates WHERE realm=? AND trigger='reversal'")
+                .bind(realm)
+                .fetch_one(&st.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(candidate, ("shadow".into(), None), "default-off reversals must not retain draftable evidence");
         head.shutdown().await.unwrap();
     }
 

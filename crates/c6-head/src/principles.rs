@@ -90,7 +90,7 @@ pub(crate) async fn propose(st: &HeadState, realm: &str, p: Proposal, source: &s
     let mut key = p.clone();
     key.evidence_refs.clear();
     use sha2::{Digest, Sha256};
-    let reference = format!("principle:{:x}", Sha256::digest(serde_json::to_vec(&key)?));
+    let reference = format!("principle:{}", hex::encode(Sha256::digest(serde_json::to_vec(&key)?)));
     let d = DecisionIn {
         kind: "principle_proposal".into(),
         title: format!("{} principle for {} {}?", p.action, p.scope, p.scope_ref),

@@ -3100,6 +3100,74 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn obligation_upgrade_pages_legacy_rows_without_dispatch_or_source_changes() {
+        use prost::Message;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
+            .await
+            .unwrap();
+        let old = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(MIGRATOR.iter().filter(|m| m.version <= 95).cloned().collect()),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        old.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm) VALUES('legacy','offline','Legacy','','c','m','idle',1,1,'home')")
+            .execute(&pool).await.unwrap();
+        for n in 0..130 {
+            let id = format!("input-{n}");
+            let data = c6_proto::SessionCommand {
+                command_id: id.clone(),
+                session_id: "legacy".into(),
+                kind: Some(c6_proto::session_command::Kind::Input(Default::default())),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            sqlx::query("INSERT INTO commands(id,session_id,worker_id,data,text,created_at,state) VALUES(?,'legacy','offline',?,'Synthetic input',1,?)")
+                .bind(id).bind(data).bind(if n % 2 == 0 { "held" } else { "pending" }).execute(&pool).await.unwrap();
+        }
+        for n in 0..70 {
+            sqlx::query("INSERT INTO remote_delegations(command_id,child_id,parent_id,call_id,created_at) VALUES(?,?,'legacy','call',1)")
+                .bind(format!("delegation-{n}"))
+                .bind(format!("child-{n}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO decisions(kind,title,source,created_at,updated_at,realm,state) VALUES('question','Synthetic ruling','you',1,1,'home','open')")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let before: Vec<(String, Vec<u8>, String)> =
+            sqlx::query_as("SELECT id,data,state FROM commands ORDER BY seq").fetch_all(&pool).await.unwrap();
+        pool.close().await;
+        let store = Store::open(&path).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM obligations").fetch_one(store.pool()).await.unwrap();
+        assert_eq!(count, 270);
+        let after: Vec<(String, Vec<u8>, String)> =
+            sqlx::query_as("SELECT id,data,state FROM commands ORDER BY seq").fetch_all(store.pool()).await.unwrap();
+        assert_eq!(after, before);
+        assert!(crate::obligations::open_for_session(store.pool(), "commons", "legacy").await.unwrap().is_empty());
+        let active: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM obligations WHERE next_action_at IS NOT NULL OR import_grace_until IS NULL")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(active, 0);
+        let outbox: i64 = sqlx::query_scalar("SELECT count(*) FROM obligation_outbox").fetch_one(store.pool()).await.unwrap();
+        assert_eq!(outbox, 0);
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM obligations_backfill").fetch_one(store.pool()).await.unwrap();
+        assert_eq!(remaining, 0);
+        let identities: Vec<String> = sqlx::query_scalar("SELECT id FROM obligations ORDER BY id").fetch_all(store.pool()).await.unwrap();
+        store.pool().close().await;
+        let reopened = Store::open(&path).await.unwrap();
+        let again: Vec<String> = sqlx::query_scalar("SELECT id FROM obligations ORDER BY id").fetch_all(reopened.pool()).await.unwrap();
+        assert_eq!(again, identities);
+    }
+
+    #[tokio::test]
     async fn obligation_import_and_live_admission_agree_on_held_inputs() {
         use crate::obligations::{backfill, open_for_session};
         use prost::Message;

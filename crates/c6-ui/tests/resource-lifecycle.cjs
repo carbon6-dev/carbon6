@@ -16,7 +16,7 @@ const choose = (name, values, fallback = values) => {
 };
 const engines = choose('ENGINE', ['chromium', 'webkit', 'both'], ['both']).flatMap(e => e === 'both' ? ['chromium', 'webkit'] : [e]);
 const themes = choose('THEME', ['light', 'dark']);
-const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract']);
+const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles']);
 const layout = view => ({ tiles: [{ key: 2, columns: [{ key: 3, view }], cursor: 0,
   active: 3, used: 3, back: [], forward: [], stack: 0, minimized: false }], focus: 0, next: 4, full: false });
 const savedMessage = text => ({ id: 'saved-one', text, created_at: 1,
@@ -231,9 +231,35 @@ async function contract(f, state) {
   assert.equal(await card.count(), 1, 'handoff replaces the current owner rather than duplicating a card');
 }
 
+async function principles(f, state) {
+  f.phase = 'project principles opt-in and proposal';
+  const page = f.page, panel = page.locator('[data-project-principles]');
+  await panel.locator('summary').click();
+  await panel.getByText('Correction drafts: off (shadow counts only; no cards or notifications).', { exact: true }).waitFor();
+  assert.equal(state.principleWrites.length, 0, 'opening the panel changes no policy');
+  await panel.getByRole('button', { name: 'Enable correction drafts for this project', exact: true }).click();
+  await panel.getByText('Correction drafts: on for this project.', { exact: true }).waitFor();
+  assert.deepEqual(state.principleSettings.enabled_projects, ['other-project', 'widget']);
+  assert.equal(state.principleSettings.fallback, false);
+  await panel.getByRole('button', { name: 'Turn correction drafts off', exact: true }).click();
+  await panel.getByText('Correction drafts: off (shadow counts only; no cards or notifications).', { exact: true }).waitFor();
+  assert.deepEqual(state.principleSettings.enabled_projects, ['other-project']);
+  await panel.getByRole('textbox', { name: 'Proposed project principle' }).fill('Document public interfaces.');
+  await panel.getByRole('button', { name: 'Propose principle', exact: true }).click();
+  await panel.getByRole('link', { name: 'Review proposed principle', exact: true }).waitFor();
+  assert.equal(state.principleWrites.length, 1);
+  assert.equal(state.principleWrites[0].expected_contract_version, 1);
+  assert.equal(state.principleWrites[0].scope_ref, 'widget');
+  await panel.getByText('Document public interfaces.', { exact: true }).waitFor();
+  await panel.getByText('proposed · v1', { exact: true }).waitFor();
+  assert.equal(state.contractWrites.length, 0, 'proposing a rule never accepts it or edits the contract');
+  await page.screenshot({ path: path.join(output, `${f.theme}-principles.png`), fullPage: true });
+}
+
 async function check(browser, origin, engine, theme, kind) {
   let f;
   const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
+    principleWrites: [], principleRows: [], principleSettings: { enabled_projects: ['other-project'], fallback: false },
     contractWrites: [], rejectContract: false, lineWrites: [], lineView: { columns: [], ledger: [] }, rejectLine: false,
     project: { id: 'widget', realm: 'home', version: 1, title: 'Widget project', status: 'active', state: 'quiet',
       labels: [], created_at: 1, updated_at: 1,
@@ -243,7 +269,8 @@ async function check(browser, origin, engine, theme, kind) {
   const directory = path.join(output, label);
   fs.mkdirSync(directory, { recursive: true });
   const isChat = kind === 'chat' || kind === 'stale';
-  const isContract = kind === 'contract';
+  const isPrinciples = kind === 'principles';
+  const isContract = kind === 'contract' || isPrinciples;
   console.log(`START ${label}`);
   try {
     await within(label, async () => {
@@ -253,6 +280,21 @@ async function check(browser, origin, engine, theme, kind) {
           ready: isChat ? 'input[placeholder="Filter conversations"]' : isContract ? 'details:has([aria-label="Project contract JSON"]) > summary' : '[role="switch"]',
           layout: layout(isChat ? { view: 'chat' } : isContract ? { view: 'projects', id: 'widget' } : { view: kind, id: '' }),
           setup: async ({ context }) => {
+            if (isPrinciples) {
+              await context.route('**/api/v1/settings/principles**', async route => {
+                assert.equal(new URL(route.request().url()).searchParams.get('realm'), 'home');
+                if (route.request().method() === 'PUT') state.principleSettings = route.request().postDataJSON();
+                await route.fulfill({ json: state.principleSettings });
+              });
+              await context.route('**/api/v1/principles/propose', async route => {
+                assert.equal(route.request().method(), 'POST');
+                const rule = route.request().postDataJSON();
+                state.principleWrites.push(rule);
+                state.principleRows.push({ id: 'synthetic-rule', version: 1, state: 'proposed', card: 42, rule });
+                await route.fulfill({ json: { id: 42, realm: 'home', kind: 'principle_proposal', title: 'Review principle',
+                  source: 'you', priority: 'normal', state: 'open', created_at: 1, updated_at: 1 } });
+              });
+            }
             if (isContract) await context.route('**/api/v1/projects/widget**', async route => {
               const request = route.request(), url = new URL(request.url());
               if (url.origin !== origin) return route.fallback();
@@ -260,6 +302,8 @@ async function check(browser, origin, engine, theme, kind) {
                 return route.fulfill({ json: state.project });
               if (url.pathname === '/api/v1/projects/widget/lines' && request.method() === 'GET')
                 return route.fulfill({ json: state.lineView });
+              if (url.pathname === '/api/v1/projects/widget/principles' && request.method() === 'GET')
+                return route.fulfill({ json: state.principleRows });
               if (['/api/v1/projects/widget/lines', '/api/v1/projects/widget/lines/owner'].includes(url.pathname)) {
                 assert.equal(request.method(), 'POST');
                 const input = request.postDataJSON();
@@ -322,6 +366,7 @@ async function check(browser, origin, engine, theme, kind) {
           },
         });
       if (isChat) await chat(f, state, kind === 'stale');
+      else if (isPrinciples) await principles(f, state);
       else if (isContract) await contract(f, state);
       else await closed(f, state, kind);
       assert.deepEqual(f.errors, [], 'no external traffic, UI crashes or runtime errors');
@@ -334,7 +379,7 @@ async function check(browser, origin, engine, theme, kind) {
     return false;
   } finally {
     fs.writeFileSync(path.join(directory, 'evidence.json'), JSON.stringify({ calls: state.calls,
-      saves: state.saves, closed: state.closed, contractWrites: state.contractWrites, phase: f?.phase,
+      saves: state.saves, closed: state.closed, contractWrites: state.contractWrites, principleWrites: state.principleWrites, phase: f?.phase,
       errors: f?.errors, console: f?.consoleMessages, requests: f?.requests,
       navigation: f?.navigation?.ledger, rawPageErrors: f?.navigation?.rawPageErrors }, null, 2));
     await f?.context.close();

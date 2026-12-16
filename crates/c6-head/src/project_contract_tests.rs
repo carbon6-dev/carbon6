@@ -39,6 +39,55 @@ async fn principle_requires_a_user_and_an_unchanged_contract() {
     assert_eq!(next.content.principles, history[1].content.principles);
 }
 
+#[tokio::test]
+async fn principle_revision_conflicts_dismissal_and_retirement_are_atomic() {
+    let (_dir, head, _mock, _) = routing_fixture().await;
+    let st = &head.state;
+    let pid = project(st).await;
+    let notes = crate::memory::list(st, &human()).await.unwrap();
+    let proposal = |statement: &str| {
+        serde_json::from_value::<c6_api::principles::Proposal>(json!({
+            "scope":"project","scope_ref":pid,"statement":statement
+        }))
+        .unwrap()
+    };
+    let confirm = DecisionAnswer { option: Some("Confirm".into()), ..Default::default() };
+    let first = crate::principles::propose(st, HOME, proposal("Keep APIs stable."), "api").await.unwrap();
+    crate::decisions::answer_as(st, first.id, &confirm, "web", Some(&human())).await.unwrap();
+    let history = contract::history(st, &pid, &human()).await.unwrap();
+    let original = history.last().unwrap().content.principles[0].clone();
+    let mut revision = proposal("Document compatibility guarantees.");
+    revision.action = "refine".into();
+    revision.reason = "Clarify the accepted rule.".into();
+    revision.previous = Some(original.clone());
+    revision.expected_contract_version = 1;
+    let a = crate::principles::propose(st, HOME, revision.clone(), "api").await.unwrap();
+    revision.statement = "Document all compatibility guarantees.".into();
+    let b = crate::principles::propose(st, HOME, revision, "api").await.unwrap();
+    crate::decisions::answer_as(st, a.id, &confirm, "web", Some(&human())).await.unwrap();
+    assert!(crate::decisions::answer_as(st, b.id, &confirm, "web", Some(&human())).await.is_err());
+    assert_eq!(crate::decisions::get(st, b.id).await.unwrap().unwrap().state, "open");
+    let current = contract::history(st, &pid, &human()).await.unwrap();
+    assert_eq!(current.len(), history.len() + 1);
+    let accepted = current.last().unwrap().content.principles[0].clone();
+    assert_eq!(accepted.id, original.id);
+    assert!(accepted.version > original.version);
+    let dismiss = DecisionAnswer { option: Some("Dismiss".into()), ..Default::default() };
+    crate::decisions::answer_as(st, b.id, &dismiss, "web", Some(&human())).await.unwrap();
+    assert_eq!(contract::history(st, &pid, &human()).await.unwrap().len(), current.len());
+    let mut retire = proposal("Document compatibility guarantees.");
+    retire.action = "retire".into();
+    retire.reason = "No longer applicable.".into();
+    retire.previous = Some(accepted);
+    retire.expected_contract_version = 2;
+    let card = crate::principles::propose(st, HOME, retire, "api").await.unwrap();
+    crate::decisions::answer_as(st, card.id, &confirm, "web", Some(&human())).await.unwrap();
+    let final_history = contract::history(st, &pid, &human()).await.unwrap();
+    assert!(final_history.last().unwrap().content.principles.is_empty());
+    assert_eq!(serde_json::to_value(crate::memory::list(st, &human()).await.unwrap()).unwrap(), serde_json::to_value(notes).unwrap());
+    head.shutdown().await.unwrap();
+}
+
 async fn project(st: &HeadState) -> String {
     crate::projects::create(st, &human(), &ProjectNew { title: "Widget".into(), ..Default::default() }, "you").await.unwrap().id
 }

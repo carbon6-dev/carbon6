@@ -510,7 +510,121 @@ fn ProjectContractPanels(project: ProjectItem) -> impl IntoView {
     });
     view! {
         <ContractEditor id=project.id.clone() history current changed />
+        <ProjectPrinciples id=project.id.clone() realm=project.realm.clone() current />
         <crate::topologies::ProjectDefaultTopology id=project.id realm=project.realm current changed />
+    }
+}
+
+fn correction_opt_in(mut settings: serde_json::Value, id: &str, on: bool) -> Result<serde_json::Value, String> {
+    let entries = settings
+        .get_mut("enabled_projects")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("Correction settings changed; reload before saving.")?;
+    entries.retain(|p| p.as_str() != Some(id));
+    if on {
+        entries.push(serde_json::json!(id));
+    }
+    Ok(settings)
+}
+
+#[component]
+fn ProjectPrinciples(id: String, realm: String, current: Signal<c6_api::project_contract::ProjectContract>) -> impl IntoView {
+    let id = StoredValue::new(id);
+    let realm = StoredValue::new(realm);
+    let tick = RwSignal::new(0u32);
+    crate::decisions::reload_quietly(tick);
+    let rules = crate::resources::local(move || {
+        tick.track();
+        api::project_principles(id.get_value())
+    });
+    let settings = crate::resources::local(move || {
+        tick.track();
+        api::get_setting_in("principles", realm.get_value())
+    });
+    let enabled = move || {
+        settings
+            .get()
+            .and_then(Result::ok)
+            .is_some_and(|s| s["enabled_projects"].as_array().is_some_and(|ids| ids.iter().any(|p| p.as_str() == Some(&id.get_value()))))
+    };
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let statement = RwSignal::new(String::new());
+    let card = RwSignal::new(None::<i64>);
+    let toggle = move |_| {
+        let on = !enabled();
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            // Merge into a fresh settings read so other projects and matchers survive.
+            let result = async {
+                let s = api::get_setting_in("principles", realm.get_value()).await?;
+                let s = correction_opt_in(s, &id.get_value(), on)?;
+                api::put_setting_in("principles", realm.get_value(), s).await
+            }
+            .await;
+            if let Err(e) = result {
+                error.set(Some(e));
+            }
+            busy.set(false);
+            tick.update(|t| *t += 1);
+        });
+    };
+    let propose = move |_| {
+        let text = statement.get_untracked().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let proposal = c6_api::principles::Proposal {
+            scope: "project".into(),
+            scope_ref: id.get_value(),
+            statement: text,
+            expected_contract_version: current.get_untracked().version,
+            severity: "advisory".into(),
+            action: "create".into(),
+            ..Default::default()
+        };
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match api::propose_principle(&proposal).await {
+                Ok(d) => {
+                    card.set(Some(d.id));
+                    statement.set(String::new());
+                    tick.update(|t| *t += 1);
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <details class="rounded-lg border border-zinc-200 p-3 text-sm dark:border-zinc-800" data-project-principles>
+            <summary class="cursor-pointer font-medium">"Principles and correction drafts"</summary>
+            <div class="mt-3 space-y-3">
+                <p class="text-muted">"Rules require your explicit acceptance. This first landing stores policy only: it does not send rules to agents, scan work or enforce deadlines. Existing memory remains authoritative."</p>
+                {move || error.get().map(|message| view! { <ErrorBox message /> })}
+                <p>{move || if enabled() { "Correction drafts: on for this project." } else { "Correction drafts: off (shadow counts only; no cards or notifications)." }}</p>
+                <button class=BUTTON_QUIET disabled=move || busy.get() || !matches!(settings.get(), Some(Ok(_))) on:click=toggle>
+                    {move || if enabled() { "Turn correction drafts off" } else { "Enable correction drafts for this project" }}
+                </button>
+                {move || settings.get().and_then(Result::err).map(|e| view! { <p role="alert">{e}</p> })}
+                <textarea class=INPUT aria-label="Proposed project principle" placeholder="A rule you want to review and accept"
+                    prop:value=move || statement.get() on:input=move |ev| statement.set(event_target_value(&ev)) />
+                <button class=BUTTON disabled=move || busy.get() || statement.get().trim().is_empty() on:click=propose>"Propose principle"</button>
+                {move || card.get().map(|id| view! { <Go to=View::Decision { id } class="text-violet-600 underline">"Review proposed principle"</Go> })}
+                {move || rules.get().and_then(Result::err).map(|e| view! { <p role="alert">{e}</p> })}
+                <For each=move || rules.get().and_then(Result::ok).unwrap_or_default()
+                    key=|r| format!("{}:{}", r["id"], r["version"]) children=move |r| {
+                        let title = r["rule"]["statement"].as_str().unwrap_or_default().to_owned();
+                        let status = format!("{} · v{}", r["state"].as_str().unwrap_or("unknown"), r["version"]);
+                        view! { <div class="rounded border border-zinc-200 p-2 dark:border-zinc-800">
+                            <p class="whitespace-pre-wrap">{title}</p><p class="text-muted">{status}</p>
+                            {r["card"].as_i64().map(|id| view! { <Go to=View::Decision { id } class="text-violet-600 underline">"Acceptance card"</Go> })}
+                        </div> }
+                    } />
+            </div>
+        </details>
     }
 }
 
@@ -689,6 +803,16 @@ fn LinesPanel(project: ProjectItem) -> impl IntoView {
 #[cfg(test)]
 mod contract_editor_tests {
     use super::contract_edit;
+
+    #[test]
+    fn correction_opt_in_preserves_other_projects_and_matchers() {
+        let settings = serde_json::json!({"enabled_projects":["other"],"fallback":false,"phrases":{"concession":["agreed"]}});
+        let on = super::correction_opt_in(settings.clone(), "this", true).unwrap();
+        assert_eq!(on["enabled_projects"], serde_json::json!(["other", "this"]));
+        assert_eq!(on["phrases"], settings["phrases"]);
+        assert_eq!(super::correction_opt_in(on, "this", false).unwrap(), settings);
+        assert!(super::correction_opt_in(serde_json::json!({}), "this", true).is_err());
+    }
 
     #[test]
     fn contract_editor_validates_json_and_keeps_the_base_version() {

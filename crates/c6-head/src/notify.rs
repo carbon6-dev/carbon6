@@ -47,20 +47,34 @@ pub struct Note {
 pub struct Notifier {
     tx: mpsc::UnboundedSender<Note>,
     rx: Mutex<Option<mpsc::UnboundedReceiver<Note>>>,
+    #[cfg(test)]
+    sent: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for Notifier {
     fn default() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        Self { tx, rx: Mutex::new(Some(rx)) }
+        Self {
+            tx,
+            rx: Mutex::new(Some(rx)),
+            #[cfg(test)]
+            sent: Default::default(),
+        }
     }
 }
 
 impl Notifier {
     pub fn send(&self, mut note: Note) {
+        #[cfg(test)]
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         note.title = api::citations::clean(&note.title).into_owned();
         note.message = api::citations::clean(&note.message).into_owned();
         let _ = self.tx.send(note);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sent_count(&self) -> usize {
+        self.sent.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
