@@ -582,7 +582,9 @@ pub async fn export(st: &HeadState, realm: &str, data: bool) -> anyhow::Result<a
         });
     }
     for m in crate::memory::list(st, &crate::realms::Caller::in_realm(realm)).await? {
-        p.contents.memory.push(json!({"scope": m.scope, "text": m.text}));
+        p.contents.memory.push(
+            json!({"scope": m.scope, "text": m.text, "name": m.details.name, "description": m.details.description, "type": m.details.kind}),
+        );
     }
     p.permissions.secrets =
         sqlx::query_scalar("SELECT name FROM secrets WHERE realm = ? ORDER BY name").bind(realm).fetch_all(&st.store.pool).await?;
@@ -634,7 +636,13 @@ fn normalize(p: &api::AppPackage) -> api::AppPackage {
         };
     }
     for m in &mut c.memory {
-        *m = json!({"scope": m["scope"].as_str().unwrap_or(""), "text": m["text"].as_str().unwrap_or("")});
+        let mut note = json!({"scope": m["scope"].as_str().unwrap_or(""), "text": m["text"].as_str().unwrap_or("")});
+        for key in ["name", "description", "type"] {
+            if m[key].is_string() {
+                note[key] = m[key].clone();
+            }
+        }
+        *m = note;
     }
     for (key, entries) in &mut c.lists {
         for e in entries.iter_mut() {

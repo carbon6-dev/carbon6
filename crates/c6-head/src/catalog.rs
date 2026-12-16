@@ -962,6 +962,7 @@ fn build() -> Vec<Op> {
 /// The schema of one entry of a system list (docs/os.md §12.2).
 pub fn list_schema(key: &str) -> Option<Value> {
     Some(match key {
+        "memory" => schema::<api::Memory>(),
         "topologies" => schema::<api::topology::Topology>(),
         "skills" => schema::<api::SkillDef>(),
         "agents" => schema::<api::AgentDef>(),

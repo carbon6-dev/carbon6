@@ -2614,12 +2614,17 @@ async fn create_memory(
 
 async fn update_memory(
     State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     Json(mut m): Json<api::Memory>,
 ) -> ApiResult<Json<api::Memory>> {
     m.id = id;
     // Admitted only if the note is in the caller's realm; it stays there.
-    Ok(Json(crate::memory::put(&st, m, crate::realms::HOME).await?))
+    let realm = crate::memory::realm_of(&st, &m.id).await?.filter(|r| caller.sees(r)).ok_or_else(|| crate::not_found("no such note"))?;
+    if m.details.version <= 0 {
+        return Err(crate::bad_request("read the note and provide its version").into());
+    }
+    Ok(Json(crate::memory::put(&st, m, &realm).await?))
 }
 
 async fn delete_memory(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {

@@ -5433,11 +5433,13 @@ fn RunHistory(id: String) -> impl IntoView {
 #[component]
 fn MemorySetting() -> impl IntoView {
     let list = LocalResource::new(api::memories);
+    let details = RwSignal::new(c6_api::MemoryDetails::default());
     let (scope, text) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
     let editing = RwSignal::new(None::<String>);
     let status = RwSignal::new(None::<Result<&'static str, String>>);
     let save = move |_| {
         let m = c6_api::Memory {
+            details: details.get_untracked(),
             id: editing.get_untracked().unwrap_or_default(),
             scope: scope.get_untracked(),
             text: text.get_untracked(),
@@ -5448,6 +5450,7 @@ fn MemorySetting() -> impl IntoView {
                 Ok(_) => {
                     status.set(Some(Ok("Saved.")));
                     text.set(String::new());
+                    details.set(Default::default());
                     editing.set(None);
                     list.refetch();
                 }
@@ -5476,11 +5479,18 @@ fn MemorySetting() -> impl IntoView {
                                 } else {
                                     view! { <crate::labels::LabelChip label=m.scope.clone() auto=true stay=true /> }.into_any()
                                 }}
-                                <span class="min-w-0 flex-1 whitespace-pre-wrap">{m.text.clone()}</span>
+                                <div class="min-w-0 flex-1">
+                                    <strong>{m.details.name.clone()}</strong>
+                                    <span class="text-xs text-muted">{format!(" · {}{} · {}", m.details.kind, if m.details.pinned == Some(true) { " · pinned" } else { "" }, if m.details.last_verified_at.is_some() { "verified" } else { "unverified" })}</span>
+                                    <p class="text-muted">{m.details.description.clone()}</p>
+                                    <p class="whitespace-pre-wrap">{m.text.clone()}</p>
+                                    {m.details.stale.clone().map(|why| view! { <p class="text-amber-600">"Check: "{why}</p> })}
+                                </div>
                                 {m.session_id.clone().map(|s| view! { <crate::workspace::Go to=crate::workspace::View::session(s) class="shrink-0 text-xs text-muted underline">"by an agent"</crate::workspace::Go> })}
                                 <button class=format!("{BUTTON_QUIET} text-xs") on:click=move |_| {
                                     scope.set(edit.scope.clone());
                                     text.set(edit.text.clone());
+                                    details.set(edit.details.clone());
                                     editing.set(Some(edit.id.clone()));
                                 }>"Edit"</button>
                                 <button class=format!("{BUTTON_QUIET} text-xs text-red-600") on:click=move |_| {
@@ -5496,6 +5506,12 @@ fn MemorySetting() -> impl IntoView {
                 })}
             </div>
             <div class="grid gap-2 @xl/settings:grid-cols-[14rem_1fr]">
+                <input class=INPUT placeholder="Name" prop:value=move || details.get().name on:input=move |e| details.update(|d| d.name = event_target_value(&e)) />
+                <input class=INPUT placeholder="When to use this note" prop:value=move || details.get().description on:input=move |e| details.update(|d| d.description = event_target_value(&e)) />
+                <select class=INPUT prop:value=move || { let k=details.get().kind; if k.is_empty() { "reference".to_owned() } else { k } } on:change=move |e| details.update(|d| d.kind = event_target_value(&e))>
+                    <option value="reference">"Reference"</option><option value="user">"User"</option><option value="project">"Project"</option><option value="feedback">"Feedback"</option>
+                </select>
+                <label><input type="checkbox" prop:checked=move || details.get().pinned.unwrap_or(false) on:change=move |e| details.update(|d| d.pinned=Some(event_target_checked(&e))) />" Pin in session index"</label>
                 <input class=format!("{INPUT} py-1 font-mono text-xs") placeholder="scope: a label, or empty for all" prop:value=move || scope.get()
                     on:input=move |ev| scope.set(event_target_value(&ev)) />
                 <textarea class=format!("{INPUT} min-h-10 text-sm") rows="2" placeholder="e.g. web1 runs Ubuntu 24.04; nginx is managed by docker compose in /srv/web"
@@ -5506,7 +5522,7 @@ fn MemorySetting() -> impl IntoView {
                     Ok(m) => view! { <span class="text-sm text-emerald-600">{m}</span> }.into_any(),
                     Err(e) => view! { <span class="text-sm text-red-600">{e}</span> }.into_any(),
                 })}
-                {move || editing.get().is_some().then(|| view! { <button class=BUTTON_QUIET on:click=move |_| { editing.set(None); text.set(String::new()); }>"Cancel"</button> })}
+                {move || editing.get().is_some().then(|| view! { <button class=BUTTON_QUIET on:click=move |_| { editing.set(None); details.set(Default::default()); text.set(String::new()); }>"Cancel"</button> })}
                 <button class=BUTTON on:click=save>{move || if editing.get().is_some() { "Save note" } else { "Add note" }}</button>
             </div>
         </section>

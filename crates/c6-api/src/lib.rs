@@ -4779,6 +4779,8 @@ pub struct AutomationEdit {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Memory {
+    #[serde(flatten, default)]
+    pub details: MemoryDetails,
     #[serde(default)]
     pub id: String,
     /// A label (e.g. host:db-2, repo:github.com/acme/app, client:acme);
@@ -4796,6 +4798,33 @@ pub struct Memory {
     pub enforced_by: String,
     #[serde(default)]
     pub updated_at: UnixMs,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct MemoryDetails {
+    pub version: i64,
+    pub name: String,
+    pub description: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub provisional: bool,
+    pub pinned: Option<bool>,
+    pub links: Option<Vec<String>>,
+    pub created_by: String,
+    pub created_at: UnixMs,
+    pub updated_by: String,
+    pub last_verified_at: Option<UnixMs>,
+    pub evidence: Option<String>,
+    pub stale: Option<String>,
+    pub archived_at: Option<UnixMs>,
+    pub merged_into: Option<String>,
+    pub principle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_status_like: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distinct_reason: Option<String>,
 }
 
 /// A policy: what happens to matching tool calls in sessions with its

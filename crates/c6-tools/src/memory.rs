@@ -66,7 +66,7 @@ impl Tool for Remember {
     async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
         let Some(sink) = ctx.session.memory() else { return ToolOutput::err("memory is not available here") };
         let text = input["text"].as_str().unwrap_or("").trim();
-        if text.is_empty() || text.len() > MAX_TEXT {
+        if text.is_empty() || text.chars().count() > MAX_TEXT {
             return ToolOutput::err(format!("a note has 1 to {MAX_TEXT} characters"));
         }
         let scope = input["scope"].as_str().unwrap_or("").trim().to_owned();

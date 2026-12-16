@@ -108,6 +108,7 @@ async fn snapshot(conn: &mut SqliteConnection, realm: &str, target: &Target) -> 
                 session_id: f["session_id"].as_str().map(str::to_owned),
                 enforced_by: string(&f, "enforced_by").into(),
                 updated_at: 0, // Compare content; a write changes the timestamp.
+                ..Default::default()
             }))
         }
         Target::ToolGuidance { key } => {
@@ -258,7 +259,7 @@ fn normalize(realm: &str, target: &Target, before: &Value, after: &Value, requir
             m.updated_at = 0;
             m.enforced_by.clear();
             m.text = m.text.trim().to_owned();
-            if m.text.is_empty() || m.text.len() > memory::MAX_TEXT {
+            if m.text.is_empty() || m.text.chars().count() > memory::MAX_TEXT {
                 return Err(bad_request("invalid memory text length"));
             }
             Ok(json!(m))

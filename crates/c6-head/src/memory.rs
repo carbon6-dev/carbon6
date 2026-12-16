@@ -13,20 +13,52 @@ use crate::lists::MEMORY;
 use crate::realms::Caller;
 use crate::{HeadState, bad_request, not_found};
 
-/// Notes given to a new session at most (the newest).
-const MAX_NOTES: i64 = 500;
 pub const MAX_TEXT: usize = 2000;
+
+fn metadata(m: &mut api::Memory) {
+    let sentence = m.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = sentence.find(['.', '!', '?']).map_or(sentence.len(), |i| i + 1);
+    let d = &mut m.details;
+    d.provisional = d.name.is_empty() || d.description.is_empty() || d.kind.is_empty();
+    if d.description.is_empty() {
+        d.description = sentence[..end].chars().take(150).collect();
+    }
+    if d.name.is_empty() {
+        d.name = d.description.chars().take(60).collect();
+    }
+    if d.name.is_empty() {
+        d.name = format!("note-{}", m.id);
+    }
+    if d.kind.is_empty() {
+        d.kind = "reference".into();
+    }
+    d.pinned.get_or_insert(false);
+    d.links.get_or_insert_default();
+}
+
+fn active(m: &api::Memory) -> bool {
+    m.details.archived_at.is_none() && m.details.merged_into.is_none() && m.details.principle_id.is_none()
+}
 
 fn row(r: &sqlx::sqlite::SqliteRow) -> api::Memory {
     let fields: Value = serde_json::from_str(&r.get::<String, _>("fields")).unwrap_or(Value::Null);
-    api::Memory {
+    let mut m = api::Memory {
+        details: api::MemoryDetails {
+            version: r.get("version"),
+            created_by: r.get("created_by"),
+            updated_by: r.get("updated_by"),
+            created_at: r.get("created_at"),
+            ..serde_json::from_value(fields.clone()).unwrap_or_default()
+        },
         id: r.get("id"),
         scope: fields["scope"].as_str().unwrap_or("").to_owned(),
         text: fields["text"].as_str().unwrap_or("").to_owned(),
         session_id: fields["session_id"].as_str().map(str::to_owned),
         enforced_by: fields["enforced_by"].as_str().unwrap_or("").to_owned(),
         updated_at: r.get("updated_at"),
-    }
+    };
+    metadata(&mut m);
+    m
 }
 
 /// The notes the caller may see.
@@ -40,18 +72,17 @@ pub async fn list(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<api::Me
     .bind(&caller.realm)
     .fetch_all(&st.store.pool)
     .await?;
-    Ok(rows.iter().map(row).collect())
+    Ok(rows.iter().map(row).filter(active).collect())
 }
 
-/// The newest notes of `realm`, for a new session's spec there.
+/// Legacy session payload. Never discard entries before checking scope.
 pub async fn for_sessions(st: &HeadState, realm: &str) -> anyhow::Result<String> {
-    let rows = sqlx::query("SELECT * FROM records WHERE collection = ? AND realm = ? ORDER BY updated_at DESC LIMIT ?")
+    let rows = sqlx::query("SELECT * FROM records WHERE collection = ? AND realm = ? ORDER BY id")
         .bind(MEMORY)
         .bind(realm)
-        .bind(MAX_NOTES)
         .fetch_all(&st.store.pool)
         .await?;
-    Ok(serde_json::to_string(&rows.iter().map(row).collect::<Vec<_>>())?)
+    Ok(serde_json::to_string(&rows.iter().map(row).filter(active).collect::<Vec<_>>())?)
 }
 
 /// The notes for a new session: its realm's, and, for an app instance's
@@ -67,25 +98,48 @@ pub async fn for_sessions_of(st: &HeadState, realm: &str, instance: &str) -> any
             if notes.iter().any(|x| Some(x.text.as_str()) == m["text"].as_str()) {
                 continue;
             }
-            notes.push(api::Memory {
-                id: format!("app:{instance}:{n}"),
+            let mut note = api::Memory {
+                details: api::MemoryDetails { version: 1, ..serde_json::from_value(m.clone())? },
+                id: format!("app:{instance}:{n}:{}", c6_core::sha256_hex(m.to_string().as_bytes())),
                 scope: m["scope"].as_str().unwrap_or("").to_owned(),
                 text: m["text"].as_str().unwrap_or("").to_owned(),
                 session_id: None,
                 enforced_by: m["enforced_by"].as_str().unwrap_or("").to_owned(),
                 updated_at: 0,
-            });
+            };
+            metadata(&mut note);
+            if active(&note) {
+                notes.push(note);
+            }
         }
     }
     Ok(serde_json::to_string(&notes)?)
 }
 
 fn check(m: &api::Memory) -> anyhow::Result<()> {
-    if m.text.trim().is_empty() || m.text.len() > MAX_TEXT {
+    if m.text.trim().is_empty() || m.text.chars().count() > MAX_TEXT {
         return Err(bad_request(format!("a note has 1 to {MAX_TEXT} characters")));
     }
     if m.scope.contains(char::is_whitespace) || m.scope.contains(',') {
         return Err(bad_request("a note's scope is one label"));
+    }
+    let d = &m.details;
+    for (value, max) in [(&d.name, 60), (&d.description, 150)] {
+        if value.trim().is_empty() || value.chars().count() > max || value.contains(char::is_control) {
+            return Err(bad_request("provide a single-line name (1–60 characters) and description (1–150 characters)"));
+        }
+    }
+    if !matches!(d.kind.as_str(), "user" | "feedback" | "project" | "reference") {
+        return Err(bad_request("unknown memory type"));
+    }
+    if d.kind == "feedback" {
+        let has = |prefix: &str| m.text.lines().any(|line| line.trim().strip_prefix(prefix).is_some_and(|s| !s.trim().is_empty()));
+        if !has("Why:")
+            || !has("Apply:")
+            || !m.text.lines().map(str::trim).any(|s| !s.is_empty() && !s.starts_with("Why:") && !s.starts_with("Apply:"))
+        {
+            return Err(bad_request("feedback needs the correction and nonempty Why: and Apply: lines"));
+        }
     }
     Ok(())
 }
@@ -101,23 +155,23 @@ pub async fn put_as(st: &HeadState, mut m: api::Memory, realm: &str, by: &str) -
     m.text = m.text.trim().to_owned();
     m.enforced_by = m.enforced_by.trim().to_owned();
     m.scope = m.scope.trim().to_owned();
-    check(&m)?;
     if m.id.is_empty() {
         m.id = uuid::Uuid::now_v7().simple().to_string()[20..].to_owned();
     }
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
     // An edit that doesn't say keeps what enforces it.
-    upsert(&mut tx, &m.id, &m.scope, &m.text, None, Some(m.enforced_by.as_str()).filter(|e| !e.is_empty()), realm, by).await?;
+    upsert(&mut tx, &m, realm, by, None).await?;
+    let saved = get(&mut tx, &m.id, realm).await?.ok_or_else(|| not_found("no such note"))?;
     tx.commit().await?;
     let realm = realm_of(st, &m.id).await?.unwrap_or_else(|| realm.to_owned());
     if crate::memex::has_memex(&realm) {
         let item = json!(crate::memex::memory_item(&m.id, &m.scope, &m.text));
         crate::memex::enqueue(st, "memex.ingest", crate::memex::in_realm(item, &realm)).await;
     }
-    Ok(list(st, &Caller::root()).await?.into_iter().find(|x| x.id == m.id).unwrap_or(m))
+    Ok(saved)
 }
 
-async fn realm_of(st: &HeadState, id: &str) -> anyhow::Result<Option<String>> {
+pub(crate) async fn realm_of(st: &HeadState, id: &str) -> anyhow::Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT realm FROM records WHERE collection = ? AND id = ?")
         .bind(MEMORY)
         .bind(id)
@@ -137,19 +191,23 @@ pub async fn delete(st: &HeadState, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn get(tx: &mut sqlx::SqliteConnection, id: &str, realm: &str) -> anyhow::Result<Option<api::Memory>> {
+    Ok(sqlx::query("SELECT * FROM records WHERE collection=? AND id=? AND realm=?")
+        .bind(MEMORY)
+        .bind(id)
+        .bind(realm)
+        .fetch_optional(tx)
+        .await?
+        .as_ref()
+        .map(row))
+}
+
 /// Creates the note, or changes its scope and text (keeping who wrote it
 /// first, and its realm); either way a version in its history.
-async fn upsert(
-    tx: &mut sqlx::SqliteConnection,
-    id: &str,
-    scope: &str,
-    text: &str,
-    session: Option<&str>,
-    enforced_by: Option<&str>,
-    realm: &str,
-    by: &str,
-) -> anyhow::Result<()> {
+async fn upsert(tx: &mut sqlx::SqliteConnection, input: &api::Memory, realm: &str, by: &str, session: Option<&str>) -> anyhow::Result<()> {
+    let id = &input.id;
+    let scope = &input.scope;
+    let text = &input.text;
     let now = now_ms();
     let current: Option<(String, i64, String)> =
         sqlx::query_as("SELECT fields, version, realm FROM records WHERE collection = ? AND id = ?")
@@ -157,18 +215,59 @@ async fn upsert(
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-    let effective_realm = current.as_ref().map_or_else(|| realm.to_owned(), |(_, _, realm)| realm.clone());
-    let realm = effective_realm.as_str();
+    if current.as_ref().is_some_and(|(_, _, r)| r != realm) {
+        return Err(not_found("no such note"));
+    }
+    if input.details.version != 0 && current.as_ref().map(|v| v.1) != Some(input.details.version) {
+        return Err(crate::conflict("note changed; read its current version and retry"));
+    }
+    let mut fields = match &current {
+        Some((old, _, _)) => serde_json::from_str::<Value>(old)?,
+        None => json!({"session_id":session}),
+    };
+    if !fields.is_object() || ["archived_at", "merged_into", "principle_id"].iter().any(|key| !fields[*key].is_null()) {
+        return Err(not_found("no such note"));
+    }
+    let d = &input.details;
+    if fields["text"] != *text || fields["scope"] != *scope || !d.kind.is_empty() && fields["type"] != d.kind {
+        fields["last_verified_at"] = Value::Null;
+        fields["evidence"] = Value::Null;
+    }
+    fields["scope"] = json!(scope);
+    fields["text"] = json!(text);
+    for (key, value) in [("name", &d.name), ("description", &d.description), ("type", &d.kind), ("enforced_by", &input.enforced_by)] {
+        if !value.is_empty() {
+            fields[key] = json!(value.trim());
+        }
+    }
+    if let Some(pin) = d.pinned {
+        fields["pinned"] = json!(pin);
+    }
+    if let Some(reason) = &d.stale {
+        if reason.trim().is_empty() {
+            return Err(bad_request("stale needs a reason"));
+        }
+        fields["stale"] = json!(reason);
+    }
+    if let Some(links) = &d.links {
+        for link in links {
+            if link == id || !get(tx, link, realm).await?.as_ref().is_some_and(active) {
+                return Err(not_found("no such linked note"));
+            }
+        }
+        fields["links"] = json!(links);
+    }
+    let mut m: api::Memory = serde_json::from_value(fields.clone())?;
+    metadata(&mut m);
+    check(&m)?;
+    if current.is_none() {
+        fields["name"] = json!(m.details.name);
+        fields["description"] = json!(m.details.description);
+        fields["type"] = json!(m.details.kind);
+    }
     crate::throughput::settings_guard::check(tx, realm, MEMORY).await?;
     let (fields, version) = match current {
-        Some((old, version, _)) => {
-            let old: Value = serde_json::from_str(&old).unwrap_or(Value::Null);
-            let session = session.map(str::to_owned).or_else(|| old["session_id"].as_str().map(str::to_owned));
-            let enforced = enforced_by.map(str::to_owned).unwrap_or_else(|| old["enforced_by"].as_str().unwrap_or("").to_owned());
-            let mut fields = json!({"scope": scope, "text": text, "session_id": session});
-            if !enforced.is_empty() {
-                fields["enforced_by"] = json!(enforced);
-            }
+        Some((_, version, _)) => {
             sqlx::query("UPDATE records SET fields = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?")
                 .bind(fields.to_string())
                 .bind(version + 1)
@@ -180,10 +279,6 @@ async fn upsert(
             (fields, version + 1)
         }
         None => {
-            let mut fields = json!({"scope": scope, "text": text, "session_id": session});
-            if let Some(e) = enforced_by.filter(|e| !e.is_empty()) {
-                fields["enforced_by"] = json!(e);
-            }
             sqlx::query(
                 "INSERT INTO records (id, realm, collection, fields, version, created_by, updated_by, created_at, updated_at) \
                  VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
@@ -249,19 +344,30 @@ async fn history(
 pub async fn apply(tx: &mut sqlx::SqliteConnection, session_id: &str, u: &c6_proto::MemoryUpdate) -> anyhow::Result<()> {
     // Only an existing durable session can change stored memory. Incognito
     // sessions have no row, even if an event reaches this path by mistake.
-    let Some(realm) =
-        sqlx::query_scalar::<_, String>("SELECT realm FROM sessions WHERE id = ?").bind(session_id).fetch_optional(&mut *tx).await?
+    let Some((realm, labels)) = sqlx::query_as::<_, (String, String)>("SELECT realm, labels FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?
     else {
         return Ok(());
     };
     let by = format!("session:{session_id}");
+    let labels: Vec<String> = serde_json::from_str(&labels)?;
+    let allowed =
+        |s: &str| s.is_empty() || (!s.starts_with("project:") && !s.starts_with("topology:") && api::labels::label_matches(s, &labels));
+    let old = get(tx, &u.id, &realm).await?;
+    if !allowed(u.scope.trim()) || old.as_ref().is_some_and(|m| !active(m) || !allowed(&m.scope)) {
+        return Ok(());
+    }
     match u.op.as_str() {
         "remember" if !u.id.is_empty() && !u.text.trim().is_empty() => {
-            let text: String = u.text.trim().chars().take(MAX_TEXT).collect();
-            // A session's notes belong to its realm.
-            upsert(tx, &u.id, u.scope.trim(), &text, Some(session_id), None, &realm, &by).await
+            if u.text.chars().count() > MAX_TEXT {
+                return Ok(());
+            }
+            let m = api::Memory { id: u.id.clone(), scope: u.scope.trim().into(), text: u.text.trim().into(), ..Default::default() };
+            upsert(tx, &m, &realm, &by, Some(session_id)).await
         }
-        "forget" => remove(tx, &u.id, &by).await,
+        "forget" if old.is_some() => remove(tx, &u.id, &by).await,
         _ => Ok(()),
     }
 }
@@ -278,12 +384,26 @@ pub async fn enforced_by(st: &HeadState, realm: &str, watcher: &str, labels: &[S
     .bind(watcher)
     .fetch_all(&st.store.pool)
     .await?;
-    Ok(rows.iter().map(row).filter(|m| m.scope.is_empty() || api::labels::label_matches(&m.scope, labels)).collect())
+    Ok(rows.iter().map(row).filter(active).filter(|m| m.scope.is_empty() || api::labels::label_matches(&m.scope, labels)).collect())
 }
 
 #[cfg(test)]
 mod trial_tests {
     use super::*;
+
+    #[test]
+    fn unicode_limits_and_provisional_cues() {
+        let mut m = api::Memory { text: "界".repeat(MAX_TEXT), ..Default::default() };
+        metadata(&mut m);
+        assert!(m.details.provisional && check(&m).is_ok());
+        m.text.push('界');
+        assert!(check(&m).is_err());
+        m.details.kind = "feedback".into();
+        m.text = "Use a fixture.\nWhy: repeatability".into();
+        assert!(check(&m).is_err());
+        m.text.push_str("\nApply: in tests");
+        assert!(check(&m).is_ok());
+    }
 
     #[tokio::test]
     async fn missing_note_is_a_noop_for_editors_but_conflicts_for_trials() {
