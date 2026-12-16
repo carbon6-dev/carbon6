@@ -12,6 +12,12 @@ pub fn fill(text: &str, values: &[(&str, &str)]) -> String {
     out
 }
 
+/// Compatibility defaults for stored session specs from before the index.
+pub const MEMORY_LEGACY: &str = "Notes kept across sessions. They may be out of date: trust what you observe, and keep them current. When you learn something durable (how a machine or project is set up, where things are, the user's preferences), save it with the remember tool, scoped to one of this session's labels ({{labels}}) or to every session; correct a note by passing its id as replaces, and remove wrong ones with forget.";
+pub const MEMORY_CAUTION: &str = "Notes kept across sessions. They may be out of date: trust what you observe.";
+pub const MEMORY_SAVE: &str = "When you learn something durable, save it with the remember tool, scoped to one of this session's labels ({{labels}}) or to every session; correct a note by passing its id as replaces.";
+pub const MEMORY_REMOVE: &str = "Remove wrong notes with forget.";
+
 pub const MACHINE_RECLAIM: &str = "This worker is approaching its resource limits. Review only your own build folders below, in last-use order. Remove output you no longer need using the normal tools, after checking it is not live. Keep anything you are still using and preserve evidence and results next to build output: delete only the target, never its containing directory. Do not delete another session's output or any source files. If nothing is safe to reclaim, say so. A reply alone does not free disk space.\n\n{{folders}}";
 
 /// The system prompt of the memex's reading tasks.

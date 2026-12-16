@@ -170,6 +170,14 @@ impl Index {
 
 pub(crate) async fn index(st: &HeadState, row: &SessionRow, project: Option<&str>, topology: Option<&str>) -> String {
     let ctx = Context::new(row, project, topology);
+    if let Some(live) = row.worker_id.parse().ok().and_then(|worker| st.registry.get(worker))
+        && !live.capabilities.iter().any(|c| c == "memory_index_v1")
+    {
+        let mut legacy = Vec::new();
+        if ctx.scan(st, |m| legacy.push(json!({"id":m.id,"scope":m.scope,"text":m.text,"updated_at":m.updated_at}))).await.is_ok() {
+            return Value::Array(legacy).to_string();
+        }
+    }
     let mut value = async {
         let settings = Settings::load(st, &ctx.realm).await?;
         let mut idx = Index::default();

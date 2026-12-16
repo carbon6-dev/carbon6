@@ -9714,28 +9714,22 @@ fn memory_prompt(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>
     let shown: Vec<String> = c6_api::labels::display_labels(labels);
     let remember = has_tool(tools, "remember");
     let forget = has_tool(tools, "forget");
-    let mut s = if remember && forget {
-        format!(
-            "\n\n# Memory\n\nNotes kept across sessions. They may be out of date: trust what you observe, and keep them current. When you learn \
-         something durable (how a machine or project is set up, where things are, the user's preferences), save it with the remember \
-         tool, scoped to one of this session's labels ({}) or to every session; correct a note by passing its id as replaces, and \
-         remove wrong ones with forget.\n",
-            shown.join(", ")
-        )
+    use c6_api::prompts::{MEMORY_CAUTION, MEMORY_LEGACY, MEMORY_REMOVE, MEMORY_SAVE};
+    let mut s = String::from("\n\n# Memory\n\n");
+    if remember && forget {
+        s.push_str(&spec_prompt(spec, "session.memory.legacy", MEMORY_LEGACY).replace("{{labels}}", &shown.join(", ")));
     } else {
-        let mut s = "\n\n# Memory\n\nNotes kept across sessions. They may be out of date: trust what you observe.".to_owned();
+        s.push_str(&spec_prompt(spec, "session.memory.caution", MEMORY_CAUTION));
         if remember {
-            s.push_str(&format!(
-                " When you learn something durable, save it with the remember tool, scoped to one of this session's labels ({}) or to every session; correct a note by passing its id as replaces.",
-                shown.join(", ")
-            ));
+            s.push(' ');
+            s.push_str(&spec_prompt(spec, "session.memory.save", MEMORY_SAVE).replace("{{labels}}", &shown.join(", ")));
         }
         if forget {
-            s.push_str(" Remove wrong notes with forget.");
+            s.push(' ');
+            s.push_str(&spec_prompt(spec, "session.memory.remove", MEMORY_REMOVE));
         }
-        s.push('\n');
-        s
-    };
+    }
+    s.push('\n');
     if notes.is_empty() {
         s.push_str("\n(No notes yet.)\n");
     }
