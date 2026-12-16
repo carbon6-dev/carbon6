@@ -559,6 +559,7 @@ fn ordered_work_ended(tx: &HeadTx, result: Result<Result<(), Status>, tokio::tas
     reason
 }
 
+#[allow(clippy::too_many_arguments)] // Connection-local ordered lane and its two independent wake signals.
 async fn ordered_work(
     st: Arc<HeadState>,
     worker_id: WorkerId,
@@ -1176,6 +1177,158 @@ mod tests {
         }
         assert_eq!(published, [1, 2]);
         assert_eq!(st.store.session_positions(worker, &["session".into()]).await.unwrap(), [("session".into(), 2)]);
+        drop(inbound);
+        drop(outbound);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn journal_rejection_replays_on_the_same_stream_only_after_fresh_healthy_heartbeat() {
+        use c6_proto::{JournalHealth, Ping, SessionEvent, SessionEventBatch, UserMessage, session_event};
+        use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let csr = rcgen::CertificateParams::default().serialize_request(&key).unwrap().pem().unwrap();
+        let cert = st.pki.issue_worker_cert(&csr, worker).unwrap();
+        st.store
+            .insert_worker(
+                &NewWorker {
+                    id: worker,
+                    name: "journal replay fixture",
+                    hostname: "localhost",
+                    os: "",
+                    arch: "",
+                    version: "",
+                    cert_serial: &cert.serial_hex,
+                },
+                "",
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET worker_id = ?, connection_id = 'api' WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        for id in ["retry-after-journal", "already-delivered"] {
+            let cmd = c6_proto::SessionCommand {
+                command_id: id.into(),
+                session_id: "session".into(),
+                kind: Some(if id == "retry-after-journal" {
+                    session_command::Kind::DelegationEnded(Default::default())
+                } else {
+                    session_command::Kind::Input(Default::default())
+                }),
+                ..Default::default()
+            };
+            st.store
+                .enqueue_command(&crate::store::NewCommand {
+                    id,
+                    session_id: "session",
+                    worker_id: worker,
+                    data: cmd.encode_to_vec(),
+                    text: None,
+                })
+                .await
+                .unwrap();
+        }
+        let channel = Endpoint::from_shared(format!("https://{}", head.worker_addrs[0]))
+            .unwrap()
+            .tls_config(
+                ClientTlsConfig::new()
+                    .domain_name("localhost")
+                    .ca_certificate(Certificate::from_pem(st.pki.ca_cert_pem()))
+                    .identity(Identity::from_pem(cert.cert_pem, key.serialize_pem())),
+            )
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let (outbound, rx) = mpsc::channel(8);
+        let send = |msg| outbound.send(WorkerMsg { msg: Some(msg) });
+        send(worker_msg::Msg::Hello(Hello { protocol_version: c6_core::PROTOCOL_VERSION, ..Default::default() })).await.unwrap();
+        let mut inbound =
+            c6_proto::worker_hub_client::WorkerHubClient::new(channel).attach(ReceiverStream::new(rx)).await.unwrap().into_inner();
+        c6_testkit::within("initial ordered command delivery", async {
+            let mut commands = Vec::new();
+            while commands.len() < 2 {
+                if let Some(head_msg::Msg::Command(cmd)) = inbound.message().await.unwrap().unwrap().msg
+                    && !cmd.command_id.is_empty()
+                {
+                    commands.push(cmd.command_id);
+                }
+            }
+            assert_eq!(commands, ["retry-after-journal", "already-delivered"]);
+        })
+        .await;
+
+        // A healthy report before rejection is not recovery evidence. The
+        // event ack is an ordered-lane fence after the rejection, not a sleep.
+        for (seq, degraded) in [(1, false), (2, true)] {
+            send(worker_msg::Msg::Ping(Ping {
+                nonce: seq,
+                journal_health: Some(JournalHealth { degraded_since_ms: degraded.then_some(10), ..Default::default() }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            c6_testkit::within("the health heartbeat pong", async {
+                loop {
+                    match inbound.message().await.unwrap().unwrap().msg {
+                        Some(head_msg::Msg::Pong(pong)) if pong.nonce == seq => break,
+                        Some(head_msg::Msg::Command(cmd)) if cmd.command_id.is_empty() => {}
+                        other => panic!("unexpected command before recovery: {other:?}"),
+                    }
+                }
+            })
+            .await;
+            if seq == 1 {
+                send(worker_msg::Msg::Rejected(c6_proto::CommandRejected {
+                    command_id: "retry-after-journal".into(),
+                    session_id: "session".into(),
+                    reason: "could not record subagent report: starting append of seq 3 to session: worker journal unavailable: acquiring durable pool for append_owned".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            }
+            send(worker_msg::Msg::Events(SessionEventBatch {
+                session_id: "session".into(),
+                events: vec![SessionEvent {
+                    seq,
+                    kind: Some(session_event::Kind::User(UserMessage { text: "ordered fence".into(), ..Default::default() })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            let ack = c6_testkit::within("the rejection/degraded ordered-lane fence", inbound.message()).await.unwrap().unwrap();
+            assert!(matches!(ack.msg, Some(head_msg::Msg::Ack(EventAck { seq: actual, .. })) if actual == seq));
+            assert_eq!(st.store.pending_commands(worker, 0).await.unwrap().len(), 2, "journal rejection must not retire input");
+        }
+        send(worker_msg::Msg::Ping(Ping { nonce: 3, journal_health: Some(JournalHealth::default()), ..Default::default() })).await.unwrap();
+        c6_testkit::within("same-stream replay after a fresh healthy heartbeat", async {
+            let (mut pong, mut replayed) = (false, false);
+            while !pong || !replayed {
+                match inbound.message().await.unwrap().unwrap().msg {
+                    Some(head_msg::Msg::Pong(p)) if p.nonce == 3 => pong = true,
+                    Some(head_msg::Msg::Command(cmd)) if cmd.command_id.is_empty() => {}
+                    Some(head_msg::Msg::Command(cmd)) => {
+                        assert!(!replayed, "only one retry");
+                        assert_eq!(cmd.command_id, "retry-after-journal", "do not resend later delivered inputs");
+                        replayed = true;
+                    }
+                    other => panic!("unexpected recovery reply: {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert!(st.registry.journal_health(worker, None).unwrap().degraded_since_ms.is_none());
         drop(inbound);
         drop(outbound);
         head.shutdown().await.unwrap();

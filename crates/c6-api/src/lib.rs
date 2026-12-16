@@ -275,7 +275,7 @@ pub struct Worker {
     pub journal_health: Option<WorkerJournalHealth>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorkerJournalHealth {
     pub observed_at_ms: UnixMs,

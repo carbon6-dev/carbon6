@@ -102,6 +102,13 @@ impl Replay {
 
 pub(crate) fn recoverable(reason: &str) -> bool {
     let reason = reason.strip_prefix("worker error: ").unwrap_or(reason);
+    let reason = reason.strip_prefix("could not record subagent report: ").unwrap_or(reason);
+    // Only strip known append-admission context. A nested journal error in
+    // an uncertain rewind/side-effect failure is not permission to replay.
+    if reason.starts_with("starting append of seq ") || reason.starts_with("starting turn append to ") {
+        let Some((_, cause)) = reason.split_once(": worker journal unavailable: ") else { return false };
+        return cause.starts_with("acquiring ") || cause.starts_with("beginning transaction ");
+    }
     reason.starts_with("worker journal unavailable: acquiring ")
         || reason.starts_with("worker journal unavailable: beginning transaction ")
         || reason == "pool timed out while waiting for an open connection"
@@ -222,6 +229,18 @@ mod tests {
         assert!(recoverable("worker journal unavailable: acquiring durable pool for create"));
         assert!(recoverable("worker error: worker journal unavailable: acquiring durable pool for create"));
         assert!(recoverable("worker journal unavailable: beginning transaction for create"));
+        assert!(recoverable("could not record subagent report: worker journal unavailable: acquiring durable pool for append"));
+        assert!(recoverable(
+            "worker error: starting append of seq 3 to session: worker journal unavailable: acquiring durable pool for append_owned"
+        ));
+        assert!(recoverable(
+            "could not record subagent report: starting append of seq 3 to session: worker journal unavailable: beginning transaction for append_owned"
+        ));
+        assert!(recoverable("starting turn append to session: worker journal unavailable: acquiring durable pool for append_turn_owned"));
+        assert!(!recoverable(
+            "could not record subagent report: Rewind could not be confirmed: worker journal unavailable: acquiring durable pool"
+        ));
+        assert!(!recoverable("starting append of seq 3 to session: worker journal unavailable: probe timed out running SQLite"));
         assert!(!recoverable("worker journal unavailable: probe timed out running SQLite"));
         assert!(!recoverable("Rewind could not be confirmed: worker journal unavailable: acquiring durable pool"));
         assert!(!recoverable("unknown session"));

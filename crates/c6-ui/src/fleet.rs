@@ -290,6 +290,7 @@ fn WorkerRow(w: Worker, now: RwSignal<i64>, error: RwSignal<Option<String>>) -> 
     let id = w.id.to_string();
     let last_seen = w.last_seen;
     let online = w.status == WorkerStatus::Online;
+    let journal_badge = crate::machines::journal_badge(&w);
 
     let name = w.name.clone();
     let act = move |id: String| {
@@ -322,7 +323,7 @@ fn WorkerRow(w: Worker, now: RwSignal<i64>, error: RwSignal<Option<String>>) -> 
                         <crate::workspace::Go to=crate::workspace::View::Memex class="rounded bg-violet-100 px-1.5 text-[11px] text-violet-800 dark:bg-violet-950 dark:text-violet-300">"memex"</crate::workspace::Go>
                     })}
                 </div>
-                {crate::machines::journal_badge(&w)}
+                {journal_badge}
             </td>
             <td class="px-3 py-2 text-zinc-600 dark:text-zinc-400"><crate::components::CopyButton text=w.hostname.clone() label="Copy hostname" />{w.hostname}</td>
             <td class="px-3 py-2 text-zinc-600 dark:text-zinc-400">{format!("{}/{}", w.os, w.arch)}</td>

@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 use c6_proto::{CreateSession, SessionEvent, session_event};
-use futures::TryStreamExt;
 use prost::Message;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Connection, Row, SqlStr, Sqlite, SqliteConnection, Transaction, pool::PoolConnection};
@@ -1588,17 +1587,33 @@ impl Journal {
     }
 
     pub(crate) async fn known_move_folders(&self, local_worker: &str) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        const PAGE: i64 = 128;
         let mut folders = std::collections::BTreeSet::new();
-        {
-            let mut conn = self.checkout(&self.pool, "known_move_folders").await?;
-            let mut specs = sqlx::query_scalar::<_, Vec<u8>>("SELECT spec FROM sessions").fetch(&mut *conn);
-            while let Some(data) = specs.try_next().await? {
+        let mut after = String::new();
+        loop {
+            // Release the sole pool connection before decoding or yielding.
+            // Streaming the entire history here starves writes and probes.
+            let specs: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT id, spec FROM sessions WHERE id > ? ORDER BY id LIMIT ?")
+                .bind(&after)
+                .bind(PAGE)
+                .fetch_all(&mut *self.checkout(&self.pool, "known_move_folders").await?)
+                .await?;
+            if specs.is_empty() {
+                break;
+            }
+            let last_page = specs.len() < PAGE as usize;
+            for (id, data) in specs {
+                after = id;
                 if let Ok(spec) = CreateSession::decode(data.as_slice())
                     && spec.ssh_target.is_empty()
                     && !spec.cwd.is_empty()
                 {
                     folders.insert(std::path::PathBuf::from(spec.cwd));
                 }
+            }
+            tokio::task::yield_now().await;
+            if last_page {
+                break;
             }
         }
         // CreateSession.cwd can be empty (scratch), unexpanded, or refer to the
@@ -1611,51 +1626,67 @@ impl Journal {
         let mut session = String::new();
         let mut initial_owner = None::<String>;
         let mut pending = std::collections::BTreeSet::new();
-        let mut conn = self.checkout(&self.pool, "known_move_folders").await?;
-        let mut events = sqlx::query("SELECT session_id, data FROM events ORDER BY session_id, seq").fetch(&mut *conn);
-        while let Some(row) = events.try_next().await? {
-            let sid: String = row.get("session_id");
-            if sid != session {
-                if initial_owner.is_none() {
-                    folders.append(&mut pending);
-                }
-                pending.clear();
-                initial_owner = None;
-                session = sid;
+        let mut after = (String::new(), -1_i64);
+        loop {
+            let events =
+                sqlx::query("SELECT session_id, seq, data FROM events WHERE (session_id, seq) > (?, ?) ORDER BY session_id, seq LIMIT ?")
+                    .bind(&after.0)
+                    .bind(after.1)
+                    .bind(PAGE)
+                    .fetch_all(&mut *self.checkout(&self.pool, "known_move_folders").await?)
+                    .await?;
+            if events.is_empty() {
+                break;
             }
-            let data: Vec<u8> = row.get("data");
-            let Ok(event) = SessionEvent::decode(data.as_slice()) else { continue };
-            match event.kind {
-                Some(session_event::Kind::Started(s)) if s.ssh_target.is_empty() => {
-                    pending.extend([s.cwd, s.repo_root].into_iter().filter(|p| !p.is_empty()).map(std::path::PathBuf::from));
-                }
-                Some(session_event::Kind::PlaceChanged(p)) => {
+            for row in events {
+                let sid: String = row.get("session_id");
+                after = (sid.clone(), row.get("seq"));
+                if sid != session {
                     if initial_owner.is_none() {
-                        initial_owner = p
-                            .from
-                            .as_ref()
-                            .filter(|p| !p.worker_id.is_empty())
-                            .or_else(|| p.to.as_ref().filter(|p| !p.worker_id.is_empty()))
-                            .map(|p| p.worker_id.clone());
-                        if initial_owner.as_deref() == Some(local_worker) {
-                            folders.append(&mut pending);
-                        }
-                        if initial_owner.is_some() {
-                            pending.clear();
-                        }
+                        folders.append(&mut pending);
                     }
-                    for place in [p.from, p.to].into_iter().flatten() {
-                        let paths = [place.cwd, place.repo_root].into_iter().filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
-                        if place.worker_id == local_worker || (place.worker_id.is_empty() && initial_owner.as_deref() == Some(local_worker))
-                        {
-                            folders.extend(paths);
-                        } else if place.worker_id.is_empty() && initial_owner.is_none() {
-                            pending.extend(paths);
-                        }
-                    }
+                    pending.clear();
+                    initial_owner = None;
+                    session = sid;
                 }
-                _ => {}
+                let data: Vec<u8> = row.get("data");
+                let Ok(event) = SessionEvent::decode(data.as_slice()) else { continue };
+                match event.kind {
+                    Some(session_event::Kind::Started(s)) if s.ssh_target.is_empty() => {
+                        pending.extend([s.cwd, s.repo_root].into_iter().filter(|p| !p.is_empty()).map(std::path::PathBuf::from));
+                    }
+                    Some(session_event::Kind::PlaceChanged(p)) => {
+                        if initial_owner.is_none() {
+                            initial_owner = p
+                                .from
+                                .as_ref()
+                                .filter(|p| !p.worker_id.is_empty())
+                                .or_else(|| p.to.as_ref().filter(|p| !p.worker_id.is_empty()))
+                                .map(|p| p.worker_id.clone());
+                            if initial_owner.as_deref() == Some(local_worker) {
+                                folders.append(&mut pending);
+                            }
+                            if initial_owner.is_some() {
+                                pending.clear();
+                            }
+                        }
+                        for place in [p.from, p.to].into_iter().flatten() {
+                            let paths = [place.cwd, place.repo_root].into_iter().filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+                            if place.worker_id == local_worker
+                                || (place.worker_id.is_empty() && initial_owner.as_deref() == Some(local_worker))
+                            {
+                                folders.extend(paths);
+                            } else if place.worker_id.is_empty() && initial_owner.is_none() {
+                                pending.extend(paths);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
+            // Keep session/initial-owner inference across page boundaries,
+            // but never keep a SQLx lease while allowing other actors to run.
+            tokio::task::yield_now().await;
         }
         if initial_owner.is_none() {
             folders.append(&mut pending);
@@ -3506,6 +3537,57 @@ mod ownership_tests {
     }
 
     #[tokio::test]
+    async fn known_move_folder_scan_releases_the_pool_for_a_queued_write_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();
+        let history: Vec<_> = (1..=1024).map(event).collect();
+        journal.import("history", &CreateSession::default(), &history).await.unwrap();
+        let before = journal.holders.next.load(Ordering::Relaxed);
+        let scan = journal.known_move_folders("local");
+        tokio::pin!(scan);
+        // Enter the event scan, after the spec checkout. Polling rather than
+        // sleeping makes the queued writer independent of SQLite speed.
+        c6_testkit::within("the event scan to hold its first page", async {
+            loop {
+                assert!(futures::poll!(&mut scan).is_pending());
+                if journal.holders.active.lock().unwrap().keys().any(|id| *id > before) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let probe = journal.probe_with_timeout(Duration::from_secs(30));
+        tokio::pin!(probe);
+        assert!(futures::poll!(&mut probe).is_pending(), "the scan owns the sole durable connection");
+        c6_testkit::within("a queued write probe before the history scan finishes", async {
+            tokio::select! {
+                biased;
+                result = &mut probe => result.unwrap(),
+                result = &mut scan => panic!("history scan monopolized the pool until completion: {result:?}"),
+            }
+        })
+        .await;
+        c6_testkit::within("the remaining history pages", scan).await.unwrap();
+        assert!(journal.holders.active.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn known_move_folders_includes_specs_across_keyset_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();
+        for i in 0..130 {
+            let spec = CreateSession { cwd: format!("/fixture/project-{i:03}"), ..Default::default() };
+            journal.create_session(&format!("session-{i:03}"), &spec, &event(1)).await.unwrap();
+        }
+        let folders = journal.known_move_folders("local").await.unwrap();
+        assert_eq!(folders.len(), 130);
+        for i in 0..130 {
+            assert!(folders.contains(&PathBuf::from(format!("/fixture/project-{i:03}"))));
+        }
+    }
+
+    #[tokio::test]
     async fn known_move_folders_includes_resolved_scratch_and_later_worktree_placements() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();
@@ -3572,10 +3654,16 @@ mod ownership_tests {
                 }),
                 ..Default::default()
             })),
-            ..event(3)
+            ..event(130)
         };
         let spec = CreateSession { cwd: "/local/linked".into(), ..Default::default() };
-        journal.import("s", &spec, &[started, legacy, moved]).await.unwrap();
+        // Infer the initial owner on a later page, then carry it through
+        // another page. Never attribute the pending foreign paths locally.
+        let mut history = vec![started, legacy];
+        history.extend((3..130).map(|seq| SessionEvent { kind: None, ..event(seq) }));
+        history.push(moved);
+        history.extend((131..=260).map(|seq| SessionEvent { kind: None, ..event(seq) }));
+        journal.import("s", &spec, &history).await.unwrap();
         let folders = journal.known_move_folders("local").await.unwrap();
         assert_eq!(folders, [std::path::PathBuf::from("/local/linked"), std::path::PathBuf::from("/local/primary")]);
         journal.pool.close().await;
