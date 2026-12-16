@@ -53,7 +53,7 @@ user proposals skip detection and can skip drafting.
 
 | Trigger | Matcher |
 |---|---|
-| Concession or reversal | First substantive assistant reply immediately responding to verified human input: opening phrase such as “you're right” or “I was wrong”, or configured withdrawal prefix referring to its previous proposal. Ignore quotes and code blocks. |
+| Concession or reversal | First substantive assistant reply immediately responding to verified human input: an opening phrase such as “you're right” or “I was wrong”, also after a short lead-in (“Yes, you're right”, “Good catch:”, “Agreed.”, “Fair challenge”), or a configured withdrawal prefix referring to its previous proposal. Ignore quotes and code blocks. |
 | Approval adds a rule | Verified human input begins with an approval-plus-addition phrase such as “yes, and” with a nonempty instruction clause. Bare approval and card-button events do not count. |
 | Overruled decision | Emit a typed reversal with old and new choice from `decisions.rs` `answer_locked`/`is_reversal`. Later recorded decisions use the same event; no phrase match required. |
 | Repeated drift | Match human phrases such as “check your memory” and “I asked for” on distinct turns in one session/work (propose two in seven days). Join on the same issue ref where known; otherwise require the draft to identify one common rule or return none. |
@@ -108,7 +108,9 @@ docs (ID/revision), contracts (version), open work items (revision) and recent
 decisions (propose 30 days, pinned IDs/revisions). Dedup shared branch heads.
 Run a linked read-only scan agent in a dedicated session at the project
 integrator template's placement or another configured, permitted place; do
-not borrow the live integrator's checkout, permissions or context. Record
+not borrow the live integrator's checkout, permissions or context. With no
+such place, record the scan as skipped with incomplete coverage; never guess a
+place. Record
 coverage even for zero findings: checked, skipped, unreachable, stale, failed,
 or beyond cap, with limits and a continuation cursor. Missing place or grants
 means incomplete coverage. Revalidate moved artifacts before routing fixes.
@@ -193,8 +195,10 @@ small list in `c6-ui/src/projects.rs` (rule, severity, version, recall count).
 Reuse details panels; measure the Brotli seal rather than add a new inbox.
 
 Settings cover phrase lists, fallback enable/limits, model route, context
-budget, recall placement/caps/recent-decision window, and fix routing. Start
-detection in shadow or opt-in; explicit proposals do not depend on it.
+budget, recall placement/caps/recent-decision window, and fix routing. Detection
+is opt-in per project (a project setting, off by default); elsewhere it runs in
+shadow, counting would-be proposals without asking anyone, so precision can be
+measured before it is widened. Explicit proposals do not depend on it.
 Notify once for a new human decision or completed recall summary needing
 action. Receipt stalls use the obligation ladder. Publish recurrence,
 receipt latency, coverage, findings and exceptions to the scorecard;
