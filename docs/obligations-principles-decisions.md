@@ -279,3 +279,4 @@ and synthetic projects; no provider-spending evaluations.
 
 - [Obligations](obligations.md): durable transitions, delivery and status.
 - [Principles with recall](principles.md): correction, recall and review receipts.
+- [Memory notes](memory.md): scoped index, retrieval, curation and promotion to principles.

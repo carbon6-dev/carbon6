@@ -165,7 +165,7 @@ Steps 1–2 depend on apps.md's ownership (its step 1); 6 depends on its instanc
 - **A separate `c6m` is turned away** when it attaches ("the memex is part of the head now"). Moving an existing memex in, and removing `c6m`, is step 7.
 - **Not yet:** parsing and models still run where the memex ran, which is now the head's process. Steps 2 and 6 move them out to kits and system packages.
 - **Deviation: collections stay in `c6h.db`** rather than moving into each realm's knowledge file (§3). Every settings list, the memory notes and the prompts are records of system collections, so moving collections would split the head's own configuration across per-realm files. The record mirror to search is in-process now, so it is synchronous rather than a fabric hop. One store for both is left as a follow-up.
-- **Briefs and memory notes:** with a knowledge store always present, every session gets a brief. Memory notes now always come in the session's Memory section (filtered by their scope), and briefs leave them out instead of repeating them. Before, a scoped note could show in an unrelated session's brief.
+- **Briefs and memory notes:** with a knowledge store always present, every session gets a brief. Memory notes now always come in the session's Memory section (filtered by their scope), and briefs leave them out instead of repeating them. Before, a scoped note could show in an unrelated session's brief. The [memory design](memory.md) keeps that boundary and proposes an index instead of full notes.
 
 ### 13.2 Moving an existing memex in, and removing c6m (step 7)
 
