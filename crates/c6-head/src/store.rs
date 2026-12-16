@@ -364,6 +364,7 @@ impl Store {
         let (pool, report) = c6_core::upgrade::open(path, opts, SqlitePoolOptions::new().max_connections(8), &MIGRATOR, &UPGRADES).await?;
         backfill_notice_holds(&pool).await?;
         reconcile_local_reports(&pool).await?;
+        crate::obligations::backfill(&pool, c6_core::now_ms()).await?;
         crate::lists::ensure(&pool).await?;
         crate::prompts::seed(&pool).await?;
         crate::claims::seed(&pool).await?;
@@ -2230,6 +2231,7 @@ pub(crate) async fn insert_command(tx: &mut sqlx::SqliteConnection, c: &NewComma
     .execute(&mut *tx)
     .await
     .map_err(command_insert_error)?;
+    crate::obligations::command(tx, c.id, &c.data, None).await?;
     Ok(())
 }
 
@@ -3094,6 +3096,96 @@ pub(crate) mod tests {
 
     fn command<'a>(id: &'a str, session_id: &'a str, worker_id: WorkerId, text: Option<&'a str>) -> NewCommand<'a> {
         NewCommand { id, session_id, worker_id, data: id.as_bytes().to_vec(), text }
+    }
+
+    #[tokio::test]
+    async fn obligation_import_and_live_admission_agree_on_held_inputs() {
+        use crate::obligations::{backfill, open_for_session};
+        use prost::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        let worker = WorkerId::new();
+        let mut input = command("input", "s", worker, Some("hello"));
+        input.data = c6_proto::SessionCommand {
+            command_id: "input".into(),
+            session_id: "s".into(),
+            kind: Some(c6_proto::session_command::Kind::Input(Default::default())),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        store.create_session(&session("s", worker), &[input], true).await.unwrap();
+        let live = open_for_session(store.pool(), "home", "s").await.unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].budget_basis, "held");
+        assert_eq!(live[0].deadline_at, None);
+        sqlx::query("DELETE FROM obligations").execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO obligations_backfill VALUES('commands',0)").execute(store.pool()).await.unwrap();
+        backfill(store.pool(), 12).await.unwrap();
+        let imported = open_for_session(store.pool(), "home", "s").await.unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].budget_basis, live[0].budget_basis);
+        assert_eq!(imported[0].state_since, live[0].state_since);
+        store.release_held("s", None).await.unwrap();
+        let released = open_for_session(store.pool(), "home", "s").await.unwrap();
+        assert_eq!(released[0].id, imported[0].id);
+        assert_eq!(released[0].budget_basis, "exact_start_unavailable");
+        assert_eq!(released[0].deadline_at, None);
+    }
+
+    #[tokio::test]
+    async fn obligation_shadow_tracks_delegation_before_child_and_does_not_infer_consumption() {
+        use crate::obligations::open_for_session;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        let worker = WorkerId::new();
+        store.create_session(&session("parent", worker), &[], false).await.unwrap();
+        store.add_remote_delegation("first", "child", "parent", "task").await.unwrap();
+        let first = open_for_session(store.pool(), "home", "parent").await.unwrap();
+        assert_eq!(first.len(), 1);
+        let mut child = session("child", worker);
+        child.parent_id = Some("parent".into());
+        child.parent_call_id = Some("task".into());
+        store.create_session(&child, &[], false).await.unwrap();
+        store.rename_delegation("first", "replacement").await.unwrap();
+        store.add_remote_delegation("second", "child", "parent", "steer").await.unwrap();
+        assert!(store.delegation_reported("replacement").await.unwrap());
+        let rows = open_for_session(store.pool(), "home", "parent").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|o| !o.legacy_reported).count(), store.waiting_delegations("child").await.unwrap().len());
+        assert!(rows.iter().any(|o| o.id == first[0].id && o.legacy_reported && o.state == "created"));
+        assert!(open_for_session(store.pool(), "other", "parent").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recall_receipts_are_transactional_fenced_and_replay_stable() {
+        use crate::obligations::{create_principle_recall, principle_recall, record_principle_recall};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head.db");
+        let store = Store::open(&path).await.unwrap();
+        store.create_session(&session("s", WorkerId::new()), &[], false).await.unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        create_principle_recall(&mut tx, "home", "rule:1", "s", "run", 1).await.unwrap();
+        tx.rollback().await.unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        assert!(principle_recall(&mut tx, "home", "rule:1", "s").await.unwrap().is_none());
+        let row = create_principle_recall(&mut tx, "home", "rule:1", "s", "run", 2).await.unwrap();
+        assert!(record_principle_recall(&mut tx, "home", &row.id, "s", 1, "invalid", false, 3).await.is_err());
+        record_principle_recall(&mut tx, "home", &row.id, "s", 0, "journal:4", false, 4).await.unwrap();
+        tx.commit().await.unwrap();
+        store.pool().close().await;
+        let store = Store::open(&path).await.unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        for now in [5, 6] {
+            record_principle_recall(&mut tx, "home", &row.id, "s", 0, "receipt", true, now).await.unwrap();
+        }
+        let again = create_principle_recall(&mut tx, "home", "rule:1", "s", "rerun", 7).await.unwrap();
+        assert_eq!(again.id, row.id);
+        assert_eq!(again.waiter_id, "run");
+        assert_eq!((again.delivered_at, again.acknowledged_at), (Some(4), Some(5)));
+        assert_eq!(again.delivery_ref.as_deref(), Some("journal:4"));
+        assert_eq!(again.receipt_ref.as_deref(), Some("receipt"));
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]

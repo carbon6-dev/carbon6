@@ -60,6 +60,7 @@ mod models;
 pub mod naming;
 pub mod notify;
 pub mod oauth;
+pub mod obligations;
 pub mod operations;
 pub mod packages;
 pub mod pki;
