@@ -196,6 +196,8 @@ const NEVER: &[&str] = &[
 /// Makes something new, even inside something that isn't its own.
 const MAKE: &[&str] = &[
     "projects.contract.propose",
+    // Creates a proposal card, never accepts or changes an active rule.
+    "principles.propose",
     "work.add",
     "work.todos.add",
     "projects.add",
@@ -1383,6 +1385,10 @@ mod tests {
         let c = |n: &str| class(catalog::find(n).unwrap());
         assert_eq!(c("work.add"), Class::Make);
         assert_eq!(c("projects.add"), Class::Make);
+        assert_eq!(c("principles.propose"), Class::Make);
+        assert_eq!(c("principles.get"), Class::Read);
+        assert_eq!(c("projects.principles.list"), Class::Read);
+        assert_eq!(c("projects.contract.set"), Class::Never);
         assert_eq!(c("projects.work"), Class::Change);
         assert_eq!(c("docs.archive_many"), Class::Make);
         assert_eq!(c(CHANGE_PLACE), Class::Change);
