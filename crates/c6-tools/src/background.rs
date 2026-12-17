@@ -1675,7 +1675,8 @@ impl Tool for KillShell {
                 "Stops a background task: a command (with its child processes) or a subagent."
             }
             .into(),
-            parameters: json!({"type": "object", "properties": {self.id_key: {"type": "string", "description": if self.carbon6 { "The background task id (bg…)" } else { "The background command's id" }}},
+            parameters: json!({"type": "object", "properties": {self.id_key: {"type": "string", "description":
+                "The background task id (bg…). For your remote subagent, its session id or any of its task ids, including a continuation, requests a stop of its current work."}},
                 "required": [self.id_key], "additionalProperties": false}),
         }
     }
@@ -1689,10 +1690,26 @@ impl Tool for KillShell {
         if ctx.session.background.native_snapshot(id).is_some() {
             return ToolOutput::err("Claude Code owns this task: stop it with Claude Code's own tool.");
         }
-        match ctx.session.background.kill(id) {
-            None => ToolOutput::err(format!("no background command {id:?}")),
-            Some(false) => ToolOutput::ok(format!("{id} had already exited")),
-            Some(true) => ToolOutput::ok(format!("Stopped {id}")),
+        // A live waiter already relays its own cancellation. An ended waiter
+        // does not mean the child is idle: it may have been continued.
+        let bg = &ctx.session.background;
+        let local = bg.kill(id);
+        if local == Some(true) {
+            return ToolOutput::ok(format!("Stopped {id}"));
+        }
+        if !bg.is_command(id)
+            && let Some(agents) = ctx.session.subagents()
+        {
+            match agents.interrupt_remote(id).await {
+                Ok(true) => return ToolOutput::ok(format!("Stop requested for remote subagent {id}")),
+                Err(e) => return ToolOutput::err(e),
+                Ok(false) => {}
+            }
+        }
+        if local.is_some() {
+            ToolOutput::ok(format!("{id} had already exited"))
+        } else {
+            ToolOutput::err(format!("no background command {id:?}"))
         }
     }
 }

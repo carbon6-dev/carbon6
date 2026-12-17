@@ -52,6 +52,12 @@ pub trait Subagents: Send + Sync {
     /// What the subagent `to` has done so far.
     async fn peek(&self, to: &str) -> Result<String, String>;
 
+    /// Request a stop through the head when no live task owns cancellation.
+    /// False means this is not one of this session's remote children.
+    async fn interrupt_remote(&self, _to: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Starts template `template` as a remote subagent: a session of its
     /// own that the head starts where the template says, perhaps on
     /// another worker (`on`: which of its places). Its report comes back
@@ -630,6 +636,40 @@ mod tests {
 
         async fn peek(&self, _: &str) -> Result<String, String> {
             unreachable!()
+        }
+
+        async fn interrupt_remote(&self, to: &str) -> Result<bool, String> {
+            match to {
+                "offline" => Err("not connected".into()),
+                "child" | "bg1" | "bg2" => Ok(true),
+                _ => Ok(false),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_tools_relay_remote_aliases_after_local_waiters_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Arc::new(crate::SessionTools::new(dir.path().to_owned()));
+        session.set_subagents(Some(Arc::new(GatedSubagent { release: Default::default() })));
+        let ctx = ToolCtx { session, cancel: Default::default(), output: Arc::new(|_| {}), call_id: "stop".into() };
+        let bg = &ctx.session.background;
+        for expected in ["bg1", "bg2"] {
+            let (id, _) = bg.start_agent("work", true);
+            assert_eq!(id, expected);
+            bg.finish_agent(&id, Ok("done".into()));
+        }
+        for (tool, key) in [(crate::KillShell::generic(), "id"), (crate::KillShell::carbon6(), "task_id")] {
+            for id in ["bg1", "bg2", "child"] {
+                let result = tool.call(&ctx, json!({(key): id})).await;
+                assert!(!result.is_error && result.content.contains("Stop requested"), "{}", result.content);
+            }
+            assert!(tool.call(&ctx, json!({(key): "other"})).await.is_error);
+            let offline = tool.call(&ctx, json!({(key): "offline"})).await;
+            assert!(offline.is_error && offline.content.contains("not connected"));
+            let (id, cancel) = bg.start_agent("local", true);
+            assert!(!tool.call(&ctx, json!({(key): id})).await.is_error);
+            assert!(cancel.is_cancelled());
         }
     }
 

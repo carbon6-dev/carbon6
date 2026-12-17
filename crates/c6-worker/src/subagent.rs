@@ -852,15 +852,15 @@ impl Subagents for Runner {
             // child. A running steer on such a head can still report as a
             // generic notice, but will never send to this call's waiter.
             let report_waiter = message_has_report_waiter(&sent);
-            if !report_waiter {
-                p.manager.take_remote_wait(&p.session_id, call_id);
-                return Ok(None);
-            }
-            // The head registered this call's report. Its RPC enqueues
-            // before replying, unlike local Delegate.
+            // The RPC enqueues before replying. Keep the task alias even
+            // when an older head delivers the report as a separate notice.
             if let Err(e) = self.link_continuation(&spawn, call_id, background).await {
                 p.manager.take_remote_wait(&p.session_id, call_id);
                 return Err(e);
+            }
+            if !report_waiter {
+                p.manager.take_remote_wait(&p.session_id, call_id);
+                return Ok(None);
             }
             return self.wait_remote(child_id, call_id, rx, cancel).await.map(Some);
         }
@@ -912,6 +912,18 @@ impl Subagents for Runner {
         self.delegate(child_id, &child, input, cancel).await.map(Some)
     }
 
+    async fn interrupt_remote(&self, to: &str) -> Result<bool, String> {
+        let Some(child) = self.find_spawn(to).await?.filter(|s| s.remote.is_some()) else {
+            return Ok(false);
+        };
+        // Only relay the canonical child id. The head checks ownership again.
+        let reply = self.head("session.subagent_interrupt", serde_json::json!({"to": child.child_session_id})).await?;
+        if reply["sent"].as_bool() != Some(true) {
+            return Err(format!("Could not send a stop request for {to}: the remote worker is not connected"));
+        }
+        Ok(true)
+    }
+
     async fn peek(&self, to: &str) -> Result<String, String> {
         let p = &self.parent;
         let (child_id, remote) = self.resolve(to).await?;
@@ -924,6 +936,15 @@ impl Subagents for Runner {
         let status = if p.manager.is_running(&child_id) { "running" } else { logged_state(&events) };
         Ok(digest_events(journal, events, &child_id, status, "").await)
     }
+}
+
+fn linked_spawn<'a>(events: &'a [SessionEvent], to: &str) -> Option<&'a SubagentSpawned> {
+    events.iter().find_map(|e| match &e.kind {
+        Some(session_event::Kind::SubagentSpawned(sp)) if !to.is_empty() && (sp.child_session_id == to || sp.background_task_id == to) => {
+            Some(sp)
+        }
+        _ => None,
+    })
 }
 
 impl Runner {
@@ -953,19 +974,13 @@ impl Runner {
     /// Resolve only durable identities, retaining the original delegation's
     /// metadata for a continuation (never the child's mutable title).
     async fn resolve_spawn(&self, to: &str) -> Result<SubagentSpawned, String> {
+        self.find_spawn(to).await?.ok_or_else(|| format!("no subagent {to:?} was started in this session"))
+    }
+
+    async fn find_spawn(&self, to: &str) -> Result<Option<SubagentSpawned>, String> {
         let p = &self.parent;
         let events = p.manager.journal().events_after(&p.session_id, 0, u32::MAX).await.map_err(|e| format!("{e:#}"))?;
-        events
-            .iter()
-            .find_map(|e| match &e.kind {
-                Some(session_event::Kind::SubagentSpawned(sp))
-                    if !to.is_empty() && (sp.child_session_id == to || sp.background_task_id == to) =>
-                {
-                    Some(sp.clone())
-                }
-                _ => None,
-            })
-            .ok_or_else(|| format!("no subagent {to:?} was started in this session"))
+        Ok(linked_spawn(&events, to).cloned())
     }
 
     /// Give the continuation its own call/task identity. Earlier background
@@ -1884,6 +1899,30 @@ mod tests {
         local_background_outcome(&events, &mut outcome);
         assert_eq!(outcome.reason, TurnEndReason::WorkerRestarted);
         assert!(outcome.report.contains("work (bg1): lost"));
+    }
+
+    #[test]
+    fn remote_stop_resolves_only_parent_links_including_continuations() {
+        let events: Vec<_> = [("child", "bg1", true), ("child", "bg2", true), ("local", "", false)]
+            .into_iter()
+            .map(|(child, task, remote)| SessionEvent {
+                kind: Some(session_event::Kind::SubagentSpawned(SubagentSpawned {
+                    child_session_id: child.into(),
+                    background_task_id: task.into(),
+                    description: "summary".into(),
+                    remote: remote.then(Default::default),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .collect();
+        let target = |to: &str| linked_spawn(&events, to).filter(|s| s.remote.is_some()).map(|s| s.child_session_id.as_str());
+        for to in ["child", "bg1", "bg2"] {
+            assert_eq!(target(to), Some("child"));
+        }
+        for to in ["", "local", "summary", "other", "bg3"] {
+            assert_eq!(target(to), None);
+        }
     }
 
     #[test]
