@@ -42,6 +42,7 @@ async fn completed_tree(env: &Env, nested: bool) -> (String, String) {
     let root = env.start(&env.source, None, ROOT).await.id;
     env.ended(&root, 1).await;
     let child = child_of(env, &root, &env.target).await;
+    report_delivered(env, &root, &child).await;
     let leaf = if nested { child_of(env, &child, &env.source).await } else { child };
     (root, leaf)
 }
@@ -68,7 +69,7 @@ async fn refused(env: &Env, root: &str, request: Value, expected: &str) {
     let (state, error) = eventually("the remote child check to refuse placement", async || env.move_outcome(&command).await).await;
     assert_eq!(state, "failed", "{error:?}");
     let reason = error.unwrap().to_lowercase();
-    assert!(reason.contains("remote subagent") && reason.contains(expected), "{reason}");
+    assert!(reason.contains("remote subagent") && reason.contains(expected), "{reason}\n{}", env.mock.log());
     env.assert_source_unchanged(root, &before, 0).await;
 }
 
@@ -121,10 +122,21 @@ async fn running_child_needs_explicit_stop_then_confirmed_idle_before_retry() {
     let command = env.request_move(&root, stop).await;
     eventually("the child to confirm interruption", async || {
         let detail = env.detail(&child).await;
-        (detail.session.status == SessionStatus::Idle
-            && detail.queued.is_empty()
-            && env.events(&child).await.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { reason: TurnEndReason::Interrupted, .. })))
-        .then_some(())
+        let events = env.events(&child).await;
+        if detail.session.status == SessionStatus::Idle
+            && events.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { reason: TurnEndReason::Interrupted, .. }))
+        {
+            return Some(());
+        }
+        if let Some((state, error)) = env.move_outcome(&command).await {
+            panic!(
+                "move {state} without interruption: {error:?}; child={:?}; queued={:?}; {}",
+                detail.session.status,
+                detail.queued,
+                env.mock.log()
+            );
+        }
+        None
     })
     .await;
     // The hub waits for TurnEnded. The report may already have settled, or
@@ -135,7 +147,10 @@ async fn running_child_needs_explicit_stop_then_confirmed_idle_before_retry() {
     } else {
         assert!(error.is_some_and(|e| e.contains(&child) && e.contains("unconfirmed")));
         env.assert_source_unchanged(&root, &before, 0).await;
-        report_delivered(&env, &root, &child).await;
+        // The moving parent refused the child's report. Replay the real
+        // retained obligation after rollback, then consume its quiet notice.
+        c6_head::remote::recover(&env.head().state).await.unwrap();
+        acknowledge_report(&env, &root, &child).await;
         env.moved(&root, request, &env.target).await;
     }
 }
@@ -150,6 +165,14 @@ async fn report_delivered(env: &Env, root: &str, child: &str) {
     .await;
 }
 
+async fn acknowledge_report(env: &Env, root: &str, child: &str) {
+    report_delivered(env, root, child).await;
+    let turns = env.events(root).await.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count();
+    env.mock.push(Reply::Text("Review update received.".into()));
+    env.message(root, "Acknowledge the review update.").await;
+    env.ended(root, turns + 1).await;
+}
+
 #[tokio::test]
 async fn idle_remote_child_with_running_background_task_blocks_placement() {
     let env = Env::new().await;
@@ -161,6 +184,7 @@ async fn idle_remote_child_with_running_background_task_blocks_placement() {
     env.mock.push(Reply::Text("The reader is running.".into()));
     env.message(&child, "Start the background reader.").await;
     env.ended(&child, 2).await;
+    acknowledge_report(&env, &root, &child).await;
     let task = format!("sessions/{child}/tasks/bg1");
     assert_eq!(env.get::<Value>(&task).await["running"], true);
     let before = env.placements(&root).await;
@@ -176,6 +200,6 @@ async fn idle_remote_child_with_running_background_task_blocks_placement() {
             .find(|e| matches!(&e.kind, EventKind::BackgroundTask { task_id, state, .. } if task_id == "bg1" && state == "stopped_by_user"))
     })
     .await;
-    report_delivered(&env, &root, &child).await;
+    acknowledge_report(&env, &root, &child).await;
     env.moved(&root, request, &env.target).await;
 }

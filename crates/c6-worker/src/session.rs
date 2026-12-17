@@ -6127,7 +6127,7 @@ impl Actor {
                                 if self.runs_claude_code() {
                                     self.manager.rewind_preflight(&self.writer.session_id, &events, to_seq, restore_files).await
                                 } else {
-                                    self.manager.rewind_children_stopped(&events).await
+                                    self.manager.rewind_children_quiescent(&self.writer.session_id, &events, false).await
                                 }
                             }.await;
                             if let Err(e) = check {
@@ -7846,7 +7846,7 @@ impl Actor {
             // descendant CLI writing this tree. Raw history includes retained
             // and previously withdrawn children. Conversation-only Rewind
             // keeps its existing runtime-specific admission behavior.
-            self.manager.rewind_children_stopped(&events).await?;
+            self.manager.rewind_children_quiescent(&sid, &events, true).await?;
             let effective = c6_agent::effective_events(&events);
             let commit = effective
                 .iter()

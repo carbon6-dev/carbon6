@@ -186,6 +186,10 @@ async function check(browser, origin, phone, theme, engine) {
     assert.equal(await warmField('Maximum expiry margin (seconds)').inputValue(), '300');
     assert.equal(await warmField('Maximum keep-warm duration per wait (seconds)').inputValue(), '43200');
     assert.equal(await exclusions.inputValue(), 'local');
+    const remoteTimeout = warmField('Remote subagent stop confirmation timeout (seconds)');
+    assert.equal(await remoteTimeout.inputValue(), '10', 'older settings retain the bounded remote confirmation default');
+    assert.equal(await remoteTimeout.getAttribute('min'), '1');
+    assert.equal(await remoteTimeout.getAttribute('max'), '55');
     const idleCompact = limits.getByRole('checkbox', { name: 'Compact while idle on me (experimental, off by default)', exact: true });
     const taskShift = limits.getByRole('checkbox', { name: 'Detect new tasks and offer a handover (experimental, off by default)', exact: true });
     assert.equal(await idleCompact.isChecked(), false, 'idle compaction is opt-in for older settings');
@@ -195,6 +199,7 @@ async function check(browser, origin, phone, theme, engine) {
     await warmField('Maximum expiry margin (seconds)').fill('120');
     await warmField('Maximum keep-warm duration per wait (seconds)').fill('7200');
     await exclusions.fill('local,  expensive, ,');
+    await remoteTimeout.fill('20');
     await limits.getByRole('checkbox', { name: 'Keep large contexts warm during background work' }).uncheck();
     await limits.getByRole('button', { name: 'Save', exact: true }).click();
     await limits.getByText('Saved. Running sessions take up the new agent limits and context-economy settings.', { exact: true }).waitFor();
@@ -204,6 +209,7 @@ async function check(browser, origin, phone, theme, engine) {
       idle_compact_enabled: false, task_shift_enabled: false });
     assert.equal(writes.at(-1).value.claude_code_trim_enabled, false, 'saving keep-warm preserves trim policy');
     assert.equal(writes.at(-1).value.claude_code_trim_at, 123456);
+    assert.equal(writes.at(-1).value.remote_quiescence_timeout_seconds, 20);
     await idleCompact.check();
     await taskShift.check();
     const boundarySaved = page.waitForResponse(response => response.request().method() === 'PUT'
@@ -216,6 +222,7 @@ async function check(browser, origin, phone, theme, engine) {
     await navigateSection(page, 'commands', 'Slash commands');
     await navigateSection(page, 'agents', 'Agents');
     await page.waitForFunction(el => el.value === 'local, expensive', await exclusions.elementHandle());
+    assert.equal(await remoteTimeout.inputValue(), '20', 'remote confirmation timeout survives a fresh owner');
     assert.equal(await idleCompact.isChecked(), true, 'idle compaction opt-in survives a fresh owner');
     assert.equal(await taskShift.isChecked(), true, 'task detection opt-in survives a fresh owner');
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'agent settings fit the viewport');
