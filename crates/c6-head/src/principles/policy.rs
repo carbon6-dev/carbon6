@@ -619,7 +619,8 @@ mod tests {
                 ..Default::default()
             })),
         };
-        let mut db = st.store.pool.begin().await.unwrap();
+        // Match Store::ingest_batch's writer reservation before delivery reads.
+        let mut db = st.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         delivered(&mut db, &row.realm, &row.id, 0, &event).await.unwrap();
         delivered(&mut db, &row.realm, &row.id, 0, &event).await.unwrap();
         db.commit().await.unwrap();
@@ -721,7 +722,7 @@ mod tests {
         };
         let mut forged = policy.clone();
         forged.recalls[0].reference.version += 1;
-        let mut db = st.store.pool.begin().await.unwrap();
+        let mut db = st.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         delivered(&mut db, &old.realm, &old.id, 0, &event(&forged)).await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM principle_deliveries").fetch_one(&mut *db).await.unwrap();
         assert_eq!(count, 0, "an obligation ID alone cannot prove delivery of another rule version");
@@ -734,7 +735,7 @@ mod tests {
         let args = json!({"obligation_id":fresh.recalls[0].obligation_id,"principle_id":rule.id,
             "version":rule.version,"epoch":1,"outcome":"not_relevant","detail":"No affected fixture artifact.","evidence_refs":["fixture:inventory@1"]});
         assert!(session_call(st, &row, "principle_receipt", &args).await.is_err(), "old epoch delivery is not new epoch evidence");
-        let mut db = st.store.pool.begin().await.unwrap();
+        let mut db = st.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         delivered(&mut db, &row.realm, &row.id, 1, &event(&fresh)).await.unwrap();
         db.commit().await.unwrap();
         session_call(st, &row, "principle_receipt", &args).await.unwrap();
