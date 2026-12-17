@@ -149,6 +149,15 @@ pub async fn check_for_sessions(st: &HeadState, realm: &str) -> anyhow::Result<(
 pub async fn admit(st: &HeadState, caller: &Caller, method: &Method, path: &str) -> Result<(), (StatusCode, String)> {
     use crate::catalog::Scope;
     let Some(realm) = caller.realm.as_deref() else { return Ok(()) };
+    // The handlers enforce exclusive ownership under the write lock.
+    // Do not make connection administration available to realm tokens.
+    if crate::authority::acting("connections")
+        && ((*method == Method::POST && path == "/api/v1/connections")
+            || (*method == Method::PATCH
+                && path.strip_prefix("/api/v1/connections/").is_some_and(|id| !id.is_empty() && !id.contains('/'))))
+    {
+        return Ok(());
+    }
     match crate::catalog::route_scope(method.as_str(), path) {
         Scope::Device | Scope::Shared => return Ok(()),
         Scope::Admin => return Err((StatusCode::FORBIDDEN, format!("this is limited to realm {realm}; that is carbon6's administration"))),

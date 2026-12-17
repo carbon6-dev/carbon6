@@ -800,6 +800,20 @@ async fn create_connection(
 ) -> ApiResult<Json<api::Connection>> {
     let context_window = checked_context_window(req.context_window)?;
     let kind = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()).unwrap_or("openai_compat");
+    let delegated = if crate::authority::acting("connections") {
+        let realm = caller.realm.as_deref().ok_or_else(|| crate::forbidden("a realm is required"))?;
+        if kind != "openai_compat"
+            || req.api_key.is_some()
+            || req.oauth_token.is_some()
+            || !req.members.is_empty()
+            || req.base_url.contains(['@', '?', '#', '\\'])
+        {
+            return Err(crate::forbidden("only credential-free OpenAI-compatible endpoints may be added").into());
+        }
+        Some(realm)
+    } else {
+        None
+    };
     let oauth_token = claude_code_oauth_change(&st, kind, req.oauth_token.as_deref())?.flatten();
     if kind == crate::aliases::KIND {
         let target = req.alias_target_id.as_deref().ok_or_else(|| crate::bad_request("an alias needs a target connection"))?;
@@ -855,7 +869,7 @@ async fn create_connection(
     if api_key.is_none() && !matches!(kind, "openai_compat" | "claude_code") {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "an API key is required for this kind of connection".into()));
     }
-    let row = crate::store::ConnectionRow {
+    let mut row = crate::store::ConnectionRow {
         id: uuid::Uuid::now_v7().to_string(),
         name: name.to_owned(),
         kind: kind.to_owned(),
@@ -869,7 +883,19 @@ async fn create_connection(
         subagent_model: None,
         compact_at: None,
     };
-    if let Some(ciphertext) = &oauth_token {
+    if let Some(realm) = delegated {
+        // insert_connection_on defaults to shared. Never publish that intermediate state.
+        row.realms = serde_json::json!([realm]).to_string();
+        let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
+        crate::store::Store::insert_connection_on(&mut tx, &row).await?;
+        sqlx::query("UPDATE connections SET realms=? WHERE id=?")
+            .bind(&row.realms)
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(anyhow::Error::from)?;
+        tx.commit().await.map_err(anyhow::Error::from)?;
+    } else if let Some(ciphertext) = &oauth_token {
         let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
         crate::store::Store::insert_connection_on(&mut tx, &row).await?;
         crate::store::Store::set_claude_code_oauth_token_on(&mut tx, &row.id, Some(ciphertext)).await?;
@@ -926,10 +952,40 @@ async fn create_pool(st: &HeadState, req: &api::CreateConnection) -> anyhow::Res
 /// Changes a connection's settings or Claude Code credential.
 async fn update_connection(
     State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     Json(req): Json<api::UpdateConnection>,
 ) -> ApiResult<Json<api::Connection>> {
-    let c = st.store.connection(&id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such connection".into()))?;
+    // A delegated edit must not change credentials, redirect a pool, or
+    // affect a shared connection. Keep the check and write in one snapshot.
+    let mut delegated = None;
+    let c = if crate::authority::acting("connections") {
+        let realm = caller.realm.as_deref().ok_or_else(|| crate::forbidden("a realm is required"))?;
+        if req.oauth_token.is_some() || req.members.is_some() {
+            return Err(crate::forbidden("credentials and pool membership are not delegated").into());
+        }
+        let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await.map_err(anyhow::Error::from)?;
+        let row = sqlx::query_as::<_, crate::store::ConnectionRow>(
+            "SELECT * FROM connections WHERE id=? AND kind<>? AND realms=json_array(?) \
+             AND NOT EXISTS (SELECT 1 FROM connection_aliases WHERE alias_id=? OR target_id=?)",
+        )
+        .bind(&id)
+        .bind(crate::pools::KIND)
+        .bind(realm)
+        .bind(&id)
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?
+        .ok_or_else(|| crate::not_found("no editable connection in this realm"))?;
+        delegated = Some(tx);
+        row
+    } else {
+        if caller.realm.is_some() || crate::agent_ops::actor().is_some() {
+            return Err(crate::forbidden("connection administration requires authorization").into());
+        }
+        st.store.connection(&id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such connection".into()))?
+    };
     let oauth_change = claude_code_oauth_change(&st, &c.kind, req.oauth_token.as_deref())?;
     let name = req.name.as_deref().map(str::trim).unwrap_or(&c.name).to_owned();
     if name.is_empty() {
@@ -966,7 +1022,11 @@ async fn update_connection(
         None => c.compact_at,
     };
     let row = crate::store::ConnectionRow { name, members, context_window, subagent_model, compact_at, ..c };
-    if let Some(ciphertext) = &oauth_change {
+    let scoped = delegated.is_some();
+    if let Some(mut tx) = delegated {
+        crate::store::Store::update_connection_on(&mut tx, &row).await?;
+        tx.commit().await.map_err(anyhow::Error::from)?;
+    } else if let Some(ciphertext) = &oauth_change {
         let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
         crate::store::Store::update_connection_on(&mut tx, &row).await?;
         crate::store::Store::set_claude_code_oauth_token_on(&mut tx, &id, ciphertext.as_deref()).await?;
@@ -988,6 +1048,12 @@ async fn update_connection(
     st.models.clear();
     if let Some(link) = st.local_link.get() {
         link.forget_connection(&id);
+    }
+    if scoped {
+        // Don't reread a potentially reassigned connection or expose its endpoint.
+        let mut view = connection_view(row);
+        view.base_url.clear();
+        return Ok(Json(view));
     }
     let row = st.store.connection(&id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such connection".into()))?;
     let mut view = connection_view(row);
@@ -2050,7 +2116,7 @@ async fn put_topology_pin(
     Json(pinned): Json<bool>,
 ) -> ApiResult<Json<bool>> {
     let session = visible_session(&st, &caller, &id).await?;
-    if !caller.human_origin(st.auth.required) {
+    if !caller.human_origin(st.auth.required) && !crate::authority::acting("topologies") {
         return Err(crate::forbidden("Only the user can pin or unpin a topology revision").into());
     }
     Ok(Json(crate::sessions::set_topology_pin(&st, &session.id, pinned).await?))
@@ -3252,7 +3318,12 @@ async fn session_recovery_action(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn stop_task(State(st): State<Arc<HeadState>>, Path((id, task)): Path<(String, String)>) -> ApiResult<StatusCode> {
+async fn stop_task(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path((id, task)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    visible_session(&st, &caller, &id).await?;
     if crate::sessions::stop_task(&st, &id, &task).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -4286,7 +4357,12 @@ async fn resume_session(
     Ok(Json(crate::sessions::resume(&st, &id, &req, caller.api_origin()).await?))
 }
 
-async fn interrupt_session(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+async fn interrupt_session(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    visible_session(&st, &caller, &id).await?;
     if crate::sessions::interrupt(&st, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -4806,7 +4882,21 @@ async fn get_assistant_settings(State(st): State<Arc<HeadState>>) -> ApiResult<J
     Ok(Json(serde_json::from_str(&st.store.setting(crate::assistant::SETTING).await?.unwrap_or_default()).unwrap_or_default()))
 }
 
-async fn put_assistant_settings(State(st): State<Arc<HeadState>>, Json(s): Json<api::AssistantSettings>) -> ApiResult<StatusCode> {
+async fn put_assistant_settings(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Json(s): Json<api::AssistantSettings>,
+) -> ApiResult<StatusCode> {
+    if let (Some(realm), Some(model)) = (caller.realm.as_deref(), &s.model) {
+        let connections = st.store.effective_connections().await?;
+        if !connections
+            .iter()
+            .find(|c| c.id == model.connection || c.name == model.connection)
+            .is_some_and(|c| crate::realms::available(&c.realms, realm))
+        {
+            return Err(crate::not_found("no such connection").into());
+        }
+    }
     crate::assistant::check_settings(&st, &s).await?;
     st.store.set_setting(crate::assistant::SETTING, &serde_json::to_string(&s).map_err(anyhow::Error::from)?).await?;
     Ok(StatusCode::NO_CONTENT)

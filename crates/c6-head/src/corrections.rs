@@ -71,7 +71,7 @@ pub(crate) async fn put(
     Extension(c): Extension<Caller>,
     Json(s): Json<Settings>,
 ) -> ApiResult<Json<Settings>> {
-    if !c.human_origin(st.auth.required) {
+    if !c.human_origin(st.auth.required) && !crate::authority::acting("settings") {
         return Err(crate::forbidden("only the user can enable detection").into());
     }
     let asked = crate::store::SETTINGS_REALM.try_with(Clone::clone).ok();

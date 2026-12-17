@@ -105,7 +105,7 @@ fn settings_realm(caller: &Caller) -> String {
 }
 
 pub(crate) async fn put_config(st: &HeadState, caller: &Caller, config: Config) -> anyhow::Result<()> {
-    if !caller.human_origin(st.auth.required) {
+    if !caller.human_origin(st.auth.required) && !crate::authority::acting("settings") {
         return Err(crate::forbidden("only the user may configure decision backfill"));
     }
     if !(1..=50).contains(&config.batch_size) || config.model_call_cap > 10_000 || !(1..=3650).contains(&config.stale_days) {

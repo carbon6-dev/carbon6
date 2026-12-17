@@ -201,7 +201,7 @@ async fn save_inner(
     caller: &Caller,
     decision: Option<i64>,
 ) -> anyhow::Result<Topology> {
-    if !caller.human_origin(st.auth.required) || !caller.sees(realm) {
+    if !caller.sees(realm) || (!caller.human_origin(st.auth.required) && !crate::authority::acting("topologies")) {
         return Err(forbidden("only the user may edit topology playbooks"));
     }
     if !crate::realms::exists(st, realm).await? {
@@ -209,6 +209,7 @@ async fn save_inner(
     }
     topology.validate().map_err(bad_request)?;
     let mut topology = topology.clone();
+    let by = crate::agent_ops::by("you");
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(id) = id {
         topology.id = id.to_owned();
@@ -226,24 +227,26 @@ async fn save_inner(
         topology.revision = (version + 1).try_into()?;
         let fields = serde_json::to_string(&topology)?;
         let at = now_ms();
-        sqlx::query("UPDATE records SET fields=?,version=?,updated_by='you',updated_at=? WHERE id=?")
+        sqlx::query("UPDATE records SET fields=?,version=?,updated_by=?,updated_at=? WHERE id=?")
             .bind(&fields)
             .bind(version + 1)
+            .bind(&by)
             .bind(at)
             .bind(&record)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO record_history (record_id,version,op,fields,changed_by,changed_at) VALUES (?,?,'update',?,'you',?)")
+        sqlx::query("INSERT INTO record_history (record_id,version,op,fields,changed_by,changed_at) VALUES (?,?,'update',?,?,?)")
             .bind(record)
             .bind(version + 1)
             .bind(fields)
+            .bind(&by)
             .bind(at)
             .execute(&mut *tx)
             .await?;
     } else {
         topology.id = uuid::Uuid::now_v7().to_string();
         topology.revision = 1;
-        insert(&mut tx, realm, &topology, "you").await?;
+        insert(&mut tx, realm, &topology, &by).await?;
     }
     if let Some(decision) = decision {
         let changed = sqlx::query("UPDATE decisions SET context=json_set(context,'$.topology_proposal.applied_revision',?), updated_at=? WHERE id=? AND realm=? AND state IN ('open','snoozed') AND json_extract(context,'$.topology_proposal.applied_revision') IS NULL")

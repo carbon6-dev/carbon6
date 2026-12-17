@@ -274,7 +274,7 @@ async fn project(st: &HeadState, id: &str, caller: &Caller) -> anyhow::Result<cr
 
 pub async fn enroll(st: &HeadState, id: &str, input: &Enroll, caller: &Caller) -> anyhow::Result<LineView> {
     let p = project(st, id, caller).await?;
-    if !caller.human_origin(st.auth.required) {
+    if !caller.human_origin(st.auth.required) && !crate::authority::acting("projects") {
         return Err(forbidden("only the user may put work on a line"));
     }
     let work = crate::work::get(st, &input.work, caller).await?;
@@ -313,7 +313,7 @@ pub async fn enroll(st: &HeadState, id: &str, input: &Enroll, caller: &Caller) -
 /// A new owner gets a fresh stage run, not somebody else's passing evidence.
 pub async fn assign(st: &HeadState, id: &str, input: &AssignOwner, caller: &Caller) -> anyhow::Result<LineView> {
     let p = project(st, id, caller).await?;
-    if !caller.human_origin(st.auth.required) {
+    if !caller.human_origin(st.auth.required) && !crate::authority::acting("projects") {
         return Err(forbidden("only the user may assign a stage owner"));
     }
     let owner = st

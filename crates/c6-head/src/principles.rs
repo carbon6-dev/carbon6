@@ -257,8 +257,8 @@ pub(crate) async fn post(
     Json(p): Json<Proposal>,
 ) -> ApiResult<Json<Decision>> {
     let realm = c.realm_for_new(None)?;
-    let source = if c.human_origin(st.auth.required) { "you" } else { "api" };
-    Ok(Json(propose(&st, &realm, p, source).await?))
+    let source = crate::agent_ops::by(if c.human_origin(st.auth.required) { "you" } else { "api" });
+    Ok(Json(propose(&st, &realm, p, &source).await?))
 }
 
 async fn read(st: &HeadState, realm: &str, project: Option<&str>, id: Option<&str>) -> anyhow::Result<Value> {

@@ -468,6 +468,7 @@ pub async fn create(st: &HeadState, caller: &Caller, w: &api::work::WorkNew, by:
         ..Default::default()
     };
     for r in &w.attach {
+        check_session_ref(st, &realm, r).await?;
         attach_to(&mut f, r, by)?;
     }
     let labels = crate::sessions::check_labels(&w.labels)?;
@@ -620,14 +621,18 @@ pub async fn patch(st: &HeadState, id: &str, p: &api::work::WorkPatch, caller: &
     get(st, id, caller).await
 }
 
+async fn check_session_ref(st: &HeadState, realm: &str, r: &WorkRef) -> anyhow::Result<()> {
+    if let Some(session) = r.reference.trim().strip_prefix("session:")
+        && !st.store.session(session).await?.is_some_and(|s| s.realm == realm)
+    {
+        return Err(not_found("no session in this work realm"));
+    }
+    Ok(())
+}
+
 pub async fn attach(st: &HeadState, id: &str, r: &WorkRef, caller: &Caller, by: &str) -> anyhow::Result<WorkItem> {
     let row = visible(st, id, caller).await?;
-    if let Some(session) = r.reference.strip_prefix("session:")
-        && let Some(s) = st.store.session(session).await?
-        && s.realm != row.realm
-    {
-        return Err(bad_request(format!("that session is in realm {}, the work in {}", s.realm, row.realm)));
-    }
+    check_session_ref(st, &row.realm, r).await?;
     modify(st, id, by, None, |f| attach_to(f, r, by)).await?;
     refresh(st, id);
     joined(st, std::slice::from_ref(r)).await;

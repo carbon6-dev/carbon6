@@ -1,5 +1,5 @@
-//! Accepted project policy and proposals. Only a human-origin request, or
-//! accepting a decision card, writes a contract revision.
+//! Accepted project policy and proposals. A user, a delegated project editor,
+//! or acceptance of a decision card can write a contract revision.
 use c6_api::project_contract::*;
 use c6_core::now_ms;
 use serde_json::{Value, json};
@@ -56,7 +56,7 @@ fn revision(change: &ContractSet, previous: Option<&ProjectContract>, suggestion
         check_capability_schema(&cap.value.inputs)?;
         check_capability_schema(&cap.value.result_schema)?;
     }
-    let provenance = Provenance { by: "you".into(), at: now_ms(), suggested_by: suggestion.map(str::to_owned) };
+    let provenance = Provenance { by: crate::agent_ops::by("you"), at: now_ms(), suggested_by: suggestion.map(str::to_owned) };
     let empty = ContractContent::default();
     let old = previous.map(|c| &c.content).unwrap_or(&empty);
     let mut content = change.contract.clone();
@@ -140,7 +140,7 @@ async fn accept(st: &HeadState, id: &str, change: &ContractSet, suggestion: Opti
         crate::topologies::get(st, &project.realm, id).await?;
     }
     let mut accepted = None;
-    crate::projects::modify(st, id, "you", None, |fields| {
+    crate::projects::modify(st, id, &crate::agent_ops::by("you"), None, |fields| {
         let next = revision(change, fields.contract_history.last(), suggestion)?;
         fields.contract_history.push(next.clone());
         accepted = Some(next);
@@ -156,7 +156,7 @@ async fn accept(st: &HeadState, id: &str, change: &ContractSet, suggestion: Opti
 
 pub async fn set(st: &HeadState, id: &str, change: &ContractSet, caller: &Caller) -> anyhow::Result<ProjectContract> {
     history(st, id, caller).await?;
-    if !caller.human_origin(st.auth.required) {
+    if !caller.human_origin(st.auth.required) && !crate::authority::acting("projects") {
         return Err(forbidden("only the user may edit the project contract; agents propose a change"));
     }
     accept(st, id, change, None).await

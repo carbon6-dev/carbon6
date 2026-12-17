@@ -1047,6 +1047,9 @@ pub async fn session_joined_work(st: &HeadState, session: &str) {
 
 async fn quick(st: &HeadState, id: &str, session: &str, caller: &Caller) -> anyhow::Result<Stored> {
     let p = visible(st, id, caller).await?;
+    if !st.store.session(session).await?.is_some_and(|s| s.realm == p.realm) {
+        return Err(not_found("no session in this project realm"));
+    }
     if !p.fields.sessions.iter().any(|q| q.session == session) {
         return Err(bad_request(format!("session {session} is not a quick session of this project")));
     }
@@ -1419,7 +1422,10 @@ async fn session_project(
     Path(id): Path<String>,
     Json(q): Json<api::projects::ProjectSessionIn>,
 ) -> ApiResult<Json<ProjectItem>> {
-    visible(&st, &id, &caller).await?;
+    let project = visible(&st, &id, &caller).await?;
+    if !st.store.session(&q.session).await?.is_some_and(|s| s.realm == project.realm) {
+        return Err(not_found("no session in this project realm").into());
+    }
     if crate::work::holding(&st, &format!("session:{}", q.session)).await?.into_iter().next().is_some() {
         return Err(bad_request("that session serves a work item: take it out of the work first").into());
     }
