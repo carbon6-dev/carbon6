@@ -947,6 +947,7 @@ version = "0.3.11"
 dependencies = [
  "anyhow",
  "c6-core",
+ "c6-testkit",
  "c6-worker",
  "clap",
  "tokio",

@@ -493,3 +493,6 @@ carbon6.v1.Rewind 3 bool stop_children
 carbon6.v1.CreateSession 68 optional:string principles_policy_json
 carbon6.v1.SessionCommand 28 Notice quiet_notice
 carbon6.v1.Notice 5 string command_id
+carbon6.v1.CredentialGrant 16 bool retry_bubblewrap
+carbon6.v1.ClaudeAuthReport 6 bool bubblewrap_check
+carbon6.v1.ClaudeAuthReport 7 bool bubblewrap_cli_rejected

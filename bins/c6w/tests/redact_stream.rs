@@ -17,10 +17,7 @@ async fn forwards_a_redacted_line_before_more_input_or_eof() {
     input.write_all(b"first fixture-secret fixture-secret\n").await.unwrap();
     let mut line = Vec::new();
     // Keep the writer open and gate the next write on receipt of this line.
-    tokio::time::timeout(std::time::Duration::from_secs(15), output.read_until(b'\n', &mut line))
-        .await
-        .expect("filter was waiting for more input")
-        .unwrap();
+    c6_testkit::within("redacted line before more input or EOF", output.read_until(b'\n', &mut line)).await.unwrap();
     assert_eq!(line, b"first [redacted] [redacted]\n");
     let mut long = vec![b'x'; 1024 * 1024];
     long.extend_from_slice(b"fixture-secret\n\xfffixture-secret");
