@@ -10134,6 +10134,8 @@ fn builtin_tools(
     tools.push(Arc::new(c6_tools::knowledge::TodoResolve::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::DecisionRequest::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::DecisionWithdraw::new(profile == ToolProfile::Claude)));
+    tools.push(Arc::new(c6_tools::records::DecisionAnswer::new(profile == ToolProfile::Claude)));
+    tools.push(Arc::new(c6_tools::records::DecisionEscalate::new(profile == ToolProfile::Claude)));
     // Work for another session, proposed as a card (docs/task-cards.md).
     tools.push(Arc::new(c6_tools::knowledge::TaskPropose::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::TaskWithdraw::new(profile == ToolProfile::Claude)));

@@ -208,14 +208,44 @@ records_tool!(
         "input": {"type": "object", "description": "Path parameters, then the body under \"body\" (or query parameters)"},
         "describe": {"type": "boolean", "description": "Show the operation in full instead of running it"}
     }, "additionalProperties": false}),
-    |ctx, input| {
-        let Some(head) = ctx.session.head() else { return ToolOutput::err("carbon6's head is not reachable from here") };
-        match head.call("session.op", input).await {
-            Ok(v) if v["text"].is_string() => ToolOutput::limited(v["text"].as_str().unwrap_or("").to_owned(), false),
-            Ok(v) => ToolOutput::limited(serde_json::to_string_pretty(&v).unwrap_or_default(), false),
-            Err(e) => ToolOutput::err(e),
-        }
+    |ctx, input| { agent_op(ctx, input).await }
+);
+
+async fn agent_op(ctx: &ToolCtx, input: Value) -> ToolOutput {
+    let Some(head) = ctx.session.head() else { return ToolOutput::err("carbon6's head is not reachable from here") };
+    match head.call("session.op", input).await {
+        Ok(v) if v["text"].is_string() => ToolOutput::limited(v["text"].as_str().unwrap_or("").to_owned(), false),
+        Ok(v) => ToolOutput::limited(serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+        Err(e) => ToolOutput::err(e),
     }
+}
+
+records_tool!(
+    DecisionAnswer,
+    "decision_answer",
+    "DecisionAnswer",
+    Concurrency::Exclusive,
+    "Answers a decision delegated to this session. Give the exact option label for a choice or text for a freeform answer. \
+     If the decision exceeds your authority, escalate it instead.",
+    json!({"type": "object", "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "option": {"type": "string", "minLength": 1},
+        "text": {"type": "string", "minLength": 1}
+    }, "required": ["id"], "oneOf": [{"required": ["option"]}, {"required": ["text"]}], "additionalProperties": false}),
+    |ctx, input| { agent_op(ctx, json!({"op": "decisions.answer", "input": input})).await }
+);
+
+records_tool!(
+    DecisionEscalate,
+    "decision_escalate",
+    "DecisionEscalate",
+    Concurrency::Exclusive,
+    "Passes a delegated decision up for review without answering it. Explain why you cannot decide.",
+    json!({"type": "object", "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "reason": {"type": "string", "minLength": 1}
+    }, "required": ["id", "reason"], "additionalProperties": false}),
+    |ctx, input| { agent_op(ctx, json!({"op": "decisions.escalate", "input": input})).await }
 );
 
 records_tool!(
