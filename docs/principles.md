@@ -189,6 +189,26 @@ exception_needed}`. Explicit empty list means no bends. Show bends and
 missing/stale checks with typed design/plan presentations; free-form chat
 gets instruction only. Self-check is not independent and cannot waive a rule.
 
+Step 5 implements `self_check` and `principle_review_baseline` as authenticated
+session RPC tools, not generic writable catalog operations. `principles_in_scope`
+now returns the full-set `digest` as well as `revision` on every page. Collect
+all pages and send the complete exact `principle_versions`, never the bounded
+prompt selection. A self-check names a real same-realm project and a current,
+unarchived `doc:<id>` revision; it is author-attributed, append-only and
+idempotent on identical replay. Explicit `bends: []` differs from an omitted
+field. Scanner, private, commons, stale-owner and cross-realm writes are denied.
+The editable `principle.self_check` instruction is included in policy-aware
+session prompts; unsupported/free-form artifacts get instruction, not invented
+receipts. Worker-local children without independent head identity do not expose
+the new write tools.
+
+The project panel shows missing/stale/current author checks for attached
+`plan`/`spec` documents, bend evidence and mitigation, recent receipts and frozen
+baseline summaries. It never calls these independent verdicts or exceptions.
+`projects.principles.reviews` reads this bounded view (50 rows per evidence
+category, with an explicit incomplete-coverage indicator); the immutable full
+snapshot is available via `principles.review_baseline.get`.
+
 Define a review request now: `{realm, project, work, candidate_ref,
 base_commit, policy_revision, principle_versions, criteria_refs,
 decision_refs, author_session, review_obligation}`. At baseline capture, bind
@@ -197,6 +217,29 @@ the exact applicable versions. A commit alone cannot identify head policy.
 Review must use that snapshot, not candidate rules or current prompt selection.
 Missing baseline requires explicit resolution; a new baseline on rebase is a
 recorded action and cannot silently shed a blocking rule.
+
+Initial capture is an explicit action against **current head policy**, not a
+reconstruction of what policy existed when a historical commit was written.
+Candidate/base must be full immutable commit IDs. The author must actually
+belong to the named project/work and own an existing open obligation; capture
+does not change that obligation. The full rules/check forms, policy identity,
+contract version/content and resolved scope inputs are stored together, or
+capture fails (512 KB cap, no silent truncation). An identical retry of the
+latest capture returns its existing snapshot even if current policy changed;
+a changed capture for the same obligation must name its latest
+baseline and give a reason. Rebase cannot remove or weaken a previously frozen
+blocking rule. Resolving such a policy change needs a separate explicit human
+resolution; no automatic override path ships in step 5.
+
+Shared `principles::review` types validate self-checks, baselines, per-version
+verdicts, exact authorized/time-bounded exception evidence and independent
+reviewer receipts. Fixtures exercise candidate policy weakening, missing or
+duplicate verdicts, evidence gaps, invalid/expired exceptions and same-author
+reviewers. These validators execute no verifier text, dispatch no reviewer,
+grant no exception, settle no obligation and install **no integration gate**.
+Exception approvals must be supplied from authenticated decisions by a future
+consumer, never taken on trust from a review payload. Prefer a different model
+when independent review dispatch is implemented; it is not claimed here.
 
 | Interface | Required evidence |
 |---|---|

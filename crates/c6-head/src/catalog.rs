@@ -690,6 +690,8 @@ fn build() -> Vec<Op> {
         op!("principles.propose", "projects", "POST" "/api/v1/principles/propose", Write, Input::Body(schema::<api::principles::Proposal>), "Propose a rule or revision for explicit human acceptance."),
         op!("principles.get", "projects", "GET" "/api/v1/principles/{id}", Read, Input::None, "Read versions of a principle."),
         op!("projects.principles.list", "projects", "GET" "/api/v1/projects/{id}/principles", Read, Input::None, "Read active and historical project principles.", choices = &[("id", "projects.list")]),
+        op!("projects.principles.reviews", "projects", "GET" "/api/v1/projects/{id}/principles/reviews", Read, Input::None, "Read frozen review baselines and author self-checks, including missing/stale typed plan checks. No integration gate.", choices = &[("id", "projects.list")]),
+        op!("principles.review_baseline.get", "projects", "GET" "/api/v1/principles/reviews/{id}", Read, Input::None, "Read one immutable full-policy review baseline, including its original contract and scope inputs."),
         op!("projects.contract.get", "projects", "GET" "/api/v1/projects/{id}/contract", Read, Input::None, "Reads the project's current accepted contract, or null.", choices = &[("id", "projects.list")]),
         op!("topologies.list", "projects", "GET" "/api/v1/topologies", Read, Input::Query(schema::<api::topology::TopologyQuery>), "Lists the realm's editable playbooks and roles; seeds the starter without overwriting edits."),
         op!("topologies.get", "projects", "GET" "/api/v1/topologies/{id}", Read, Input::Query(schema::<api::topology::TopologyQuery>), "Reads a topology playbook.", choices = &[("id", "topologies.list")]),

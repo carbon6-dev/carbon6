@@ -161,6 +161,9 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         let target = session.parent_id.clone().unwrap_or(session_id);
         return match what {
             "principles_in_scope" | "principle_receipt" => crate::principles::policy::session_call(st, &session, what, &params).await,
+            "self_check" | "principle_review_baseline" => {
+                Box::pin(crate::principles::review::session_call(st, &session, what, &params)).await
+            }
             "memory_read" | "memory_search" | "memory_remember" | "memory_forget" => {
                 crate::memory::session_call(st, &session, &what[7..], &params).await
             }

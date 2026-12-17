@@ -1,6 +1,8 @@
 //! References are immutable. Policy text belongs to the head, not the project contract.
 use serde::{Deserialize, Serialize};
 
+pub mod review;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

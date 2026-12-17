@@ -511,6 +511,7 @@ fn ProjectContractPanels(project: ProjectItem) -> impl IntoView {
     view! {
         <ContractEditor id=project.id.clone() history current changed />
         <ProjectPrinciples id=project.id.clone() realm=project.realm.clone() current />
+        <ProjectPrincipleReviews id=project.id.clone() />
         <crate::topologies::ProjectDefaultTopology id=project.id realm=project.realm current changed />
     }
 }
@@ -643,7 +644,7 @@ fn ProjectPrinciples(id: String, realm: String, current: Signal<c6_api::project_
         <details class="rounded-lg border border-zinc-200 p-3 text-sm dark:border-zinc-800" data-project-principles>
             <summary class="cursor-pointer font-medium">"Principles and correction drafts"</summary>
             <div class="mt-3 space-y-3">
-                <p class="text-muted">"Accepted rules reach supported agents at a quiet boundary, separately from memory and roles. Injection is not acknowledgment. Existing-work scans use pinned inputs and a dedicated read-only session; missing placement or grants means incomplete coverage, not a pass. Self-checks and integration gates are not enabled."</p>
+                <p class="text-muted">"Accepted rules reach supported agents at a quiet boundary, separately from memory and roles. Injection is not acknowledgment. Existing-work scans use pinned inputs and a dedicated read-only session; missing placement or grants means incomplete coverage, not a pass. Author self-checks and frozen review inputs are shown separately below. No integration gate is enabled."</p>
                 {move || error.get().map(|message| view! { <ErrorBox message /> })}
                 <p>{move || if enabled() { "Correction drafts: on for this project." } else { "Correction drafts: off (shadow counts only; no cards or notifications)." }}</p>
                 <button class=BUTTON_QUIET disabled=move || busy.get() || !matches!(settings.get(), Some(Ok(_))) on:click=toggle>
@@ -679,6 +680,73 @@ fn ProjectPrinciples(id: String, realm: String, current: Signal<c6_api::project_
                             {r["card"].as_i64().map(|id| view! { <Go to=View::Decision { id } class="text-violet-600 underline">"Acceptance card"</Go> })}
                         </div> }
                     } />
+            </div>
+        </details>
+    }
+}
+
+fn self_check_label(status: &str) -> &'static str {
+    match status {
+        "current_no_bends" => "Current author check — no bends declared (not independent review)",
+        "current_with_bends" => "Current author check — bends need review; no exceptions granted",
+        "stale" => "Stale author check — artifact, policy or scope changed; check again",
+        "unavailable" => "Artifact unavailable — not checked",
+        "omitted" => "Check omitted by evidence limit — incomplete coverage",
+        _ => "Missing author check — not checked",
+    }
+}
+
+#[component]
+fn ProjectPrincipleReviews(id: String) -> impl IntoView {
+    let id = StoredValue::new(id);
+    let tick = RwSignal::new(0u32);
+    crate::decisions::reload_quietly(tick);
+    let data = crate::resources::local(move || {
+        tick.track();
+        api::project_principle_reviews(id.get_value())
+    });
+    let rows = move |key: &str| data.get().and_then(Result::ok).and_then(|v| v[key].as_array().cloned()).unwrap_or_default();
+    view! {
+        <details class="rounded-lg border border-zinc-200 p-3 text-sm dark:border-zinc-800" data-principle-reviews>
+            <summary class="cursor-pointer font-medium">"Author checks and frozen review inputs"</summary>
+            <div class="mt-3 space-y-3">
+                <p class="text-muted">"Self-check is the author's evidence, not independent review or a waiver. Plan/spec documents show missing or stale checks. Frozen baselines retain full rule versions, check forms, scope and contract. No merge gate, automatic reviewer or obligation settlement is enabled."</p>
+                <p class="text-muted">"A candidate without its matching frozen baseline has incomplete review inputs. Capture them explicitly; do not infer historical policy from a commit or a current prompt."</p>
+                <button class=BUTTON_QUIET on:click=move |_|tick.update(|t|*t+=1)>"Refresh review evidence"</button>
+                {move || data.get().and_then(Result::err).map(|message|view!{<ErrorBox message />})}
+                {move || data.get().is_none().then(||view!{<p>"Loading review evidence…"</p>})}
+                {move || data.get().and_then(Result::ok).is_some_and(|v|v["truncated"]==true).then(||view!{<p role="status">"Bounded view: more evidence or documents exist. This is not complete coverage."</p>})}
+                <For each=move || rows("presentations") key=|v|v["artifact_ref"].to_string() children=move |v| {
+                    let reference=v["artifact_ref"].as_str().unwrap_or_default().to_owned();
+                    let doc=reference.strip_prefix("doc:").unwrap_or_default().to_owned();
+                    let label=self_check_label(v["status"].as_str().unwrap_or_default());
+                    let bends=v["self_check"]["bends"].as_array().cloned().unwrap_or_default();
+                    view!{<div class="rounded border border-zinc-200 p-2 dark:border-zinc-800" data-self-check>
+                        <Go to=View::Docs{id:doc,target:None} class="break-words text-violet-600 underline">{reference}</Go>
+                        <p>{label}</p>
+                        <For each=move || bends.clone() key=|b|b.to_string() children=|b| {
+                            let text=format!("{} v{}: {} · mitigation: {} · exception needed: {}",b["principle_id"].as_str().unwrap_or_default(),b["version"],b["reason"].as_str().unwrap_or_default(),b["alternative_or_mitigation"].as_str().unwrap_or_default(),b["exception_needed"]);
+                            let evidence=serde_json::to_string(&b["evidence_refs"]).unwrap_or_default();
+                            view!{<p class="break-words whitespace-pre-wrap">{text}</p><p class="break-words text-muted">{evidence}</p>}
+                        } />
+                    </div>}
+                } />
+                <For each=move || rows("baselines") key=|v|v["id"].to_string() children=|b| {
+                    let id=b["id"].as_str().unwrap_or_default();
+                    let href=format!("/api/v1/principles/reviews/{}",api::enc(id));
+                    let text=format!("Frozen baseline {} · policy r{} · contract v{} · {} rules",id,b["request"]["policy_revision"],b["contract_version"],b["rule_count"]);
+                    let binding=format!("Candidate {} · base {} · author {} · obligation {}",b["request"]["candidate_ref"].as_str().unwrap_or_default(),b["request"]["base_commit"].as_str().unwrap_or_default(),b["request"]["author_session"].as_str().unwrap_or_default(),b["request"]["review_obligation"].as_str().unwrap_or_default());
+                    view!{<div class="rounded border border-zinc-200 p-2 dark:border-zinc-800" data-review-baseline>
+                        <p class="break-words">{text}</p><p class="break-words text-muted">{binding}</p>
+                        <a href=href target="_blank" rel="noopener" class="text-violet-600 underline">"Inspect immutable full snapshot (JSON)"</a>
+                    </div>}
+                } />
+                <details><summary class="cursor-pointer">"Recent author receipts (not independent verdicts)"</summary>
+                    <For each=move || rows("checks") key=|v|v["id"].to_string() children=|v| {
+                        let text=serde_json::to_string_pretty(&v).unwrap_or_default();
+                        view!{<pre class="max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs">{text}</pre>}
+                    } />
+                </details>
             </div>
         </details>
     }
@@ -898,6 +966,14 @@ fn LinesPanel(project: ProjectItem) -> impl IntoView {
 #[cfg(test)]
 mod contract_editor_tests {
     use super::contract_edit;
+
+    #[test]
+    fn self_check_states_never_claim_independent_review_or_an_exception() {
+        assert!(super::self_check_label("current_no_bends").contains("not independent"));
+        assert!(super::self_check_label("current_with_bends").contains("no exceptions"));
+        assert!(super::self_check_label("stale").contains("check again"));
+        assert!(super::self_check_label("unknown").contains("not checked"));
+    }
 
     #[test]
     fn correction_opt_in_preserves_other_projects_and_matchers() {

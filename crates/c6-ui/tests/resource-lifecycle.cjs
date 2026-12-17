@@ -278,6 +278,22 @@ async function principles(f, state) {
   await panel.getByText('proposed · v1', { exact: true }).waitFor();
   await panel.getByText('Recall: 2 pending · 1 acknowledged · 1 unsupported · 1 offline · 1 obsolete · 1 conflicts', { exact: true }).waitFor();
   assert.equal(state.contractWrites.length, 0, 'proposing a rule never accepts it or edits the contract');
+  f.phase = 'author checks and frozen review inputs';
+  const reviews = page.locator('[data-principle-reviews]');
+  await reviews.locator('summary').first().click();
+  await reviews.getByText('Missing author check — not checked', { exact: true }).waitFor();
+  await reviews.getByText('Stale author check — artifact, policy or scope changed; check again', { exact: true }).waitFor();
+  await reviews.getByText('Current author check — no bends declared (not independent review)', { exact: true }).waitFor();
+  await reviews.getByText('Current author check — bends need review; no exceptions granted', { exact: true }).waitFor();
+  await reviews.getByText('keep-boundaries v3: Migration · mitigation: Keep old path while moving · exception needed: true', { exact: true }).waitFor();
+  assert.equal(await reviews.getByRole('link', { name: 'Inspect immutable full snapshot (JSON)', exact: true }).getAttribute('href'), '/api/v1/principles/reviews/frozen-1');
+  await reviews.getByText('Bounded view: more evidence or documents exist. This is not complete coverage.', { exact: true }).waitFor();
+  state.rejectReview = true;
+  await reviews.getByRole('button', { name: 'Refresh review evidence', exact: true }).click();
+  await reviews.getByText('Fixture review read rejected', { exact: true }).waitFor();
+  await reviews.getByRole('button', { name: 'Refresh review evidence', exact: true }).click();
+  await reviews.getByText('Current author check — no bends declared (not independent review)', { exact: true }).waitFor();
+  assert.equal(state.contractWrites.length, 0, 'reading checks or frozen inputs never edits policy');
   await page.screenshot({ path: path.join(output, `${f.theme}-principles.png`), fullPage: true });
 }
 
@@ -443,6 +459,22 @@ async function check(browser, origin, engine, theme, kind) {
                 return route.fulfill({ json: state.lineView });
               if (url.pathname === '/api/v1/projects/widget/principles' && request.method() === 'GET')
                 return route.fulfill({ json: state.principleRows });
+              if (url.pathname === '/api/v1/projects/widget/principles/reviews' && request.method() === 'GET') {
+                if (state.rejectReview) {
+                  state.rejectReview = false;
+                  return route.fulfill({ status: 403, body: 'Fixture review read rejected' });
+                }
+                return route.fulfill({ json: { checks: [], truncated: true, integration_gate: false,
+                  presentations: [
+                    { artifact_ref: 'doc:missing', role: 'plan', status: 'missing', self_check: null },
+                    { artifact_ref: 'doc:stale', role: 'spec', status: 'stale', self_check: { bends: [] } },
+                    { artifact_ref: 'doc:current', role: 'plan', status: 'current_no_bends', self_check: { bends: [] } },
+                    { artifact_ref: 'doc:bent', role: 'spec', status: 'current_with_bends', self_check: { bends: [
+                      { principle_id: 'keep-boundaries', version: 3, reason: 'Migration', evidence_refs: ['doc:bent@2'],
+                        alternative_or_mitigation: 'Keep old path while moving', exception_needed: true } ] } } ],
+                  baselines: [{ id: 'frozen-1', contract_version: 4, rule_count: 60, request: { policy_revision: 7,
+                    candidate_ref: 'a'.repeat(40), base_commit: 'b'.repeat(40), author_session: 'author', review_obligation: 'review-1' } }] } });
+              }
               if (['/api/v1/projects/widget/lines', '/api/v1/projects/widget/lines/owner'].includes(url.pathname)) {
                 assert.equal(request.method(), 'POST');
                 const input = request.postDataJSON();

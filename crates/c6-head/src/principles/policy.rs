@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 pub(super) struct Context {
     sessions: BTreeSet<String>,
-    works: BTreeSet<String>,
+    pub(super) works: BTreeSet<String>,
     pub(super) projects: BTreeSet<String>,
     refs: BTreeSet<String>,
     role: String,
@@ -142,7 +142,7 @@ pub(super) fn applies(p: &Proposal, row: &SessionRow, c: &Context) -> bool {
         && a.labels.iter().all(|r| c.refs.contains(r))
 }
 
-async fn rules(db: &mut SqliteConnection, row: &SessionRow, c: &Context) -> anyhow::Result<(i64, Vec<PolicyRule>)> {
+pub(super) async fn rules(db: &mut SqliteConnection, row: &SessionRow, c: &Context) -> anyhow::Result<(i64, Vec<PolicyRule>)> {
     let revision = sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM principle_history WHERE realm=?")
         .bind(&row.realm)
         .fetch_one(&mut *db)
@@ -299,7 +299,7 @@ pub(crate) async fn session_call(st: &HeadState, row: &SessionRow, method: &str,
         } else {
             None
         };
-        return Ok(json!({"revision":revision,"rules":page,"cursor":next}));
+        return Ok(json!({"revision":revision,"digest":digest,"rules":page,"cursor":next}));
     }
     if row.incognito {
         return Err(forbidden("private sessions cannot create principle receipts"));

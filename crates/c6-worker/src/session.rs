@@ -10132,6 +10132,11 @@ fn builtin_tools(
         tools.push(Arc::new(c6_tools::principles::Principles(true)));
         if !spec.incognito {
             tools.push(Arc::new(c6_tools::principles::Principles(false)));
+            // Worker-local children have no independent head identity.
+            if spec.delegation.is_none() {
+                tools.push(Arc::new(c6_tools::principles::ReviewTool::SelfCheck));
+                tools.push(Arc::new(c6_tools::principles::ReviewTool::Baseline));
+            }
         }
     }
     tools.push(Arc::new(c6_tools::Forget::new(profile == ToolProfile::Claude)));
@@ -11484,6 +11489,8 @@ fn policy_prompt(spec: &CreateSession) -> Option<String> {
     if policy.omitted > 0 {
         section.push_str(&format!("\n{} additional applicable rules omitted from this bounded selection. Full paged retrieval is required before self-check. Pinned overflow: {}.\n",policy.omitted,policy.pinned_overflow));
     }
+    section.push('\n');
+    section.push_str(&spec_prompt(spec, "principle.self_check", c6_tools::principles::SELF_CHECK_GUIDANCE));
     Some(section)
 }
 

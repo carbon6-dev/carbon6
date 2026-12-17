@@ -358,6 +358,8 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/principles/{id}", get(crate::principles::get))
         .route("/api/v1/principles/scans/{id}/retry", post(crate::principles::scans::retry))
         .route("/api/v1/projects/{id}/principles", get(crate::principles::project))
+        .route("/api/v1/projects/{id}/principles/reviews", get(crate::principles::review::project))
+        .route("/api/v1/principles/reviews/{id}", get(crate::principles::review::get))
         .merge(crate::lines::routes())
         .merge(crate::topologies::routes())
         .merge(crate::batches::routes())

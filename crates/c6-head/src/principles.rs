@@ -15,6 +15,7 @@ use sqlx::{Row, SqliteConnection};
 use std::sync::Arc;
 
 pub(crate) mod policy;
+pub(crate) mod review;
 pub(crate) mod scans;
 
 fn validate(p: &Proposal) -> anyhow::Result<()> {

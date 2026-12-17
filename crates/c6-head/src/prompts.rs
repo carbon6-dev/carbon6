@@ -111,7 +111,7 @@ pub const DEFAULTS: &[Prompt] = &[
     Prompt {
         name: "principle.self_check",
         description: "Author check before a plan or design.",
-        default: "Before presenting a design or plan retrieve all pages of principles_in_scope and check every applicable version. Submit a self_check receipt with bends (explicit [] if none), evidence, reasons, mitigation and whether an exception is needed. A check grants no exceptions.",
+        default: c6_tools::principles::SELF_CHECK_GUIDANCE,
     },
     Prompt {
         name: "principle.conflict_check",

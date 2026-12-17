@@ -2275,6 +2275,10 @@ pub fn project_principles(id: String) -> LocalBoxFuture<'static, Result<Vec<serd
     get_json(format!("/api/v1/projects/{}/principles", enc(&id)))
 }
 
+pub fn project_principle_reviews(id: String) -> LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+    get_json(format!("/api/v1/projects/{}/principles/reviews", enc(&id)))
+}
+
 pub async fn propose_principle(proposal: &c6_api::principles::Proposal) -> Result<c6_api::Decision, String> {
     send_json(Request::post("/api/v1/principles/propose"), proposal).await
 }
