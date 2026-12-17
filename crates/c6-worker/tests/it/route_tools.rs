@@ -282,6 +282,19 @@ async fn legacy_subagents_keep_hosted_search_after_reload_and_restore() {
     // Restore both offer hosted search, without a tool-name marker.
     for (i, id) in ["legacy-child", "restored-child"].into_iter().enumerate() {
         if i == 1 {
+            // A real Restore is issued from the head's existing conversation.
+            // Admit its legacy Started through the normal owner-checked path;
+            // restoring a head-unknown child would correctly block on policy.
+            assert!(
+                env.head
+                    .state
+                    .store
+                    .ingest(running.worker.identity.meta.worker_id, id, std::slice::from_ref(&event))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(env.head.state.store.session(id).await.unwrap().is_some(), "a head-issued Restore needs an admitted head row");
             running
                 .worker
                 .sessions
@@ -332,7 +345,19 @@ async fn routes_validate_tool_names_from_every_profile() {
         .flat_map(c6_worker::session::builtin_tool_names)
         .collect();
     // The services need not exist when a rule is saved.
-    for name in ["MemexSearch", "MailThreads", "CalendarEvents", "ChatMessages", "Skill", "WebSearch", "Browser", "shell", "apply_patch"] {
+    for name in [
+        "MemexSearch",
+        "MailThreads",
+        "CalendarEvents",
+        "ChatMessages",
+        "Skill",
+        "WebSearch",
+        "Browser",
+        "shell",
+        "apply_patch",
+        "principles_in_scope",
+        "principle_receipt",
+    ] {
         assert!(names.contains(&name.to_owned()), "{name} missing from the catalog");
     }
     names.push("mcp__unconfigured__tool".into());

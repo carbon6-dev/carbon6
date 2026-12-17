@@ -10456,6 +10456,7 @@ pub fn builtin_tool_names(profile: ToolProfile) -> Vec<String> {
         memex_mail: true,
         memex_chat: true,
         memex_calendar: true,
+        principles_policy_json: Some("{}".into()),
         skills_json: r#"[{"name":"catalog","body":""}]"#.into(),
         web_search_json: r#"{"provider":"catalog","always":true}"#.into(),
         ..Default::default()
