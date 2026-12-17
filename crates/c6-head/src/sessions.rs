@@ -2744,6 +2744,9 @@ pub(crate) enum PlacementRequest {
     /// The complete destination, submitted and approved as one change.
     Target {
         expected_place_seq: u64,
+        /// Stop remote subagents before moving.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop_children: bool,
         worker: String,
         cwd: String,
         #[serde(default)]
@@ -2755,26 +2758,36 @@ pub(crate) enum PlacementRequest {
     },
     Folder {
         expected_place_seq: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop_children: bool,
         cwd: String,
         #[serde(default)]
         copy_scratch: bool,
     },
     Worktree {
         expected_place_seq: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop_children: bool,
         #[serde(default)]
         options: api::starts::WorktreeOptions,
     },
     LeaveWorktree {
         expected_place_seq: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop_children: bool,
         #[serde(default)]
         merge: bool,
     },
     Back {
         expected_place_seq: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop_children: bool,
         place_seq: u64,
     },
     Worker {
         expected_place_seq: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop_children: bool,
         worker: String,
         #[serde(default)]
         clone: bool,
@@ -2909,12 +2922,20 @@ pub(crate) async fn change_place(st: &HeadState, session: &SessionRow, req: &Pla
             }
         }
     }
+    let stop_children = match req {
+        PlacementRequest::Target { stop_children, .. }
+        | PlacementRequest::Folder { stop_children, .. }
+        | PlacementRequest::Worktree { stop_children, .. }
+        | PlacementRequest::LeaveWorktree { stop_children, .. }
+        | PlacementRequest::Back { stop_children, .. }
+        | PlacementRequest::Worker { stop_children, .. } => *stop_children,
+    };
     let destination = match req {
         PlacementRequest::Target { expected_place_seq, worker, clone, cwd, .. } if worker != &session.worker_id => {
             Some((*expected_place_seq, worker.clone(), *clone, Some(cwd.clone())))
         }
-        PlacementRequest::Worker { expected_place_seq, worker, clone } => Some((*expected_place_seq, worker.clone(), *clone, None)),
-        PlacementRequest::Back { expected_place_seq, place_seq } => {
+        PlacementRequest::Worker { expected_place_seq, worker, clone, .. } => Some((*expected_place_seq, worker.clone(), *clone, None)),
+        PlacementRequest::Back { expected_place_seq, place_seq, .. } => {
             let earlier = placements(st, &session.id)
                 .await?
                 .into_iter()
@@ -2949,6 +2970,7 @@ pub(crate) async fn change_place(st: &HeadState, session: &SessionRow, req: &Pla
             return Err(conflict("both workers must support fenced session moves"));
         }
         let mut request = serde_json::json!({"clone": clone, "previous_cwd": previous,
+            "stop_children": stop_children,
             "known_folders": known_placement_folders(st, target_id).await?,
             "notice_template": crate::prompts::get(st, "session.place_changed", &session.realm).await});
         if let PlacementRequest::Target { cwd, worktree, copy_scratch, .. } = req {
@@ -2978,6 +3000,7 @@ pub(crate) async fn change_place(st: &HeadState, session: &SessionRow, req: &Pla
         return Err(conflict("only an idle, unarchived session can change place"));
     }
     let mut change = c6_proto::ChangePlace {
+        stop_children,
         notice_template: crate::prompts::get(st, "session.place_changed", &session.realm).await,
         ..Default::default()
     };
@@ -2998,7 +3021,7 @@ pub(crate) async fn change_place(st: &HeadState, session: &SessionRow, req: &Pla
             }
         }
         PlacementRequest::Worker { .. } => unreachable!("worker move handled above"),
-        PlacementRequest::Folder { expected_place_seq, cwd, copy_scratch } => {
+        PlacementRequest::Folder { expected_place_seq, cwd, copy_scratch, .. } => {
             if cwd.is_empty() || cwd.len() > 4096 || cwd.contains('\0') {
                 return Err(bad_request("choose a destination folder"));
             }
@@ -3006,7 +3029,7 @@ pub(crate) async fn change_place(st: &HeadState, session: &SessionRow, req: &Pla
             change.cwd.clone_from(cwd);
             change.copy_scratch = *copy_scratch;
         }
-        PlacementRequest::Worktree { expected_place_seq, options } => {
+        PlacementRequest::Worktree { expected_place_seq, options, .. } => {
             api::starts::check_options(options).map_err(bad_request)?;
             // A placement worktree is retained for Move back; archival policy
             // needs to cover all retained places before it can remove one.
@@ -3023,12 +3046,12 @@ pub(crate) async fn change_place(st: &HeadState, session: &SessionRow, req: &Pla
                 setup: options.setup.clone(),
             });
         }
-        PlacementRequest::LeaveWorktree { expected_place_seq, merge } => {
+        PlacementRequest::LeaveWorktree { expected_place_seq, merge, .. } => {
             change.expected_place_seq = *expected_place_seq;
             change.action = "leave_worktree".into();
             change.merge = *merge;
         }
-        PlacementRequest::Back { expected_place_seq, place_seq } => {
+        PlacementRequest::Back { expected_place_seq, place_seq, .. } => {
             change.expected_place_seq = *expected_place_seq;
             change.action = "back".into();
             change.previous_place_seq = *place_seq;
@@ -3093,7 +3116,11 @@ pub async fn rewind(st: &HeadState, session_id: &str, req: &api::RewindRequest) 
     let data = SessionCommand {
         command_id: id.clone(),
         session_id: session_id.to_owned(),
-        kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: req.to_seq, restore_files: req.restore_files })),
+        kind: Some(session_command::Kind::Rewind(c6_proto::Rewind {
+            to_seq: req.to_seq,
+            restore_files: req.restore_files,
+            stop_children: req.stop_children,
+        })),
         ownership_epoch: 0,
     }
     .encode_to_vec();

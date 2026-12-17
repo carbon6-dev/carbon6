@@ -3067,6 +3067,9 @@ pub struct RewindRequest {
     /// Also put files back as they were before that message.
     #[serde(default)]
     pub restore_files: bool,
+    /// Stop affected remote subagents before rewinding.
+    #[serde(default)]
+    pub stop_children: bool,
 }
 
 /// `PUT /api/v1/sessions/{id}/queue/{command_id}`: the edited text of a

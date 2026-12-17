@@ -734,6 +734,7 @@ mod tests {
             expected_place_seq: 1,
             worker: target.to_string(),
             cwd: "/selected".into(),
+            stop_children: false,
             clone: false,
             worktree: None,
             copy_scratch: false,

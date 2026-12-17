@@ -36,6 +36,12 @@ an existing linked checkout by its folder. `sessions.place.candidates` takes a
 `worker` query and reports matching folders for that session. Legacy folder,
 worktree, worker, leave-worktree, and Back requests remain accepted. Agent
 consent retains the complete target, including the folder and branch options.
+
+For any place change, including a move to another worker, set `stop_children: true`
+to ask the source worker to stop remote subagents before checking that it is safe
+to move. Omit it (or use `false`) to leave them alone. The usual checks still
+apply, and a refused move does not restart children that were stopped.
+
 Explicit cross-worker targets require the destination's
 `session_move_target_v1` capability. A head never sends them to an older mover
 that could silently ignore the folder. This is rechecked during preparation,

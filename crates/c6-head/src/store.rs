@@ -3832,7 +3832,7 @@ pub(crate) mod tests {
                 command_id: "rewind".into(),
                 session_id: "a".into(),
                 ownership_epoch: 0,
-                kind: Some(session_command::Kind::Rewind(Rewind { to_seq: 3, restore_files: false })),
+                kind: Some(session_command::Kind::Rewind(Rewind { to_seq: 3, restore_files: false, stop_children: false })),
             }
             .encode_to_vec(),
             text: None,

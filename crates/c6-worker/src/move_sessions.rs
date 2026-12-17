@@ -158,7 +158,8 @@ pub(crate) async fn handle(worker: &Arc<Worker>, method: &str, p: Value) -> Resu
             Ok(serde_json::to_value(plan)?)
         }
         "move.freeze" => {
-            worker.sessions.freeze_for_move(&sid, source_epoch, &id.to_string()).await?;
+            let stop_children = p["request"]["stop_children"] == true;
+            worker.sessions.freeze_for_move(&sid, source_epoch, &id.to_string(), stop_children).await?;
             let (_, events, _) = worker.sessions.move_snapshot(&sid).await?;
             Ok(json!({"last_seq": events.last().context("source has no events")?.seq}))
         }

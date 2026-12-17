@@ -674,6 +674,7 @@ message ChangePlace {
   WorktreeSpec worktree_spec = 6;
   bool merge = 7;
   uint64 previous_place_seq = 8;
+  bool stop_children = 9;
 }
 
 // How a turn of a remote subagent ended, for its parent (this session):
@@ -756,6 +757,7 @@ message StopTask {
 message Rewind {
   uint64 to_seq = 1;
   bool restore_files = 2;
+  bool stop_children = 3;
 }
 
 // Re-seeds a worker that no longer has a session (lost or trimmed journal)

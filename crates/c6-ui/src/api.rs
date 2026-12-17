@@ -1438,7 +1438,7 @@ pub async fn session_matches(id: String, q: String) -> Result<c6_api::SessionMat
 pub async fn rewind(id: String, to_seq: u64, restore_files: bool) -> Result<(), String> {
     empty(
         Request::post(&format!("/api/v1/sessions/{id}/rewind"))
-            .json(&c6_api::RewindRequest { to_seq, restore_files })
+            .json(&c6_api::RewindRequest { to_seq, restore_files, stop_children: false })
             .map_err(|e| e.to_string())?
             .send()
             .await,
