@@ -350,6 +350,8 @@ esac
         .await
         .unwrap();
         let st = &head.state;
+        let bwrap = dir.path().join("bwrap");
+        st.bwrap.set(bwrap.clone()).unwrap();
         sqlx::query("INSERT INTO connections (id, name, kind, base_url, created_at) VALUES ('cc', 'cc', 'claude_code', '', 0)")
             .execute(&st.store.pool)
             .await
@@ -358,6 +360,22 @@ esac
         let mut tx = st.store.pool.begin().await.unwrap();
         crate::store::Store::set_claude_code_oauth_token_on(&mut tx, "cc", Some(&ciphertext)).await.unwrap();
         tx.commit().await.unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use crate::claude_auth as auth;
+            let before = st.notifier.sent_count();
+            for _ in 0..2 {
+                let e = auth::head_credential(st, crate::realms::HOME, "cc").await.err().unwrap();
+                assert!(e.to_string().contains("sudo apt-get install -y bubblewrap"));
+                assert!(e.to_string().contains(auth::head_os_user()));
+                assert!(auth::ensure_ready(st, "cc").await.unwrap_err().is::<auth::Paused>());
+            }
+            assert_eq!(st.notifier.sent_count(), before + 1);
+            assert!(auth::status(st, "cc").await.unwrap());
+            std::os::unix::fs::symlink("/usr/bin/true", &bwrap).unwrap();
+            auth::ensure_ready(st, "cc").await.unwrap();
+            assert!(!auth::status(st, "cc").await.unwrap());
+        }
         st.store
             .set_setting(crate::assistant::SETTING, &json!({"model":{"connection":"cc","model":"fake-model"}}).to_string())
             .await

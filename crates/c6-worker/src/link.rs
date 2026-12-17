@@ -57,6 +57,8 @@ pub trait LocalHead: Send + Sync {
 
 #[derive(Default)]
 pub struct HeadLink {
+    #[cfg(test)]
+    pub(crate) bwrap: std::sync::OnceLock<std::path::PathBuf>,
     /// Set when the head is in this process.
     local: std::sync::OnceLock<Arc<dyn LocalHead>>,
     outbound: Mutex<Option<WorkerTx>>,

@@ -73,12 +73,18 @@ async fn bridge() -> anyhow::Result<&'static Bridge> {
     BRIDGE.get_or_try_init(Bridge::start).await
 }
 
+pub enum Feedback {
+    Accepted,
+    Rejected,
+    MissingBubblewrap,
+}
+
 impl HostedClaude {
     /// Runs one turn, starting Claude Code if it isn't running (or was
     /// started with other tools or instructions and has nothing under way).
     /// Returns authentication feedback only for completion or an explicit
     /// authentication rejection, not interruptions or unrelated failures.
-    pub async fn turn(&mut self, t: HostedTurn<'_>) -> anyhow::Result<Option<bool>> {
+    pub async fn turn(&mut self, t: HostedTurn<'_>) -> anyhow::Result<Option<Feedback>> {
         self.last_turn = t.turn;
         let credential = || CliCredential { token: t.oauth_token.clone(), revision: t.credential_revision.clone() };
         let names: Vec<String> = t.tools.iter().map(|x| x.spec().name).collect();
@@ -101,7 +107,7 @@ impl HostedClaude {
         {
             p.close().await;
         }
-        let failed = async |message: String| -> anyhow::Result<Option<bool>> {
+        let failed = async |message: String| -> anyhow::Result<Option<Feedback>> {
             for input in &t.inputs {
                 t.sink.append(input.event()).await?;
             }
@@ -183,18 +189,21 @@ impl HostedClaude {
             p.set_turn_cancel(t.cancel);
             end = p.turn(t.turn, t.inputs, true, t.preamble.as_deref(), t.model, t.sink, &feed, &more, t.cancel).await?;
         }
+        if p.bubblewrap_failed {
+            return Ok(Some(Feedback::MissingBubblewrap));
+        }
         if end.auth_failed {
             if end.alive {
                 p.close().await;
             }
             t.sink.append(session_event::Kind::Error(ErrorEvent { message: auth_message() })).await?;
             t.sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: t.turn, reason: TurnEndReason::Error as i32 })).await?;
-            return Ok(Some(false));
+            return Ok(Some(Feedback::Rejected));
         }
         if end.alive {
             self.process = Some(p);
         }
-        Ok((end.reason == Some(TurnEndReason::Completed)).then_some(true))
+        Ok((end.reason == Some(TurnEndReason::Completed)).then_some(Feedback::Accepted))
     }
 
     /// The last turn it ran.
@@ -288,6 +297,9 @@ impl c6_llm::ModelClient for ClaudeOnce {
             let out = output.map_err(|e| LlmError::Network(format!("reading Claude Code: {e}")))?;
             let mut err = String::from_utf8_lossy(&out.stderr).into_owned();
             let result = serde_json::from_slice::<serde_json::Value>(&out.stdout);
+            if !out.status.success() && !self.token.is_empty() && crate::claude_code::bubblewrap_error(&err) {
+                return Err(LlmError::Config(crate::claude_code::MissingBubblewrap::here().to_string()));
+            }
             if result.as_ref().is_ok_and(auth_error_frame) || (!out.status.success() && auth_error_text(&err)) {
                 return Err(LlmError::Http { status: 401, body: auth_message(), retry_after: None });
             }

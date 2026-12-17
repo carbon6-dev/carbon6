@@ -213,6 +213,8 @@ pub struct HeadState {
     pub data_dir: std::path::PathBuf,
     /// HeadConfig's `claude_bin`.
     pub(crate) claude_bin: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    pub(crate) bwrap: std::sync::OnceLock<std::path::PathBuf>,
     /// The knowledge graph and its store (docs/knowledge.md), in this process.
     pub memex: std::sync::OnceLock<Arc<c6_memex::Memex>>,
     /// Credentials for calls in this process, cleared when a connection changes.
@@ -404,6 +406,8 @@ async fn start_bound(
         shutdown: shutdown.clone(),
         data_dir: cfg.data_dir.clone(),
         claude_bin: cfg.claude_bin.clone(),
+        #[cfg(test)]
+        bwrap: Default::default(),
         memex: Default::default(),
         local_link: Default::default(),
         updates: updater,

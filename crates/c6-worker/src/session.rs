@@ -9383,8 +9383,13 @@ async fn claude_turn(
         sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
         Ok(None)
     };
-    if credential.as_ref().is_some_and(Result::is_err) {
-        failed("Could not check Claude Code credentials with the head; try again when it is reachable.".into()).await?;
+    if let Some(Err(e)) = &credential {
+        let message = if e.is::<crate::claude_code::MissingBubblewrap>() {
+            e.to_string()
+        } else {
+            "Could not check Claude Code credentials with the head; try again when it is reachable.".into()
+        };
+        failed(message).await?;
         return Ok(process);
     }
     let (mut p, bin) = match process {
@@ -9468,9 +9473,14 @@ async fn claude_turn(
             None
         };
         let next_credential = if observer.link.is_connected() { observer.cli_credential().await } else { Ok(Default::default()) };
-        let next = next_credential.ok();
         let spawn = async {
-            let next = next.context("Could not check Claude Code credentials with the head")?;
+            let next = next_credential.map_err(|e| {
+                if e.is::<crate::claude_code::MissingBubblewrap>() {
+                    e
+                } else {
+                    anyhow::anyhow!("Could not check Claude Code credentials with the head")
+                }
+            })?;
             spawn_claude_turn_process(bin, launch.clone(), false, cwd, model, stdin, register(), observer.clone(), claude_dir, next).await
         };
         p = match spawn.await {
@@ -9505,7 +9515,14 @@ async fn claude_turn(
         let retry = if cancel.is_cancelled() || inputs.is_empty() {
             None
         } else if observer.link.is_connected() {
-            observer.cli_credential().await.ok()
+            match observer.cli_credential().await {
+                Err(e) if e.is::<crate::claude_code::MissingBubblewrap>() => {
+                    sink.append(session_event::Kind::Error(ErrorEvent { message: e.to_string() })).await?;
+                    sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+                    return Ok(None);
+                }
+                result => result.ok(),
+            }
         } else if failed_revision.is_empty() {
             Some(Default::default())
         } else {
@@ -16642,6 +16659,7 @@ mod handoff_tests {
             let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
             let head = Arc::new(Head { recovery, ..Default::default() });
             let link = Arc::new(HeadLink::local(head.clone()));
+            link.bwrap.set("/usr/bin/true".into()).unwrap();
             let spec = CreateSession { model: Some(model("test-connection", "opus", "claude_code")), incognito, ..Default::default() };
             let started = SessionStarted { tool_profile: crate::claude_code::PROFILE.into(), ..Default::default() };
             journal.create_session("session", &spec, &ev(1, session_event::Kind::Started(started.clone()))).await.unwrap();

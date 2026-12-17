@@ -29,6 +29,11 @@ look at files and run read-only commands as needed, but do not change files unle
 
 pub const DEFAULTS: &[Prompt] = &[
     Prompt {
+        name: crate::claude_auth::BWRAP_PROMPT,
+        description: "Claude Code subprocess isolation dependency. Substitutions: {{connection}}, {{worker}}, {{os_user}}.",
+        default: "Claude Code needs bubblewrap on {{worker}} (OS user {{os_user}}) to use the token for {{connection}}. Install it with `sudo apt-get install -y bubblewrap` and check `bwrap --version` as that user. If the CLI still rejects isolation, check its configuration and select Retry authentication in Settings → Connections.",
+    },
+    Prompt {
         name: crate::claude_auth::NOTICE_PROMPT,
         description: "Notification after Claude Code authentication fails. Substitutions: {{connection}}, {{worker}}, {{os_user}}.",
         default: "Claude Code could not authenticate {{connection}} on {{worker}} as OS user {{os_user}}. To fix it, either save a new token from `claude setup-token` in Settings → Connections, or (if using machine login) run `claude auth login` as that OS user on that machine and select Retry authentication in Settings → Connections. Calls stay paused until you update the credential or select Retry authentication.",

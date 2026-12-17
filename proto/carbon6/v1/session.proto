@@ -1096,6 +1096,8 @@ message CredentialGrant {
   // Process environment only, never a generic model bearer or tool secret.
   string claude_oauth_token = 14;
   string claude_credential_revision = 15;
+  // Request a recovery report only for a previously failed worker probe.
+  bool retry_bubblewrap = 16;
 }
 
 // Best-effort report, not a durable session event. No CLI output or secret.
@@ -1105,4 +1107,7 @@ message ClaudeAuthReport {
   string os_user = 3;
   bool success = 4;
   string credential_revision = 5;
+  // When set, success describes the dependency check, not login.
+  bool bubblewrap_check = 6;
+  bool bubblewrap_cli_rejected = 7;
 }

@@ -137,6 +137,9 @@ impl c6_llm::ModelClient for ClaudeClient {
         let outcome = match &stream {
             Ok(_) => Some(auth::Outcome::Accepted),
             Err(LlmError::Http { status: 401, .. }) => Some(auth::Outcome::Rejected),
+            Err(LlmError::Config(message)) if message == &c6_worker::claude_code::MissingBubblewrap::here().to_string() => {
+                Some(auth::Outcome::HeadBubblewrap { cli_rejected: true })
+            }
             _ => None,
         };
         if let Some(outcome) = outcome {

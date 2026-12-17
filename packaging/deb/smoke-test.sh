@@ -30,6 +30,10 @@ for deb in "$debs"/*_"$arch".deb; do $docker cp "$deb" "$name:/opt/debs/"; done
 
 step "Installing $(cd "$debs" && echo *_"$arch".deb)"
 run 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /opt/debs/*.deb'
+for pkg in c6h c6w; do
+    run "dpkg-query -W -f='\${Depends}' $pkg | grep -qw bubblewrap" || fail "$pkg must depend on bubblewrap"
+done
+run 'bwrap --version'
 
 step "Head"
 run 'systemctl is-enabled c6h && systemctl is-active c6h' || fail "c6h is not enabled and running"

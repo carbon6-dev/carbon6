@@ -673,9 +673,14 @@ async fn claude_turn(
         })
         .await;
     drop(c);
-    if let Ok(Some(success)) = &result {
+    if let Ok(Some(feedback)) = &result {
         use crate::claude_auth as auth;
-        let outcome = if *success { auth::Outcome::Accepted } else { auth::Outcome::Rejected };
+        use c6_worker::hosted::Feedback;
+        let outcome = match feedback {
+            Feedback::Accepted => auth::Outcome::Accepted,
+            Feedback::Rejected => auth::Outcome::Rejected,
+            Feedback::MissingBubblewrap => auth::Outcome::HeadBubblewrap { cli_rejected: true },
+        };
         auth::record(st, &model.connection_id, &g.claude_credential_revision, outcome, &env.realm, auth::HEAD, auth::head_os_user()).await;
     }
     // Closed once idle with no turn since, as a worker's Claude Code is

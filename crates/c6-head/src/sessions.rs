@@ -4705,6 +4705,11 @@ async fn credential_in(
             };
             grant.claude_oauth_token = token.unwrap_or_default();
             grant.claude_credential_revision = claude_credential_revision(ciphertext.as_deref());
+            if worker_id.is_some() && ciphertext.is_some() {
+                grant.retry_bubblewrap = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM claude_bubblewrap_failures WHERE connection_id = ? AND credential_revision = ? AND worker = ? AND hosted = 0 AND cli_rejected = 0)",
+                ).bind(&conn.id).bind(&grant.claude_credential_revision).bind(worker_name).fetch_one(&st.store.pool).await.unwrap_or(false);
+            }
         }
     } else {
         match conn.api_key.as_deref().map(|k| st.secrets.decrypt(k)).transpose() {
@@ -4768,7 +4773,16 @@ pub(crate) async fn on_claude_auth(st: &HeadState, worker_id: WorkerId, report: 
         "the worker service user"
     };
     use crate::claude_auth::Outcome;
-    let outcome = if report.success { Outcome::Accepted } else { Outcome::Rejected };
+    let outcome = if report.bubblewrap_check {
+        if ciphertext.is_none() {
+            return;
+        }
+        if report.success { Outcome::WorkerReady } else { Outcome::WorkerBubblewrap { cli_rejected: report.bubblewrap_cli_rejected } }
+    } else if report.success {
+        Outcome::WorkerAccepted
+    } else {
+        Outcome::Rejected
+    };
     crate::claude_auth::record(st, &conn.id, &report.credential_revision, outcome, &s.realm, &worker.name, user).await;
 }
 
@@ -5088,6 +5102,8 @@ mod input_compatibility_tests {
             os_user: "fixture-user".into(),
             credential_revision: cleared.claude_credential_revision,
             success: false,
+            bubblewrap_check: false,
+            bubblewrap_cli_rejected: false,
         };
         on_claude_auth(st, WorkerId::new(), report.clone()).await;
         on_claude_auth(st, worker, c6_proto::ClaudeAuthReport { credential_revision: grant.claude_credential_revision, ..report.clone() })

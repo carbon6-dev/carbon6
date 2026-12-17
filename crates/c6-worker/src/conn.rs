@@ -178,6 +178,9 @@ async fn attach_once(
     let offers_kits = worker.runs_kit_jobs();
     let kits = offers_kits && c6_tools::kits::runtime().await.is_some();
     let mut capabilities = crate::capabilities(worker, crate::claude_code::find_claude().is_some(), kits);
+    if cfg!(target_os = "linux") && crate::claude_code::bwrap_available(None).await {
+        capabilities.push("bubblewrap".into());
+    }
     capabilities.push(c6_proto::SESSION_MOVE_CAPABILITY.into());
     capabilities.push(c6_proto::SESSION_MOVE_TARGET_CAPABILITY.into());
     capabilities.push("notice_settings_v1".into());

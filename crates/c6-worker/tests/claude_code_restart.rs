@@ -115,6 +115,11 @@ fn assert_state_has_no_token(dir: &Path, token: &str) {
 async fn restart_turn(token: Option<&str>) {
     let bins = tempfile::tempdir().unwrap();
     let claude = fake_claude(bins.path());
+    let old_path = std::env::var_os("PATH").unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", bins.path().join("bwrap")).unwrap();
+    let path = std::env::join_paths(std::iter::once(bins.path().to_owned()).chain(std::env::split_paths(&old_path))).unwrap();
+    // SAFETY: this binary runs only this fixture.
+    unsafe { std::env::set_var("PATH", path) };
     // SAFETY: this binary has one test; nothing else reads the variable.
     unsafe { std::env::set_var("C6_CLAUDE_BIN", &claude) };
     c6_testkit::runnable(&claude, &["--version"]).await;

@@ -82,6 +82,41 @@ pub struct Observer {
 
 pub(crate) const OAUTH_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
+/// Probe as the service user, without passing any connection credentials.
+pub async fn bwrap_available(binary: Option<&Path>) -> bool {
+    let mut cmd = tokio::process::Command::new(binary.unwrap_or_else(|| Path::new("bwrap")));
+    cmd.arg("--version").env_remove(OAUTH_ENV).kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    matches!(tokio::time::timeout(std::time::Duration::from_secs(3), cmd.status()).await, Ok(Ok(status)) if status.success())
+}
+
+pub fn bubblewrap_error(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("bubblewrap is required")
+}
+
+#[derive(Debug)]
+pub struct MissingBubblewrap {
+    host: String,
+    user: &'static str,
+}
+
+impl std::error::Error for MissingBubblewrap {}
+
+impl std::fmt::Display for MissingBubblewrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Claude Code needs bubblewrap on {} (OS user {}) to use the connection's token: install it with `sudo apt-get install -y bubblewrap`.",
+            self.host, self.user
+        )
+    }
+}
+
+impl MissingBubblewrap {
+    pub fn here() -> Self {
+        Self { host: crate::hostname(), user: effective_os_user() }
+    }
+}
+
 pub(crate) fn cli_auth_env(cmd: &mut tokio::process::Command, token: &str) {
     cmd.env_remove(OAUTH_ENV);
     if !token.is_empty() {
@@ -125,10 +160,27 @@ impl Observer {
             return Ok(CliCredential::default());
         }
         let g = self.link.claude_credential(self.credential_session_id(), self.connection_id()).await?;
+        #[cfg(test)]
+        let binary = self.link.bwrap.get().map(|p| p.as_path());
+        #[cfg(not(test))]
+        let binary = None;
+        if cfg!(target_os = "linux") && !g.claude_oauth_token.is_empty() {
+            if !bwrap_available(binary).await {
+                self.report(g.claude_credential_revision, false, true, false).await;
+                return Err(MissingBubblewrap::here().into());
+            }
+            if g.retry_bubblewrap {
+                self.report(g.claude_credential_revision.clone(), true, true, false).await;
+            }
+        }
         Ok(CliCredential { token: g.claude_oauth_token, revision: g.claude_credential_revision })
     }
 
     pub(crate) async fn report_auth(&self, revision: String, success: bool) {
+        self.report(revision, success, false, false).await;
+    }
+
+    async fn report(&self, revision: String, success: bool, bubblewrap_check: bool, bubblewrap_cli_rejected: bool) {
         if !self.connection_id().is_empty() {
             self.link
                 .claude_auth(c6_proto::ClaudeAuthReport {
@@ -137,6 +189,8 @@ impl Observer {
                     os_user: effective_os_user().into(),
                     success,
                     credential_revision: revision,
+                    bubblewrap_check,
+                    bubblewrap_cli_rejected,
                 })
                 .await;
         }
@@ -719,6 +773,7 @@ pub(crate) struct Process {
     lines: tokio::sync::mpsc::UnboundedReceiver<(u64, Value)>,
     held: Option<Held>,
     stderr: Option<tokio::task::JoinHandle<String>>,
+    pub(crate) bubblewrap_failed: bool,
     cli_credential_revision: String,
     managed_cli_auth: bool,
     pgid: Option<Pid>,
@@ -2890,6 +2945,7 @@ impl Process {
             stderr,
             cli_credential_revision: credential.revision,
             managed_cli_auth,
+            bubblewrap_failed: false,
             pgid,
             launch,
             resumed: resume,
@@ -3306,6 +3362,7 @@ echo "$code" > "$C6_HELD_CODE""#
             stderr: None,
             cli_credential_revision: meta.credential_revision,
             managed_cli_auth: meta.managed_cli_auth,
+            bubblewrap_failed: false,
             pgid: Some(pg),
             launch,
             resumed: true,
@@ -4587,6 +4644,16 @@ echo "$code" > "$C6_HELD_CODE""#
             // Only an upstream notification can say how a task ended.
             obs.tools.background.close_native(&self.mapper.scope, c6_tools::TaskState::Lost);
         }
+        if !interrupted && self.managed_cli_auth && bubblewrap_error(&stderr) {
+            self.bubblewrap_failed = true;
+            if let Some(obs) = &self.mapper.observer {
+                obs.report(self.cli_credential_revision.clone(), false, true, true).await;
+            }
+            self.woke(&mut started, quiet, sink).await?;
+            let reason = fail(sink, MissingBubblewrap::here().to_string()).await?;
+            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
+            return Ok(TurnEnd { reason: Some(reason), alive: false, no_conversation: false, auth_failed: false });
+        }
         if !interrupted && auth_error_text(&stderr) {
             self.woke(&mut started, quiet, sink).await?;
             return Ok(TurnEnd { reason: None, alive: false, no_conversation: false, auth_failed: true });
@@ -5753,6 +5820,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn managed_cli_bubblewrap_diagnostic_is_not_a_login_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(
+            dir.path(),
+            "cli",
+            "#!/bin/sh\nread -r line\necho 'Claude Code could not start: bubblewrap is required for subprocess env scrubbing and isolation.' >&2\nexit 1\n",
+        );
+        let mut p = Process::spawn_with(
+            &bin,
+            Launch { conversation: "conversation".into(), ..Default::default() },
+            false,
+            dir.path(),
+            "opus",
+            Arc::default(),
+            None,
+            None,
+            None,
+            CliCredential { token: "synthetic-credential".into(), revision: "revision-a".into() },
+        )
+        .unwrap();
+        let events = Arc::new(VecSink::default());
+        let sink: Arc<dyn EventSink> = events.clone();
+        let end = c6_testkit::within("CLI bubblewrap diagnostic", run(&mut p, 1, &[input("command", "hello")], &sink)).await;
+        assert!(p.bubblewrap_failed && !end.auth_failed);
+        assert_eq!(end.reason, Some(TurnEndReason::Error));
+        assert!(format!("{:?}", events.0.lock().unwrap()).contains("sudo apt-get install -y bubblewrap"));
+    }
+
+    #[tokio::test]
     async fn managed_cli_is_held_and_redacts_before_spooling_or_mapping() {
         let dir = tempfile::tempdir().unwrap();
         let bins = tempfile::tempdir().unwrap();
@@ -6545,7 +6641,18 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{}}
         let mut observer = observer(dir.path(), tools).await;
         let obs = Arc::get_mut(&mut observer).unwrap();
         obs.link = Arc::new(crate::link::HeadLink::local(head.clone()));
+        let bwrap = dir.path().join("bwrap");
+        obs.link.bwrap.set(bwrap.clone()).unwrap();
         obs.spec.model = Some(c6_proto::ModelSpec { connection_id: "claude-connection".into(), ..Default::default() });
+        #[cfg(target_os = "linux")]
+        {
+            obs.session_id = "registered-root".into();
+            let error = obs.cli_credential().await.err().unwrap().to_string();
+            assert!(error.contains("sudo apt-get install -y bubblewrap"));
+            assert!(error.contains(effective_os_user()));
+            assert!(head.reports.lock().unwrap().pop().unwrap().bubblewrap_check);
+            std::os::unix::fs::symlink("/usr/bin/true", &bwrap).unwrap();
+        }
 
         // Only the root exists on the head. A delegated actor can launch
         // before its Started event is uploaded, including in incognito.

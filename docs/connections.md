@@ -38,6 +38,15 @@ head also uses the token for calls it runs itself, such as Ask, watchers, and
 work notes. With no token set, Claude Code uses the sign-in available to the
 service user on the machine running it.
 
+On Linux, token-based launches require **bubblewrap** for subprocess isolation.
+The `c6h` and `c6w` Debian packages install it. For tarballs or source builds,
+run `sudo apt-get install -y bubblewrap` on the head and each Linux worker.
+Check that `bwrap --version` succeeds on the service user's PATH. A missing
+dependency pauses background launches on the head and produces one notification
+per affected host and connection. After installation, the next preflight can
+resume calls. If the CLI itself still rejects isolation, fix its configuration
+and select **Retry authentication**. Replacing the token isn't necessary.
+
 To rotate a token, save the replacement on the same connection. New processes
 use it immediately. An existing session takes it up at a quiet point between
 turns by restarting and resuming Claude Code rather than interrupting a turn.
