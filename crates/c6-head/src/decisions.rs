@@ -683,9 +683,67 @@ async fn check_assignment(st: &HeadState, id: i64, session: &str) -> anyhow::Res
     Err(crate::forbidden(reason))
 }
 
+// Project authority is independent of the ordinary question assignment. Only
+// head-issued proposal references may reach these two acceptance handlers.
+async fn accept_project(st: &HeadState, session: &str, id: i64, reference: &str, input: &Value) -> anyhow::Result<Value> {
+    let pool = &st.store.pool;
+    let grant =
+        crate::authority::effective(pool, session, "projects").await?.ok_or_else(|| crate::forbidden("projects authority required"))?;
+    let realm = crate::realms::of_session(st, session).await?.ok_or_else(|| not_found("no such session"))?;
+    let d = get(st, id)
+        .await?
+        .filter(|d| d.realm == realm && d.state == "open" && d.answer.is_none())
+        .ok_or_else(|| not_found("no pending proposal"))?;
+    let principle = reference.starts_with("principle:");
+    let option = if principle { "Confirm" } else { "Accept" };
+    if input["option"] != option || !input["text"].is_null() || !d.options.iter().any(|o| o.label == option) {
+        return Err(bad_request(format!("use {option} to accept this proposal")));
+    }
+    if principle {
+        // decide() also rechecks the registered payload and scope in the
+        // transaction that records the answer and creates recall obligations.
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principles WHERE realm=? AND card=? AND state='proposed')")
+            .bind(&realm)
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        if d.kind != "principle_proposal" || !pending {
+            return Err(bad_request("not a pending principle"));
+        }
+    } else {
+        let project = d.context["project"].as_str().ok_or_else(|| bad_request("missing project"))?;
+        if d.kind != "confirm"
+            || !d.context["topology_proposal"].is_null()
+            || !reference.strip_prefix(&format!("contract:{project}:")).is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+            || !crate::projects::load(st, project).await?.is_some_and(|p| p.realm == realm)
+        {
+            return Err(bad_request("not a project contract proposal"));
+        }
+    }
+    crate::authority::audit(pool, grant, session, "decisions.answer", &id.to_string()).await?;
+    let answer = json!({"option":option,"values":{},"answered_by_session":session,"grant_id":grant});
+    let a = api::DecisionAnswer { option: Some(option.into()), ..Default::default() };
+    crate::agent_ops::ACTOR
+        .scope(format!("session:{session} grant:{grant}"), async {
+            if !principle {
+                crate::project_contract::decided(st, &d, Some(option)).await?;
+            }
+            record_with_reversal(st, id, "answered", &answer, "", &format!("delegated:{session}"), false, principle.then_some((&d, &a)))
+                .await
+        })
+        .await?;
+    Ok(json!({"id":id,"answered":true}))
+}
+
 pub(crate) async fn delegated(st: &HeadState, session: &str, op: &str, input: &Value) -> anyhow::Result<Value> {
     let id = input["id"].as_i64().ok_or_else(|| bad_request("id is required"))?;
     let _guard = crate::card_chat::lock(st, id).await;
+    if op == "decisions.answer" && !is_live(id) {
+        let reference = reference_of(st, id).await?;
+        if reference.starts_with("contract:") || reference.starts_with("principle:") {
+            return accept_project(st, session, id, &reference, input).await;
+        }
+    }
     let grant = check_assignment(st, id, session).await?;
     let field = |k: &str| input[k].as_str().filter(|s| !s.trim().is_empty());
     match op {
@@ -708,7 +766,7 @@ pub(crate) async fn delegated(st: &HeadState, session: &str, op: &str, input: &V
             }
             crate::authority::audit(&st.store.pool, grant, session, op, &id.to_string()).await?;
             act(st, &d, &reference, option, &Default::default(), note, AnswerOrigin::Delegate(session)).await?;
-            let answer = json!({"option":option,"values":{},"_delegate":session,"_grant":grant,"text":note});
+            let answer = json!({"option":option,"values":{},"answered_by_session":session,"grant_id":grant,"text":note});
             record(st, id, "answered", &answer, note, &format!("delegated:{session}")).await?;
             Ok(json!({"id":id,"answered":true}))
         }
@@ -718,12 +776,23 @@ pub(crate) async fn delegated(st: &HeadState, session: &str, op: &str, input: &V
 
 pub(crate) async fn reopen_delegated(st: &HeadState, realm: &str, id: i64) -> anyhow::Result<()> {
     let _guard = crate::card_chat::lock(st, id).await;
+    // A revision is already in history. Review it without applying it twice,
+    // or pretending a dismissal undoes a contract or active policy.
+    let review = json!([{"label":"Uphold","does":"Keep the applied revision."},
+        {"label":"Needs correction","does":"Record disagreement. A new revision is needed to change the applied policy."}]);
     let changed = sqlx::query(
         "UPDATE decisions SET state='open', deadline=NULL, default_answer=NULL, note='', updated_at=MAX(updated_at+1,?), \
+         options=CASE WHEN ref LIKE 'session:%' THEN options ELSE ? END, \
+         form=CASE WHEN ref LIKE 'session:%' THEN form ELSE '[]' END, \
+         kind=CASE WHEN ref LIKE 'session:%' THEN kind ELSE 'confirm' END, \
+         title=CASE WHEN ref LIKE 'session:%' THEN title ELSE 'Review applied change: ' || title END, \
+         ref=CASE WHEN ref LIKE 'session:%' THEN ref ELSE 'applied-review:' || ref END, \
          context=json_set(context,'$._decision_metrics.reopened_answered_at',answered_at,'$._delegated_answer',json(answer)) \
-         WHERE realm=? AND id=? AND state='answered' AND ref LIKE 'session:%' AND json_type(answer,'$._delegate')='text'",
+         WHERE realm=? AND id=? AND state='answered' AND (ref LIKE 'session:%' OR ref LIKE 'contract:%' OR ref LIKE 'principle:%') \
+         AND json_type(answer,'$.answered_by_session')='text' AND json_type(answer,'$.grant_id')='integer'",
     )
     .bind(now_ms())
+    .bind(review.to_string())
     .bind(realm)
     .bind(id)
     .execute(&st.store.pool)
@@ -1357,7 +1426,11 @@ async fn answer_locked(
     let mut note = a.note.clone();
     // What waits on it first: if that fails, the decision stays open.
     let principle = reference.starts_with("principle:");
-    if principle {
+    if reference.starts_with("applied-review:") {
+        if !browser_user || in_review {
+            return Err(crate::forbidden("only the user can review an applied change"));
+        }
+    } else if principle {
         if !browser_user || in_review {
             return Err(crate::forbidden("only the user can answer a principle proposal directly"));
         }
@@ -2709,6 +2782,65 @@ mod tests {
         .await
         .unwrap();
         (dir, head)
+    }
+
+    #[tokio::test]
+    async fn projects_authority_accepts_only_registered_proposals_and_reopens_without_replay() {
+        let (_dir, head) = question_head().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        let realm = crate::realms::HOME;
+        let user = Caller { browser: true, ..Caller::in_realm(realm) };
+        let project =
+            crate::projects::create(st, &user, &api::projects::ProjectNew { title: "Policy".into(), ..Default::default() }, "you")
+                .await
+                .unwrap();
+        let change = api::project_contract::ContractSet { expected_version: 0, contract: Default::default() };
+        let contract = crate::project_contract::propose(st, &project.id, &change, &user, "agent").await.unwrap();
+        let accept = json!({"id":contract.id,"option":"Accept"});
+        assert!(delegated(st, "session", "decisions.answer", &accept).await.is_err());
+        let grant: i64 = sqlx::query_scalar(
+            "INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,granted_by,granted_at,origin)
+            VALUES (?,'session',0,'projects','user',0,'explicit') RETURNING id",
+        )
+        .bind(realm)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let forged = api::DecisionIn {
+            kind: "confirm".into(),
+            title: contract.title.clone(),
+            context: contract.context.clone(),
+            options: contract.options.clone(),
+            ..Default::default()
+        };
+        let fake = open(st, &forged, realm, "").await.unwrap();
+        assert!(delegated(st, "session", "decisions.answer", &json!({"id":fake.id,"option":"Accept"})).await.is_err());
+        delegated(st, "session", "decisions.answer", &accept).await.unwrap();
+        let proposal = serde_json::from_value(
+            json!({"scope":"project","scope_ref":project.id,"expected_contract_version":1,"statement":"Review before release"}),
+        )
+        .unwrap();
+        let rule = crate::principles::propose(st, realm, proposal, "agent").await.unwrap();
+        delegated(st, "session", "decisions.answer", &json!({"id":rule.id,"option":"Confirm"})).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT accepter FROM principles WHERE card=? AND state='active'")
+                .bind(rule.id)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            format!("session:session grant:{grant}")
+        );
+        for id in [contract.id, rule.id] {
+            let answer = get(st, id).await.unwrap().unwrap().answer.unwrap();
+            assert_eq!(answer["answered_by_session"], "session");
+            assert_eq!(answer["grant_id"], grant);
+            reopen_delegated(st, realm, id).await.unwrap();
+            let review = api::DecisionAnswer { option: Some("Uphold".into()), ..Default::default() };
+            answer_as(st, id, &review, "browser", Some(&user)).await.unwrap();
+        }
+        assert_eq!(crate::project_contract::history(st, &project.id, &user).await.unwrap().len(), 2);
+        head.shutdown().await.unwrap();
     }
 
     #[tokio::test]

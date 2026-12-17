@@ -164,20 +164,22 @@ async fn contract(db: &mut SqliteConnection, d: &Decision, p: &Proposal, r: &Rul
         next.content.principles.push(r.clone())
     }
     next.version += 1;
-    next.provenance = Provenance { by: "you".into(), at: now, suggested_by: Some(format!("decision:{}", d.id)) };
+    let by = crate::agent_ops::by("you");
+    next.provenance = Provenance { by: by.clone(), at: now, suggested_by: Some(format!("decision:{}", d.id)) };
     fields.contract_history.push(next);
     let version = row.get::<i64, _>("version") + 1;
     let value = serde_json::to_value(fields)?;
-    sqlx::query("UPDATE records SET fields=?,version=?,updated_by='you',updated_at=? WHERE id=? AND realm=? AND collection=?")
+    sqlx::query("UPDATE records SET fields=?,version=?,updated_by=?,updated_at=? WHERE id=? AND realm=? AND collection=?")
         .bind(value.to_string())
         .bind(version)
+        .bind(&by)
         .bind(now)
         .bind(&p.scope_ref)
         .bind(&d.realm)
         .bind(crate::projects::PROJECTS)
         .execute(&mut *db)
         .await?;
-    crate::projects::history(db, &p.scope_ref, version, "update", &value, "you", now).await
+    crate::projects::history(db, &p.scope_ref, version, "update", &value, &by, now).await
 }
 
 pub(crate) async fn decide(db: &mut SqliteConnection, d: &Decision, a: &c6_api::DecisionAnswer, now: i64) -> anyhow::Result<()> {
@@ -232,7 +234,7 @@ pub(crate) async fn decide(db: &mut SqliteConnection, d: &Decision, a: &c6_api::
     sqlx::query("UPDATE principles SET state=?,payload=?,accepter=?,accepted_at=? WHERE realm=? AND card=?")
         .bind(state)
         .bind(serde_json::to_string(&p)?)
-        .bind(accepted.then_some("you"))
+        .bind(accepted.then(|| crate::agent_ops::by("you")))
         .bind(accepted.then_some(now))
         .bind(&d.realm)
         .bind(d.id)
