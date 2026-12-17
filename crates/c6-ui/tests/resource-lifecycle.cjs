@@ -16,7 +16,7 @@ const choose = (name, values, fallback = values) => {
 };
 const engines = choose('ENGINE', ['chromium', 'webkit', 'both'], ['both']).flatMap(e => e === 'both' ? ['chromium', 'webkit'] : [e]);
 const themes = choose('THEME', ['light', 'dark']);
-const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles']);
+const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles', 'authority']);
 const viewport = process.env.RESOURCE_VIEWPORT || 'desktop';
 assert(['desktop', 'phone'].includes(viewport), 'Invalid RESOURCE_VIEWPORT');
 const layout = view => ({ tiles: [{ key: 2, columns: [{ key: 3, view }], cursor: 0,
@@ -281,9 +281,66 @@ async function principles(f, state) {
   await page.screenshot({ path: path.join(output, `${f.theme}-principles.png`), fullPage: true });
 }
 
+async function authority(f, state) {
+  const { page } = f;
+  f.phase = 'authority settings and grant/revoke controls';
+  const enabled = page.getByRole('checkbox', { name: 'Grant authority to future signed-in starts', exact: true });
+  await enabled.uncheck();
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Save settings', exact: true }).waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelector('fieldset') && !document.querySelector('fieldset').disabled);
+  assert.equal(state.authoritySettings.enabled, false);
+  await enabled.check();
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('fieldset') && !document.querySelector('fieldset').disabled);
+  await page.getByLabel('Session to inspect or grant authority').selectOption('parent');
+  await page.getByText('Using grant #1', { exact: true }).waitFor();
+  await page.getByRole('spinbutton').fill('23');
+  await page.getByRole('button', { name: 'Revoke', exact: true }).click();
+  await page.getByText('No effective grant', { exact: true }).waitFor();
+  state.rejectAuthority = true;
+  await page.getByRole('button', { name: 'Grant authority', exact: true }).click();
+  await page.getByText('Authority fixture rejected', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Grant authority', exact: true }).click();
+  await page.getByText('Using grant #2', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('spinbutton').inputValue(), '23', 'grant refetch preserves the unsaved settings draft');
+  await page.screenshot({ path: path.join(output, `${f.theme}-authority.png`), fullPage: true });
+  f.phase = 'review delegated answer and reopen without replay';
+  await page.getByRole('link', { name: 'Review decision', exact: true }).click();
+  await page.getByRole('button', { name: 'Reopen delegated decision', exact: true }).click();
+  await page.getByRole('button', { name: 'Reopen delegated decision', exact: true }).waitFor({ state: 'hidden' });
+  assert.equal(state.reopens, 1);
+  assert.equal(state.authorityAnswers, 0, 'reopening must not replay an external action');
+  await page.screenshot({ path: path.join(output, `${f.theme}-authority-reopened.png`), fullPage: true });
+  f.phase = 'session-menu authority control reads and rechecks the current grant';
+  await page.goto(new URL('/sessions/parent', page.url()).href);
+  await page.getByRole('button', { name: 'Actions', exact: true }).click();
+  const toggle = page.getByRole('checkbox', { name: 'Acts with your authority', exact: true });
+  await toggle.waitFor();
+  await page.waitForFunction(() => {
+    const control = [...document.querySelectorAll('input[type=checkbox]')].find(el => el.closest('label')?.textContent.includes('Acts with your authority'));
+    return control && !control.disabled;
+  });
+  assert(await toggle.isChecked());
+  await toggle.uncheck();
+  await page.waitForFunction(() => {
+    const control = [...document.querySelectorAll('input[type=checkbox]')].find(el => el.closest('label')?.textContent.includes('Acts with your authority'));
+    return control && !control.disabled && !control.checked;
+  });
+  assert.equal(state.authorityGrant, null);
+  await page.screenshot({ path: path.join(output, `${f.theme}-authority-session-menu.png`), fullPage: true });
+}
+
 async function check(browser, origin, engine, theme, kind) {
   let f;
   const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
+    authoritySettings: { enabled: true, realm_enabled: true, timeout_minutes: 15 },
+    authorityGrant: 1, reopens: 0, authorityAnswers: 0, rejectAuthority: false,
+    authorityGrants: [{ id: 1, session_id: 'parent', scopes: 'all', includes_descendants: true,
+      origin: 'default', granted_at: 1, expires_at: null, revoked_at: null }],
+    authorityDecision: { id: 71, realm: 'home', kind: 'question', title: 'Delegated fixture question',
+      source: 'session:parent', priority: 'normal', state: 'answered', created_at: 1, updated_at: 2,
+      answered_via: 'delegated:parent', answer: { text: 'Use the fixture', answered_by_session: 'parent', grant_id: 1 } },
     scanRetries: 0, principleWrites: [], principleRows: [{ id: 'accepted-rule', version: 1, state: 'active', card: 41,
       rule: { statement: 'Keep public interfaces stable.' },
       scans: [{ id: 'fixture-scan', state: 'skipped', attempt: 0, findings: 0,
@@ -300,6 +357,7 @@ async function check(browser, origin, engine, theme, kind) {
   fs.mkdirSync(directory, { recursive: true });
   const isChat = kind === 'chat' || kind === 'stale';
   const isPrinciples = kind === 'principles';
+  const isAuthority = kind === 'authority';
   const isContract = kind === 'contract' || isPrinciples;
   console.log(`START ${label}`);
   try {
@@ -307,9 +365,49 @@ async function check(browser, origin, engine, theme, kind) {
       f = await fixture(browser, origin, viewport === 'phone' ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, theme,
         { choice: 'off', effective: 'off', os: 'no-preference' }, progress => { f = progress; }, {}, {
           path: isChat ? '/chat' : isContract ? '/projects/widget' : `/${kind}`, instrumentation: false,
-          ready: isChat ? 'input[placeholder="Filter conversations"]' : isContract ? 'details:has([aria-label="Project contract JSON"]) > summary' : '[role="switch"]',
+          ready: isChat ? 'input[placeholder="Filter conversations"]' : isContract ? 'details:has([aria-label="Project contract JSON"]) > summary' : isAuthority ? 'button:has-text("Save settings")' : '[role="switch"]',
           layout: layout(isChat ? { view: 'chat' } : isContract ? { view: 'projects', id: 'widget' } : { view: kind, id: '' }),
           setup: async ({ context }) => {
+            if (isAuthority) {
+              await context.route('**/api/v1/settings/authority**', async route => {
+                if (route.request().method() === 'PUT') state.authoritySettings = route.request().postDataJSON();
+                await route.fulfill({ json: state.authoritySettings });
+              });
+              await context.route('**/api/v1/authority/**', async route => {
+                const request = route.request(), action = new URL(request.url()).pathname.split('/').pop();
+                state.calls.push({ method: request.method(), action });
+                if (action === 'audit') return route.fulfill({ json: { actions: [{ grant_id: 1, session_id: 'parent',
+                  op: 'decisions.answer', target: '71', at: 2 }] } });
+                if (action === 'grants' && request.method() === 'GET')
+                  return route.fulfill({ json: { grants: state.authorityGrants, effective_grant_id: state.authorityGrant } });
+                if (action === 'reopen') {
+                  assert.deepEqual(request.postDataJSON(), { id: 71 });
+                  state.reopens++;
+                  Object.assign(state.authorityDecision, { state: 'open', answer: null, answered_via: '', updated_at: 3 });
+                } else {
+                  assert.deepEqual(request.postDataJSON(), { session_id: 'parent' });
+                  if (state.rejectAuthority) {
+                    state.rejectAuthority = false;
+                    return route.fulfill({ status: 403, json: { error: 'Authority fixture rejected' } });
+                  }
+                  if (action === 'revoke') {
+                    state.authorityGrant = null;
+                    state.authorityGrants[0].revoked_at = 2;
+                  } else {
+                    assert.equal(action, 'grants');
+                    state.authorityGrant = 2;
+                    state.authorityGrants = [{ ...state.authorityGrants[0], id: 2, revoked_at: null, origin: 'explicit' }];
+                  }
+                }
+                await route.fulfill({ json: {} });
+              });
+              await context.route('**/api/v1/decisions/71**', async route => {
+                const request = route.request(), pathname = new URL(request.url()).pathname;
+                if (pathname.endsWith('/discussion')) return route.fulfill({ json: { messages: [] } });
+                if (request.method() !== 'GET') state.authorityAnswers++;
+                await route.fulfill({ json: state.authorityDecision });
+              });
+            }
             if (isPrinciples) {
               await context.route('**/api/v1/principles/scans/fixture-scan/retry', async route => {
                 assert.equal(route.request().method(), 'POST');
@@ -396,7 +494,7 @@ async function check(browser, origin, engine, theme, kind) {
               }
               await route.fulfill({ json });
             });
-            if (!isChat && !isContract) await context.route(`**/api/v1/${kind}**`, async route => {
+          if (!isChat && !isContract && !isAuthority) await context.route(`**/api/v1/${kind}**`, async route => {
               const request = route.request(), url = new URL(request.url());
               if (url.origin !== origin || url.pathname !== `/api/v1/${kind}`) return route.fallback();
               assert.equal(request.method(), 'GET');
@@ -409,6 +507,7 @@ async function check(browser, origin, engine, theme, kind) {
       if (isChat) await chat(f, state, kind === 'stale');
       else if (isPrinciples) await principles(f, state);
       else if (isContract) await contract(f, state);
+      else if (isAuthority) await authority(f, state);
       else await closed(f, state, kind);
       assert.deepEqual(f.errors, [], 'no external traffic, UI crashes or runtime errors');
     });

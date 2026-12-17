@@ -2889,6 +2889,35 @@ mod tests {
         let push = json!({"repository":"example/repo","branch":"main","sha":"a".repeat(40)});
         let parent = st.store.session("session").await.unwrap().unwrap();
         assert_eq!(push_approval(st, &parent, &push).await.unwrap()["delegated_push"], true);
+        for title in ["May I push fixture/repo main at the pinned SHA?", "May I use /fixture/child for this task?"] {
+            let question = json!({"title":title,"options":[{"label":"Yes"},{"label":"No"}]});
+            let id = from_session(st, "child", "decision", &question).await.unwrap()["id"].as_i64().unwrap();
+            assert_eq!(get(st, id).await.unwrap().unwrap().context["delegate_session"], "session");
+            delegated(st, "session", "decisions.answer", &json!({"id":id,"option":"Yes"})).await.unwrap();
+            let d = get(st, id).await.unwrap().unwrap();
+            assert_eq!(d.answered_via, "delegated:session");
+            assert!(answer_heading(&d, AnswerOrigin::Delegate("session")).contains("not a user ruling"));
+        }
+        // These are backend approval/structured-input references, not ordinary
+        // child questions whose prose happens to mention placement or push.
+        for (reference, kind, form) in [
+            ("approval:child:call", "approve", json!([])),
+            ("agentop:home:placement", "approve", json!([])),
+            ("grant:fixture", "approve", json!([])),
+            ("workflow:fixture:step", "approve", json!([])),
+            ("question:child:structured", "question", json!([{ "name":"destination", "kind":"text" }])),
+            ("session:child:structured", "question", json!([{ "name":"destination", "kind":"text" }])),
+            ("session:child:secret", "provide", json!([])),
+            ("task:fixture", "task", json!([])),
+        ] {
+            let d: api::DecisionIn = serde_json::from_value(json!({"title":"Protected fixture", "kind":kind,
+                "form":form,"options":[{"label":"Allow"}],"source":"session:child"}))
+            .unwrap();
+            let card = open(st, &d, realm, reference).await.unwrap();
+            assert!(card.context["delegate_session"].is_null(), "protected {reference} must go to the user");
+            assert!(delegated(st, "session", "decisions.answer", &json!({"id":card.id,"option":"Allow"})).await.is_err());
+            assert_eq!(get(st, card.id).await.unwrap().unwrap().state, "open");
+        }
         for mode in ["explicit", "timeout", "revoked"] {
             let id = from_session(st, "child", "decision", &ask).await.unwrap()["id"].as_i64().unwrap();
             assert_eq!(get(st, id).await.unwrap().unwrap().context["delegate_session"], "session");

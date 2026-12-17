@@ -1868,6 +1868,17 @@ pub fn authority_grants(session: &str) -> LocalBoxFuture<'static, Result<crate::
     get_json(format!("/api/v1/authority/grants{query}"))
 }
 
+pub fn session_authority(session: &str, realm: &str) -> LocalBoxFuture<'static, Result<crate::authority::Grants, String>> {
+    get_json(format!("/api/v1/authority/grants?session_id={}&realm={}", enc(session), enc(realm)))
+}
+
+pub fn set_session_authority(session: &str, realm: &str, enabled: bool) -> LocalBoxFuture<'static, Result<(), String>> {
+    let action = if enabled { "grants" } else { "revoke" };
+    let request =
+        Request::post(&format!("/api/v1/authority/{action}?realm={}", enc(realm))).json(&serde_json::json!({"session_id":session}));
+    Box::pin(async move { empty(request.map_err(|e| e.to_string())?.send().await).await })
+}
+
 pub fn authority_audit() -> LocalBoxFuture<'static, Result<crate::authority::Audit, String>> {
     get_json(format!("/api/v1/authority/audit{}", in_realm('?')))
 }

@@ -1538,7 +1538,8 @@ async fn insert(
         });
     }
     // Persist the run with the session and its first commands, before dispatch.
-    let colour = st.store.create_session_with_capability(&row, &commands, brief.is_some(), capability.as_ref(), scan.as_deref(), authority).await?;
+    let colour =
+        st.store.create_session_with_capability(&row, &commands, brief.is_some(), capability.as_ref(), scan.as_deref(), authority).await?;
     match brief {
         Some(brief) => hand_over_later(st, worker_id, create, &realm, brief).await,
         None => st.registry.deliver(worker_id),

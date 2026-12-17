@@ -1936,6 +1936,9 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
             <Show when=ordinary>
                 <crate::details::CopySession session=id.get_value() />
                 <crate::details::CopySession session=id.get_value() link=true />
+                {move || session().filter(|s| !s.observed).map(|s| view! {
+                    <crate::authority::SessionAuthority id=s.id realm=s.realm />
+                })}
             </Show>
             <Show when=seeds>
                 <div class=MENU_RULE></div>

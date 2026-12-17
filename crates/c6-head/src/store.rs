@@ -822,6 +822,10 @@ impl Store {
         authority: crate::sessions::StartAuthority<'_>,
     ) -> anyhow::Result<String> {
         anyhow::ensure!(!s.incognito, "incognito sessions must not enter the durable store");
+        anyhow::ensure!(
+            scan.is_none() || (authority == crate::sessions::StartAuthority::None && s.parent_id.is_none()),
+            "scan sessions cannot receive authority or parent ancestry"
+        );
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let colour = match (s.colour.is_empty(), &s.parent_id) {
             (true, None) => least_used_colour(&mut tx, &s.realm).await?,

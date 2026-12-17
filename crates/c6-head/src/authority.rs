@@ -42,6 +42,7 @@ pub(crate) async fn default_grant(conn: &mut SqliteConnection, session: &str) ->
         "INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,granted_by,granted_at,origin)
         SELECT realm,id,1,'all','user',?2,'default' FROM sessions s WHERE id=?1 AND realm!='commons'
         AND NOT EXISTS(SELECT 1 FROM authority_settings WHERE realm IN ('',s.realm) AND enabled=0)
+        AND NOT EXISTS(SELECT 1 FROM principle_scan_sessions WHERE session_id=s.id)
         AND NOT EXISTS(SELECT 1 FROM authority_grants WHERE session_id=?1)",
     )
     .bind(session)
@@ -60,6 +61,7 @@ pub(crate) async fn effective(pool: &SqlitePool, session: &str, area: &str) -> a
     let row: Option<(i64, String, bool)> = sqlx::query_as(
         "WITH RECURSIVE lineage(id,parent_id,realm,depth,path) AS (
         SELECT id,coalesce(authority_parent_id,parent_id),realm,0,json_array(id) FROM sessions WHERE id=?1
+        AND NOT EXISTS(SELECT 1 FROM principle_scan_sessions WHERE session_id=?1)
         UNION ALL SELECT s.id,coalesce(s.authority_parent_id,s.parent_id),s.realm,l.depth+1,json_insert(l.path,'$[#]',s.id)
         FROM sessions s JOIN lineage l ON s.id=l.parent_id AND s.realm=l.realm
         WHERE NOT EXISTS(SELECT 1 FROM json_each(l.path) WHERE value=s.id))
@@ -80,9 +82,17 @@ pub(crate) async fn effective(pool: &SqlitePool, session: &str, area: &str) -> a
 
 /// Record authorization before dispatch so an audit failure fails closed.
 pub(crate) async fn audit(pool: &SqlitePool, grant: i64, session: &str, op: &str, target: &str) -> anyhow::Result<()> {
-    let n=sqlx::query("INSERT INTO authority_audit(grant_id,session_id,op,target,at)
+    let n=sqlx::query("WITH RECURSIVE lineage(id,parent_id,realm,depth,path) AS (
+        SELECT id,coalesce(authority_parent_id,parent_id),realm,0,json_array(id) FROM sessions WHERE id=?2
+        AND NOT EXISTS(SELECT 1 FROM principle_scan_sessions WHERE session_id=?2)
+        UNION ALL SELECT s.id,coalesce(s.authority_parent_id,s.parent_id),s.realm,l.depth+1,json_insert(l.path,'$[#]',s.id)
+        FROM sessions s JOIN lineage l ON s.id=l.parent_id AND s.realm=l.realm
+        WHERE NOT EXISTS(SELECT 1 FROM json_each(l.path) WHERE value=s.id))
+        INSERT INTO authority_audit(grant_id,session_id,op,target,at)
         SELECT id,?2,?3,?4,?5 FROM authority_grants g WHERE id=?1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?5)
-        AND realm=(SELECT realm FROM sessions WHERE id=?2) AND NOT EXISTS (SELECT 1 FROM authority_settings WHERE realm=g.realm AND enabled=0)")
+        AND realm=(SELECT realm FROM sessions WHERE id=?2) AND NOT EXISTS (SELECT 1 FROM authority_settings WHERE realm=g.realm AND enabled=0)
+        AND id=(SELECT candidate.id FROM lineage l JOIN authority_grants candidate ON candidate.session_id=l.id AND candidate.realm=l.realm
+            WHERE l.depth=0 OR candidate.includes_descendants ORDER BY l.depth,candidate.id DESC LIMIT 1)")
         .bind(grant).bind(session).bind(op).bind(target).bind(now_ms()).execute(pool).await?;
     if n.rows_affected() != 1 {
         return Err(forbidden("authority no longer active"));
@@ -158,7 +168,7 @@ pub(crate) async fn http(
     Query(query): Query<HashMap<String, String>>,
     body: Option<Json<Value>>,
 ) -> crate::api::ApiResult<Json<Value>> {
-    if !c.human_origin(st.auth.required) || crate::agent_ops::actor().is_some() {
+    if !c.human_origin(true) || crate::agent_ops::actor().is_some() {
         return Err(forbidden("only the signed-in user manages authority").into());
     }
     let realm = query.get("realm").map(String::as_str).filter(|s| !s.is_empty()).or(c.listing_realm()).unwrap_or(crate::realms::HOME);
@@ -242,7 +252,8 @@ async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: 
                 .await?;
             // A revoked marker also turns off an inherited grant on this branch.
             let result=sqlx::query("INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,expires_at,granted_by,granted_at,revoked_at,origin)
-                SELECT realm,id,?,?,?,'user',?,?,'explicit' FROM sessions WHERE realm=? AND id=?")
+                SELECT realm,id,?,?,?,'user',?,?,'explicit' FROM sessions s WHERE realm=? AND id=?
+                AND NOT EXISTS(SELECT 1 FROM principle_scan_sessions WHERE session_id=s.id)")
                 .bind(revoke||body["includes_descendants"].as_bool().unwrap_or(true)).bind(scopes).bind(expires).bind(now).bind(revoke.then_some(now)).bind(realm).bind(session).execute(&mut *tx).await?;
             if result.rows_affected() != 1 {
                 return Err(crate::not_found("no persistent session in this realm"));
@@ -257,6 +268,35 @@ async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn management_requires_an_authenticated_browser_even_when_sign_in_is_optional() {
+        use crate::realms::Caller;
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        assert!(!st.auth.required);
+        let signed = Caller { browser: true, authenticated_browser: true, ..Caller::in_realm("home") };
+        let call = |caller| {
+            http(
+                State(st.clone()),
+                Extension(caller),
+                Method::POST,
+                "/api/v1/authority/grants".parse().unwrap(),
+                Query(HashMap::new()),
+                Some(Json(json!({"session_id":"session"}))),
+            )
+        };
+        for caller in [
+            Caller { browser: true, ..Caller::in_realm("home") },
+            Caller { api_token_name: Some("fixture".into()), ..signed.clone() },
+            Caller::in_realm("home"),
+        ] {
+            assert!(call(caller).await.is_err());
+        }
+        assert!(crate::agent_ops::ACTOR.scope("session:session".into(), call(signed.clone())).await.is_err());
+        assert!(call(signed).await.is_ok());
+        head.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn inherited_authority_is_scoped_and_revocable() {
@@ -291,6 +331,44 @@ mod tests {
         manage(st, "home", "POST", "/api/v1/authority/grants", None, json!({"session_id":"session","scopes":["projects"]})).await.unwrap();
         assert!(effective(pool, "child", "projects").await.unwrap().is_some());
         assert!(effective(pool, "child", "settings").await.unwrap().is_none());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_rejects_shadowed_or_detached_grants_and_scans_never_gain_authority() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        sqlx::query(
+            "INSERT INTO sessions(id,parent_id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm)
+            SELECT 'child',id,worker_id,title,cwd,connection_id,model,status,0,0,realm FROM sessions WHERE id='session'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        default_grant(&mut conn, "session").await.unwrap();
+        drop(conn);
+        let inherited = effective(pool, "child", "work").await.unwrap().unwrap();
+        manage(st, "home", "POST", "/api/v1/authority/grants", None, json!({"session_id":"child","scopes":["projects"]})).await.unwrap();
+        assert!(audit(pool, inherited, "child", "work.edit", "target").await.is_err());
+        let own = effective(pool, "child", "projects").await.unwrap().unwrap();
+        assert!(effective(pool, "child", "work").await.unwrap().is_none());
+        audit(pool, own, "child", "projects.contract.set", "target").await.unwrap();
+        sqlx::query("UPDATE sessions SET parent_id=NULL WHERE id='child'").execute(pool).await.unwrap();
+        assert!(audit(pool, inherited, "child", "work.edit", "target").await.is_err());
+        assert!(manage(st, "other", "POST", "/api/v1/authority/grants", None, json!({"session_id":"child"})).await.is_err());
+        sqlx::query(
+            "INSERT INTO principle_scans(id,realm,principle_id,version,project_id,created_at,updated_at)
+            VALUES('scan','home','rule',1,'',0,0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO principle_scan_sessions(session_id,run_id,attempt) VALUES('child','scan',0)").execute(pool).await.unwrap();
+        assert!(effective(pool, "child", "any").await.unwrap().is_none());
+        assert!(audit(pool, own, "child", "projects.contract.set", "target").await.is_err());
+        assert!(manage(st, "home", "POST", "/api/v1/authority/grants", None, json!({"session_id":"child"})).await.is_err());
         head.shutdown().await.unwrap();
     }
 }

@@ -54,6 +54,56 @@ pub enum Change {
     Reopen(i64),
 }
 
+/// Loaded each time the session menu mounts; inherited authority can change
+/// independently of the session's own grants. Never infer it from its labels.
+#[component]
+pub fn SessionAuthority(id: String, realm: String) -> impl IntoView {
+    let id = StoredValue::new(id);
+    let realm = StoredValue::new(realm);
+    let active = RwSignal::new(None::<bool>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let read = api::session_authority(&id.get_value(), &realm.get_value());
+    spawn_local(async move {
+        match read.await {
+            Ok(grants) => {
+                active.try_set(Some(grants.effective_grant_id.is_some()));
+            }
+            Err(message) => {
+                error.try_set(Some(message));
+            }
+        }
+    });
+    view! {
+        <label class="flex min-h-8 items-center justify-between gap-3 rounded px-1 text-sm pointer-coarse:min-h-11">
+            <span>"Acts with your authority"</span>
+            <input type="checkbox" class=crate::components::CHECKBOX
+                prop:checked=move || active.get().unwrap_or(false)
+                prop:disabled=move || busy.get() || active.get().is_none()
+                on:change=move |ev| {
+                    let Some(previous) = active.get_untracked() else { return };
+                    let enabled = event_target_checked(&ev);
+                    busy.set(true);
+                    error.set(None);
+                    let request = api::set_session_authority(&id.get_value(), &realm.get_value(), enabled);
+                    spawn_local(async move {
+                        match request.await {
+                            Ok(()) => {
+                                match api::session_authority(&id.get_value(), &realm.get_value()).await {
+                                    Ok(grants) => { active.try_set(Some(grants.effective_grant_id.is_some())); }
+                                    Err(message) => { active.try_set(None); error.try_set(Some(message)); }
+                                }
+                            }
+                            Err(message) => { active.try_set(Some(previous)); error.try_set(Some(message)); }
+                        }
+                        busy.try_set(false);
+                    });
+                } />
+        </label>
+        {move || error.get().map(|message| view! { <ErrorBox message /> })}
+    }
+}
+
 #[component]
 pub fn AuthorityPage() -> impl IntoView {
     let realm = api::realm();
@@ -61,9 +111,11 @@ pub fn AuthorityPage() -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let session = RwSignal::new(String::new());
+    let draft = RwSignal::new(None::<(bool, bool, String)>);
     Effect::new(move || {
         realm.track();
         session.set(String::new());
+        draft.set(None);
         error.set(None);
     });
     let settings = LocalResource::new(move || {
@@ -87,10 +139,14 @@ pub fn AuthorityPage() -> impl IntoView {
         }
         busy.set(true);
         error.set(None);
+        let saved_settings = matches!(&action, Change::Save(_));
         let request = api::change_authority(action);
         spawn_local(async move {
             match request.await {
                 Ok(()) => {
+                    if saved_settings {
+                        draft.try_set(None);
+                    }
                     tick.try_update(|n| *n += 1);
                 }
                 Err(message) => {
@@ -112,7 +168,7 @@ pub fn AuthorityPage() -> impl IntoView {
             {move || match settings.get() {
                 None => view! { <p>"Loading settings…"</p> }.into_any(),
                 Some(Err(message)) => view! { <ErrorBox message /> }.into_any(),
-                Some(Ok(initial)) => view! { <AuthoritySettings initial busy change /> }.into_any(),
+                Some(Ok(initial)) => view! { <AuthoritySettings initial busy change draft /> }.into_any(),
             }}
             <section class="space-y-3">
                 <h2 class="font-semibold">"Session grants"</h2>
@@ -132,7 +188,7 @@ pub fn AuthorityPage() -> impl IntoView {
                         view! {
                             {(!session.get().is_empty()).then(|| view! {
                                 <p>{effective.map_or_else(|| "No effective grant".into(), |id| format!("Using grant #{id}"))}</p>
-                                <button class=BUTTON disabled=move || busy.get() || effective.is_some() || !matches!(settings.get(), Some(Ok(s)) if s.enabled && s.realm_enabled)
+                                <button class=BUTTON disabled=move || busy.get() || effective.is_some() || !matches!(settings.get(), Some(Ok(s)) if s.realm_enabled)
                                     on:click=move |_| change.run(Change::Grant(session.get_untracked()))>"Grant authority"</button>
                             })}
                             {list.grants.is_empty().then(|| view! { <p class="text-muted">"No grants recorded."</p> })}
@@ -185,20 +241,30 @@ pub fn AuthorityPage() -> impl IntoView {
 }
 
 #[component]
-fn AuthoritySettings(initial: Settings, busy: RwSignal<bool>, change: Callback<Change>) -> impl IntoView {
-    let enabled = RwSignal::new(initial.enabled);
-    let realm_enabled = RwSignal::new(initial.realm_enabled);
-    let minutes = RwSignal::new(initial.timeout_minutes.to_string());
+fn AuthoritySettings(
+    initial: Settings,
+    busy: RwSignal<bool>,
+    change: Callback<Change>,
+    draft: RwSignal<Option<(bool, bool, String)>>,
+) -> impl IntoView {
+    let (enabled, realm_enabled, minutes) =
+        draft.get_untracked().unwrap_or((initial.enabled, initial.realm_enabled, initial.timeout_minutes.to_string()));
+    let enabled = RwSignal::new(enabled);
+    let realm_enabled = RwSignal::new(realm_enabled);
+    let minutes = RwSignal::new(minutes);
     let timeout = move || minutes.get().parse::<i64>().ok().filter(|m| (1..=1440).contains(m));
+    let remember = move || {
+        draft.set(Some((enabled.get_untracked(), realm_enabled.get_untracked(), minutes.get_untracked())));
+    };
     view! {
         <fieldset class="space-y-2" disabled=move || busy.get()>
             <legend class="font-semibold">"Settings"</legend>
             <label class="block"><input type="checkbox" prop:checked=move || enabled.get()
-                on:change=move |ev| enabled.set(event_target_checked(&ev)) />" Enable delegated authority"</label>
+                on:change=move |ev| { enabled.set(event_target_checked(&ev)); remember(); } />" Grant authority to future signed-in starts"</label>
             <label class="block"><input type="checkbox" prop:checked=move || realm_enabled.get()
-                on:change=move |ev| realm_enabled.set(event_target_checked(&ev)) />" Allow delegation in this realm"</label>
+                on:change=move |ev| { realm_enabled.set(event_target_checked(&ev)); remember(); } />" Allow delegation in this realm"</label>
             <label class="block">"Timeout (1–1440 minutes)"<input type="number" min="1" max="1440" class=INPUT prop:value=move || minutes.get()
-                on:input=move |ev| minutes.set(event_target_value(&ev)) /></label>
+                on:input=move |ev| { minutes.set(event_target_value(&ev)); remember(); } /></label>
             <button class=BUTTON disabled=move || timeout().is_none() on:click=move |_| {
                 if let Some(timeout_minutes) = timeout() {
                     change.run(Change::Save(Settings { enabled: enabled.get_untracked(), realm_enabled: realm_enabled.get_untracked(), timeout_minutes }));

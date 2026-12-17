@@ -943,7 +943,7 @@ pub(crate) fn DecisionCard(
     };
     let has_form = !d.form.is_empty();
     let free_text = !has_form && d.options.is_empty();
-    let delegated = d.state == "answered" && d.answer.as_ref().is_some_and(|a| a["_delegate"].is_string());
+    let delegated = d.state == "answered" && d.answered_via.starts_with("delegated:");
     let deadline = d.deadline.filter(|_| open).map(|t| {
         let left = t - now_ms();
         let default = d.default_answer.clone().map(|a| format!(" (then: {a})")).unwrap_or_else(|| " (then: no)".into());

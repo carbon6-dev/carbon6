@@ -1207,13 +1207,21 @@ mod tests {
             .encode_to_vec(),
             text: None,
         };
-        st.store.create_session_with_capability(&row, &[command], false, None, Some(&run)).await.unwrap();
+        st.store
+            .create_session_with_capability(&row, &[command], false, None, Some(&run), crate::sessions::StartAuthority::None)
+            .await
+            .unwrap();
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM principle_scan_sessions a JOIN obligations o ON o.owner_session_id=a.session_id JOIN commands c ON c.session_id=a.session_id WHERE a.run_id=? AND o.kind='principle_scan'")
             .bind(&run).fetch_one(&st.store.pool).await.unwrap();
         assert_eq!(count, 1, "run, result waiter and command must be admitted together");
         let mut rival = row.clone();
         rival.id = "rival-scan".into();
-        assert!(st.store.create_session_with_capability(&rival, &[], false, None, Some(&run)).await.is_err());
+        assert!(
+            st.store
+                .create_session_with_capability(&rival, &[], false, None, Some(&run), crate::sessions::StartAuthority::None)
+                .await
+                .is_err()
+        );
         assert!(st.store.session(&rival.id).await.unwrap().is_none(), "losing admission must roll back its new session");
         let frozen: Vec<ScanArtifact> = serde_json::from_str(
             &sqlx::query_scalar::<_, String>("SELECT inventory FROM principle_scans WHERE id=?")
@@ -1289,6 +1297,13 @@ mod tests {
         assert!(crate::sessions::create_scan(st, request("cc"), run.clone()).await.is_err(), "native CLI must never receive scan content");
         let created = crate::sessions::create_scan(st, request("api"), run.clone()).await.unwrap();
         let row = st.store.session(&created.id).await.unwrap().unwrap();
+        assert!(crate::authority::effective(&st.store.pool, &row.id, "any").await.unwrap().is_none());
+        let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM authority_grants WHERE session_id=?")
+            .bind(&row.id)
+            .fetch_one(&st.store.pool)
+            .await
+            .unwrap();
+        assert_eq!(grants, 0, "internal scan creation must never issue default authority");
         let spec = st.store.created_spec(&row.id).await.unwrap().unwrap();
         assert_eq!(spec.tools, [NO_TOOLS]);
         assert!(!spec.memex_tools);
@@ -1492,7 +1507,10 @@ mod tests {
         scanner.worker_id = uuid::Uuid::nil().to_string();
         scanner.connection_id = "api".into();
         scanner.created_at = now_ms();
-        st.store.create_session_with_capability(&scanner, &[], false, None, Some(&run)).await.unwrap();
+        st.store
+            .create_session_with_capability(&scanner, &[], false, None, Some(&run), crate::sessions::StartAuthority::None)
+            .await
+            .unwrap();
         let result = ScanResult {
             run_id: run.clone(),
             principle: rule(),
@@ -1568,7 +1586,10 @@ mod tests {
             let mut next = scanner.clone();
             next.id = "next-attempt".into();
             next.created_at = now_ms();
-            st.store.create_session_with_capability(&next, &[], false, None, Some(&run)).await.unwrap();
+            st.store
+                .create_session_with_capability(&next, &[], false, None, Some(&run), crate::sessions::StartAuthority::None)
+                .await
+                .unwrap();
         }
         complete(st, &running).await.unwrap();
         complete(st, &running).await.unwrap();
