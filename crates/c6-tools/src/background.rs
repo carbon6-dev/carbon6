@@ -1675,8 +1675,7 @@ impl Tool for KillShell {
                 "Stops a background task: a command (with its child processes) or a subagent."
             }
             .into(),
-            parameters: json!({"type": "object", "properties": {self.id_key: {"type": "string", "description":
-                "The background task id (bg…). For your remote subagent, its session id or any of its task ids, including a continuation, requests a stop of its current work."}},
+            parameters: json!({"type": "object", "properties": {self.id_key: {"type": "string", "description": "Background task id or remote child session id"}},
                 "required": [self.id_key], "additionalProperties": false}),
         }
     }

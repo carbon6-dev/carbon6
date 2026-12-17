@@ -241,6 +241,15 @@ pub async fn handle(worker: &Arc<Worker>, method: &str, params: Value) -> anyhow
             Ok(serde_json::to_value(crate::worktree::end(&req, &labels).await)?)
         }
         "kit.job" => kit_job(worker.clone(), params).await,
+        "session.quiescent" => {
+            let id = params["session_id"].as_str().context("session_id required")?;
+            let epoch = params["ownership_epoch"].as_u64().context("ownership_epoch required")?;
+            let seal = params["seal_contexts"] == true;
+            match Box::pin(worker.sessions.confirm_delegated_tree(id, epoch, seal)).await {
+                Ok(()) => Ok(json!({"status": "confirmed"})),
+                Err(e) => Ok(json!({"status": "not_quiescent", "reason": format!("{e:#}")})),
+            }
+        }
         "session.queue_op" => session_queue_op(worker, &params).await,
         "update.apply" => crate::update::apply(worker, &params).await,
         "update.now" => crate::update::now(worker),

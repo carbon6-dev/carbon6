@@ -21,6 +21,14 @@ Templates (`c6_api::Template`) already hold most of the dialog's choices: `worke
 
 Not goals (v1): an agent choosing a worker or folder freely (no template), moving files between the two machines, fleet fan-out as one subagent call (`template_start` still does fleets).
 
+### Stopping and moving a parent
+
+`kill_shell` and `TaskStop` can stop a remote child by session id or by any of its background task ids, including one from an earlier turn. The head checks the parent link before forwarding the interrupt. A successful send is not proof of a stop.
+
+Changing place (including moving workers) checks every child in the history. File-restoring rewind does too; conversation-only rewind checks the withdrawn children. For a remote child the head requires an idle session with an ended turn, no running tasks, pending or held commands, or open delegation waits. Its current worker must independently confirm the actor, journal, shell writers and Claude Code runtimes are quiet, following local and remote descendants in turn. An offline worker, missing evidence or timeout blocks the operation. The realm's subagent setting `remote_quiescence_timeout_seconds` defaults to 10 (1–55 seconds, below the head-link deadline).
+
+Pass `stop_children: true` on a place change or rewind to interrupt affected direct remote children first. The head listens for a running turn to end; the same confirmation is still required. If work or reports are still draining, retry once they settle. Stops are not undone if the requested operation fails.
+
 ## 3. Words
 
 - **Remote subagent:** a subagent whose session the head created from a template, rather than one the parent's worker created as an actor. It's "remote" even when the template puts it on the same worker. What matters is that it's a full session of its own, with its own folder, config and tools.

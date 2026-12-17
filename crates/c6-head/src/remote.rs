@@ -94,8 +94,31 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
             Ok(json!({"running": running, "report_waiter": !report_call.is_empty(), "unarchived": unarchived,
                 "note": unarchived.then_some(crate::sessions::UNARCHIVED_CONTINUE_NOTE)}))
         }
+        "quiescent" => {
+            let child = own_child(st, parent, &s("to")).await?;
+            let timeout = quiescence_timeout(st, parent).await?;
+            let check = confirm_quiescent(st, parent, &child, params["seal_contexts"] == true, timeout);
+            tokio::time::timeout(timeout, check).await.map_err(|_| bad_request("child quiescence check timed out"))?
+        }
         "interrupt" => {
             let child = own_child(st, parent, &s("to")).await?;
+            if params["wait_for_idle"] == true {
+                let timeout = quiescence_timeout(st, parent).await?;
+                // Subscribe before sending so even an immediate TurnEnded wakes us.
+                let mut live = st.hub.subscribe(&child.id);
+                let sent = crate::sessions::interrupt(st, &child.id).await?;
+                if sent {
+                    tokio::time::timeout(timeout, async {
+                        while own_child(st, parent, &child.id).await?.status == "running" {
+                            live.recv().await?;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await
+                    .map_err(|_| bad_request("timed out waiting for remote child to stop"))??;
+                }
+                return Ok(json!({"sent": sent}));
+            }
             Ok(json!({"sent": crate::sessions::interrupt(st, &child.id).await?}))
         }
         "state" => {
@@ -116,6 +139,59 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
 }
 
 pub(crate) const LOCAL_WAIT_PREFIX: &str = "subagent:local-wait:delegation:";
+
+async fn quiescence_timeout(st: &HeadState, parent: &SessionRow) -> anyhow::Result<std::time::Duration> {
+    let limits = crate::sessions::subagent_limits(st, Some(&parent.realm)).await?;
+    Ok(std::time::Duration::from_secs(limits.remote_quiescence_timeout_seconds.clamp(1, 55).into()))
+}
+
+async fn check_child_record(st: &HeadState, child: &SessionRow) -> anyhow::Result<()> {
+    anyhow::ensure!(!child.incognito, "private child has no durable stop record");
+    anyhow::ensure!(child.status == "idle" && !child.end_reason.is_empty(), "child is {} or has no terminal turn", child.status);
+    anyhow::ensure!(
+        st.store.session_routable(&child.id, child.worker_id.parse()?, child.ownership_epoch).await?,
+        "child ownership is changing"
+    );
+    let (tasks, commands, waits): (bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM running_tasks WHERE session_id = ?1),
+                EXISTS(SELECT 1 FROM commands WHERE session_id = ?1 AND state IN ('pending', 'held')),
+                EXISTS(SELECT 1 FROM remote_delegations WHERE (child_id = ?1 OR parent_id = ?1) AND state = 'waiting')",
+    )
+    .bind(&child.id)
+    .fetch_one(st.store.pool())
+    .await?;
+    anyhow::ensure!(!tasks, "child has running background tasks");
+    anyhow::ensure!(!commands, "child has pending or held commands");
+    anyhow::ensure!(!waits, "child has open delegation waits");
+    Ok(())
+}
+
+async fn confirm_quiescent(
+    st: &HeadState,
+    parent: &SessionRow,
+    child: &SessionRow,
+    seal: bool,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Value> {
+    check_child_record(st, child).await?;
+    let params = json!({"session_id": child.id, "ownership_epoch": child.ownership_epoch, "seal_contexts": seal});
+    let reply = st
+        .registry
+        .call(child.worker_id.parse()?, "session.quiescent", params, timeout)
+        .await
+        .map_err(|e| bad_request(format!("child worker {}: {e}", child.worker_id)))?;
+    if reply["status"] == "confirmed" {
+        // The worker may have walked several more machines. Don't accept a
+        // stale confirmation after a new turn, new command or ownership change.
+        let current = own_child(st, parent, &child.id).await?;
+        anyhow::ensure!(
+            current.worker_id == child.worker_id && current.ownership_epoch == child.ownership_epoch && current.last_seq == child.last_seq,
+            "child changed during quiescence check"
+        );
+        check_child_record(st, &current).await?;
+    }
+    Ok(reply)
+}
 
 /// One of `parent`'s remote subagents, by session id.
 async fn own_child(st: &HeadState, parent: &SessionRow, to: &str) -> anyhow::Result<SessionRow> {

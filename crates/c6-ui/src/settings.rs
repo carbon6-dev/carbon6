@@ -4703,6 +4703,11 @@ fn SubagentLimitsSetting() -> impl IntoView {
                     <input type="number" min="1" max="3600" class=format!("{INPUT} py-1")
                         prop:value=move || setting.with(|s| s.idle_check_timeout_seconds.to_string()) on:input=move |ev| setting.update(|s| s.idle_check_timeout_seconds = number(&ev)) />
                 </label>
+                <label class="space-y-0.5">
+                    <span class="text-xs text-muted">"Remote subagent stop confirmation timeout (seconds)"</span>
+                    <input type="number" min="1" max="55" class=format!("{INPUT} py-1")
+                        prop:value=move || setting.with(|s| s.remote_quiescence_timeout_seconds.to_string()) on:input=move |ev| setting.update(|s| s.remote_quiescence_timeout_seconds = number(&ev)) />
+                </label>
             </div>
             <div class="flex items-center justify-end gap-3">
                 {move || status.get().map(|r| match r {

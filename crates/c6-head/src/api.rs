@@ -2575,6 +2575,7 @@ async fn put_subagent_limits(State(st): State<Arc<HeadState>>, Json(l): Json<api
         (l.liveness_process_stall_seconds, "the minimum background wait budget", 86400),
         (l.liveness_escalate_seconds, "the background incident escalation interval", 86400),
         (l.idle_check_timeout_seconds, "the Keep going idle check timeout", 3600),
+        (l.remote_quiescence_timeout_seconds, "the remote subagent quiescence timeout", 55),
     ] {
         if !(1..=max).contains(&seconds) {
             return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{label} is 1 to {max} seconds")));

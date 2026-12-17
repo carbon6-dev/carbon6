@@ -61,7 +61,8 @@ pub const SUBAGENT_TEMPLATES: &str = "Templates (set template, and on when it li
 session of its own in a place set up by the user: another worker, folder, repository or model, with its own tools. A template is \
 external to the caller's topology: leave out role; it does not take a role slot or inherit role permissions. It does not \
 receive this conversation or copies of your files automatically; give it a complete prompt. File access depends on where it runs \
-and the tools and OS permissions available there; changes happen there. This is delegation, not isolation.";
+and the tools and OS permissions available there; changes happen there. This is delegation, not isolation. \
+To stop your remote subagent's current work, use the background stop tool with its session id or any of its task ids, including one from an earlier turn.";
 
 /// The result of a remote subagent's call after this worker restarted
 /// while the call waited (an editable prompt).

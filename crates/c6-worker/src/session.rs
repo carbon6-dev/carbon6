@@ -296,6 +296,7 @@ pub(crate) enum ActorMsg {
     FreezeMove {
         move_id: String,
         epoch: u64,
+        stop_children: bool,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     ChangePlace(String, c6_proto::ChangePlace, tokio::sync::oneshot::Sender<Result<(), String>>),
@@ -1453,7 +1454,7 @@ impl SessionManager {
         Ok((spec, events, runtime))
     }
 
-    pub(crate) async fn freeze_for_move(&self, session: &str, epoch: u64, move_id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn freeze_for_move(&self, session: &str, epoch: u64, move_id: &str, stop_children: bool) -> anyhow::Result<()> {
         anyhow::ensure!(!self.journal.is_incognito(session), "incognito sessions cannot be moved");
         anyhow::ensure!(!self.journal.move_aborted(session, epoch, move_id).await?, "this move was aborted");
         let (owned, blocked, previous) = self.journal.ownership(session).await?;
@@ -1465,7 +1466,7 @@ impl SessionManager {
         let actor = self.actor(session).await?.ok_or_else(|| anyhow::anyhow!("unknown session on source worker"))?;
         let (reply, result) = tokio::sync::oneshot::channel();
         actor
-            .send(ActorMsg::FreezeMove { move_id: move_id.to_owned(), epoch, reply })
+            .send(ActorMsg::FreezeMove { move_id: move_id.to_owned(), epoch, stop_children, reply })
             .map_err(|_| anyhow::anyhow!("session stopped before releasing ownership"))?;
         result.await.map_err(|_| anyhow::anyhow!("source release was interrupted"))?.map_err(anyhow::Error::msg)?;
         let mut actors = self.actors.lock().unwrap();
@@ -1934,6 +1935,13 @@ impl SessionManager {
                 if events.iter().any(|e| e.seq >= r.to_seq && handoff_of(e).is_some()) {
                     return Err(HANDOFF_REWIND.into());
                 }
+                let stop_affected = || async {
+                    if r.stop_children {
+                        let affected = rewind_affected_events(&events, r.to_seq, r.restore_files);
+                        self.stop_remote_children(&cmd.session_id, &affected).await?;
+                    }
+                    anyhow::Ok(())
+                };
                 if let Some(started) = events.iter().find_map(|e| match &e.kind {
                     Some(session_event::Kind::Started(s)) => Some(s.clone()),
                     _ => None,
@@ -1948,6 +1956,7 @@ impl SessionManager {
                             if !pending.failure.is_empty() && pending.command_id == cmd.command_id {
                                 return Err(pending.failure.clone());
                             }
+                            stop_affected().await.map_err(internal)?;
                             if !self
                                 .journal
                                 .authorize_claude_rewind_retry_owned(
@@ -1967,7 +1976,11 @@ impl SessionManager {
                         } else {
                             // Refuse known blockers before loading an actor or
                             // interrupting its turn. Check again under the intent.
-                            if let Err(e) = self.rewind_preflight(&cmd.session_id, &events, r.to_seq, r.restore_files).await {
+                            let check = async {
+                                stop_affected().await?;
+                                self.rewind_preflight(&cmd.session_id, &events, r.to_seq, r.restore_files).await
+                            };
+                            if let Err(e) = check.await {
                                 let reason = format!("Rewind was refused before interrupting the conversation: {e:#}");
                                 if let Some(actor) = self.actor(&cmd.session_id).await.map_err(internal)? {
                                     let _ = actor.send(ActorMsg::RewindRefused { command_id: cmd.command_id, reason: reason.clone() });
@@ -1999,6 +2012,8 @@ impl SessionManager {
                         }
                         break;
                     }
+                } else {
+                    stop_affected().await.map_err(internal)?;
                 }
                 let actor = self.actor(&cmd.session_id).await.map_err(internal)?.ok_or("unknown session on this worker")?;
                 let _ = actor.send(ActorMsg::Rewind { command_id: cmd.command_id, to_seq: r.to_seq, restore_files: r.restore_files });
@@ -2328,7 +2343,7 @@ impl SessionManager {
     async fn rewind_preflight(&self, sid: &str, events: &[SessionEvent], to_seq: u64, restore_files: bool) -> anyhow::Result<()> {
         self.journal.confirm_shell_writers_stopped(sid).await?;
         let affected = rewind_affected_events(events, to_seq, restore_files);
-        self.rewind_children_stopped(&affected).await?;
+        Box::pin(self.rewind_children_quiescent(sid, &affected, false)).await?;
         let registry = self.actors.lock().unwrap().get(sid).map(|h| h.tools.background.list()).unwrap_or_default();
         let kept: HashSet<_> = c6_agent::effective_events(events)
             .into_iter()
@@ -2368,30 +2383,78 @@ impl SessionManager {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn rewind_children_stopped(&self, events: &[SessionEvent]) -> anyhow::Result<()> {
-        self.rewind_children_quiescent(events, false).await
+        self.rewind_children_quiescent("root", events, false).await
     }
 
-    async fn rewind_children_quiescent(&self, events: &[SessionEvent], seal_contexts: bool) -> anyhow::Result<()> {
-        let mut pending = Vec::new();
+    async fn stop_remote_children(&self, sid: &str, events: &[SessionEvent]) -> anyhow::Result<()> {
         let mut seen = HashSet::new();
+        for event in events {
+            let Some(session_event::Kind::SubagentSpawned(child)) = &event.kind else { continue };
+            let id = &child.child_session_id;
+            if child.remote.is_some() && seen.insert(id) {
+                let params = serde_json::json!({"session_id": sid, "to": id, "wait_for_idle": true});
+                let reply = self
+                    .link
+                    .call("session.subagent_interrupt", params)
+                    .await
+                    .map_err(|e| StopUnconfirmed(format!("Remote subagent {id}: stop unconfirmed: {e:#}")))?;
+                anyhow::ensure!(reply["sent"] == true, StopUnconfirmed(format!("Remote subagent {id}: worker offline or stop not sent")));
+            }
+        }
+        Ok(())
+    }
+
+    async fn rewind_children_quiescent(&self, sid: &str, events: &[SessionEvent], seal_contexts: bool) -> anyhow::Result<()> {
+        self.check_child_tree(sid, events, Vec::new(), seal_contexts).await
+    }
+
+    /// Start at the delegated session itself, not just its children. A stale
+    /// journal left behind by a move cannot vouch for the current owner.
+    pub(crate) async fn confirm_delegated_tree(&self, id: &str, epoch: u64, seal_contexts: bool) -> anyhow::Result<()> {
+        let (owned, blocked, _) = self.journal.ownership(id).await?;
+        anyhow::ensure!(!blocked && owned == epoch, "session ownership changed");
+        self.check_child_tree(id, &[], vec![id.to_owned()], seal_contexts).await
+    }
+
+    async fn check_child_tree(
+        &self,
+        sid: &str,
+        events: &[SessionEvent],
+        mut pending: Vec<String>,
+        seal_contexts: bool,
+    ) -> anyhow::Result<()> {
+        let mut seen = HashSet::new();
+        let mut parent = sid.to_owned();
         let mut descendants = events.to_vec();
         loop {
             for event in &descendants {
                 if let Some(session_event::Kind::SubagentSpawned(child)) = &event.kind {
                     anyhow::ensure!(
-                        child.remote.is_none(),
-                        StopUnconfirmed(format!(
-                            "Remote subagent {} cannot confirm quiescence; stop confirmation is required before rewinding",
-                            child.child_session_id
-                        ))
-                    );
-                    anyhow::ensure!(
                         !child.child_session_id.is_empty(),
                         StopUnconfirmed("A subagent's identity is unknown; cannot confirm it stopped".into())
                     );
-                    if seen.insert(child.child_session_id.clone()) {
-                        pending.push(child.child_session_id.clone());
+                    let id = &child.child_session_id;
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    if child.remote.is_some() {
+                        let params = serde_json::json!({"session_id": parent, "to": id, "seal_contexts": seal_contexts});
+                        let reply = self
+                            .link
+                            .call("session.subagent_quiescent", params)
+                            .await
+                            .map_err(|e| StopUnconfirmed(format!("Remote subagent {id}: stop unconfirmed: {e:#}")))?;
+                        anyhow::ensure!(
+                            reply["status"] == "confirmed",
+                            StopUnconfirmed(format!(
+                                "Remote subagent {id}: stop unconfirmed: {}",
+                                reply["reason"].as_str().unwrap_or("unknown worker response")
+                            ))
+                        );
+                    } else {
+                        pending.push(id.clone());
                     }
                 }
             }
@@ -2447,6 +2510,7 @@ impl SessionManager {
                 anyhow::bail!(StopUnconfirmed(format!("Subagent {id} has no local history; cannot confirm it stopped")));
             };
             rewind_child_history_stopped(&id, &events, &registry)?;
+            parent = id;
             descendants = events;
         }
     }
@@ -6147,14 +6211,14 @@ impl Actor {
                         };
                         let _ = reply.send(result.map_err(|e| format!("{e:#}")));
                     }
-                    Some(ActorMsg::FreezeMove { move_id, epoch, reply }) => {
+                    Some(ActorMsg::FreezeMove { move_id, epoch, stop_children, reply }) => {
                         let result = if running.is_some() || rewind_blocked || adoption_blocked
                             || !self.inbox.lock().unwrap().queue.is_empty() || self.deferred.iter().any(|(input, _)| progress_child(input).is_none())
                             || !self.rewinds.is_empty() || !rx.is_empty()
                         {
                             Err(anyhow::anyhow!("Wait for the current turn and queued work before moving workers"))
                         } else {
-                            self.freeze_move(&move_id, epoch).await
+                            self.freeze_move(&move_id, epoch, stop_children).await
                         };
                         let released = result.is_ok();
                         let _ = reply.send(result.map_err(|e| format!("{e:#}")));
@@ -7500,7 +7564,7 @@ impl Actor {
 
     /// Prepare a local workspace, commit the event, then install it in this
     /// actor before anything else can start a turn.
-    async fn freeze_move(&mut self, move_id: &str, epoch: u64) -> anyhow::Result<()> {
+    async fn freeze_move(&mut self, move_id: &str, epoch: u64, stop_children: bool) -> anyhow::Result<()> {
         let sid = self.writer.session_id.clone();
         anyhow::ensure!(
             self.spec.delegation.is_none() && self.spec.depth == 0 && self.started.ssh_target.is_empty(),
@@ -7510,11 +7574,14 @@ impl Actor {
             self.spec.mcp_servers_json.trim().is_empty() || self.spec.mcp_servers_json.trim() == "[]",
             "moving sessions with configured MCP servers is not supported"
         );
+        let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
+        if stop_children {
+            Box::pin(self.manager.stop_remote_children(&sid, &events)).await?;
+        }
         anyhow::ensure!(
             !self.session_tools.background.list().iter().any(|t| t.running),
             "stop or wait for running background tasks before moving workers"
         );
-        let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
         self.manager.rewind_preflight(&sid, &events, 0, true).await?;
         // Native Claude remains alive between turns. Releasing a session must
         // stop that process (including its keeper/descendants), not just drop
@@ -7554,6 +7621,9 @@ impl Actor {
             current.is_some_and(|e| e.seq == request.expected_place_seq),
             "This session's place changed; refresh and try again"
         );
+        if request.stop_children {
+            self.manager.stop_remote_children(&sid, &events).await?;
+        }
         anyhow::ensure!(
             !self.session_tools.background.list().iter().any(|task| task.running),
             "Stop or wait for running tasks before changing place"
@@ -7939,7 +8009,7 @@ impl Actor {
         // tasks and mirrored subagents have already stopped with the process.
         // Check again after stop for races with work admitted before intent.
         self.manager.rewind_preflight(sid, events, to_seq, restore_files).await?;
-        self.manager.rewind_children_quiescent(&rewind_affected_events(events, to_seq, restore_files), true).await?;
+        self.manager.rewind_children_quiescent(sid, &rewind_affected_events(events, to_seq, restore_files), true).await?;
         let registry = self.session_tools.background.list();
         let mut durable_tasks = HashMap::new();
         for e in if restore_files { events } else { &effective } {
@@ -17165,7 +17235,7 @@ trace(dict(kind='eof'))
                 session_id: "s".into(),
                 command_id: "failed".into(),
                 ownership_epoch: 0,
-                kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 2, restore_files: false })),
+                kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 2, restore_files: false, stop_children: false })),
             })
             .await
             .unwrap_err();
@@ -17284,6 +17354,22 @@ trace(dict(kind='eof'))
     }
 
     #[tokio::test]
+    async fn delegated_confirmation_checks_the_root_journal_and_epoch() {
+        let (_dir, manager) = rewind_test_manager().await;
+        assert!(manager.confirm_delegated_tree("child", 0, false).await.is_err());
+        manager.journal.import("child", &CreateSession::default(), &rewind_child_events()).await.unwrap();
+        manager.confirm_delegated_tree("child", 0, false).await.unwrap();
+        assert!(manager.confirm_delegated_tree("child", 1, false).await.is_err());
+        manager
+            .journal
+            .append("child", &ev(4, session_event::Kind::TurnStarted(TurnStarted { turn: 2, ..Default::default() })))
+            .await
+            .unwrap();
+        let error = manager.confirm_delegated_tree("child", 0, false).await.unwrap_err();
+        assert!(error.to_string().contains("terminal turn boundary"), "{error:#}");
+    }
+
+    #[tokio::test]
     async fn rewind_retained_children_only_need_quiescence_for_file_restore() {
         let (_dir, manager) = rewind_test_manager().await;
         let mut remote = rewind_child_link("remote");
@@ -17387,7 +17473,7 @@ trace(dict(kind='eof'))
             session_id: "s".into(),
             command_id: "rewind-after-stop".into(),
             ownership_epoch: 0,
-            kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 3, restore_files: true })),
+            kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 3, restore_files: true, stop_children: false })),
         };
         let mut refused = rewind();
         refused.command_id = "refused".into();
@@ -17550,7 +17636,7 @@ for line in sys.stdin:
             session_id: "s".into(),
             command_id: id.into(),
             ownership_epoch: 0,
-            kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq, restore_files })),
+            kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq, restore_files, stop_children: false })),
         };
         for (id, to_seq, files) in [("changed-target", 3, false), ("changed-files", 2, true)] {
             assert!(manager.handle(command(id, to_seq, files)).await.unwrap_err().contains("awaiting confirmation"));
@@ -17737,7 +17823,7 @@ for line in sys.stdin:
         let command = |id: &str, restore_files| SessionCommand {
             session_id: "root".into(),
             command_id: id.into(),
-            kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 4, restore_files })),
+            kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 4, restore_files, stop_children: false })),
             ownership_epoch: 0,
         };
         let result = manager.handle(command("restore-refused", true)).await;
@@ -17861,7 +17947,7 @@ for line in sys.stdin:
                 session_id: "root".into(),
                 command_id: "late-restore".into(),
                 ownership_epoch: 0,
-                kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 4, restore_files: true })),
+                kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 4, restore_files: true, stop_children: false })),
             })
             .await
             .unwrap();
@@ -17981,7 +18067,7 @@ for line in sys.stdin:
         let command = |id: &str, restore_files| SessionCommand {
             session_id: "root".into(),
             command_id: id.into(),
-            kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 4, restore_files })),
+            kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 4, restore_files, stop_children: false })),
             ownership_epoch: 0,
         };
         manager.handle(command("queued-conversation", false)).await.unwrap();
@@ -18066,7 +18152,7 @@ for line in sys.stdin:
                 session_id: "root".into(),
                 command_id: "decode-file-restore".into(),
                 ownership_epoch: 0,
-                kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 4, restore_files: true })),
+                kind: Some(session_command::Kind::Rewind(c6_proto::Rewind { to_seq: 4, restore_files: true, stop_children: false })),
             })
             .await
             .unwrap();
