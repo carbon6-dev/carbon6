@@ -278,8 +278,20 @@ fn decision_of(r: &sqlx::sqlite::SqliteRow) -> api::Decision {
     if !context.is_object() {
         context = json!({});
     }
-    for key in ["stale_reason", "source_session_status", "source_session_title", "root_session", "root_session_title"] {
+    for key in [
+        "stale_reason",
+        "source_session_status",
+        "source_session_title",
+        "root_session",
+        "root_session_title",
+        "delegate_session",
+        "delegate_until",
+    ] {
         context.as_object_mut().unwrap().remove(key);
+    }
+    if let Some(delegate) = r.get::<Option<String>, _>("delegate_session") {
+        context["delegate_session"] = json!(delegate);
+        context["delegate_until"] = json!(r.get::<i64, _>("delegate_until"));
     }
     let presentation = context.as_object_mut().and_then(|c| c.remove("_presentation")).and_then(|v| serde_json::from_value(v).ok());
     let source_status = r.try_get::<Option<String>, _>("source_status").ok().flatten();
@@ -415,6 +427,10 @@ async fn open_replacing(
         "_presentation",
         "_decision_metrics",
         "_decision_backfill",
+        "_escalation",
+        "_delegated_answer",
+        "delegate_session",
+        "delegate_until",
         "supersede_candidates",
         "closed_without_answer",
         "supersedes",
@@ -508,6 +524,18 @@ async fn open_replacing(
             }
         }
     }
+    let route = if let Some(source) = request_raiser(reference)
+        && matches!(kind, "choose" | "question" | "confirm" | "follow_up")
+        && d.form.is_empty()
+        && d.deadline.is_none_or(|deadline| deadline > now)
+    {
+        find_delegate(st, realm, source).await.unwrap_or_else(|e| {
+            warn!(%source, "routing decision to user: {e:#}");
+            None
+        })
+    } else {
+        None
+    };
     let mut tx = st.store.pool.begin().await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO decisions (kind, title, document, context, source, priority, grp, created_at, updated_at, realm, options, form, \
@@ -539,7 +567,16 @@ async fn open_replacing(
     }
     // Commit the quiet observation with the new card, never on refresh, answer
     // or closure. The existing progress path journals it without waking a turn.
-    let notice_worker = if reference.starts_with("session:") {
+    let notice_worker = if let Some((delegate, grant, until)) = &route {
+        sqlx::query("UPDATE decisions SET delegate_session=?, delegate_grant=?, delegate_until=? WHERE id=?")
+            .bind(delegate)
+            .bind(grant)
+            .bind(until)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        None
+    } else if reference.starts_with("session:") {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT_DECISION} WHERE d.id = ?"))).bind(id).fetch_one(&mut *tx).await?;
         queue_root_notice(&mut tx, &decision_of(&row)).await?
     } else {
@@ -555,12 +592,148 @@ async fn open_replacing(
     for &old in replaces {
         publish_closed(st, old).await;
     }
-    announce(st, &decision, reference).await;
+    if let Some((delegate, _, until)) = route {
+        let notice = json!({"event":"delegated_decision", "id": id, "until":until, "source":request_raiser(reference),
+            "question":decision.title, "document":decision.document, "options":decision.options, "presentation":decision.presentation,
+            "answer":"decisions.answer", "escalate":"decisions.escalate"});
+        // Keep child-provided @mentions inert in the parent's knowledge scope.
+        let input = api::SendMessage { text: notice.to_string().replace('@', "\\u0040"), ..Default::default() };
+        if let Err(e) = crate::sessions::send_input(st, &delegate, &input).await {
+            warn!(decision = id, "delivering delegated decision: {e:#}");
+            let _guard = crate::card_chat::lock(st, id).await;
+            escalate_locked(st, id, "Could not reach the delegate.").await?;
+        }
+    } else {
+        announce(st, &decision, reference).await;
+    }
     crate::triggers::on_decision(st, &decision, "opened").await;
     if let Some(session) = reference.strip_prefix("approval:").and_then(|r| r.split(':').next()) {
         crate::triggers::on_session(st, session, "needs_approval", &decision.title).await;
     }
     Ok(decision)
+}
+
+// Only the head's lineage, never a root/session supplied in display context.
+async fn find_delegate(st: &HeadState, realm: &str, source: &str) -> anyhow::Result<Option<(String, i64, i64)>> {
+    let pool = &st.store.pool;
+    let mut child = source.to_owned();
+    let mut seen = std::collections::HashSet::from([child.clone()]);
+    while let Some(parent) = sqlx::query_scalar::<_, String>(
+        "SELECT p.id FROM sessions s JOIN sessions p ON p.id=COALESCE(s.authority_parent_id,s.parent_id) AND p.realm=s.realm \
+         WHERE s.id=? AND s.realm=? AND p.archived=0 AND p.status NOT IN ('ended','failed')",
+    )
+    .bind(&child)
+    .bind(realm)
+    .fetch_optional(pool)
+    .await?
+    {
+        if !seen.insert(parent.clone()) || st.store.is_incognito(&parent) {
+            break;
+        }
+        if let Some(grant) = crate::authority::effective(pool, &parent, "decisions").await? {
+            let until = now_ms().saturating_add(crate::authority::timeout_ms(pool).await);
+            return Ok(Some((parent, grant, until)));
+        }
+        child = parent;
+    }
+    Ok(None)
+}
+
+async fn escalate_locked(st: &HeadState, id: i64, reason: &str) -> anyhow::Result<()> {
+    let changed = sqlx::query(
+        "UPDATE decisions SET context=json_set(context, '$._escalation', json_object('session',delegate_session,'reason',?)), \
+         delegate_session=NULL, delegate_grant=NULL, delegate_until=NULL, updated_at=MAX(updated_at+1,?) \
+         WHERE id=? AND state='open' AND delegate_session IS NOT NULL",
+    )
+    .bind(reason)
+    .bind(now_ms())
+    .bind(id)
+    .execute(&st.store.pool)
+    .await?;
+    if changed.rows_affected() != 0 {
+        st.registry.bump();
+        st.attention.changed();
+        if let Some(d) = get(st, id).await? {
+            announce(st, &d, &reference_of(st, id).await?).await;
+        }
+    }
+    Ok(())
+}
+
+async fn check_assignment(st: &HeadState, id: i64, session: &str) -> anyhow::Result<i64> {
+    let (realm, reference, grant, until): (String, String, i64, i64) = sqlx::query_as(
+        "SELECT realm,ref,delegate_grant,delegate_until FROM decisions WHERE id=? AND state='open' AND delegate_session=? \
+         AND (deadline IS NULL OR deadline>?)",
+    )
+    .bind(id)
+    .bind(session)
+    .bind(now_ms())
+    .fetch_optional(&st.store.pool)
+    .await?
+    .ok_or_else(|| not_found("no such assignment"))?;
+    let source = request_raiser(&reference).ok_or_else(|| bad_request("not a session request"))?;
+    let reason = if until <= now_ms() {
+        "The delegate's response window elapsed."
+    } else if !matches!(find_delegate(st, &realm, source).await?, Some((s,g,_)) if s == session && g == grant) {
+        "The delegate is no longer authorized or available."
+    } else {
+        return Ok(grant);
+    };
+    escalate_locked(st, id, reason).await?;
+    Err(crate::forbidden(reason))
+}
+
+pub(crate) async fn delegated(st: &HeadState, session: &str, op: &str, input: &Value) -> anyhow::Result<Value> {
+    let id = input["id"].as_i64().ok_or_else(|| bad_request("id is required"))?;
+    let _guard = crate::card_chat::lock(st, id).await;
+    let grant = check_assignment(st, id, session).await?;
+    let field = |k: &str| input[k].as_str().filter(|s| !s.trim().is_empty());
+    match op {
+        "decisions.escalate" => {
+            let reason = field("reason").ok_or_else(|| bad_request("give a reason for escalation"))?;
+            crate::authority::audit(&st.store.pool, grant, session, op, &id.to_string()).await?;
+            escalate_locked(st, id, reason).await?;
+            Ok(json!({"id":id,"escalated":true}))
+        }
+        "decisions.answer" => {
+            let d = get(st, id).await?.ok_or_else(|| not_found("no such decision"))?;
+            let (option, note) = match (field("option"), field("text")) {
+                (Some(o), None) if d.options.iter().any(|x| x.label == o) => (Some(o), ""),
+                (None, Some(text)) if d.options.is_empty() => (None, text),
+                _ => return Err(bad_request("give one exact option or a nonempty free-text answer")),
+            };
+            let reference = reference_of(st, id).await?;
+            if !ordinary_request(&d, &reference) || !d.form.is_empty() {
+                return Err(crate::forbidden("only ordinary session questions can be delegated"));
+            }
+            crate::authority::audit(&st.store.pool, grant, session, op, &id.to_string()).await?;
+            act(st, &d, &reference, option, &Default::default(), note, AnswerOrigin::Delegate(session)).await?;
+            let answer = json!({"option":option,"values":{},"_delegate":session,"_grant":grant,"text":note});
+            record(st, id, "answered", &answer, note, &format!("delegated:{session}")).await?;
+            Ok(json!({"id":id,"answered":true}))
+        }
+        _ => Err(bad_request("unknown delegated operation")),
+    }
+}
+
+pub(crate) async fn reopen_delegated(st: &HeadState, realm: &str, id: i64) -> anyhow::Result<()> {
+    let _guard = crate::card_chat::lock(st, id).await;
+    let changed = sqlx::query(
+        "UPDATE decisions SET state='open', deadline=NULL, default_answer=NULL, note='', updated_at=MAX(updated_at+1,?), \
+         context=json_set(context,'$._decision_metrics.reopened_answered_at',answered_at,'$._delegated_answer',json(answer)) \
+         WHERE realm=? AND id=? AND state='answered' AND ref LIKE 'session:%' AND json_type(answer,'$._delegate')='text'",
+    )
+    .bind(now_ms())
+    .bind(realm)
+    .bind(id)
+    .execute(&st.store.pool)
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Err(not_found("no such delegated answer"));
+    }
+    st.registry.bump();
+    st.attention.changed();
+    Ok(())
 }
 
 async fn queue_root_notice(tx: &mut sqlx::SqliteConnection, d: &api::Decision) -> anyhow::Result<Option<c6_core::WorkerId>> {
@@ -797,7 +970,7 @@ pub(crate) fn erase_live(st: &HeadState, ids: &[crate::store::SessionRow]) {
 
 pub async fn open_count(st: &HeadState, caller: &Caller) -> anyhow::Result<i64> {
     let stored: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM decisions WHERE (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?)) AND NOT {HOUSEKEEPING} AND (? IS NULL OR realm = ?)"
+        "SELECT COUNT(*) FROM decisions WHERE delegate_session IS NULL AND (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?)) AND NOT {HOUSEKEEPING} AND (? IS NULL OR realm = ?)"
     )))
     .bind(now_ms())
     .bind(caller.listing_realm())
@@ -1127,6 +1300,18 @@ async fn answer_locked(
         return Err(crate::conflict("this decision changed; refresh and review it before answering"));
     }
     let option = a.option.as_deref();
+    if option.is_none_or(|s| s.trim().is_empty())
+        && a.note.trim().is_empty()
+        && !a.values.values().any(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => true,
+        })
+    {
+        return Err(bad_request("give an answer before submitting"));
+    }
     let reference = match &live {
         Some(card) => card.reference.clone(),
         None => reference_of(st, id).await?,
@@ -1350,14 +1535,18 @@ async fn record_with_reversal(
 
 /// Answers what waits on a decision.
 #[derive(Clone, Copy)]
-enum AnswerOrigin {
+enum AnswerOrigin<'a> {
+    Delegate(&'a str),
     Human,
     Other,
     Deadline,
 }
 
-fn answer_heading(d: &api::Decision, origin: AnswerOrigin) -> String {
+fn answer_heading(d: &api::Decision, origin: AnswerOrigin<'_>) -> String {
     match origin {
+        AnswerOrigin::Delegate(session) => {
+            format!("Decision #{} ({}) was answered by delegate session {session}. This is not a user ruling.", d.id, d.title)
+        }
         AnswerOrigin::Deadline => {
             format!("Decision #{} ({}) reached its deadline. No user ruling was made; the configured default applies.", d.id, d.title)
         }
@@ -1376,7 +1565,7 @@ async fn act(
     option: Option<&str>,
     values: &serde_json::Map<String, Value>,
     note: &str,
-    origin: AnswerOrigin,
+    origin: AnswerOrigin<'_>,
 ) -> anyhow::Result<()> {
     let mut parts = reference.splitn(3, ':');
     match (parts.next(), parts.next(), parts.next()) {
@@ -1736,6 +1925,15 @@ pub fn spawn_sweeper(st: Arc<HeadState>) {
 /// Decisions past their deadline take their default answer (else "no"),
 /// and what waits on them gets it.
 pub async fn sweep(st: &HeadState) {
+    let pending = sqlx::query_as::<_, (i64, String)>("SELECT id,delegate_session FROM decisions WHERE delegate_session IS NOT NULL")
+        .fetch_all(&st.store.pool)
+        .await
+        .unwrap_or_default();
+    for (id, session) in pending {
+        let _guard = crate::card_chat::lock(st, id).await;
+        // Revalidate even before timeout: a grant may have been revoked.
+        let _ = check_assignment(st, id, &session).await;
+    }
     for card in live_cards(st, None).await {
         if card.decision.deadline.is_some_and(|deadline| deadline <= now_ms()) {
             live_remove(st, card.decision.id);
@@ -2050,7 +2248,15 @@ pub(crate) async fn push_approval(st: &HeadState, session: &crate::store::Sessio
             }
         }
     }
+    let grant = crate::authority::effective(&st.store.pool, &session.id, "push").await?;
+    if let Some(id) = grant {
+        // Do not copy URL credentials into the persistent authority ledger.
+        let audit_repo = repository.split(['?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default();
+        let target = json!({"repository":audit_repo,"branch":branch,"sha":sha}).to_string();
+        crate::authority::audit(&st.store.pool, id, &session.id, "push_approval", &target).await?;
+    }
     Ok(json!({"root": root, "repository": repository, "branch": branch, "sha": sha, "root_user_messages": messages,
+            "delegated_push":grant.is_some(), "grant":grant,
             "root_context_bounded": root_context_bounded, "user_answered_decisions": decisions}))
 }
 
@@ -2503,6 +2709,87 @@ mod tests {
         .await
         .unwrap();
         (dir, head)
+    }
+
+    #[tokio::test]
+    async fn delegated_answers_are_assigned_audited_and_reopen_for_the_user_only() {
+        let (_dir, head) = question_head().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        let realm = crate::realms::HOME;
+        sqlx::query(
+            "INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm,authority_parent_id)
+            SELECT 'child',worker_id,'Child',cwd,connection_id,model,status,0,0,realm,id FROM sessions WHERE id='session'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,granted_by,granted_at,origin)
+            VALUES (?,'session',1,'decisions,push','user',0,'explicit')",
+        )
+        .bind(realm)
+        .execute(pool)
+        .await
+        .unwrap();
+        let ask = json!({"title":"Which route?", "options":[{"label":"North"}], "context":{"delegate_session":"child"}});
+        let id = from_session(st, "child", "decision", &ask).await.unwrap()["id"].as_i64().unwrap();
+        assert_eq!(get(st, id).await.unwrap().unwrap().context["delegate_session"], "session");
+        assert_eq!(open_count(st, &Caller::root()).await.unwrap(), 0);
+        let input = json!({"id":id,"option":"North"});
+        assert!(delegated(st, "child", "decisions.answer", &input).await.is_err());
+        assert!(delegated(st, "session", "decisions.answer", &json!({"id":id,"option":"South"})).await.is_err());
+        delegated(st, "session", "decisions.answer", &input).await.unwrap();
+        let d = get(st, id).await.unwrap().unwrap();
+        assert_eq!(d.answered_via, "delegated:session");
+        assert!(d.answer.unwrap()["_browser_note"].is_null());
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT target FROM authority_audit WHERE op='decisions.answer'")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            id.to_string()
+        );
+        assert!(reopen_delegated(st, "other", id).await.is_err());
+        reopen_delegated(st, realm, id).await.unwrap();
+        assert!(delegated(st, "session", "decisions.answer", &input).await.is_err());
+        assert_eq!(open_count(st, &Caller::root()).await.unwrap(), 1);
+        let push = json!({"repository":"example/repo","branch":"main","sha":"a".repeat(40)});
+        let parent = st.store.session("session").await.unwrap().unwrap();
+        assert_eq!(push_approval(st, &parent, &push).await.unwrap()["delegated_push"], true);
+        for mode in ["explicit", "timeout", "revoked"] {
+            let id = from_session(st, "child", "decision", &ask).await.unwrap()["id"].as_i64().unwrap();
+            assert_eq!(get(st, id).await.unwrap().unwrap().context["delegate_session"], "session");
+            match mode {
+                "explicit" => {
+                    delegated(st, "session", "decisions.escalate", &json!({"id":id,"reason":"Needs owner"})).await.unwrap();
+                }
+                "timeout" => {
+                    sqlx::query("UPDATE decisions SET delegate_until=0 WHERE id=?").bind(id).execute(pool).await.unwrap();
+                }
+                _ => {
+                    sqlx::query("UPDATE authority_grants SET revoked_at=1").execute(pool).await.unwrap();
+                }
+            }
+            sweep(st).await;
+            let card = get(st, id).await.unwrap().unwrap();
+            assert!(card.context["delegate_session"].is_null());
+            assert!(card.context["_escalation"]["reason"].is_string());
+            assert_eq!(card.state, "open");
+        }
+        assert_eq!(push_approval(st, &parent, &push).await.unwrap()["delegated_push"], false);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blank_free_text_is_not_an_answer() {
+        let (_dir, head) = question_head().await;
+        let st = &head.state;
+        let id = from_session(st, "session", "decision", &json!({"title":"Destination?"})).await.unwrap()["id"].as_i64().unwrap();
+        let blank = api::DecisionAnswer { note: " \n".into(), ..Default::default() };
+        assert!(answer(st, id, &blank, "test").await.is_err());
+        assert_eq!(get(st, id).await.unwrap().unwrap().state, "open");
+        head.shutdown().await.unwrap();
     }
 
     #[tokio::test]
