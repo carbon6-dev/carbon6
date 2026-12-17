@@ -174,6 +174,10 @@ fn elapsed(now: i64, then: i64) -> i64 {
 /// Explicit observation time makes grace and silence tests deterministic.
 /// A declaration never manufactures a sequence in the worker's journal.
 pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
+    sweep_since(st, st.liveness.started.0, now).await
+}
+
+async fn sweep_since(st: &HeadState, started: i64, now: i64) -> anyhow::Result<()> {
     let _sweep = st.liveness.sweep.lock().await;
     if st.shutdown.is_cancelled() {
         return Ok(());
@@ -311,19 +315,23 @@ pub async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
                 None
             }
         } else {
-            let since = {
+            // A worker unseen by this head gets a fresh grace from startup,
+            // independent of downtime and the timing of the first sweep.
+            let since = if stamp.last.is_none() {
+                started
+            } else {
                 let mut disconnected = st.liveness.disconnected.lock().unwrap();
                 let entry = disconnected.entry(worker).or_insert((stamp, now));
                 if entry.0 != stamp {
                     *entry = (stamp, now);
                 }
-                entry.1
+                entry.1.max(started)
             };
             // With no attachment since boot, absence is not evidence that the
             // worker process died: its old stream died with this head. After a
             // successful attach, ordinary disconnect grace applies again.
             let startup_until = if stamp.last.is_none() {
-                (st.liveness.started.0 + STARTUP_RECONNECT_MS).max(head_restart_until.min(st.liveness.started.0 + PLANNED_RESTART_MS))
+                (started + STARTUP_RECONNECT_MS).max(head_restart_until.min(started + PLANNED_RESTART_MS))
             } else {
                 0
             };
@@ -1253,22 +1261,60 @@ mod tests {
                 .execute(st.store.pool())
                 .await
                 .unwrap();
-            let now = now_ms();
+            let now = st.liveness.started.0 + 600_000;
             if planned {
                 st.store.set_setting(HEAD_RESTART_UNTIL, &(now + PLANNED_RESTART_MS).to_string()).await.unwrap();
             }
             drop(setup);
-            sweep_at(st, now).await.unwrap();
-            sweep_at(st, now + 31_000).await.unwrap();
+            sweep_since(st, now, now + 90_000).await.unwrap();
+            sweep_since(st, now, now + 179_999).await.unwrap();
             assert!(!is_lost(st, "session").await.unwrap(), "old worker may still be reconnecting after head restart");
             if planned {
-                sweep_at(st, now + STARTUP_RECONNECT_MS + 1).await.unwrap();
+                sweep_since(st, now, now + 180_000).await.unwrap();
                 assert!(!is_lost(st, "session").await.unwrap(), "planned installer gets the persisted longer grace");
             }
-            let budget = if planned { PLANNED_RESTART_MS } else { STARTUP_RECONNECT_MS };
-            sweep_at(st, now + budget + 1).await.unwrap();
+            let budget = if planned { PLANNED_RESTART_MS } else { 180_000 };
+            sweep_since(st, now, now + budget).await.unwrap();
             assert!(is_lost(st, "session").await.unwrap(), "restart expectation is bounded, not proof of life");
+            let restart = now + budget + 1;
+            sweep_since(st, restart, restart + 200_000).await.unwrap();
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM liveness_incidents WHERE session_id = 'session' AND kind = 'lost'")
+                .fetch_one(st.store.pool())
+                .await
+                .unwrap();
+            assert_eq!(count, 1, "another restart must not duplicate an open loss");
         }
+    }
+
+    #[tokio::test]
+    async fn workers_reattaching_after_ninety_seconds_of_head_startup_have_no_incidents() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let workers = [WorkerId::new(), WorkerId::new()];
+        for (id, worker) in ["first", "second"].into_iter().zip(workers) {
+            sqlx::query(
+                "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at) \
+                 VALUES (?, ?, '', '', '', '', 'running', 0, 0)",
+            )
+            .bind(id)
+            .bind(worker.to_string())
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        }
+        let start = st.liveness.started.0 + 600_000;
+        sweep_since(st, start, start + 90_000).await.unwrap();
+        let mut connections = Vec::new();
+        for worker in workers {
+            let (tx, rx) = crate::registry::HeadTx::new();
+            connections.push((st.registry.attach(worker, start + 90_000, tx, vec![], "worker").await, rx));
+        }
+        sweep_since(st, start, start + 200_000).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM liveness_incidents WHERE session_id IN ('first', 'second')")
+            .fetch_one(st.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
@@ -1295,7 +1341,7 @@ mod tests {
             .unwrap();
         drop(setup);
         sweep_at(st, now).await.unwrap();
-        sweep_at(st, now + 31_000).await.unwrap();
+        sweep_at(st, now + 200_000).await.unwrap();
         assert!(!is_lost(st, "session").await.unwrap());
         sweep_at(st, now + PLANNED_RESTART_MS + 1).await.unwrap();
         assert!(is_lost(st, "session").await.unwrap(), "an installer that never returns must not hide a dead worker");

@@ -85,9 +85,9 @@ for the service-manager exit and loop guard.
 
 A head restart is not a worker restart. Active worker actors, model streams,
 tools and the journal keep running; no turn or completed tool is replayed.
-Before this head has seen a worker attach, liveness gives its old sessions a
-two-minute startup reconnect window in addition to the ordinary disconnect
-test. This covers an unannounced head restart and a roughly 30-second outage.
+Before this head has seen a worker attach, its disconnect clock starts at
+head startup, never counting head downtime. The configurable grace (three
+minutes by default) and the two-minute startup minimum run concurrently.
 After a successful attachment the normal configurable worker grace applies.
 
 A head update persists a five-minute restart expectation **before installing**
@@ -146,7 +146,7 @@ The realm's subagent settings expose these bounds:
 | Setting | Default |
 | --- | ---: |
 | `liveness_sweep_seconds` | 30 s |
-| `liveness_worker_grace_seconds` | 30 s |
+| `liveness_worker_grace_seconds` | 180 s |
 | `liveness_model_silence_seconds` | 600 s |
 | `session_recovery_seconds` (existing worker recovery bound) | 180 s |
 | `liveness_tree_silence_seconds` | 1800 s |

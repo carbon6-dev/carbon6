@@ -2618,7 +2618,7 @@ pub const DEFAULT_NOTICE_TOKENS_PER_HOUR: u64 = 0;
 pub const DEFAULT_CLAUDE_CODE_IDLE_MINUTES: u32 = 15;
 pub const DEFAULT_SESSION_RECOVERY_SECONDS: u32 = 180;
 pub const DEFAULT_LIVENESS_SWEEP_SECONDS: u32 = 30;
-pub const DEFAULT_LIVENESS_WORKER_GRACE_SECONDS: u32 = 30;
+pub const DEFAULT_LIVENESS_WORKER_GRACE_SECONDS: u32 = 180;
 pub const DEFAULT_LIVENESS_MODEL_SILENCE_SECONDS: u32 = 600;
 pub const DEFAULT_LIVENESS_TREE_SILENCE_SECONDS: u32 = 1800;
 pub const DEFAULT_LIVENESS_PROCESS_SAMPLE_SECONDS: u32 = 30;
@@ -2634,6 +2634,7 @@ impl SubagentLimits {
     pub fn to_stored_json(&self) -> serde_json::Result<String> {
         let mut value = serde_json::to_value(self)?;
         value["adaptive_guard_settings"] = true.into();
+        value["worker_grace_migrated"] = true.into();
         serde_json::to_string(&value)
     }
 
@@ -2641,7 +2642,11 @@ impl SubagentLimits {
     pub fn from_stored_json(raw: &str) -> serde_json::Result<Self> {
         let value: serde_json::Value = serde_json::from_str(raw)?;
         let legacy = value.get("adaptive_guard_settings").and_then(serde_json::Value::as_bool) != Some(true);
+        let legacy_grace = value.get("worker_grace_migrated").and_then(serde_json::Value::as_bool) != Some(true);
         let mut limits: Self = serde_json::from_value(value)?;
+        if legacy_grace && limits.liveness_worker_grace_seconds == 30 {
+            limits.liveness_worker_grace_seconds = DEFAULT_LIVENESS_WORKER_GRACE_SECONDS;
+        }
         if legacy {
             if limits.max_depth == 3 {
                 limits.max_depth = DEFAULT_SUBAGENT_DEPTH;
@@ -2890,7 +2895,7 @@ mod notice_settings_tests {
         assert_eq!(json["notice_loop_backoff_max_seconds"], 900);
         assert_eq!(json["notice_tokens_per_hour"], 0);
         assert_eq!(json["liveness_sweep_seconds"], 30);
-        assert_eq!(json["liveness_worker_grace_seconds"], 30);
+        assert_eq!(json["liveness_worker_grace_seconds"], 180);
         assert_eq!(json["liveness_model_silence_seconds"], 600);
         assert_eq!(json["liveness_tree_silence_seconds"], 1800);
         assert_eq!(json["liveness_process_sample_seconds"], 30);
@@ -2898,6 +2903,17 @@ mod notice_settings_tests {
         assert_eq!(json["liveness_escalate_seconds"], 900);
         json["notice_tokens_per_hour"] = 10_000_000_000u64.into();
         assert_eq!(serde_json::from_value::<SubagentLimits>(json).unwrap().notice_tokens_per_hour, 10_000_000_000);
+    }
+
+    #[test]
+    fn only_the_old_stored_worker_grace_default_migrates() {
+        let mut settings =
+            SubagentLimits::from_stored_json(r#"{"adaptive_guard_settings":true,"liveness_worker_grace_seconds":30}"#).unwrap();
+        assert_eq!(settings.liveness_worker_grace_seconds, 180);
+        let custom = SubagentLimits::from_stored_json(r#"{"liveness_worker_grace_seconds":75}"#).unwrap();
+        assert_eq!(custom.liveness_worker_grace_seconds, 75);
+        settings.liveness_worker_grace_seconds = 30;
+        assert_eq!(SubagentLimits::from_stored_json(&settings.to_stored_json().unwrap()).unwrap(), settings);
     }
 
     #[test]

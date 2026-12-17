@@ -367,7 +367,9 @@ async fn worker_disconnect_only_becomes_a_loss_after_grace() {
     assert_no_incident(&env, &id).await;
     assert!(!head(&env).store.waiting_delegations(&id).await.unwrap().is_empty());
 
-    let expired = past(now, DEFAULT_LIVENESS_WORKER_GRACE_SECONDS);
+    sweep(&env, now + 60_000).await;
+    assert_no_incident(&env, &id).await;
+    let expired = now + 200_000;
     script_ack(&env, &id, "worker disconnected");
     sweep(&env, expired).await;
     sweep(&env, expired + 1).await;
