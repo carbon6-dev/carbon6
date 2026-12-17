@@ -82,6 +82,39 @@ pub struct Observer {
 
 pub(crate) const OAUTH_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
+// Only c6w implements the hidden command. Library embedders (including
+// the restart fixture) cannot assume their own executable understands it.
+static REDACT_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn enable_redact_stream() -> std::io::Result<()> {
+    let _ = REDACT_EXE.set(std::env::current_exe()?);
+    Ok(())
+}
+
+/// Redact before either held spool sees a byte. Do not decode diagnostics
+/// as UTF-8: even a malformed line may contain a credential.
+pub fn redact_stream() -> std::io::Result<()> {
+    use std::io::{BufRead, Write};
+    let token =
+        std::env::var_os(OAUTH_ENV).filter(|s| !s.is_empty()).ok_or_else(|| std::io::Error::other("missing redaction credential"))?;
+    let token = token.as_encoded_bytes();
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line)? != 0 {
+        let mut rest = line.as_slice();
+        while let Some(at) = rest.windows(token.len()).position(|window| window == token) {
+            output.write_all(&rest[..at])?;
+            output.write_all(b"[redacted]")?;
+            rest = &rest[at + token.len()..];
+        }
+        output.write_all(rest)?;
+        output.flush()?;
+        line.clear();
+    }
+    Ok(())
+}
+
 /// Probe as the service user, without passing any connection credentials.
 pub(crate) async fn runnable(binary: &Path, arg: &str) -> bool {
     let mut cmd = tokio::process::Command::new(binary);
@@ -3106,6 +3139,18 @@ impl Process {
         let mut wrapped = c6_tools::process::session_command("/bin/sh");
         let wrapper = if credential.token.is_empty() {
             r#""$@"; echo $? > "$C6_HELD_CODE""#
+        } else if REDACT_EXE.get().is_some() {
+            // Both filters live in the held process group, independent of
+            // the worker runtime. Only the executable path goes on argv.
+            r#"redactor=$1
+shift
+"$redactor" redact-stream < "$C6_HELD_OUT_PIPE" & out=$!
+"$redactor" redact-stream < "$C6_HELD_ERR_PIPE" >&2 & err=$!
+"$@" > "$C6_HELD_OUT_PIPE" 2> "$C6_HELD_ERR_PIPE"
+code=$?
+wait "$out" || code=1
+wait "$err" || code=1
+echo "$code" > "$C6_HELD_CODE""#
         } else {
             // POSIX awk is available on our Linux/macOS workers. It reads the
             // secret from its inherited environment, never argv or a file.
@@ -3123,15 +3168,26 @@ impl Process {
     print clean text
     fflush()
 }'
-/usr/bin/awk "$filter" < "$C6_HELD_OUT_PIPE" & out=$!
-/usr/bin/awk "$filter" < "$C6_HELD_ERR_PIPE" >&2 & err=$!
+# mawk buffers pipe input even with fflush() unless interactive.
+case "$(/usr/bin/awk -W version </dev/null 2>&1)" in
+    *mawk*) flags='-W interactive' ;;
+    *) flags='' ;;
+esac
+/usr/bin/awk $flags "$filter" < "$C6_HELD_OUT_PIPE" & out=$!
+/usr/bin/awk $flags "$filter" < "$C6_HELD_ERR_PIPE" >&2 & err=$!
 "$@" > "$C6_HELD_OUT_PIPE" 2> "$C6_HELD_ERR_PIPE"
 code=$?
 wait "$out" || code=1
 wait "$err" || code=1
 echo "$code" > "$C6_HELD_CODE""#
         };
-        wrapped.arg("-c").arg(wrapper).arg("sh").arg(&program).args(&args);
+        wrapped.arg("-c").arg(wrapper).arg("sh");
+        if !credential.token.is_empty()
+            && let Some(exe) = REDACT_EXE.get()
+        {
+            wrapped.arg(exe);
+        }
+        wrapped.arg(&program).args(&args);
         for (k, v) in envs {
             match v {
                 Some(v) => wrapped.env(k, v),

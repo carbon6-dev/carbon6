@@ -67,6 +67,11 @@ static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static JOURNAL_RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> anyhow::Result<()> {
+    // Private held-process filter: no runtime, logging or CLI output may
+    // interfere with the bytes crossing these pipes.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("redact-stream")) {
+        return Ok(c6_worker::claude_code::redact_stream()?);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let r = rt.block_on(run());
     // Shutting the runtime down drops what its sessions were doing:
@@ -144,6 +149,7 @@ async fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Run => {
+            c6_worker::claude_code::enable_redact_stream()?;
             let worker = c6_worker::Worker::open(&state_dir, Identity::load(&state_dir)?).await?;
             let (state_tx, _state_rx) = watch::channel(ConnState::Connecting);
             let stop = CancellationToken::new();
