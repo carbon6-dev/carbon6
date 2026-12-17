@@ -259,9 +259,9 @@ fn AuthoritySettings(
     view! {
         <fieldset class="space-y-2" disabled=move || busy.get()>
             <legend class="font-semibold">"Settings"</legend>
-            <label class="block"><input type="checkbox" prop:checked=move || enabled.get()
+            <label class="block"><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || enabled.get()
                 on:change=move |ev| { enabled.set(event_target_checked(&ev)); remember(); } />" Grant authority to future signed-in starts"</label>
-            <label class="block"><input type="checkbox" prop:checked=move || realm_enabled.get()
+            <label class="block"><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || realm_enabled.get()
                 on:change=move |ev| { realm_enabled.set(event_target_checked(&ev)); remember(); } />" Allow delegation in this realm"</label>
             <label class="block">"Timeout (1–1440 minutes)"<input type="number" min="1" max="1440" class=INPUT prop:value=move || minutes.get()
                 on:input=move |ev| { minutes.set(event_target_value(&ev)); remember(); } /></label>

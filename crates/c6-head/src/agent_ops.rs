@@ -515,7 +515,7 @@ pub async fn for_session(st: &HeadState, session: &str, p: &Value) -> anyhow::Re
         return Ok(json!({"text": find_scoped(query,&granted)}));
     }
     if name == "decisions.escalate" {
-        return crate::decisions::delegated(st, session, name, &p["input"]).await;
+        return Box::pin(crate::decisions::delegated(st, session, name, &p["input"])).await;
     }
     let op = catalog::find(name).ok_or_else(|| crate::bad_request(format!("no operation {name:?}; find it with find")))?;
     let args = if p["input"].is_object() { p["input"].clone() } else { json!({}) };

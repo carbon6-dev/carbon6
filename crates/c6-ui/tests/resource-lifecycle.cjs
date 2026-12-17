@@ -313,7 +313,7 @@ async function authority(f, state) {
   assert.equal(state.authorityAnswers, 0, 'reopening must not replay an external action');
   await page.screenshot({ path: path.join(output, `${f.theme}-authority-reopened.png`), fullPage: true });
   f.phase = 'session-menu authority control reads and rechecks the current grant';
-  await page.goto(new URL('/sessions/parent', page.url()).href);
+  await page.goto(new URL('/r/home/sessions/parent', page.url()).href);
   await page.getByRole('button', { name: 'Actions', exact: true }).click();
   const toggle = page.getByRole('checkbox', { name: 'Acts with your authority', exact: true });
   await toggle.waitFor();
