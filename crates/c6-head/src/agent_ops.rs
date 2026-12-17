@@ -264,6 +264,9 @@ fn class_of(op: &Op, args: &Value) -> Class {
 
 /// An operation's class for agents.
 pub fn class(op: &Op) -> Class {
+    if op.name.starts_with("authority.") || op.name.starts_with("settings.authority.") || op.name == "decisions.escalate" {
+        return Class::Never;
+    }
     if op.name.starts_with("memories.") && (op.effect != Effect::Read || op.name == "memories.reviews") {
         return Class::Never;
     }
@@ -498,6 +501,9 @@ pub async fn for_session(st: &HeadState, session: &str, p: &Value) -> anyhow::Re
     if name.is_empty() {
         return Ok(json!({"text": find_text(p["find"].as_str().unwrap_or(""))}));
     }
+    if name == "decisions.escalate" {
+        return crate::decisions::delegated(st, session, name, &p["input"]).await;
+    }
     let op = catalog::find(name).ok_or_else(|| crate::bad_request(format!("no operation {name:?}; find it with find")))?;
     let args = if p["input"].is_object() { p["input"].clone() } else { json!({}) };
     if p["describe"].as_bool() == Some(true) {
@@ -633,6 +639,12 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
     // session lifetime into all of those downstream operations.
     if op.effect != Effect::Read && (st.store.is_incognito(session) || st.store.is_incognito(root)) {
         return Err(crate::forbidden("writing through carbon6 operations is unavailable in incognito sessions"));
+    }
+    if matches!(op.name, "decisions.answer" | "decisions.escalate") {
+        return crate::decisions::delegated(st, session, op.name, &args).await;
+    }
+    if let Some(area) = crate::authority::authorize(st, session, realm, op, &args).await? {
+        return crate::authority::AREA.scope(area, run(st, op, args, realm, root)).await;
     }
     let mut class = class_of(op, &args);
     if class == Class::Never {
@@ -1060,7 +1072,10 @@ fn lower_first(s: &str) -> String {
 /// command has no approval in scope and no requester notice obligation.
 pub(crate) async fn link_placement_command(tx: &mut sqlx::SqliteConnection, target: &str, command_id: &str) -> anyhow::Result<()> {
     let Ok(id) = PLACEMENT_APPROVAL.try_with(|id| *id) else {
-        anyhow::ensure!(actor().is_none(), "an agent placement needs an exact approval before enqueue");
+        anyhow::ensure!(
+            actor().is_none() || crate::authority::acting("placement"),
+            "an agent placement needs an exact approval before enqueue"
+        );
         return Ok(());
     };
     let linked = sqlx::query(

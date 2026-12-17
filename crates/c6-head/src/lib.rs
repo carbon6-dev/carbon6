@@ -10,6 +10,7 @@ mod assets;
 pub mod assistant;
 pub mod attention;
 pub mod auth;
+pub(crate) mod authority;
 pub mod backups;
 pub mod batches;
 mod brief_cache;

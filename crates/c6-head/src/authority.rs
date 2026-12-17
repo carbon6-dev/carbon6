@@ -1,0 +1,254 @@
+//! Head-only delegation. Never infer privilege from message text, a claimed
+//! maker, a family root supplied by a worker, or browser-looking headers.
+use crate::{
+    HeadState,
+    catalog::{Effect, Op},
+    forbidden,
+};
+use axum::{
+    Extension, Json,
+    extract::{Query, State},
+    http::{Method, Uri},
+};
+use c6_core::now_ms;
+use serde_json::Value;
+use serde_json::json;
+use sqlx::Row;
+use sqlx::{SqliteConnection, SqlitePool};
+use std::{collections::HashMap, sync::Arc};
+
+tokio::task_local! { pub(crate) static AREA: &'static str; }
+
+pub(crate) fn acting(area: &str) -> bool {
+    AREA.try_with(|a| *a == area).unwrap_or(false)
+}
+
+const AREAS: &[&str] = &["push", "placement", "decisions", "projects", "work", "topologies", "tasks", "settings", "connections"];
+
+pub(crate) async fn timeout_ms(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar::<_, i64>("SELECT timeout_minutes FROM authority_settings WHERE realm='' ")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(15)
+        * 60_000
+}
+
+// Only persistent sessions can have grants. Today realms have a single
+// owner, not member lists; commons is the built-in shared namespace.
+pub(crate) async fn default_grant(conn: &mut SqliteConnection, session: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,granted_by,granted_at,origin)
+        SELECT realm,id,1,'all','user',?2,'default' FROM sessions s WHERE id=?1 AND realm!='commons'
+        AND NOT EXISTS(SELECT 1 FROM authority_settings WHERE realm IN ('',s.realm) AND enabled=0)
+        AND NOT EXISTS(SELECT 1 FROM authority_grants WHERE session_id=?1)",
+    )
+    .bind(session)
+    .bind(now_ms())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A narrower explicit grant or a revoke masks inherited authority. Do not
+/// fall through to an older, wider grant when the nearest grant expires.
+pub(crate) async fn effective(pool: &SqlitePool, session: &str, area: &str) -> anyhow::Result<Option<i64>> {
+    if area != "any" && !AREAS.contains(&area) {
+        return Ok(None);
+    }
+    let row: Option<(i64, String, bool)> = sqlx::query_as(
+        "WITH RECURSIVE lineage(id,parent_id,realm,depth,path) AS (
+        SELECT id,coalesce(authority_parent_id,parent_id),realm,0,json_array(id) FROM sessions WHERE id=?1
+        UNION ALL SELECT s.id,coalesce(s.authority_parent_id,s.parent_id),s.realm,l.depth+1,json_insert(l.path,'$[#]',s.id)
+        FROM sessions s JOIN lineage l ON s.id=l.parent_id AND s.realm=l.realm
+        WHERE NOT EXISTS(SELECT 1 FROM json_each(l.path) WHERE value=s.id))
+        SELECT g.id,g.scopes,g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
+        FROM lineage l JOIN authority_grants g ON g.session_id=l.id AND g.realm=l.realm
+        WHERE (l.depth=0 OR g.includes_descendants) AND NOT EXISTS
+        (SELECT 1 FROM authority_settings WHERE realm=l.realm AND enabled=0)
+        ORDER BY l.depth,g.id DESC LIMIT 1",
+    )
+    .bind(session)
+    .bind(now_ms())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(id, scopes, active)| {
+        (active && (area == "any" || scopes == "all" || scopes.split(',').any(|s| s == area))).then_some(id)
+    }))
+}
+
+/// Record authorization before dispatch so an audit failure fails closed.
+pub(crate) async fn audit(pool: &SqlitePool, grant: i64, session: &str, op: &str, target: &str) -> anyhow::Result<()> {
+    let n=sqlx::query("INSERT INTO authority_audit(grant_id,session_id,op,target,at)
+        SELECT id,?2,?3,?4,?5 FROM authority_grants g WHERE id=?1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?5)
+        AND realm=(SELECT realm FROM sessions WHERE id=?2) AND NOT EXISTS (SELECT 1 FROM authority_settings WHERE realm=g.realm AND enabled=0)")
+        .bind(grant).bind(session).bind(op).bind(target).bind(now_ms()).execute(pool).await?;
+    if n.rows_affected() != 1 {
+        return Err(forbidden("authority no longer active"));
+    }
+    Ok(())
+}
+
+fn area_for(op: &Op, args: &Value) -> Option<&'static str> {
+    if matches!(op.effect, Effect::Secret | Effect::Destructive | Effect::Read) {
+        return None;
+    }
+    Some(match op.name {
+        "sessions.place.change" | "sessions.place.move" => "placement",
+        "sessions.interrupt" | "sessions.tasks.stop" => "tasks",
+        "projects.contract.set" | "projects.contract.propose" | "principles.propose" => "projects",
+        "topologies.create" | "topologies.edit" => "topologies",
+        "connections.update" | "connections.create" if args["body"]["oauth_token"].is_null() && args["body"]["api_key"].is_null() => {
+            "connections"
+        }
+        "settings.transcript.put"
+        | "settings.session_bar.put"
+        | "settings.decision_clarity.put"
+        | "settings.decision_backfill.put"
+        | "settings.brief.put"
+        | "settings.subagent_limits.put"
+        | "settings.principles.put"
+        | "settings.capability_dedupe_seconds.put"
+        | "settings.memory.put"
+        | "settings.assistant.put"
+        | "settings.prompts.put"
+        | "work.settings.put" => "settings",
+        "work.edit"
+        | "work.attach"
+        | "work.detach"
+        | "work.todos.edit"
+        | "work.todos.add"
+        | "projects.edit"
+        | "projects.work"
+        | "projects.detach"
+        | "projects.docs"
+        | "projects.links"
+        | "projects.sessions.add"
+        | "projects.sessions.promote"
+        | "projects.propose" => "work",
+        _ => return None,
+    })
+}
+
+pub(crate) async fn authorize(st: &HeadState, session: &str, realm: &str, op: &Op, args: &Value) -> anyhow::Result<Option<&'static str>> {
+    let Some(area) = area_for(op, args) else { return Ok(None) };
+    let pool = &st.store.pool;
+    let Some(id) = effective(pool, session, area).await? else { return Ok(None) };
+    if [&args["realm"], &args["body"]["realm"]].iter().filter_map(|v| v.as_str()).any(|r| !r.is_empty() && r != realm)
+        || !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND realm=?)")
+            .bind(session)
+            .bind(realm)
+            .fetch_one(pool)
+            .await?
+    {
+        return Err(forbidden("authority cannot cross realms"));
+    }
+    let target = args["id"].as_str().or_else(|| args["body"]["id"].as_str()).unwrap_or(realm);
+    audit(pool, id, session, op.name, target).await?;
+    Ok(Some(area))
+}
+
+pub(crate) async fn http(
+    State(st): State<Arc<HeadState>>,
+    Extension(c): Extension<crate::realms::Caller>,
+    method: Method,
+    uri: Uri,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> crate::api::ApiResult<Json<Value>> {
+    if !c.human_origin(st.auth.required) || crate::agent_ops::actor().is_some() {
+        return Err(forbidden("only the signed-in user manages authority").into());
+    }
+    let realm = query.get("realm").map(String::as_str).filter(|s| !s.is_empty()).or(c.listing_realm()).unwrap_or(crate::realms::HOME);
+    if !c.sees(realm) || !crate::realms::exists(&st, realm).await? {
+        return Err(forbidden("unknown realm").into());
+    }
+    let body = body.map(|v| v.0).unwrap_or(Value::Null);
+    Ok(Json(manage(&st, realm, method.as_str(), uri.path(), query.get("session_id"), body).await?))
+}
+
+async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: Option<&String>, body: Value) -> anyhow::Result<Value> {
+    let pool = &st.store.pool;
+    match (method, path) {
+        ("GET", "/api/v1/settings/authority") => {
+            let (enabled,realm_enabled):(bool,bool)=sqlx::query_as("SELECT NOT EXISTS(SELECT 1 FROM authority_settings WHERE realm='' AND enabled=0),NOT EXISTS(SELECT 1 FROM authority_settings WHERE realm=? AND enabled=0)").bind(realm).fetch_one(pool).await?;
+            Ok(json!({"enabled":enabled,"realm_enabled":realm_enabled,"timeout_minutes":timeout_ms(pool).await/60_000}))
+        }
+        ("PUT", "/api/v1/settings/authority") => {
+            let (Some(enabled), Some(local), Some(minutes)) = (
+                body["enabled"].as_bool(),
+                body["realm_enabled"].as_bool(),
+                body["timeout_minutes"].as_i64().filter(|v| (1..=1440).contains(v)),
+            ) else {
+                return Err(crate::bad_request("expected enabled, realm_enabled and timeout_minutes (1–1440)"));
+            };
+            sqlx::query("INSERT INTO authority_settings(realm,enabled,timeout_minutes) VALUES ('',?,?),(?,?,?) ON CONFLICT(realm) DO UPDATE SET enabled=excluded.enabled,timeout_minutes=excluded.timeout_minutes")
+                .bind(enabled).bind(minutes).bind(realm).bind(local).bind(minutes).execute(pool).await?;
+            Ok(body)
+        }
+        ("GET", "/api/v1/authority/grants") => {
+            let effective_id = if let Some(s) = session {
+                if st.store.session(s).await?.is_none_or(|r| r.realm != realm) {
+                    return Err(crate::not_found("no such session"));
+                }
+                effective(pool, s, "any").await?
+            } else {
+                None
+            };
+            let grants:Vec<Value>=sqlx::query("SELECT * FROM authority_grants WHERE realm=? AND (?2 IS NULL OR session_id=?2) ORDER BY id DESC").bind(realm).bind(session.map(String::as_str)).fetch_all(pool).await?.into_iter().map(|r|json!({
+                "id":r.get::<i64,_>("id"),"realm":realm,"session_id":r.get::<String,_>("session_id"),"scopes":r.get::<String,_>("scopes"),
+                "includes_descendants":r.get::<bool,_>("includes_descendants"),"origin":r.get::<String,_>("origin"),"granted_by":r.get::<String,_>("granted_by"),
+                "granted_at":r.get::<i64,_>("granted_at"),"expires_at":r.get::<Option<i64>,_>("expires_at"),"revoked_at":r.get::<Option<i64>,_>("revoked_at")
+            })).collect();
+            Ok(json!({"grants":grants,"effective_grant_id":effective_id}))
+        }
+        ("GET", "/api/v1/authority/audit") => {
+            let actions:Vec<Value>=sqlx::query("SELECT a.* FROM authority_audit a JOIN authority_grants g ON a.grant_id=g.id WHERE g.realm=? ORDER BY a.id DESC LIMIT 200").bind(realm).fetch_all(pool).await?.into_iter().map(|r|json!({
+                "grant_id":r.get::<i64,_>("grant_id"),"session_id":r.get::<String,_>("session_id"),"op":r.get::<String,_>("op"),"target":r.get::<String,_>("target"),"at":r.get::<i64,_>("at")
+            })).collect();
+            Ok(json!({"actions":actions}))
+        }
+        ("POST", "/api/v1/authority/reopen") => {
+            let id = body["id"].as_i64().ok_or_else(|| crate::bad_request("expected id"))?;
+            crate::decisions::reopen_delegated(st, realm, id).await?;
+            Ok(json!({"id":id}))
+        }
+        ("POST", "/api/v1/authority/grants" | "/api/v1/authority/revoke") => {
+            let session = body["session_id"].as_str().ok_or_else(|| crate::bad_request("expected session_id"))?;
+            let revoke = path.ends_with("revoke");
+            let scopes = match body.get("scopes") {
+                None => "all".to_owned(),
+                Some(Value::String(s)) if s == "all" => s.clone(),
+                Some(Value::Array(v)) if !v.is_empty() && v.iter().all(|a| a.as_str().is_some_and(|s| AREAS.contains(&s))) => {
+                    v.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")
+                }
+                _ => return Err(crate::bad_request("expected all or a list of authority areas")),
+            };
+            let now = now_ms();
+            let expires = body["expires_at"].as_i64();
+            if (!body["expires_at"].is_null() && expires.is_none_or(|t| t <= now))
+                || body.get("includes_descendants").is_some_and(|v| !v.is_boolean())
+            {
+                return Err(crate::bad_request("invalid grant expiry or descendant flag"));
+            }
+            let mut tx = pool.begin().await?;
+            sqlx::query("UPDATE authority_grants SET revoked_at=? WHERE session_id=? AND realm=? AND revoked_at IS NULL")
+                .bind(now)
+                .bind(session)
+                .bind(realm)
+                .execute(&mut *tx)
+                .await?;
+            // A revoked marker also turns off an inherited grant on this branch.
+            let result=sqlx::query("INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,expires_at,granted_by,granted_at,revoked_at,origin)
+                SELECT realm,id,?,?,?,'user',?,?,'explicit' FROM sessions WHERE realm=? AND id=?")
+                .bind(revoke||body["includes_descendants"].as_bool().unwrap_or(true)).bind(scopes).bind(expires).bind(now).bind(revoke.then_some(now)).bind(realm).bind(session).execute(&mut *tx).await?;
+            if result.rows_affected() != 1 {
+                return Err(crate::not_found("no persistent session in this realm"));
+            }
+            tx.commit().await?;
+            Ok(json!({"id":result.last_insert_rowid()}))
+        }
+        _ => Err(crate::not_found("unknown authority action")),
+    }
+}

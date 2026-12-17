@@ -110,6 +110,8 @@ pub fn scope(name: &str) -> Option<Scope> {
     ];
     const ADMIN_AREAS: &[&str] = &["workers.", "connections.", "auth.", "system.", "installs.", "packages.", "grants.", "watchers."];
     const REALM_AREAS: &[&str] = &[
+        "authority.",
+        "settings.authority.",
         "sessions.",
         "decisions.",
         "attention.",
@@ -525,6 +527,13 @@ fn build() -> Vec<Op> {
         op!("sessions.suggestions.settings.put", "sessions", "PUT" "/api/v1/settings/suggestions", Write, Input::Body(schema::<api::SuggestionSettings>), "Turns suggested next messages, and sessions naming themselves after their first turn, on or off, and sets whether new sessions start with the catch-up card and finished turns folded (per realm)."),
         op!("settings.decision_clarity.get", "settings", "GET" "/api/v1/settings/decision-clarity", Read, Input::None, "Whether the realm permits a clarity pass on dense decision cards when task:decision is configured."),
         op!("settings.decision_clarity.put", "settings", "PUT" "/api/v1/settings/decision-clarity", Write, Input::Body(schema::<bool>), "Whether to permit that clarity pass in this realm. A task:decision model route is also required."),
+        op!("authority.grants.list", "authority", "GET" "/api/v1/authority/grants", Read, Input::Query(any_object), "Session grants and revocations. Optional session_id includes effective authority."),
+        op!("authority.grants.grant", "authority", "POST" "/api/v1/authority/grants", Write, Input::Body(any_object), "Grant a session authority: session_id, optional scopes (all or area names), includes_descendants, expires_at (epoch ms)."),
+        op!("authority.grants.revoke", "authority", "POST" "/api/v1/authority/revoke", Write, Input::Body(any_object), "Revoke authority for session_id and its inheriting descendants."),
+        op!("authority.audit.list", "authority", "GET" "/api/v1/authority/audit", Read, Input::None, "Recent delegated actions in the realm."),
+        op!("authority.reopen", "authority", "POST" "/api/v1/authority/reopen", Write, Input::Body(any_object), "Reopen a delegated decision by id."),
+        op!("settings.authority.get", "settings", "GET" "/api/v1/settings/authority", Read, Input::None, "The default grant policy, realm switch and escalation timeout."),
+        op!("settings.authority.put", "settings", "PUT" "/api/v1/settings/authority", Write, Input::Body(any_object), "Set enabled, realm_enabled and timeout_minutes."),
         op!("settings.decision_backfill.get", "settings", "GET" "/api/v1/settings/decision-backfill", Read, Input::None, "The realm's decision backfill and staleness settings."),
         op!("settings.decision_backfill.put", "settings", "PUT" "/api/v1/settings/decision-backfill", Write, Input::Body(schema::<crate::decision_backfill::Config>), "Set the realm's decision backfill and staleness settings."),
         op!("sessions.find", "sessions", "GET" "/api/v1/sessions/{id}/matches", Read, Input::Query(schema::<FindQuery>), "Finds text in one session (and its side chats).", choices = &[("id", "sessions.list")]),

@@ -18,6 +18,11 @@ use crate::realms::Caller;
 
 pub fn router(state: Arc<HeadState>) -> Router {
     Router::new()
+        .route("/api/v1/authority/grants", get(crate::authority::http).post(crate::authority::http))
+        .route("/api/v1/authority/revoke", post(crate::authority::http))
+        .route("/api/v1/authority/reopen", post(crate::authority::http))
+        .route("/api/v1/authority/audit", get(crate::authority::http))
+        .route("/api/v1/settings/authority", get(crate::authority::http).put(crate::authority::http))
         .route("/api/v1/transcribe", post(crate::voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(crate::voice::MAX_AUDIO)))
         .route("/api/v1/voice/tidy", post(crate::voice::tidy))
         .route("/api/v1/machines", get(list_machines))
