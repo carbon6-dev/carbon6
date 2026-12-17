@@ -56,6 +56,8 @@ pub enum Class {
     /// Acts outside carbon6 in your name (sends mail, posts in Slack, answers
     /// an invitation, changes your calendar or mailbox): your OK each time.
     Outside,
+    /// Stops work only in a strict descendant of the calling session.
+    Stop,
     /// Yours alone (administration, your attention, approvals, secrets).
     Never,
 }
@@ -175,10 +177,8 @@ const NEVER: &[&str] = &[
     "sessions.queue.cancel",
     "sessions.queue.dismiss",
     "sessions.notices.deliver",
-    "sessions.interrupt",
     "sessions.resume",
     "sessions.rewind",
-    "sessions.tasks.stop",
     // Apps and packages: installing is administration.
     "packages.add",
     "packages.delete",
@@ -286,6 +286,9 @@ pub fn class(op: &Op) -> Class {
     }
     if SENDS.contains(&op.name) || OUTSIDE.contains(&op.name) {
         return Class::Outside;
+    }
+    if matches!(op.name, "sessions.tasks.stop" | "sessions.interrupt") {
+        return Class::Stop;
     }
     if MAKE.contains(&op.name) {
         return Class::Make;
@@ -673,6 +676,30 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
     if let Some(r) = [&args["realm"], &args["body"]["realm"]].into_iter().find_map(|v| v.as_str()).filter(|r| !r.is_empty() && *r != realm)
     {
         return Err(crate::forbidden(format!("this session works in realm {realm}, not {r}")));
+    }
+    if class == Class::Stop {
+        // Check the exact path id, not a body fallback, task name, family root or writer grant.
+        let target = args["id"].as_str().unwrap_or_default();
+        // UNION bounds malformed cycles. Stop at the caller and reject a loop back into the chain.
+        let descendant = sqlx::query_scalar::<_, bool>(
+            "WITH RECURSIVE chain(id, parent_id) AS (\
+                 SELECT id, parent_id FROM sessions WHERE id = ? AND realm = ? \
+                 UNION SELECT s.id, s.parent_id FROM sessions s JOIN chain c ON s.id = c.parent_id \
+                 WHERE s.realm = ? AND c.id != ?\
+             ) SELECT EXISTS(SELECT 1 FROM chain WHERE id = ? AND NOT EXISTS(\
+                 SELECT 1 FROM chain p WHERE p.id = chain.parent_id))",
+        )
+        .bind(target)
+        .bind(realm)
+        .bind(realm)
+        .bind(session)
+        .bind(session)
+        .fetch_one(&st.store.pool)
+        .await?;
+        if target.is_empty() || target == session || !descendant {
+            return Err(crate::forbidden("agents can only stop work in a strict descendant session in the same realm"));
+        }
+        return run(st, op, args, realm, root).await;
     }
     let pure_archive = op.name == "docs.rename"
         && args["body"]["archived"].is_boolean()
@@ -1248,6 +1275,9 @@ pub async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option<&str>)
     if allow {
         if c["once"].as_bool() == Some(true) {
             let op = catalog::find(op_name).ok_or_else(|| crate::bad_request("that operation is gone"))?;
+            if class(op) == Class::Stop {
+                return Err(crate::forbidden("stop operations cannot be authorized by a decision"));
+            }
             match run(st, op, c["input"].clone(), realm, root).await {
                 Ok(v) => {
                     if op_name == "docs.archive_many" {
@@ -1317,6 +1347,7 @@ fn find_text(query: &str) -> String {
         let how = match (op.name, class(op)) {
             (CHANGE_PLACE, _) => "changes place: asks the user each time for the exact request, even for this session",
             (_, Class::Read) => "reads",
+            (_, Class::Stop) => "stops work only in a strict descendant session in the same realm",
             (_, Class::Make) => "makes something: free",
             (_, Class::Change) => "changes: free on what this session made, else the user is asked once",
             (_, Class::Delete) => "deletes: free on what this session made, else the user is asked each time",
@@ -1345,6 +1376,50 @@ mod tests {
         let narrow = call_for(&head.state, "synthetic-session", "projects.work", json!({}));
         for (name, bytes) in [("carbon6", std::mem::size_of_val(&entry)), ("narrow tool", std::mem::size_of_val(&narrow))] {
             assert!(bytes < 8 * 1024, "{name} catalog entry retains {bytes} bytes inline");
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_require_a_same_realm_parent_chain_to_the_caller() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        for (id, parent, realm) in [
+            ("top", None, "home"),
+            ("caller", Some("top"), "home"),
+            ("peer", Some("top"), "home"),
+            ("child", Some("caller"), "home"),
+            ("grandchild", Some("child"), "home"),
+            ("foreign", Some("caller"), "other"),
+            ("across", Some("foreign"), "home"),
+            ("unrelated", None, "home"),
+            ("loop", Some("loop"), "home"),
+        ] {
+            sqlx::query(
+                "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, root_id, parent_id, realm) \
+                 VALUES (?, '00000000-0000-0000-0000-000000000001', ?, '/', '', '', 'idle', 0, 0, 'top', ?, ?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(parent)
+            .bind(realm)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        }
+        grant(st, "home", "session:peer", "top").await.unwrap();
+        for op in ["sessions.tasks.stop", "sessions.interrupt"] {
+            for id in ["child", "grandchild"] {
+                // A deliberately disconnected worker proves dispatch reached the real control handler.
+                let err = call_for(st, "caller", op, json!({"id": id, "task": "job"})).await.unwrap_err();
+                assert!(err.to_string().contains("worker is not connected"), "{op} {id}: {err}");
+            }
+            for id in ["caller", "top", "peer", "foreign", "across", "unrelated", "missing", "loop", ""] {
+                let err = call_for(st, "caller", op, json!({"id": id, "task": "child", "body": {"id": "child"}})).await.unwrap_err();
+                assert!(err.to_string().contains("strict descendant"), "{op} {id}: {err}");
+            }
+        }
+        for op in ["sessions.resume", "sessions.rewind", "sessions.queue.now", "sessions.send"] {
+            assert_eq!(class(catalog::find(op).unwrap()), Class::Never);
         }
     }
 

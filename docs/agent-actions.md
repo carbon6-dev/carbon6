@@ -16,11 +16,14 @@ An agent in a session can do what you can do in its realm, through the same oper
 | **Changing** anything else (renaming your project, editing your work item, moving your session into other work) | your OK once per thing: an approval card "Let ‹session› change ‹thing›?". Allow lets this session change that thing from then on. Others still ask. |
 | **Changing a session's place** (its execution folder, not its work or project membership) | your OK for each exact request, even for the asking session itself; no reusable permission |
 | **Deleting** what it made | free |
+| **Stopping a task or interrupting a turn** | only in a child or deeper descendant of the calling session, with every session in the chain in the same realm. No approval or writer grant extends this. |
 | **Deleting** anything else, and every other destructive operation | your OK each time |
 | **Administration**: sign-in and tokens, secrets, connections, workers, realms and grants, apps and packages, updates, settings, notifications, Google and Slack set-up | never. These are yours (or Ask's, with you there). Agents ask for a grant with `grant_request` as before. |
 | **Answering approvals** (tool calls, workflow steps, approve decisions) | never, as for Ask (`assistant::yours_to_approve`) |
 
 A thing an agent moves counts as the moved thing changing: bringing your existing work into its project needs your OK for that work item. Bringing in work it made doesn't.
+
+For `sessions.tasks.stop`, use `{"id":"child-session","task":"job"}`. For `sessions.interrupt`, use `{"id":"child-session"}`. The gate follows `parent_id` from `id` to the caller. A shared root is not enough: the caller cannot target itself, an ancestor or a sibling. The task name never establishes ancestry. Both operations still require a connected worker.
 
 ## 2. How
 
