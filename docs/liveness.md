@@ -152,6 +152,7 @@ The realm's subagent settings expose these bounds:
 | `liveness_tree_silence_seconds` | 1800 s |
 | `liveness_process_sample_seconds` | 30 s |
 | `liveness_process_stall_seconds` (minimum wait budget; `liveness_process_min_budget_seconds` is an input alias) | 600 s |
+| `background_progress.max_expected_seconds` (cap on declared wait durations only) | 21600 s (6 h) |
 | `liveness_escalate_seconds` | 900 s |
 
 Reports and worker-link changes also trigger sweeps. Thus disconnection and
@@ -259,7 +260,16 @@ worker-link fields; upgrade workers for background-process tree coverage.
    completion is enough for history. The worker records the whole duration
    under both the first program's class and the chain key. It skips shell
    setup, common launch wrappers and leading assignments, and stops at `||`,
-   pipes or background `&`. Expiry produces a `budget` incident with elapsed
+   pipes or background `&`. Dynamic arguments such as `$(git rev-parse HEAD)`
+   don't obscure a literal command, verb or interpreter script basename.
+
+   For CI watches and long builds, set `expected_seconds` on the background
+   shell launch (applies to each wait on that task) or on `wait_for` (just
+   that wait). The larger declaration, capped by `background_progress.max_expected_seconds`,
+   can raise but never shorten the history-based budget. For example, use
+   `expected_seconds: 2400` and `timeout: 3600` for a 40-minute CI watch.
+   The declaration does not change the timeout or suppress hang detection.
+   Expiry produces a `budget` incident with the capped declaration, elapsed
    time, classes, selected history key, budget, sample count, p95 (if known),
    and the available tree. This doesn't stop the task. Repeated budget wakes
    are spaced by at least twice the base budget and require an active wait.

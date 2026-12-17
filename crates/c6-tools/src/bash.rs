@@ -29,6 +29,7 @@ struct BashInput {
     timeout_ms: Option<u64>,
     #[serde(default)]
     run_in_background: bool,
+    expected_seconds: Option<std::num::NonZeroU64>,
     /// With run_in_background: tell the agent when it ends.
     #[serde(default = "yes")]
     notify: bool,
@@ -54,6 +55,7 @@ impl Tool for Bash {
                     "command": {"type": "string", "description": "The command to run"},
                     "timeout_ms": {"type": "integer", "minimum": 1, "description": "Timeout in milliseconds"},
                     "run_in_background": {"type": "boolean", "description": "Start the command in the background (servers, watchers, long builds) and return an id for bash_output / kill_shell. You are told when it finishes, so you need not poll."},
+                    "expected_seconds": {"type":"integer", "minimum":1, "description":"With run_in_background: expected seconds for a CI watch or long build. Raises the local wait budget, not the timeout."},
                     "notify": {"type": "boolean", "description": "With run_in_background: be told when it finishes (default true). Set false for servers and watchers meant to keep running."}
                 },
                 "required": ["command"],
@@ -79,7 +81,13 @@ impl Tool for Bash {
             return ToolOutput::err(ctx.session.polling_note());
         }
         if input.run_in_background {
-            return match ctx.session.background.spawn(&input.command, &ctx.session.cwd(), input.notify, &ctx.cancel).await {
+            let expected = input.expected_seconds.map(std::num::NonZeroU64::get);
+            return match ctx
+                .session
+                .background
+                .spawn_expected(&input.command, &ctx.session.cwd(), input.notify, &ctx.cancel, expected)
+                .await
+            {
                 Ok(id) => ToolOutput::ok(if input.notify {
                     format!(
                         "Started in the background as {id}. Progress and completion arrive as notices; continue independent work, or use wait_for to end this turn until a condition holds. Do not poll just to wait. Stop it with the kill tool."

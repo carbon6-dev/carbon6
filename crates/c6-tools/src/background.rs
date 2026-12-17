@@ -162,6 +162,7 @@ pub struct ProcessRecord {
 /// Snapshot of an exact, unexpired `wait_for` on a counted local shell.
 #[derive(Clone, Debug)]
 pub struct ProcessWaitRegistration {
+    pub expected_seconds: Option<u64>,
     pub id: String,
     pub command_id: String,
     pub task_id: String,
@@ -177,6 +178,7 @@ fn duration_ms(duration: Duration) -> u64 {
 }
 
 pub struct BackgroundProc {
+    expected_seconds: Option<u64>,
     pub command: String,
     pub kind: TaskKind,
     pub notify: bool,
@@ -235,6 +237,7 @@ impl Buf {
 impl BackgroundProc {
     fn new(command: &str, kind: TaskKind, notify: bool, pgid: Option<Pid>, cancel: Option<CancellationToken>) -> Self {
         Self {
+            expected_seconds: None,
             command: command.to_owned(),
             kind,
             notify,
@@ -337,6 +340,7 @@ pub struct Background {
 /// What a held shell command records about itself (`meta.json`).
 #[derive(Serialize, Deserialize)]
 struct HeldMeta {
+    expected_seconds: Option<u64>,
     command: String,
     notify: bool,
     pgid: i32,
@@ -556,6 +560,7 @@ impl Background {
         };
         let pgid = (meta.pgid > 0).then(|| Pid::from_raw(meta.pgid));
         let mut proc = BackgroundProc::new(&meta.command, TaskKind::Shell, meta.notify, pgid, None);
+        proc.expected_seconds = meta.expected_seconds;
         if let Some(started_wall) = meta.started_wall
             && let Ok(elapsed) = started_wall.elapsed()
             && let Some(started) = proc.started.checked_sub(elapsed)
@@ -1073,12 +1078,23 @@ impl Background {
     /// Starts a shell command in the background; `notify`: tell the agent
     /// when it ends.
     pub async fn spawn(&self, command: &str, cwd: &std::path::Path, notify: bool, cancel: &CancellationToken) -> std::io::Result<String> {
+        self.spawn_expected(command, cwd, notify, cancel, None).await
+    }
+
+    pub(crate) async fn spawn_expected(
+        &self,
+        command: &str,
+        cwd: &std::path::Path,
+        notify: bool,
+        cancel: &CancellationToken,
+        expected_seconds: Option<u64>,
+    ) -> std::io::Result<String> {
         if cancel.is_cancelled() {
             return Err(std::io::Error::other("Shell launch canceled"));
         }
         let held = self.held.lock().unwrap().clone();
         if let (Some(held), None) = (held, &self.ssh) {
-            return self.spawn_held(&held, command, cwd, notify, cancel).await;
+            return self.spawn_held(&held, command, cwd, notify, cancel, expected_seconds).await;
         }
         let (stdout, stdout_writer) = std::io::pipe()?;
         let (stderr, stderr_writer) = std::io::pipe()?;
@@ -1157,6 +1173,7 @@ impl Background {
             (host, pidfile)
         });
         let mut proc = BackgroundProc::new(command, TaskKind::Shell, notify, child.id().map(|p| Pid::from_raw(p as i32)), None);
+        proc.expected_seconds = expected_seconds;
         proc.cwd = Some(cwd.to_owned());
         proc.inspection_marker = Some(inspection_marker);
         proc.remote = remote_pidfile;
@@ -1194,6 +1211,7 @@ impl Background {
         cwd: &std::path::Path,
         notify: bool,
         cancel: &CancellationToken,
+        expected_seconds: Option<u64>,
     ) -> std::io::Result<String> {
         let id = self.new_id();
         let dir = held.join(&id);
@@ -1255,6 +1273,7 @@ impl Background {
             owner.launched(reservation, pgid.map(|p| p.as_raw())).await?;
         }
         let meta = HeldMeta {
+            expected_seconds,
             command: command.to_owned(),
             notify,
             pgid: pgid.map_or(0, |p| p.as_raw()),
@@ -1264,6 +1283,7 @@ impl Background {
         };
         std::fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap_or_default())?;
         let mut proc = BackgroundProc::new(command, TaskKind::Shell, notify, pgid, None);
+        proc.expected_seconds = expected_seconds;
         proc.started = started;
         proc.cwd = Some(cwd.to_owned());
         proc.inspection_marker = Some(inspection_marker);
@@ -1541,6 +1561,7 @@ impl Background {
             return Vec::new();
         }
         vec![ProcessWaitRegistration {
+            expected_seconds: wait.expected_seconds.max(p.expected_seconds).map(|s| s.min(wait.max_expected_seconds)),
             id: wait.id,
             command_id: wait.command_id,
             task_id: wait.task_id,
@@ -1716,6 +1737,31 @@ impl Tool for KillShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn counted_wait_combines_launch_and_wait_declarations_under_the_configured_cap() {
+        let ctx = ToolCtx {
+            session: Arc::new(crate::SessionTools::new(".".into())),
+            cancel: Default::default(),
+            output: Arc::new(|_| {}),
+            call_id: "wait".into(),
+        };
+        let bg = &ctx.session.background;
+        let mut proc = BackgroundProc::new("bash watch.sh", TaskKind::Shell, true, None, None);
+        proc.inspection_marker = Some("launch".into());
+        proc.expected_seconds = Some(2400);
+        let proc = Arc::new(proc);
+        bg.procs.lock().unwrap().insert("bg1".into(), proc.clone());
+        emit(&bg.sink, &bg.secrets, "bg1", &proc, TaskState::Started);
+        for (until, expected, effective) in [("finished", 60, 2400), ("failure", 3000, 3000), ("finished", 90000, 21600)] {
+            let input = json!({"task":"bg1", "until":until, "timeout":3600, "expected_seconds":expected});
+            let result = crate::WaitFor::default().call(&ctx, input).await;
+            assert!(!result.is_error, "{result:?}");
+            assert_eq!(bg.process_waits()[0].expected_seconds, Some(effective));
+        }
+        bg.sink.configure(crate::subscriptions::ProgressSettings { max_expected_seconds: 5000, ..Default::default() });
+        assert_eq!(bg.process_waits()[0].expected_seconds, Some(5000));
+    }
 
     #[test]
     fn ordinary_snapshots_never_invoke_introspection() {

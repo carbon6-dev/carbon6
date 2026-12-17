@@ -67,7 +67,13 @@ impl Harness {
     fn wait(&mut self, owner: &str, id: &str, elapsed_ms: u64) {
         self.waits.insert(
             key(owner),
-            Registration { id: id.into(), command_id: format!("wait-command-{id}"), marker: marker(owner), elapsed_ms },
+            Registration {
+                id: id.into(),
+                command_id: format!("wait-command-{id}"),
+                marker: marker(owner),
+                elapsed_ms,
+                expected_seconds: None,
+            },
         );
     }
 
@@ -271,6 +277,28 @@ fn orphan_is_reported_under_ended_launch_not_live_task_with_same_id() {
     assert_eq!(one_report(&h.tick(3 * SAMPLE_MS), ALPHA, "orphan").incident_id, orphan.incident_id);
     h.sampler.0.marked = Some(vec![]);
     assert!(h.tick(4 * SAMPLE_MS).is_empty());
+}
+
+#[test]
+fn declared_wait_raises_the_floor_and_fires_one_episode_at_expiry() {
+    let mut h = Harness::default();
+    h.launch(ALPHA, 101, "bash watch.sh $(git rev-parse HEAD)");
+    h.tree(ALPHA, vec![process(101, 1, 'R', "", "bash")]);
+    h.monitor.history.record("bash watch.sh", 400_000);
+    h.wait(ALPHA, "ci", 0);
+    let key = key(ALPHA);
+    h.waits.get_mut(&key).unwrap().expected_seconds = Some(2400);
+    for elapsed in [0, FLOOR, 800_000, 2_399_999] {
+        h.waits.get_mut(&key).unwrap().elapsed_ms = elapsed;
+        assert!(h.tick(elapsed as i64).is_empty());
+    }
+    h.waits.get_mut(&key).unwrap().elapsed_ms = 2_400_000;
+    let reports = h.tick(2_400_000);
+    let incident = one_report(&reports, ALPHA, "budget");
+    assert!(incident.evidence.contains("declared 2400 s"));
+    assert!(incident.evidence.contains("deadline budget: 2400000 ms"));
+    h.waits.get_mut(&key).unwrap().elapsed_ms += 1000;
+    assert_eq!(one_report(&h.tick(2_401_000), ALPHA, "budget").incident_id, incident.incident_id);
 }
 
 #[test]

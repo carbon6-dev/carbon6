@@ -136,6 +136,7 @@ fn claude() -> Vec<Arc<dyn Tool>> {
                     "timeout": {"type": "number", "description": "Optional timeout in milliseconds (max 600000)"},
                     "description": {"type": "string", "description": "Clear, concise description of what this command does in 5-10 words"},
                     "run_in_background": {"type": "boolean", "description": "Run in the background; inspect output with BashOutput. Completion is pushed automatically by default; do not poll just to wait."},
+                    "expected_seconds": {"type":"integer", "minimum":1, "description":"With run_in_background: expected seconds for a CI watch or long build. Raises the local wait budget, not the timeout."},
                     "notify": {"type": "boolean", "description": "With run_in_background: be told when it finishes (default true). Set false for servers and watchers meant to keep running."}
                 }, "required": ["command"], "additionalProperties": false}),
             },
@@ -199,6 +200,7 @@ impl Tool for Shell {
                 "workdir": {"type": "string", "description": "The working directory to execute the command in"},
                 "timeout_ms": {"type": "number", "description": "The timeout for the command in milliseconds"},
                 "run_in_background": {"type": "boolean", "description": "Start in the background and return an id for bash_output / kill_shell. Completion is pushed automatically by default; do not poll just to wait."},
+                "expected_seconds": {"type":"integer", "minimum":1, "description":"With run_in_background: expected seconds for a CI watch or long build. Raises the local wait budget, not the timeout."},
                 "notify": {"type": "boolean", "description": "With run_in_background: push completion automatically (default true). Set false for servers and watchers meant to keep running."}
             }, "required": ["command"], "additionalProperties": false}),
         }
@@ -230,7 +232,7 @@ impl Tool for Shell {
         if let Some(t) = input["timeout_ms"].as_u64() {
             bash_input["timeout_ms"] = t.into();
         }
-        for key in ["run_in_background", "notify"] {
+        for key in ["run_in_background", "notify", "expected_seconds"] {
             if let Some(value) = input.get(key) {
                 bash_input[key] = value.clone();
             }

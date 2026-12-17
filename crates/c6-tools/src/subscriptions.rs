@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use crate::{Concurrency, TaskEvent, TaskSink, TaskState, Tool, ToolCtx, ToolOutput};
 
-pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task or capability_run id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. Use until=progress to opt in to the next substantive subagent update. Continue independent work before waiting. Do not use wait_for to schedule periodic updates for the user.";
+pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task or capability_run id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. For CI watches and long builds, declare expected_seconds on the background shell launch or wait_for to raise the wait budget; timeout is separate. Use until=progress to opt in to the next substantive subagent update. Continue independent work before waiting. Do not use wait_for to schedule periodic updates for the user.";
 pub const POLLING_NOTE: &str = "This looks like repeated status polling. Don't spend turns or run a sleep loop waiting: start the observer in the background, then use wait_for. If no observer exists, report observer unavailable instead of silently polling.";
 pub const WAIT_ACCEPTED: &str = "Subscribed. End this turn now;";
 pub const WAIT_ALREADY: &str = "already waiting for this task and condition";
@@ -32,6 +32,8 @@ pub struct ProgressSettings {
     pub phases: Vec<PhasePattern>,
     /// Zero disables silence detection; silence never implies failure.
     pub stall_seconds: u64,
+    /// Limit only the declared contribution to a local shell wait budget.
+    pub max_expected_seconds: u64,
 }
 
 impl Default for ProgressSettings {
@@ -44,6 +46,7 @@ impl Default for ProgressSettings {
                 PhasePattern { pattern: "test result:".into(), phase: "test-summary".into() },
             ],
             stall_seconds: 300,
+            max_expected_seconds: 6 * 60 * 60,
         }
     }
 }
@@ -60,6 +63,7 @@ struct Observation {
 }
 
 struct Wait {
+    expected_seconds: Option<u64>,
     id: String,
     command_id: String,
     target: String,
@@ -71,6 +75,8 @@ struct Wait {
 }
 
 pub(crate) struct ActiveWait {
+    pub expected_seconds: Option<u64>,
+    pub max_expected_seconds: u64,
     pub id: String,
     pub command_id: String,
     pub task_id: String,
@@ -244,6 +250,8 @@ impl Subscriptions {
         let now = Instant::now();
         let wait = state.wait.as_ref().filter(|w| w.deadline > now)?;
         Some(ActiveWait {
+            expected_seconds: wait.expected_seconds,
+            max_expected_seconds: self.settings.lock().unwrap().max_expected_seconds,
             id: wait.id.clone(),
             command_id: wait.command_id.clone(),
             task_id: wait.target.clone(),
@@ -468,6 +476,17 @@ impl Subscriptions {
     }
 
     fn subscribe_as(self: &Arc<Self>, target: &str, until: &str, timeout: Duration, call_id: Option<&str>) -> Result<Registration, String> {
+        self.subscribe_expected(target, until, timeout, call_id, None)
+    }
+
+    fn subscribe_expected(
+        self: &Arc<Self>,
+        target: &str,
+        until: &str,
+        timeout: Duration,
+        call_id: Option<&str>,
+        expected_seconds: Option<u64>,
+    ) -> Result<Registration, String> {
         let mut state = self.state.lock().unwrap();
         self.expire(&mut state);
         if !matches!(until, "finished" | "failure" | "progress") && !until.strip_prefix("phase:").is_some_and(|s| !s.is_empty()) {
@@ -491,6 +510,7 @@ impl Subscriptions {
         let deadline = started + timeout.min(Duration::from_secs(86400));
         let cancelled = tokio_util::sync::CancellationToken::new();
         state.wait = Some(Wait {
+            expected_seconds,
             id: id.clone(),
             command_id,
             target: target.into(),
@@ -539,6 +559,7 @@ impl Tool for WaitFor {
                 "task":{"type":"string", "description":"Observed task ID (for a subagent, use its background task ID)"},
                 "capability_run":{"type":"string"},
                 "until":{"type":"string", "description":"finished, failure, progress (opt in to the next substantive subagent update), or phase:<name>"},
+                "expected_seconds":{"type":"integer", "minimum":1, "description":"Expected local shell wait in seconds for CI watches or long builds. Raises the liveness budget, not the timeout."},
                 "timeout":{"type":"integer", "minimum":1, "maximum":86400, "description":"Seconds before one timeout notice (does not stop the task)"}
             }, "required":["until","timeout"], "additionalProperties":false}),
         }
@@ -561,11 +582,19 @@ impl Tool for WaitFor {
             Ok(target) => target,
             Err(error) => return ToolOutput::err(error),
         };
-        match ctx.session.background.subscriptions().subscribe_as(
+        let expected_seconds = match input.get("expected_seconds") {
+            None => None,
+            Some(value) => match value.as_u64() {
+                Some(seconds @ 1..) => Some(seconds),
+                _ => return ToolOutput::err("expected_seconds must be a positive integer"),
+            },
+        };
+        match ctx.session.background.subscriptions().subscribe_expected(
             &target,
             input["until"].as_str().unwrap_or(""),
             Duration::from_secs(timeout),
             Some(&ctx.call_id),
+            expected_seconds,
         ) {
             Ok(Registration::New) => ToolOutput::ok(format!("{WAIT_ACCEPTED} the outcome will arrive as one notice. Do not poll.")),
             Ok(Registration::Already) => {

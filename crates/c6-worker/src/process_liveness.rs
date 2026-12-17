@@ -123,6 +123,7 @@ pub(crate) struct Monitor {
 }
 
 struct Registration {
+    expected_seconds: Option<u64>,
     id: String,
     command_id: String,
     marker: String,
@@ -254,7 +255,13 @@ impl Monitor {
             waits.extend(background.process_waits().into_iter().map(|w| {
                 (
                     (owner.clone(), w.task_id),
-                    Registration { id: w.id, command_id: w.command_id, marker: w.marker, elapsed_ms: w.elapsed_ms },
+                    Registration {
+                        id: w.id,
+                        command_id: w.command_id,
+                        marker: w.marker,
+                        elapsed_ms: w.elapsed_ms,
+                        expected_seconds: w.expected_seconds,
+                    },
                 )
             }));
         }
@@ -293,7 +300,8 @@ impl Monitor {
             if let Some(wait) = waits.get(key).filter(|w| w.marker == target.marker) {
                 if track.wait.as_ref().is_none_or(|old| old.id != wait.id) {
                     let class = command_class(&target.command);
-                    let basis = self.history.budget(&class, policies[&key.0].min_budget_ms);
+                    let minimum = policies[&key.0].min_budget_ms.max(wait.expected_seconds.unwrap_or_default().saturating_mul(1000));
+                    let basis = self.history.budget(&class, minimum);
                     // After a notice the next explicit wait gets at least double its budget.
                     let next_ms = if track.budget.is_some() { basis.budget_ms.saturating_mul(2) } else { basis.budget_ms };
                     track.wait = Some(BudgetWait { id: wait.id.clone(), command_id: wait.command_id.clone(), basis, next_ms });
@@ -350,8 +358,9 @@ impl Monitor {
             if let Some((wait, budget)) = waits.get(&key).zip(track.wait.as_mut())
                 && wait.elapsed_ms >= budget.next_ms
             {
+                let declaration = wait.expected_seconds.map_or_else(String::new, |s| format!("; declared {s} s"));
                 let reason = format!(
-                    "Elapsed wait: {} ms; deadline budget: {} ms. Command class: {}; base budget: {} ms; history: {} completions; p95: {}. History key: {}.",
+                    "Elapsed wait: {} ms; deadline budget: {} ms{declaration}. Command class: {}; base budget: {} ms; history: {} completions; p95: {}. History key: {}.",
                     wait.elapsed_ms,
                     budget.next_ms,
                     command_class(&target.command),

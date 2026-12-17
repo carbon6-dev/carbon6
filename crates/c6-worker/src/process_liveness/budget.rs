@@ -149,12 +149,17 @@ fn step_class(mut argv: &[Word], standalone: bool, depth: usize) -> String {
                 let Some(script) = literal(1) else { return name.into() };
                 return classify(script, depth - 1);
             }
-            "bash" | "sh" => {
-                let script = after_options(rest, &["--noprofile", "--norc", "-e", "-u", "-x", "-v", "-E", "-T", "-f", "-n"], &["-o", "-O"])
-                    .and_then(|args| args.first())
-                    .and_then(Word::literal)
-                    .and_then(|script| script.rsplit('/').next())
-                    .filter(|script| label(script));
+            "bash" | "sh" | "python" | "python3" => {
+                let args = if name.starts_with("python") {
+                    after_options(rest, &["-u", "-B", "-I", "-O", "-s", "-S", "-E"], &["-W", "-X"])
+                } else {
+                    after_options(rest, &["--noprofile", "--norc", "-e", "-u", "-x", "-v", "-E", "-T", "-f", "-n"], &["-o", "-O"])
+                };
+                let Some(script) = args.and_then(|args| args.first()) else { return name.into() };
+                if script.substitution || (name.starts_with("python") && script.dynamic) {
+                    return "shell".into();
+                }
+                let script = script.literal().and_then(|script| script.rsplit('/').next()).filter(|script| label(script));
                 return script.map_or_else(|| name.into(), |script| format!("{name} {script}"));
             }
             _ => {
@@ -229,6 +234,7 @@ fn after_options<'a>(mut args: &'a [Word], flags: &[&str], values: &[&str]) -> O
 struct Word {
     text: String,
     dynamic: bool,
+    substitution: bool,
 }
 
 impl Word {
@@ -237,9 +243,40 @@ impl Word {
     }
 }
 
+/// Skip an opaque expansion without treating its separators as chain steps.
+fn skip_expansion(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, end: char, depth: usize) -> Option<()> {
+    if depth == 0 {
+        return None;
+    }
+    let mut quote = None;
+    while let Some((_, c)) = chars.next() {
+        if quote == Some('\'') {
+            if c == '\'' {
+                quote = None;
+            }
+        } else if c == '\\' {
+            chars.next()?;
+        } else if c == end && quote.is_none() {
+            return Some(());
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if c == '`' && end != '`' {
+            skip_expansion(chars, '`', depth - 1)?;
+        } else if c == '$' && chars.peek().is_some_and(|&(_, c)| matches!(c, '(' | '{')) {
+            let close = if chars.next()?.1 == '(' { ')' } else { '}' };
+            skip_expansion(chars, close, depth - 1)?;
+        } else if c == '(' && end == ')' && quote.is_none() {
+            skip_expansion(chars, ')', depth - 1)?;
+        }
+    }
+    None
+}
+
 /// Literal argv of the first simple command, without expansion, and the rest
 /// only after a sequential or successful-command separator. Do not cross pipes,
-/// background jobs or fallbacks; reject shell substitutions without evaluating.
+/// background jobs or fallbacks; never evaluate shell substitutions.
 fn shell_words(input: &str) -> Option<(Vec<Word>, Option<&str>)> {
     let mut args = Vec::new();
     let mut word = Word::default();
@@ -310,24 +347,20 @@ fn shell_words(input: &str) -> Option<(Vec<Word>, Option<&str>)> {
                 chars.next_if(|&(_, c)| c == '&');
             }
             '|' | '&' | '(' | ')' if quote.is_none() => break,
-            '`' => return None,
-            '$' if chars.peek().is_some_and(|&(_, c)| c == '{') => {
-                // Accept simple ${NAME}, not shell parameter operators that
-                // may themselves contain expansions, commands, or quotes.
-                chars.next();
-                let mut count = 0;
-                loop {
-                    match chars.next()?.1 {
-                        '}' if count != 0 => break,
-                        b if b.is_ascii_alphabetic() || b == '_' || (count != 0 && b.is_ascii_digit()) => count += 1,
-                        _ => return None,
-                    }
-                }
+            '`' | '$' if c == '`' || chars.peek().is_some_and(|&(_, c)| matches!(c, '(' | '{')) => {
+                let end = if c == '`' {
+                    '`'
+                } else if chars.next()?.1 == '(' {
+                    ')'
+                } else {
+                    '}'
+                };
+                skip_expansion(&mut chars, end, 32)?;
+                word.substitution |= end != '}';
                 word.dynamic = true;
                 word.text.push('$');
                 started = true;
             }
-            '$' if matches!(chars.peek().map(|&(_, c)| c), Some('(' | '\'' | '"')) => return None,
             _ => {
                 word.dynamic |= c == '$' || (quote.is_none() && matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '~'));
                 word.text.push(c);
@@ -365,6 +398,12 @@ mod tests {
             ("cargo --version", "cargo"),
             ("flock -x 9", "flock"),
             ("bash -lc \"$SCRIPT\"", "bash"),
+            (r#"bash /x/watch.sh "$(git rev-parse HEAD)" ci"#, "bash watch.sh"),
+            (r#"cargo test "$FILTER""#, "cargo test"),
+            (r#"python3 -u /x/watch.py "$(echo "$(git status; echo ')')")" && cargo test"#, "python3 watch.py -> cargo test"),
+            ("$(which bash) watch.sh", "shell"),
+            ("bash $(choose-script) ci", "shell"),
+            ("bash watch.sh `git rev-parse HEAD` ${FILTER:-all}", "bash watch.sh"),
             ("$EXECUTABLE test", "shell"),
             ("cargo 'unfinished", "shell"),
         ] {
@@ -396,7 +435,7 @@ mod tests {
             ("cd /tmp/work || cargo test", "cd"),
             ("cd /tmp/work | cargo test", "cd"),
             ("cd /tmp/work & cargo test", "cd"),
-            ("export MODE=$(unknown); cargo test", "shell"),
+            ("export MODE=$(unknown); cargo test", "cargo test"),
             ("MODE=ci", "shell"),
             ("cd /tmp/work", "cd"),
         ] {
@@ -418,7 +457,7 @@ mod tests {
     #[test]
     fn chain_uses_watch_history_even_after_redirects_and_fast_steps() {
         let command = "cd W && git commit -m 'fix; a && b' > log; bash push.sh >> log 2>&1; \
-                       bash c6-integration-watch.sh \"$sha\" > watch.log; echo done";
+                       bash c6-integration-watch.sh \"$(git rev-parse HEAD)\" bwrap > watch.log 2>&1; echo done";
         let chain = command_class(command);
         assert_eq!(chain, "git -> bash push.sh -> bash c6-integration-watch.sh -> echo");
         let mut history = History::default();
