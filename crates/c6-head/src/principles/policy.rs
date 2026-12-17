@@ -534,6 +534,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_pull_waits_for_child_admission_instead_of_validating_an_empty_snapshot() {
+        let (_dir, head, _mock, work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = c6_core::WorkerId::new();
+        let rule = accept(st, proposal("work", &work, "CHILD-ADMISSION-POLICY")).await;
+        let pull = c6_proto::SpecPull { session_id: "not-yet-admitted".into(), ..Default::default() };
+        let capabilities = vec![c6_api::principles::POLICY_CAPABILITY.into()];
+        let reply = crate::sessions::spec_reply(st, worker, &capabilities, pull.clone()).await;
+        assert!(!reply.error.is_empty() && reply.refresh.is_none(), "an unknown child must retry, not start without policy");
+        sqlx::query("INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm,parent_id) VALUES('not-yet-admitted',?,'Child','','cc','opus','idle',1,1,?,'session')")
+            .bind(worker.to_string()).bind(crate::realms::HOME).execute(&st.store.pool).await.unwrap();
+        let reply = crate::sessions::spec_reply(st, worker, &capabilities, pull.clone()).await;
+        assert!(reply.error.is_empty(), "{}", reply.error);
+        let Some(c6_proto::session_command::Kind::RefreshSpec(spec)) = reply.refresh.and_then(|c| c.kind) else {
+            panic!("an admitted child needs a complete first snapshot");
+        };
+        let policy: Policy = serde_json::from_str(spec.principles_policy_json.as_deref().unwrap()).unwrap();
+        assert!(policy.rules.iter().any(|r| r.reference == rule));
+        assert!(!crate::sessions::spec_reply(st, c6_core::WorkerId::new(), &capabilities, pull.clone()).await.error.is_empty());
+        assert!(
+            !crate::sessions::spec_reply(st, worker, &capabilities, c6_proto::SpecPull { ownership_epoch: 1, ..pull })
+                .await
+                .error
+                .is_empty()
+        );
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn acceptance_excludes_imports_assistants_archived_failed_and_other_realms() {
         let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
         let st = &head.state;

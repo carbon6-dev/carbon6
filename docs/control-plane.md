@@ -224,6 +224,11 @@ Worker, per session:
   version), so a hit costs no `session_config` build. The **first pull per
   link epoch** bypasses the cache, which keeps today's guarantee that
   reattaching observes direct database writes.
+- An unknown or owner/epoch-unroutable session returns a retryable error, not
+  a successful empty snapshot. A worker-local child's interactive pull can
+  overtake admission of its `Started` journal record; its first turn must wait
+  for the saved identity and its own authorized policy. Intentionally excluded
+  observed/head-assistant conversations retain their no-refresh behavior.
 - Background revalidation: only **loaded actors** pull, at quiet boundaries, on
   the Bulk class, a few at a time. This is what keeps Claude Code's quiet
   relaunch (session-specs §Claude Code) prompt for warm sessions.

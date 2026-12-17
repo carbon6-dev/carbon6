@@ -1035,9 +1035,9 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
 
 /// Answers a worker's question about one session's configuration
 /// (lazy_specs_v1, docs/control-plane.md §5.3): the current derived snapshot,
-/// unless the worker's digest says it already has it. A session that is not
-/// this worker's, or gets no worker refresh, is answered with nothing to
-/// change, so its turns are not held up.
+/// unless the worker's digest says it already has it. Unknown or unroutable
+/// sessions must retry: a new local child's pull can overtake its Started
+/// journal admission. An intentional no-refresh conversation still proceeds.
 pub async fn spec_reply(st: &HeadState, worker: WorkerId, capabilities: &[String], pull: c6_proto::SpecPull) -> c6_proto::SpecReply {
     // Read before building: a change made meanwhile has a newer revision,
     // so the worker asks again.
@@ -1050,12 +1050,12 @@ pub async fn spec_reply(st: &HeadState, worker: WorkerId, capabilities: &[String
         ..Default::default()
     };
     let result: anyhow::Result<()> = async {
-        let Some(row) = st.store.session(&pull.session_id).await? else { return Ok(()) };
+        let row = st.store.session(&pull.session_id).await?.ok_or_else(|| conflict("session is not admitted yet; retry configuration"))?;
         if row.worker_id != worker.to_string()
             || row.ownership_epoch as u64 != pull.ownership_epoch
             || !st.store.session_routable(&row.id, worker, row.ownership_epoch).await?
         {
-            return Ok(());
+            return Err(conflict("session ownership is not routable; retry configuration"));
         }
         let Some(mut command) = refresh_spec(st, &row).await? else { return Ok(()) };
         prepare_worker_subagents(capabilities, &mut command)?;
