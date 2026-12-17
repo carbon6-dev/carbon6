@@ -809,7 +809,7 @@ impl Store {
     /// wait for `release_held`. Returns its colour (picked here when `s`
     /// has none).
     pub async fn create_session(&self, s: &SessionRow, commands: &[NewCommand<'_>], held: bool) -> anyhow::Result<String> {
-        self.create_session_with_capability(s, commands, held, None, None).await
+        self.create_session_with_capability(s, commands, held, None, None, crate::sessions::StartAuthority::None).await
     }
 
     pub(crate) async fn create_session_with_capability(
@@ -819,6 +819,7 @@ impl Store {
         held: bool,
         capability: Option<&crate::project_contract::RunStart>,
         scan: Option<&str>,
+        authority: crate::sessions::StartAuthority<'_>,
     ) -> anyhow::Result<String> {
         anyhow::ensure!(!s.incognito, "incognito sessions must not enter the durable store");
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -861,6 +862,21 @@ impl Store {
         .bind(&s.topology_models)
         .execute(&mut *tx)
         .await?;
+        // Authority and ancestry must be visible before even an unheld Ask
+        // command can be observed by a worker (including after restart).
+        if s.parent_id.is_none() {
+            match authority {
+                crate::sessions::StartAuthority::User => crate::authority::default_grant(&mut tx, &s.id).await?,
+                crate::sessions::StartAuthority::Template(parent) => {
+                    sqlx::query("UPDATE sessions SET authority_parent_id = ? WHERE id = ?")
+                        .bind(parent)
+                        .bind(&s.id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                crate::sessions::StartAuthority::None => {}
+            }
+        }
         if let Some(run) = capability {
             sqlx::query("INSERT INTO project_capability_runs (id, parent_id, child_id, project_id, capability, contract, created_at, caller_context, input_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(&run.id).bind(&s.parent_id).bind(&s.id).bind(&run.project)

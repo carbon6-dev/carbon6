@@ -352,7 +352,7 @@ async fn start(
             subagent_effort: None,
             topology_models: Default::default(),
         };
-        match crate::sessions::create_as(st, req, &acting).await {
+        match crate::sessions::create_template(st, req, &acting, from).await {
             Ok(s) => sessions.push(s),
             Err(e) => errors.push(format!("{tname}: {e:#}")),
         }

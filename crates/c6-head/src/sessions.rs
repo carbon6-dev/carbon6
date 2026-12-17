@@ -202,12 +202,57 @@ pub async fn create(st: &HeadState, req: api::CreateSession) -> anyhow::Result<a
 
 /// Creates a session with server-authenticated provenance on its first input.
 pub async fn create_from(st: &HeadState, req: api::CreateSession, caller: &crate::realms::Caller) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, caller.api_origin(), caller.human_origin(st.auth.required), false, None).await
+    create_linked_with_origin(st, req, "", None, StartOrigin::Request(caller), None).await
+}
+
+#[derive(Clone, Copy)]
+enum StartOrigin<'a> {
+    Request(&'a crate::realms::Caller),
+    Template(&'a str),
+    TaskCard,
+    Internal,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum StartAuthority<'a> {
+    User,
+    Template(&'a str),
+    None,
+}
+
+impl<'a> StartOrigin<'a> {
+    fn input(self, auth_required: bool) -> UserInput {
+        match self {
+            Self::Request(c) => UserInput { api_origin: c.api_origin(), human_origin: c.human_origin(auth_required), ..Default::default() },
+            Self::TaskCard => UserInput { task_card_origin: c6_proto::TaskCardOrigin::Start as i32, ..Default::default() },
+            _ => UserInput::default(),
+        }
+    }
+
+    fn authority(self) -> StartAuthority<'a> {
+        match self {
+            // Unlike transcript provenance, a page header alone with sign-in
+            // disabled is not a login. Never use prompt text or labels here.
+            Self::Request(c) if c.human_origin(true) => StartAuthority::User,
+            Self::Template(parent) => StartAuthority::Template(parent),
+            _ => StartAuthority::None,
+        }
+    }
+}
+
+pub(crate) async fn create_template(
+    st: &HeadState,
+    req: api::CreateSession,
+    instance: &str,
+    from: Option<&SessionRow>,
+) -> anyhow::Result<api::Session> {
+    let origin = from.map_or(StartOrigin::Internal, |s| StartOrigin::Template(&s.id));
+    create_linked_with_origin(st, req, instance, None, origin, None).await
 }
 
 /// Only a task-card start records this provenance on its initial command.
 pub async fn create_from_task_card(st: &HeadState, req: api::CreateSession) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, None, false, true, None).await
+    create_linked_with_origin(st, req, "", None, StartOrigin::TaskCard, None).await
 }
 
 /// A session acting as an app instance in its realm (docs/apps.md §5.3),
@@ -233,12 +278,12 @@ pub struct Link {
 /// A session, linked to a parent's call when `link` is set: the parent's
 /// call waits on its first turn.
 pub async fn create_linked(st: &HeadState, req: api::CreateSession, instance: &str, link: Option<Link>) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, instance, link, None, false, false, None).await
+    create_linked_with_origin(st, req, instance, link, StartOrigin::Internal, None).await
 }
 
 /// Internal-only; the run is claimed atomically with the session and commands.
 pub(crate) async fn create_scan(st: &HeadState, req: api::CreateSession, run: String) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, None, false, false, Some(run)).await
+    create_linked_with_origin(st, req, "", None, StartOrigin::Internal, Some(run)).await
 }
 
 /// The HTTP caller's provenance for the initial prompt, never request-body
@@ -249,9 +294,7 @@ async fn create_linked_with_origin(
     req: api::CreateSession,
     instance: &str,
     link: Option<Link>,
-    api_origin: Option<c6_proto::ApiMessageOrigin>,
-    human_origin: bool,
-    task_card: bool,
+    origin: StartOrigin<'_>,
     scan: Option<String>,
 ) -> anyhow::Result<api::Session> {
     let worker_id = WorkerId(req.worker_id);
@@ -472,33 +515,21 @@ async fn create_linked_with_origin(
     if !incognito && link.is_none() && named_by_first_line {
         crate::naming::expect(st, &row.id).await?;
     }
-    let first = prompt.map(|p| UserInput {
-        text: p.to_owned(),
-        attachments: files,
-        api_origin,
-        human_origin,
-        task_card_origin: if task_card { c6_proto::TaskCardOrigin::Start as i32 } else { 0 },
-        ..Default::default()
-    });
-    insert(st, row, spec, first, input_id, brief, link.and_then(|l| l.capability), scan).await
+    let first = prompt.map(|p| UserInput { text: p.to_owned(), attachments: files, ..origin.input(st.auth.required) });
+    insert(st, row, spec, first, input_id, brief, link.and_then(|l| l.capability), scan, origin.authority()).await
 }
 
 /// A conversation with the assistant (it runs in the head).
 pub async fn create_assistant(st: &HeadState, req: api::AskAssistant) -> anyhow::Result<api::Session> {
-    create_assistant_with_origin(st, req, None, false).await
+    create_assistant_with_origin(st, req, StartOrigin::Internal).await
 }
 
 pub async fn create_assistant_from(st: &HeadState, req: api::AskAssistant, caller: &crate::realms::Caller) -> anyhow::Result<api::Session> {
-    create_assistant_with_origin(st, req, caller.api_origin(), caller.human_origin(st.auth.required)).await
+    create_assistant_with_origin(st, req, StartOrigin::Request(caller)).await
 }
 
 /// As create_assistant, carrying only server-authenticated caller provenance.
-async fn create_assistant_with_origin(
-    st: &HeadState,
-    req: api::AskAssistant,
-    api_origin: Option<c6_proto::ApiMessageOrigin>,
-    human_origin: bool,
-) -> anyhow::Result<api::Session> {
+async fn create_assistant_with_origin(st: &HeadState, req: api::AskAssistant, origin: StartOrigin<'_>) -> anyhow::Result<api::Session> {
     let prompt = req.prompt.trim();
     if prompt.is_empty() {
         return Err(bad_request("ask something"));
@@ -619,8 +650,8 @@ async fn create_assistant_with_origin(
         ..Default::default()
     };
     crate::naming::expect(st, &row.id).await?;
-    let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
-    let session = insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None, None).await?;
+    let first = UserInput { text: prompt.to_owned(), ..origin.input(st.auth.required) };
+    let session = insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None, None, origin.authority()).await?;
     crate::assistant::started(&session.id);
     Ok(session)
 }
@@ -718,7 +749,7 @@ async fn create_side_chat_with_origin(
     let seed = fork_seed(st, &parent, req.anchor_seq).await?;
     let spec = session_spec(st, &row, seed, None).await?;
     let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
-    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None, None).await
+    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None, None, StartAuthority::None).await
 }
 
 fn check_effort(effort: Option<String>) -> anyhow::Result<Option<String>> {
@@ -1462,6 +1493,7 @@ async fn insert(
     brief: Option<Brief>,
     capability: Option<crate::project_contract::RunStart>,
     scan: Option<String>,
+    authority: StartAuthority<'_>,
 ) -> anyhow::Result<api::Session> {
     let worker_id: WorkerId = row.worker_id.parse()?;
     let session_id = row.id.clone();
@@ -1502,7 +1534,7 @@ async fn insert(
         });
     }
     // Persist the run with the session and its first commands, before dispatch.
-    let colour = st.store.create_session_with_capability(&row, &commands, brief.is_some(), capability.as_ref(), scan.as_deref()).await?;
+    let colour = st.store.create_session_with_capability(&row, &commands, brief.is_some(), capability.as_ref(), scan.as_deref(), authority).await?;
     match brief {
         Some(brief) => hand_over_later(st, worker_id, create, &realm, brief).await,
         None => st.registry.deliver(worker_id),
@@ -4942,6 +4974,66 @@ mod input_compatibility_tests {
             .execute(&st.store.pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_signed_in_root_starts_get_default_authority() {
+        use crate::realms::{Caller, HOME};
+
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        st.store
+            .insert_worker(
+                &crate::store::NewWorker {
+                    id: worker,
+                    name: "origin",
+                    hostname: "localhost",
+                    os: "test",
+                    arch: "test",
+                    version: "test",
+                    cert_serial: "origin",
+                },
+                "unused",
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        let req = || {
+            serde_json::from_value(json!({
+                "worker_id": worker.0, "connection_id": "api", "model": "m", "realm": HOME,
+                "title": "No first message", "labels": ["started-by:session"]
+            }))
+            .unwrap()
+        };
+        let login = Caller { browser: true, authenticated_browser: true, ..Caller::in_realm(HOME) };
+        let page = Caller { browser: true, ..Caller::in_realm(HOME) };
+        let token = Caller { api_token_name: Some("script".into()), ..Caller::root() };
+        let root = create_from(st, req(), &login).await.unwrap();
+        for caller in [&page, &token, &Caller::in_realm(HOME)] {
+            create_from(st, req(), caller).await.unwrap();
+        }
+        create_from_task_card(st, req()).await.unwrap();
+        create_template(st, req(), "", None).await.unwrap();
+        let parent = st.store.session(&root.id).await.unwrap().unwrap();
+        let run = create_template(st, req(), "", Some(&parent)).await.unwrap();
+        let edges: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, authority_parent_id FROM sessions WHERE authority_parent_id IS NOT NULL")
+                .fetch_all(&st.store.pool)
+                .await
+                .unwrap();
+        let grant = crate::authority::effective(&st.store.pool, &root.id, "any").await.unwrap().unwrap();
+        assert_eq!(crate::authority::effective(&st.store.pool, &run.id, "any").await.unwrap(), Some(grant));
+        assert_eq!(edges, vec![(run.id, root.id.clone())]);
+
+        let ask = serde_json::from_value(json!({"prompt":"Hi", "realm":HOME, "connection":"api", "model":"m"})).unwrap();
+        let assistant = create_assistant_from(st, ask, &login).await.unwrap();
+        let grants: Vec<String> = sqlx::query_scalar("SELECT session_id FROM authority_grants WHERE origin='default' ORDER BY id")
+            .fetch_all(&st.store.pool)
+            .await
+            .unwrap();
+        assert_eq!(grants, vec![root.id, assistant.id]);
+        head.shutdown().await.unwrap();
     }
 
     #[test]
