@@ -896,9 +896,13 @@ impl Tool for Call {
     async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
         let name = input["op"].as_str().unwrap_or("").to_owned();
         let Some(op) = catalog::find(&name) else { return ToolOutput::err(format!("no operation {name:?}; use c6_discover")) };
+        if op.effect != Effect::Read && (name.starts_with("authority.") || name.starts_with("grants.")) {
+            return ToolOutput::err("Only the user can change grants or delegated authority. Ask them to do it in the UI.");
+        }
         let mut args = if input["input"].is_object() { input["input"].clone() } else { json!({}) };
         let shown = serde_json::to_string(&args).unwrap_or_default();
         self.env.unseal(&mut args);
+        let unsealed = serde_json::to_string(&args).unwrap_or_default() != shown;
         // Should you be asked first?
         let st = &self.env.st;
         // What it reads of the memex (mail, chat, calendars, contacts…) is
@@ -918,7 +922,6 @@ impl Tool for Call {
             return ToolOutput::err(why);
         }
         if self.env.realm == crate::realms::ROOT {
-            let unsealed = serde_json::to_string(&args).unwrap_or_default() != shown;
             match into_realm(st, op, &mut args, unsealed).await {
                 Ok(Some(i)) => {
                     ask = Some((INTO_REALM.into(), i.said.clone()));
@@ -982,9 +985,25 @@ impl Tool for Call {
                 return ToolOutput::err(format!("the user did not approve {name} ({state}); do not try another way to do it"));
             }
         }
-        let result = match &elsewhere {
-            Some(i) => i.run(st, op, args, &self.env.session_id).await,
-            None => crate::memex::SCOPE.scope(scope, execute(st, op, args, "assistant", Some(&self.env.realm))).await,
+        // Revalidate immediately before dispatch, never across an approval
+        // wait. Console handoffs and secrets never carry delegated authority.
+        let area = if elsewhere.is_none() && !unsealed && op.secret.is_empty() && op.effect == Effect::Write {
+            match crate::authority::authorize(st, &self.env.session_id, &self.env.realm, op, &args).await {
+                Ok(area) => area,
+                Err(e) => return ToolOutput::err(format!("could not check delegated authority: {e:#}")),
+            }
+        } else {
+            None
+        };
+        let result = match (&elsewhere, area) {
+            (Some(i), _) => i.run(st, op, args, &self.env.session_id).await,
+            (None, Some(area)) => {
+                let actor = format!("session:{}", self.env.session_id);
+                let call = execute_for_caller(st, op, args, &actor, crate::realms::Caller::in_realm(&self.env.realm));
+                let call = crate::agent_ops::ACTOR.scope(actor.clone(), call);
+                crate::memex::SCOPE.scope(scope, crate::authority::AREA.scope(area, call)).await
+            }
+            (None, None) => crate::memex::SCOPE.scope(scope, execute(st, op, args, "assistant", Some(&self.env.realm))).await,
         };
         match result {
             Ok(mut v) => {
