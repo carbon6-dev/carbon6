@@ -190,6 +190,10 @@ async function check(browser, origin, phone, theme, engine) {
     assert.equal(await remoteTimeout.inputValue(), '10', 'older settings retain the bounded remote confirmation default');
     assert.equal(await remoteTimeout.getAttribute('min'), '1');
     assert.equal(await remoteTimeout.getAttribute('max'), '55');
+    const workerGrace = warmField('Worker reconnection grace period (seconds)');
+    assert.equal(await workerGrace.inputValue(), '180', 'older API shapes use the three-minute worker grace default');
+    assert.equal(await workerGrace.getAttribute('min'), '1');
+    assert.equal(await workerGrace.getAttribute('max'), '3600');
     const idleCompact = limits.getByRole('checkbox', { name: 'Compact while idle on me (experimental, off by default)', exact: true });
     const taskShift = limits.getByRole('checkbox', { name: 'Detect new tasks and offer a handover (experimental, off by default)', exact: true });
     assert.equal(await idleCompact.isChecked(), false, 'idle compaction is opt-in for older settings');
@@ -200,6 +204,7 @@ async function check(browser, origin, phone, theme, engine) {
     await warmField('Maximum keep-warm duration per wait (seconds)').fill('7200');
     await exclusions.fill('local,  expensive, ,');
     await remoteTimeout.fill('20');
+    await workerGrace.fill('75');
     await limits.getByRole('checkbox', { name: 'Keep large contexts warm during background work' }).uncheck();
     await limits.getByRole('button', { name: 'Save', exact: true }).click();
     await limits.getByText('Saved. Running sessions take up the new agent limits and context-economy settings.', { exact: true }).waitFor();
@@ -210,6 +215,7 @@ async function check(browser, origin, phone, theme, engine) {
     assert.equal(writes.at(-1).value.claude_code_trim_enabled, false, 'saving keep-warm preserves trim policy');
     assert.equal(writes.at(-1).value.claude_code_trim_at, 123456);
     assert.equal(writes.at(-1).value.remote_quiescence_timeout_seconds, 20);
+    assert.equal(writes.at(-1).value.liveness_worker_grace_seconds, 75);
     await idleCompact.check();
     await taskShift.check();
     const boundarySaved = page.waitForResponse(response => response.request().method() === 'PUT'
@@ -223,6 +229,7 @@ async function check(browser, origin, phone, theme, engine) {
     await navigateSection(page, 'agents', 'Agents');
     await page.waitForFunction(el => el.value === 'local, expensive', await exclusions.elementHandle());
     assert.equal(await remoteTimeout.inputValue(), '20', 'remote confirmation timeout survives a fresh owner');
+    assert.equal(await workerGrace.inputValue(), '75', 'custom worker reconnection grace survives a fresh owner');
     assert.equal(await idleCompact.isChecked(), true, 'idle compaction opt-in survives a fresh owner');
     assert.equal(await taskShift.isChecked(), true, 'task detection opt-in survives a fresh owner');
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'agent settings fit the viewport');
