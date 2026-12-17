@@ -1,5 +1,7 @@
 # Agents act like you
 
+[Delegated authority](authority.md) lets a signed-in user's sessions perform scoped actions without the fallback approvals described below.
+
 Status: decided with you (2026-11-04); being built.
 
 You asked an agent to "create a new Work in the Acme Robustness Project and capture these as TODOs in that new Work". It couldn't. Session agents had narrow tools: the `work` tool reaches only the session's own work, `doc` edits documents, `records_*` reads and writes records. Creating work elsewhere, creating a project, or adding to-dos to another work item had no tool. You can do all of these from the UI, and Ask can do them through the operation catalog. Session agents should be able to as well.

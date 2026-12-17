@@ -1,0 +1,21 @@
+# Delegated authority
+
+When you start a retained conversation or Ask while signed in, the head grants it authority by default. Its same-realm children inherit that grant, including remote tasks and template runs. The head follows stored parent links, not labels or claims in messages.
+
+Automation, intake, API tokens, unsigned requests and incognito sessions get no default. Incognito sessions cannot hold grants. The shared `commons` realm gets no default. This version has no other realm membership model.
+
+## Controls
+
+Use **Acts with your authority** in the session menu to grant or revoke. **Authority** lists grant history and recent actions. Turning off the default affects future starts. Turning off a realm suspends authority there, including existing grants. Turning it back on restores still-valid grants.
+
+The nearest applicable grant wins. Revocation, expiry or a narrower grant blocks fallback to wider inherited rights. A separately granted child is independent. Revoking does not undo an action already dispatched. Audit entries record authorization before dispatch, not proof of success.
+
+The signed-in user can call `authority.grants.list`, `authority.grants.grant`, `authority.grants.revoke` and `authority.audit.list`. Grant and revoke take `session_id`. A grant also accepts `includes_descendants` (default true), `expires_at` (epoch milliseconds) and `scopes` (`"all"` or a nonempty array of area names).
+
+Areas are `push`, `placement`, `decisions`, `projects` (contracts and principles), `work` (work and project edits), `settings`, `topologies`, `connections` and `tasks`. Only listed operations qualify. Secrets, irreversible erasure and grant management stay with you. Settings and connection changes are restricted to non-secret operations. Authority is not an OS sandbox or a way to cross realms.
+
+## Decisions and messages
+
+Ordinary child questions go to the nearest authorized ancestor first. It can answer with `decision_answer` or return the card to you with `decision_escalate` and a reason. If it loses authority or misses the response window (15 minutes by default), the head returns the card to you. Without an eligible ancestor, or for protected approvals and forms, you get the card directly. Reopening a delegated answer lets you give a new ruling; it cannot reverse external effects.
+
+Task and SendMessage labels tell the child which grant the parent held at dispatch. They do not change human provenance or authorize a later operation. The head checks the current grant on each call.

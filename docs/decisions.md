@@ -1,5 +1,7 @@
 # Decision cards
 
+See [delegated authority](authority.md) for parent-first routing, escalation and reopening an agent's answer.
+
 Decision cards separate a user's **ruling** from clearing an obsolete request.
 Old cards without structured presentation remain readable and keep their existing
 actions. The action-bearing option labels and application context are authoritative;
