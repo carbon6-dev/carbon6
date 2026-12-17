@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 const WINDOW: usize = 20;
+// Not part of any executable, verb or script label.
+const JOIN: &str = " -> ";
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct History(BTreeMap<String, VecDeque<u64>>);
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Basis {
+    pub(super) class: String,
     pub(super) budget_ms: u64,
     pub(super) p95_ms: Option<u64>,
     pub(super) samples: usize,
@@ -18,18 +21,39 @@ pub(super) struct Basis {
 
 impl History {
     pub(super) fn record(&mut self, class: &str, duration_ms: u64) {
+        // Preserve the legacy first-program history as well as the exact chain.
+        if let Some((first, _)) = class.split_once(JOIN) {
+            self.push(first, duration_ms);
+        }
+        self.push(class, duration_ms);
+    }
+
+    fn push(&mut self, class: &str, duration_ms: u64) {
         let durations = self.0.entry(class.to_owned()).or_default();
         durations.push_back(duration_ms);
         durations.drain(..durations.len().saturating_sub(WINDOW));
     }
 
     pub(super) fn budget(&self, class: &str, minimum_ms: u64) -> Basis {
+        let mut best = self.basis(class, minimum_ms);
+        if class.contains(JOIN) {
+            for step in class.split(JOIN) {
+                let candidate = self.basis(step, minimum_ms);
+                if candidate.p95_ms > best.p95_ms {
+                    best = candidate;
+                }
+            }
+        }
+        best
+    }
+
+    fn basis(&self, class: &str, minimum_ms: u64) -> Basis {
         let mut durations: Vec<u64> = self.0.get(class).into_iter().flatten().rev().take(WINDOW).copied().collect();
         durations.sort_unstable();
         let samples = durations.len();
         let p95_ms = (samples != 0).then(|| durations[(95 * samples).div_ceil(100) - 1]);
         let budget_ms = p95_ms.map_or(minimum_ms, |p95| minimum_ms.max(p95.saturating_mul(2)));
-        Basis { budget_ms, p95_ms, samples }
+        Basis { class: class.into(), budget_ms, p95_ms, samples }
     }
 }
 
@@ -37,119 +61,123 @@ impl History {
 /// shell script basename. Paths, other arguments and environment values do not
 /// enter the key; shell setup commands do not become the executable.
 pub(super) fn command_class(command: &str) -> String {
-    let mut command = command.to_owned();
-    'scripts: for _ in 0..16 {
-        let Some((words, remaining)) = shell_words(&command) else { break };
-        let mut argv = words.as_slice();
-        loop {
-            while argv.first().is_some_and(|arg| assignment(&arg.text)) {
-                argv = &argv[1..];
+    classify(command, 16)
+}
+
+fn classify(mut command: &str, depth: usize) -> String {
+    if depth == 0 {
+        return "shell".into();
+    }
+    let mut classes = Vec::new();
+    loop {
+        let Some((words, remaining)) = shell_words(command) else {
+            classes.push("shell".into());
+            break;
+        };
+        let standalone = classes.is_empty() && remaining.is_none();
+        let class = step_class(&words, standalone, depth);
+        if !class.is_empty() {
+            classes.push(class);
+        }
+        let Some(rest) = remaining else { break };
+        command = rest;
+    }
+    if classes.is_empty() { "shell".into() } else { classes.join(JOIN) }
+}
+
+fn step_class(mut argv: &[Word], standalone: bool, depth: usize) -> String {
+    loop {
+        while argv.first().is_some_and(|arg| assignment(&arg.text)) {
+            argv = &argv[1..];
+        }
+        let Some((exe, rest)) = argv.split_first() else { return String::new() };
+        let Some(name) = exe.literal().and_then(|s| s.rsplit('/').next()).filter(|s| label(s)) else { return "shell".into() };
+        let literal = |i: usize| rest.get(i).and_then(Word::literal);
+        match name {
+            "cd" | "umask" | "export" | "source" | "." => {
+                return if standalone { name.into() } else { String::new() };
             }
-            let Some((exe, rest)) = argv.split_first() else {
-                if let Some(remaining) = remaining {
-                    command = remaining.to_owned();
-                    continue 'scripts;
+            "set" if literal(0).is_some_and(|arg| arg.starts_with('-')) => {
+                return if standalone { name.into() } else { String::new() };
+            }
+            "direnv" if literal(0) == Some("exec") && rest.len() > 2 => argv = &rest[2..],
+            "env" => {
+                let Some(rest) = after_options(rest, &["-i", "--ignore-environment"], &["-u", "--unset", "-C", "--chdir"]) else {
+                    return name.into();
+                };
+                if rest.is_empty() {
+                    return name.into();
                 }
-                break 'scripts;
-            };
-            let Some(name) = exe.literal().and_then(|s| s.rsplit('/').next()).filter(|s| label(s)) else { break 'scripts };
-            let literal = |i: usize| rest.get(i).and_then(Word::literal);
-            match name {
-                "cd" | "umask" | "export" | "source" | "." => {
-                    let Some(remaining) = remaining else { return name.into() };
-                    command = remaining.to_owned();
-                    continue 'scripts;
+                argv = rest;
+            }
+            "flock" => {
+                let Some(rest) = after_options(
+                    rest,
+                    &[
+                        "-s",
+                        "--shared",
+                        "-x",
+                        "--exclusive",
+                        "-u",
+                        "--unlock",
+                        "-n",
+                        "--nonblock",
+                        "-o",
+                        "--close",
+                        "-F",
+                        "--no-fork",
+                        "--verbose",
+                        "--fcntl",
+                    ],
+                    &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code", "--start", "--length"],
+                ) else {
+                    return name.into();
+                };
+                let Some((_, rest)) = rest.split_first() else { return name.into() };
+                if let [flag, script] = rest
+                    && matches!(flag.literal(), Some("-c" | "--command"))
+                    && let Some(script) = script.literal()
+                {
+                    return classify(script, depth - 1);
                 }
-                "set" if literal(0).is_some_and(|arg| arg.starts_with('-')) => {
-                    let Some(remaining) = remaining else { return name.into() };
-                    command = remaining.to_owned();
-                    continue 'scripts;
+                if rest.is_empty() || rest[0].text.starts_with('-') {
+                    return name.into();
                 }
-                "direnv" if literal(0) == Some("exec") && rest.len() > 2 => argv = &rest[2..],
-                "env" => {
-                    let Some(rest) = after_options(rest, &["-i", "--ignore-environment"], &["-u", "--unset", "-C", "--chdir"]) else {
-                        return name.into();
-                    };
-                    if rest.is_empty() {
-                        return name.into();
-                    }
-                    argv = rest;
-                }
-                "flock" => {
-                    let Some(rest) = after_options(
-                        rest,
-                        &[
-                            "-s",
-                            "--shared",
-                            "-x",
-                            "--exclusive",
-                            "-u",
-                            "--unlock",
-                            "-n",
-                            "--nonblock",
-                            "-o",
-                            "--close",
-                            "-F",
-                            "--no-fork",
-                            "--verbose",
-                            "--fcntl",
-                        ],
-                        &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code", "--start", "--length"],
-                    ) else {
-                        return name.into();
-                    };
-                    let Some((_, rest)) = rest.split_first() else { return name.into() };
-                    if let [flag, script] = rest
-                        && matches!(flag.literal(), Some("-c" | "--command"))
-                        && let Some(script) = script.literal()
-                    {
-                        command = script.to_owned();
-                        continue 'scripts;
-                    }
-                    if rest.is_empty() || rest[0].text.starts_with('-') {
-                        return name.into();
-                    }
-                    argv = rest;
-                }
-                "bash" | "sh" if matches!(literal(0), Some("-lc" | "-cl" | "-c")) => {
-                    let Some(script) = literal(1) else { return name.into() };
-                    command = script.to_owned();
-                    continue 'scripts;
-                }
-                "bash" | "sh" => {
-                    let script =
-                        after_options(rest, &["--noprofile", "--norc", "-e", "-u", "-x", "-v", "-E", "-T", "-f", "-n"], &["-o", "-O"])
-                            .and_then(|args| args.first())
-                            .and_then(Word::literal)
-                            .and_then(|script| script.rsplit('/').next())
-                            .filter(|script| label(script));
-                    return script.map_or_else(|| name.into(), |script| format!("{name} {script}"));
-                }
-                _ => {
-                    let verb = rest.iter().find(|arg| !arg.text.starts_with(['-', '+'])).and_then(Word::literal);
-                    return match (name, verb) {
-                        (
-                            "cargo",
-                            Some(
-                                verb @ ("build" | "check" | "clippy" | "test" | "nextest" | "run" | "bench" | "fmt" | "doc" | "rustc"
-                                | "install"),
-                            ),
-                        )
-                        | (
-                            "git",
-                            Some(
-                                verb @ ("clone" | "fetch" | "push" | "pull" | "status" | "diff" | "log" | "checkout" | "switch" | "rebase"),
-                            ),
-                        )
-                        | ("npm" | "pnpm" | "yarn", Some(verb @ ("install" | "ci" | "build" | "test" | "run" | "exec")))
-                        | ("docker" | "podman", Some(verb @ ("build" | "pull" | "push" | "run" | "compose"))) => format!("{name} {verb}"),
-                        _ => name.into(),
-                    };
-                }
+                argv = rest;
+            }
+            "bash" | "sh" if matches!(literal(0), Some("-lc" | "-cl" | "-c")) => {
+                let Some(script) = literal(1) else { return name.into() };
+                return classify(script, depth - 1);
+            }
+            "bash" | "sh" => {
+                let script = after_options(rest, &["--noprofile", "--norc", "-e", "-u", "-x", "-v", "-E", "-T", "-f", "-n"], &["-o", "-O"])
+                    .and_then(|args| args.first())
+                    .and_then(Word::literal)
+                    .and_then(|script| script.rsplit('/').next())
+                    .filter(|script| label(script));
+                return script.map_or_else(|| name.into(), |script| format!("{name} {script}"));
+            }
+            _ => {
+                let verb = rest.iter().find(|arg| !arg.text.starts_with(['-', '+'])).and_then(Word::literal);
+                return match (name, verb) {
+                    (
+                        "cargo",
+                        Some(
+                            verb @ ("build" | "check" | "clippy" | "test" | "nextest" | "run" | "bench" | "fmt" | "doc" | "rustc"
+                            | "install"),
+                        ),
+                    )
+                    | (
+                        "git",
+                        Some(verb @ ("clone" | "fetch" | "push" | "pull" | "status" | "diff" | "log" | "checkout" | "switch" | "rebase")),
+                    )
+                    | ("npm" | "pnpm" | "yarn", Some(verb @ ("install" | "ci" | "build" | "test" | "run" | "exec")))
+                    | ("docker" | "podman", Some(verb @ ("build" | "pull" | "push" | "run" | "compose"))) => format!("{name} {verb}"),
+                    _ => name.into(),
+                };
             }
         }
     }
-    "shell".into()
 }
 
 fn label(name: &str) -> bool {
@@ -218,6 +246,7 @@ fn shell_words(input: &str) -> Option<(Vec<Word>, Option<&str>)> {
     let mut started = false;
     let mut quote = None;
     let mut remaining = None;
+    let mut redirect = None;
     let mut chars = input.char_indices().peekable();
     while let Some((offset, c)) = chars.next() {
         if c == '\0' {
@@ -253,9 +282,10 @@ fn shell_words(input: &str) -> Option<(Vec<Word>, Option<&str>)> {
                     started = false;
                 }
             }
-            '#' if quote.is_none() && !started && !args.is_empty() => break,
             '#' if quote.is_none() && !started => {
-                chars.by_ref().take_while(|&(_, c)| c != '\n').for_each(drop);
+                while chars.peek().is_some_and(|&(_, c)| c != '\n') {
+                    chars.next();
+                }
             }
             '\n' if quote.is_none() && !started && args.is_empty() => {}
             '\n' | ';' if quote.is_none() => {
@@ -267,7 +297,19 @@ fn shell_words(input: &str) -> Option<(Vec<Word>, Option<&str>)> {
                 remaining = Some(&input[offset + 2..]);
                 break;
             }
-            '|' | '&' | '<' | '>' | '(' | ')' if quote.is_none() => break,
+            // Don't parse here-doc contents as commands.
+            '<' if quote.is_none() && chars.peek().is_some_and(|&(_, c)| c == '<') => break,
+            // Keep scanning for separators after redirection, but don't
+            // classify the path as an argument. In particular, >& isn't a job.
+            '>' | '<' if quote.is_none() => {
+                if started {
+                    args.push(std::mem::take(&mut word));
+                    started = false;
+                }
+                redirect.get_or_insert(args.len());
+                chars.next_if(|&(_, c)| c == '&');
+            }
+            '|' | '&' | '(' | ')' if quote.is_none() => break,
             '`' => return None,
             '$' if chars.peek().is_some_and(|&(_, c)| c == '{') => {
                 // Accept simple ${NAME}, not shell parameter operators that
@@ -298,6 +340,9 @@ fn shell_words(input: &str) -> Option<(Vec<Word>, Option<&str>)> {
     }
     if started {
         args.push(word);
+    }
+    if let Some(len) = redirect {
+        args.truncate(len);
     }
     Some((args, remaining))
 }
@@ -344,8 +389,10 @@ mod tests {
             ("cd /tmp/work && bash -eu /tmp/run-check.sh --private-arg", "bash run-check.sh"),
             ("sh '/tmp/check file.sh'", "sh"),
             ("bash \"$SCRIPT\"", "bash"),
-            ("cd /tmp/work && cat status.log; bash /tmp/check.sh", "cat"),
-            ("cd /tmp/work && false; cargo test", "false"),
+            ("cd /tmp/work && cat status.log; bash /tmp/check.sh", "cat -> bash check.sh"),
+            ("cd /tmp/work && false; cargo test", "false -> cargo test"),
+            ("bash -lc 'git status; env cargo test' && echo done", "git status -> cargo test -> echo"),
+            ("cat < input # ignore; cargo build\ncargo check", "cat -> cargo check"),
             ("cd /tmp/work || cargo test", "cd"),
             ("cd /tmp/work | cargo test", "cd"),
             ("cd /tmp/work & cargo test", "cd"),
@@ -366,6 +413,42 @@ mod tests {
         assert_eq!(command_class(command), "bash c6-integration-watch.sh");
         let wrapped = format!("bash -lc '{}'", command);
         assert_eq!(command_class(&wrapped), "bash c6-integration-watch.sh");
+    }
+
+    #[test]
+    fn chain_uses_watch_history_even_after_redirects_and_fast_steps() {
+        let command = "cd W && git commit -m 'fix; a && b' > log; bash push.sh >> log 2>&1; \
+                       bash c6-integration-watch.sh \"$sha\" > watch.log; echo done";
+        let chain = command_class(command);
+        assert_eq!(chain, "git -> bash push.sh -> bash c6-integration-watch.sh -> echo");
+        let mut history = History::default();
+        history.record("git", 9_000);
+        history.record("bash c6-integration-watch.sh", 2_400_000);
+        let basis = history.budget(&chain, 600_000);
+        assert_eq!(basis.class, "bash c6-integration-watch.sh");
+        assert_eq!(basis.budget_ms, 4_800_000);
+    }
+
+    #[test]
+    fn fast_chain_keeps_floor_and_completion_updates_first_and_chain_keys() {
+        let chain = command_class("env MODE=ci git status && cd W\nflock lock cargo fmt; echo done");
+        assert_eq!(chain, "git status -> cargo fmt -> echo");
+        let mut history = History::default();
+        history.record("git status", 500);
+        history.record("cargo fmt", 1_000);
+        assert_eq!(history.budget(&chain, 600_000).budget_ms, 600_000);
+        history.record(&chain, 400_000);
+        assert_eq!(history.basis("git status", 0).samples, 2);
+        assert_eq!(history.basis(&chain, 0).samples, 1);
+        // Age the long completion out of the first step's window only.
+        for _ in 0..WINDOW {
+            history.record("git status", 500);
+        }
+        let basis = history.budget(&chain, 600_000);
+        assert_eq!(basis.class, chain);
+        assert_eq!(basis.budget_ms, 800_000);
+        history.record("cargo fmt", 500_000);
+        assert_eq!(history.budget(&chain, 600_000).budget_ms, 1_000_000);
     }
 
     #[test]

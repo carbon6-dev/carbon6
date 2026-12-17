@@ -254,11 +254,15 @@ worker-link fields; upgrade workers for background-process tree coverage.
 3. **Wait budgets.** A counted local shell wait gets the larger of the realm's
    minimum budget and twice the nearest-rank p95 of the last 20 completed local
    tasks of the same command class on this worker. Without history it gets the
-   minimum. Common launch wrappers and leading environment assignments don't
-   enter the class. Expiry produces a `budget` incident with elapsed time,
-   budget, sample count, p95 (if known), and the available tree. This doesn't
-   stop the task. Repeated budget wakes are spaced by at least twice the base
-   budget and require an active wait.
+   minimum. For steps separated by `;`, `&&`, or newlines, the wait gets the
+   largest budget among the individual steps and the ordered chain. One
+   completion is enough for history. The worker records the whole duration
+   under both the first program's class and the chain key. It skips shell
+   setup, common launch wrappers and leading assignments, and stops at `||`,
+   pipes or background `&`. Expiry produces a `budget` incident with elapsed
+   time, classes, selected history key, budget, sample count, p95 (if known),
+   and the available tree. This doesn't stop the task. Repeated budget wakes
+   are spaced by at least twice the base budget and require an active wait.
 
 The waking notices `session.liveness_orphan`, `session.liveness_hung`, and
 `session.liveness_budget` are editable. An orphan wakes its owner; a hang or

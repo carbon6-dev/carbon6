@@ -351,13 +351,14 @@ impl Monitor {
                 && wait.elapsed_ms >= budget.next_ms
             {
                 let reason = format!(
-                    "Elapsed wait: {} ms; deadline budget: {} ms. Command class: {}; base budget: {} ms; history: {} completions; p95: {}.",
+                    "Elapsed wait: {} ms; deadline budget: {} ms. Command class: {}; base budget: {} ms; history: {} completions; p95: {}. History key: {}.",
                     wait.elapsed_ms,
                     budget.next_ms,
                     command_class(&target.command),
                     budget.basis.budget_ms,
                     budget.basis.samples,
-                    budget.basis.p95_ms.map_or("unavailable".into(), |ms| format!("{ms} ms"))
+                    budget.basis.p95_ms.map_or("unavailable".into(), |ms| format!("{ms} ms")),
+                    budget.basis.class
                 );
                 let text = task_evidence(target, &observed, &reason);
                 track.budget = Some(Episode { wait_registration: wait.id.clone(), ..Episode::new("budget", now, redact(&key.0, &text)) });
