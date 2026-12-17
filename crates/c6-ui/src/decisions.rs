@@ -864,6 +864,10 @@ pub(crate) fn DecisionCard(
         let mut fields = serde_json::Map::new();
         for (f, v) in values.get_value() {
             let text = v.get_untracked();
+            if f.required && text.trim().is_empty() {
+                error.set(Some(format!("Please fill in {}.", if f.label.is_empty() { f.name } else { f.label })));
+                return;
+            }
             if !text.trim().is_empty() {
                 fields.insert(f.name.clone(), json!(text));
             }
@@ -938,6 +942,8 @@ pub(crate) fn DecisionCard(
         _ => "border-zinc-200 dark:border-zinc-800",
     };
     let has_form = !d.form.is_empty();
+    let free_text = !has_form && d.options.is_empty();
+    let delegated = d.state == "answered" && d.answer.as_ref().is_some_and(|a| a["_delegate"].is_string());
     let deadline = d.deadline.filter(|_| open).map(|t| {
         let left = t - now_ms();
         let default = d.default_answer.clone().map(|a| format!(" (then: {a})")).unwrap_or_else(|| " (then: no)".into());
@@ -1028,6 +1034,19 @@ pub(crate) fn DecisionCard(
                 <p class="text-xs text-muted">"Replaced by "<Go to={View::Decision { id: replacement }} class="underline">{format!("decision #{replacement}")}</Go></p>
             })}
             {answered.map(|a| view! { <p class="text-sm text-emerald-700 dark:text-emerald-400">{format!("Answered: {a}")}</p> })}
+            {delegated.then(|| view! {
+                <button class=BUTTON_QUIET disabled=move || busy.get() on:click=move |_| {
+                    busy.set(true);
+                    error.set(None);
+                    spawn_local(async move {
+                        match api::change_authority(crate::authority::Change::Reopen(id)).await {
+                            Ok(()) => { refresh.try_run(()); }
+                            Err(e) => { error.try_set(Some(e)); }
+                        };
+                        busy.try_set(false);
+                    });
+                }>"Reopen delegated decision"</button>
+            })}
             {(!has_closure && !d.note.is_empty()).then(|| view! { <p class="text-sm text-zinc-600 dark:text-zinc-400">{format!("Note: {}", d.note)}</p> })}
             {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
             {open.then(|| if d.kind == "task" {
@@ -1051,7 +1070,7 @@ pub(crate) fn DecisionCard(
                     };
                     view! { <label class="block space-y-1"><span class="text-xs text-muted">{label}</span>{input}</label> }
                 }).collect_view()}
-                <input class=format!("{INPUT} py-1 text-sm") placeholder="A note with your answer (optional)"
+                <input class=format!("{INPUT} py-1 text-sm") placeholder=if free_text { "Your answer" } else { "A note with your answer (optional)" }
                     prop:value=move || note.get() on:input=move |ev| note.set(event_target_value(&ev)) />
                 <div class="flex flex-wrap items-center gap-2">
                     {recommended.clone().map(|label| view! {
@@ -1069,7 +1088,7 @@ pub(crate) fn DecisionCard(
                         }
                     }).collect_view()}
                     {(d.options.is_empty()).then(|| view! {
-                        <button class=BUTTON disabled=move || busy.get() on:click=move |_| answer(None)>{if has_form { "Send" } else { "Settled" }}</button>
+                        <button class=BUTTON disabled=move || busy.get() || (note.get().trim().is_empty() && values.with_value(|vs| vs.iter().all(|(_, v)| v.get().trim().is_empty()))) on:click=move |_| answer(None)>"Send answer"</button>
                     })}
                     {(!cleanup && !d.waiting && d.kind != "task").then(|| view! {
                         <button class=BUTTON_QUIET disabled=move || busy.get() on:click=start title="A session that helps you settle it, with its context">"Work on it"</button>

@@ -7,6 +7,7 @@ mod api;
 mod aspects;
 mod assistant;
 mod auth;
+mod authority;
 mod backups;
 mod brief;
 mod calendar;
@@ -431,6 +432,7 @@ fn MobileMenu(#[prop(optional)] desktop: bool, #[prop(optional, into)] desktop_a
                         <Go to=View::Analytics class=MENU>"Analytics"</Go>
                         <Go to=View::Activity class=MENU>"Activity"</Go>
                         <Go to=View::Usage class=MENU>"Usage"</Go>
+                        <Go to=View::Authority class=MENU>"Delegated authority"</Go>
                         <Go to=View::Settings { note: None, section: String::new() } class=MENU>"Settings"</Go>
                     </div>
                 })}
@@ -465,6 +467,7 @@ fn MobileMenu(#[prop(optional)] desktop: bool, #[prop(optional, into)] desktop_a
                     <div class="flex items-center"><Go to=View::Activity class=MENU>"Activity"</Go><monitor::ActivityBadge /></div>
                     <Go to=View::Analytics class=MENU>"Analytics"</Go>
                     <Go to=View::Usage class=MENU>"Usage"</Go>
+                    <Go to=View::Authority class=MENU>"Delegated authority"</Go>
                     <Go to=View::Settings { note: None, section: String::new() } class=MENU>"Settings"</Go>
                 </div>
                 <button class=MENU on:click=move |_| ws.new_tile()>{crate::icons::icon(crate::icons::Icon::Plus, crate::icons::Size::S14)}" New tile"</button>

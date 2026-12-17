@@ -1859,7 +1859,35 @@ pub async fn edit_decision(id: i64, body: serde_json::Value) -> Result<c6_api::D
     send_json(Request::patch(&format!("/api/v1/decisions/{id}")), &body).await
 }
 
+pub fn authority_settings() -> LocalBoxFuture<'static, Result<crate::authority::Settings, String>> {
+    get_json(format!("/api/v1/settings/authority{}", in_realm('?')))
+}
+
+pub fn authority_grants(session: &str) -> LocalBoxFuture<'static, Result<crate::authority::Grants, String>> {
+    let query = if session.is_empty() { in_realm('?') } else { format!("?session_id={}{}", enc(session), in_realm('&')) };
+    get_json(format!("/api/v1/authority/grants{query}"))
+}
+
+pub fn authority_audit() -> LocalBoxFuture<'static, Result<crate::authority::Audit, String>> {
+    get_json(format!("/api/v1/authority/audit{}", in_realm('?')))
+}
+
+pub fn change_authority(change: crate::authority::Change) -> LocalBoxFuture<'static, Result<(), String>> {
+    use crate::authority::Change;
+    let post = |action: &str| Request::post(&format!("/api/v1/authority/{action}{}", in_realm('?')));
+    let request = match change {
+        Change::Save(settings) => Request::put(&format!("/api/v1/settings/authority{}", in_realm('?'))).json(&settings),
+        Change::Grant(session) => post("grants").json(&serde_json::json!({"session_id": session})),
+        Change::Revoke(session) => post("revoke").json(&serde_json::json!({"session_id": session})),
+        Change::Reopen(id) => post("reopen").json(&serde_json::json!({"id": id})),
+    };
+    Box::pin(async move { empty(request.map_err(|e| e.to_string())?.send().await).await })
+}
+
 pub async fn answer_decision(id: i64, a: c6_api::DecisionAnswer) -> Result<c6_api::Decision, String> {
+    if a.option.as_deref().is_none_or(|s| s.trim().is_empty()) && a.values.is_empty() && a.note.trim().is_empty() {
+        return Err("Enter an answer before sending.".into());
+    }
     let d = send_json(Request::post(&format!("/api/v1/decisions/{id}/answer")), &a).await;
     // An app you approve may have made a realm of its own.
     bump_realms();
