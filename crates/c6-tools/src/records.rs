@@ -199,9 +199,10 @@ records_tool!(
      \"new work in a project\" or \"add a to-do\") lists the operations that match, the first in full, with what each may do. \
      op and input run one: path parameters at the top of input, the body under \"body\" (describe: true shows one in full). Making \
      things is free, even inside the user's (new work in their project, a to-do on their work item). Changing or deleting what this \
-     session made is free. Changing the user's things asks them once per thing, deleting them asks each time: the call says so, \
-     nothing changes, and you get a message when they answer. Settings, sign-in, connections, workers, realms and approvals are the \
-     user's alone. Prefer work and doc for this session's own work and documents.",
+     session made is free. Changing the user's things normally asks once per thing; deleting asks each time. A current grant can \
+     allow covered changes, including placement and selected settings or connection updates, to run immediately in this realm. \
+     If the call asks for approval, nothing changed yet; wait for the answer. A grant does not authorize secrets, sign-in or \
+     changing grants. Prefer work and doc for this session's own work and documents.",
     json!({"type": "object", "properties": {
         "find": {"type": "string", "description": "Words for what you want to do"},
         "op": {"type": "string", "description": "An operation's name, e.g. projects.work"},

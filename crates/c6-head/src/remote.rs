@@ -17,10 +17,19 @@ use uuid::Uuid;
 use crate::store::{NewCommand, SessionRow};
 use crate::{HeadState, bad_request};
 
+/// A conservative snapshot for model attribution only. Never infer a grant
+/// from a task's text, or fail a delegation when the lookup is unavailable.
+pub(crate) async fn parent_grant(st: &HeadState, parent: &str, op: &str, child: &str) -> i64 {
+    let pool = st.store.pool();
+    let Ok(Some(grant)) = crate::authority::effective(pool, parent, "any").await else { return 0 };
+    if crate::authority::audit(pool, grant, parent, op, child).await.is_err() { 0 } else { grant }
+}
+
 /// `session.subagent_<what>` from the worker of `parent`, its parent.
 pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params: &Value) -> anyhow::Result<Value> {
     let s = |k: &str| params[k].as_str().unwrap_or_default().trim().to_owned();
     match what {
+        "authority" => Ok(json!({"parent_grant": parent_grant(st, &parent.id, "task.label", &s("to")).await})),
         "start" => {
             let (template, on, prompt, description, call_id) = (s("template"), s("on"), s("prompt"), s("description"), s("call_id"));
             if call_id.is_empty() || prompt.is_empty() {
@@ -55,7 +64,8 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
                 return Ok(json!({"unarchived": false, "note": null}));
             }
             let unarchived = crate::sessions::unarchive_to_continue(st, parent, &child).await?;
-            Ok(json!({"unarchived": unarchived, "note": unarchived.then_some(crate::sessions::UNARCHIVED_CONTINUE_NOTE)}))
+            Ok(json!({"unarchived": unarchived, "note": unarchived.then_some(crate::sessions::UNARCHIVED_CONTINUE_NOTE),
+                "parent_grant": parent_grant(st, &parent.id, "send_message.label", &child.id).await}))
         }
         "message" => {
             let child = own_child(st, parent, &s("to")).await?;
@@ -87,7 +97,12 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
             }
             let unarchived = crate::sessions::unarchive_to_continue(st, parent, &child).await?;
             st.store.add_remote_delegation(&id, &child.id, &parent.id, report_call).await?;
-            if let Err(e) = crate::sessions::send_input_as(st, &child.id, &req, id.clone(), &call_id, None, false).await {
+            let input = c6_proto::UserInput {
+                delegated_by: call_id.clone(),
+                parent_grant: Some(parent_grant(st, &parent.id, "send_message.label", &child.id).await),
+                ..Default::default()
+            };
+            if let Err(e) = crate::sessions::send_input_with(st, &child.id, &req, id.clone(), input, false).await {
                 st.store.delegation_reported(&id).await?;
                 return Err(e);
             }
@@ -312,7 +327,12 @@ fn private_message(
         command_id: id.into(),
         session_id: child.id.clone(),
         ownership_epoch: child.ownership_epoch as u64,
-        kind: Some(session_command::Kind::Input(c6_proto::UserInput { text, delegated_by: delegated_by.into(), ..Default::default() })),
+        kind: Some(session_command::Kind::Input(c6_proto::UserInput {
+            text,
+            delegated_by: delegated_by.into(),
+            parent_grant: Some(0),
+            ..Default::default()
+        })),
     };
     if !st.registry.send_incognito(child.worker_id.parse()?, vec![command]) {
         return Err(crate::conflict("the incognito subagent's worker is not available"));

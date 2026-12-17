@@ -1891,6 +1891,7 @@ impl SessionManager {
                     command: input.command,
                     wake: input.wake,
                     delegated_by: input.delegated_by,
+                    parent_grant: input.parent_grant,
                     from_session_id: input.from_session_id,
                     from_title: input.from_title,
                     hops: input.hops,
@@ -5619,6 +5620,12 @@ impl Actor {
                         }
                         let ssh = self.session_tools.ssh();
                         crate::commands::expand(cwd, ssh.as_deref(), &mut input).await;
+                        // The first linked Task is owned by the head's report
+                        // relay, not a local Delegate. Keep its raw text intact.
+                        if input.parent_grant.is_some() && input.delegated_by.is_empty() {
+                            let note = spec_prompt(&self.spec, "session.subagent", c6_agent::SUBAGENT_NOTE);
+                            input.prompt = format!("{note}\n\n---\n{}", input.model_text());
+                        }
                         // @paths name files here, not on an SSH target.
                         if ssh.is_none() {
                             crate::mentions::resolve(cwd, &mut input);

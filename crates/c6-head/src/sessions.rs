@@ -1500,6 +1500,10 @@ async fn insert(
     let labels = row.head_labels();
     let realm = row.realm.clone();
     let create_id = Uuid::now_v7().to_string();
+    let mut first = first;
+    if let (Some(input), Some(parent), Some(_)) = (&mut first, &row.parent_id, &row.parent_call_id) {
+        input.parent_grant = Some(if row.incognito { 0 } else { crate::remote::parent_grant(st, parent, "task.label", &row.id).await });
+    }
     let create = SessionCommand {
         command_id: create_id.clone(),
         session_id: session_id.clone(),
@@ -2119,7 +2123,7 @@ fn mentioned<'a>(
     })
 }
 
-async fn send_input_with(
+pub(crate) async fn send_input_with(
     st: &HeadState,
     session_id: &str,
     req: &api::SendMessage,

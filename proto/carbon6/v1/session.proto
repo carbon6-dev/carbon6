@@ -407,6 +407,9 @@ message UserMessage {
   // Worker-generated attachment notes occupy this many trailing entries.
   // Never accepted from UserInput or inferred from user-controlled file data.
   uint32 generated_attachment_count = 17;
+  // Task/SendMessage provenance at dispatch, never permission to act.
+  // Absent on other/legacy inputs; zero means no confirmed grant.
+  optional int64 parent_grant = 18;
 }
 
 enum TaskCardOrigin {
@@ -1040,6 +1043,8 @@ message UserInput {
   TaskCardOrigin task_card_origin = 17;
   // A new task: ask the worker to trim old tool output before its next safe call.
   bool trim_context = 19;
+  // Same snapshot as UserMessage.parent_grant for remote subagents.
+  optional int64 parent_grant = 20;
 }
 
 message Interrupt {

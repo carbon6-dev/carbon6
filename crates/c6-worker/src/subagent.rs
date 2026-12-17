@@ -728,6 +728,13 @@ impl Subagents for Runner {
         info!(parent = %p.session_id, child = %child_id, %description, "subagent started");
 
         let note = crate::session::spec_prompt(&p.spec, "session.subagent", c6_agent::SUBAGENT_NOTE);
+        // Local tasks bypass head input commands. Ask at dispatch rather than
+        // caching authority in a session spec that outlives grant changes.
+        let grant = if p.spec.incognito {
+            None
+        } else {
+            self.head("session.subagent_authority", serde_json::json!({"to": child_id})).await.ok().and_then(|v| v["parent_grant"].as_i64())
+        };
         // A named agent's instructions: its system prompt in carbon6's own
         // loop; on Claude Code (whose prompt is its own), ahead of the task.
         let instructions = match agent {
@@ -739,6 +746,7 @@ impl Subagents for Runner {
             text: prompt.to_owned(),
             prompt: format!("{instructions}{prompt}\n\n---\n{note}"),
             delegated_by: parent_call_id.to_owned(),
+            parent_grant: Some(grant.unwrap_or_default()),
             ..Default::default()
         };
         self.delegate(&child_id, &child, input, cancel).await
@@ -882,11 +890,11 @@ impl Subagents for Runner {
             }
             self.head("session.subagent_continue", serde_json::json!({"to": child_id})).await
         };
-        tokio::select! {
+        let authorization = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("subagent continuation cancelled".into()),
-            result = authorize => { result?; }
-        }
+            result = authorize => result?,
+        };
         let child = match p.manager.actor_for(child_id).await {
             Ok(Some(c)) => c,
             Ok(None) => return Err(format!("subagent {to} is no longer on this worker")),
@@ -896,6 +904,7 @@ impl Subagents for Runner {
             command_id: delegation_command_id(Some(background)),
             text: message.to_owned(),
             delegated_by: call_id.to_owned(),
+            parent_grant: Some(authorization["parent_grant"].as_i64().unwrap_or_default()),
             ..Default::default()
         };
         if p.manager.is_running(child_id) {

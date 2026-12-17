@@ -174,7 +174,7 @@ async fn classified_background_outcome(remote: bool, case: &str) {
     let env = Env::new().await;
     let (sa, sb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (alpha, stop_a) = env.worker("alpha", sa.path()).await;
-    let (_beta, stop_b) = env.worker("beta", sb.path()).await;
+    let (beta, stop_b) = env.worker("beta", sb.path()).await;
     let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     env.templates(json!([{
         "name": "outcome-worker", "workers": ["beta"], "cwd": there.path().canonicalize().unwrap(),
@@ -252,6 +252,21 @@ async fn classified_background_outcome(remote: bool, case: &str) {
     )
     .await;
     assert_eq!(task.exit_code != 0, case == "failure", "{task:?}\n{text}");
+    if case == "report" {
+        let journal = if remote { &beta.journal } else { &alpha.journal };
+        let events = journal.events_after(&child.id, 0, u32::MAX).await.unwrap();
+        for prompt in ["Plan widget work.", "Finish the widget work."] {
+            let message = events
+                .iter()
+                .find_map(|e| match &e.kind {
+                    Some(Kind::User(u)) if u.text == prompt => Some(u),
+                    _ => None,
+                })
+                .expect("Task and SendMessage retain raw text");
+            assert!(message.parent_grant.is_some());
+            assert!(!message.human_origin);
+        }
+    }
     if case == "failure" {
         assert!(text.contains("status=\"failed\""), "{text}");
     } else {

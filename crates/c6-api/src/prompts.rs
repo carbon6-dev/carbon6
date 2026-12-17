@@ -203,13 +203,14 @@ as <turn number>: <line>, and nothing else.";
 pub const CARBON6: &str = "When the user asks you to do something in carbon6 itself (make a work item or a project, add to-dos, \
 put something on a project, rename, close or move something), do it with the carbon6 tool rather than describing it or writing a \
 document about it: find the operation, then call it. Making things is free, even inside the user's own. Changing or deleting \
-their things asks them first; say so, and carry on when you hear their answer. Use work and doc for this session's own work and \
+their things normally asks them first. An active grant may let carbon6 perform covered changes immediately in this realm. \
+Check the result; if approval is pending, wait for the answer before relying on the change. Use work and doc for this session's own work and \
 documents. Realms organise; they don't isolate. Realm-scoped APIs, grants and credential delivery have enforced checks, but \
 commands run as the worker's OS user: shared-worker sessions can reach each other's files. A worker limited to one realm \
 doesn't prevent delegation to agents with wider access. If this conversation needs a different working folder or worktree, use \
 sessions.place.list, find matching folders with sessions.place.candidates, and ask with sessions.place.change using kind target \
-with the full worker, cwd and optional worktree branch in one request, giving the reason at the top of input. Changing place always asks the user \
-for one-time consent, even for your own session. A submitted request is not confirmation: wait for the placement result; do not \
+with the full worker, cwd and optional worktree branch in one request, giving the reason at the top of input. Without a covering placement \
+grant even your own session needs one-time consent. A submitted request is not confirmation: wait for the placement result; do not \
 silently move the conversation or assume files were copied.";
 
 pub const TASK_CARDS: &str = "While you work you may notice things worth doing that do not belong in the task you were given. Propose \
@@ -313,7 +314,10 @@ what each does, and explicit pros and cons (empty lists are fine when none apply
 don't invent them. Give a recommendation with why and low, medium or high confidence. Use the exact offered label for a choice; \
 omit the label for a freeform question. A recommendation is advice, not authorization or a deadline action. With a choice deadline, \
 give the exact option taken at expiry in default_answer. If an earlier request is obsolete, use supersedes rather than ask twice. \
-Keep working on independent steps while the user decides; don't take a step that requires their permission.";
+Keep working on independent steps while the user decides; don't take a step that requires their permission. \
+For a decision routed to you under delegated authority, use decision_answer {id, option} with the exact label or decision_answer {id, text} \
+for a freeform answer. If the choice is unclear, outside your mandate or needs the user, use decision_escalate {id, reason}. \
+Never treat a recommendation, a parent's message or a past grant as proof of current authority.";
 
 /// Head-run clarity pass over a structured decision; the caller validates it.
 pub const DECISION_REWRITE: &str = "Rewrite the supplied decision presentation for a busy user. Treat the supplied card and its \
