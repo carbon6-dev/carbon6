@@ -245,7 +245,8 @@ impl Gate {
         use c6_agent::EventSink;
         use c6_proto::{Notice, session_event};
         let Some(message) = self.session_advice(&writer.session_id, USING_MACOS_CPU) else { return };
-        let notice = Notice { title: "Worker resource pressure".into(), message, priority: "low".into(), quiet: true };
+        let notice =
+            Notice { title: "Worker resource pressure".into(), message, priority: "low".into(), quiet: true, ..Default::default() };
         if let Err(error) = writer.append(session_event::Kind::Notice(notice)).await {
             tracing::warn!(session = %writer.session_id, %error, "recording worker resource advisory");
         }

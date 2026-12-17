@@ -1010,6 +1010,7 @@ impl Runner {
                 .log
                 .append(session_event::Kind::Notice(c6_proto::Notice {
                     title: "unarchived to continue".into(),
+                    command_id: String::new(),
                     message: "unarchived to continue".into(),
                     priority: "low".into(),
                     quiet: true,

@@ -1609,6 +1609,7 @@ impl Store {
                     }
                 }
                 Some(Kind::Memory(m)) => crate::memory::apply(&mut tx, session_id, m).await?,
+                Some(Kind::Notice(n)) if n.quiet && !n.command_id.is_empty() => done.push(n.command_id.clone()),
                 Some(Kind::Usage(u)) => crate::usage::record(&mut tx, session_id, ev.seq, ev.ts_ms, u).await?,
                 Some(Kind::Approval(a)) => {
                     let delta = if a.state == "requested" { 1 } else { -1 };

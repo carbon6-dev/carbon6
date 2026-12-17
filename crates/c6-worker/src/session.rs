@@ -2066,6 +2066,7 @@ impl SessionManager {
             }
             Some(session_command::Kind::QuietNotice(mut notice)) => {
                 notice.quiet = true;
+                notice.command_id = cmd.command_id;
                 let actor = self.actor(&cmd.session_id).await.map_err(internal)?.ok_or("unknown session on this worker")?;
                 actor.send(ActorMsg::QuietNotice(notice)).map_err(|_| "session stopped before recording notice".into())
             }
@@ -2317,8 +2318,13 @@ impl SessionManager {
         // shown in the session.
         let mut next_seq = 2;
         if !setup_log.trim().is_empty() {
-            let notice =
-                Notice { title: "Worktree set up".into(), message: setup_log.trim_end().to_owned(), priority: "low".into(), quiet: true };
+            let notice = Notice {
+                title: "Worktree set up".into(),
+                message: setup_log.trim_end().to_owned(),
+                priority: "low".into(),
+                quiet: true,
+                ..Default::default()
+            };
             let ev = SessionEvent { seq: next_seq, ts_ms: c6_core::now_ms(), kind: Some(session_event::Kind::Notice(notice)) };
             self.journal.append(session_id, &ev).await.map_err(|e| format!("worker error: {e:#}"))?;
             next_seq += 1;
@@ -5870,6 +5876,7 @@ impl Actor {
                         let refresh = async {
                             self.writer.append(session_event::Kind::Notice(c6_proto::Notice {
                                 title: "Notice settings refreshed".into(),
+                                command_id: String::new(),
                                 message: serde_json::json!({
                                     "notice_quiet_seconds": limits.notice_quiet_seconds,
                                     "notice_max_wait_seconds": limits.notice_max_wait_seconds,
@@ -6127,13 +6134,19 @@ impl Actor {
                         info!(session = %self.writer.session_id, "subagent model set");
                     }
                     Some(ActorMsg::QuietNotice(notice)) => {
-                        if let Err(e) = self.writer.append(session_event::Kind::Notice(notice)).await {
+                        let result = async {
+                            if !self.writer.journal.is_applied(&notice.command_id).await? {
+                                self.writer.append(session_event::Kind::Notice(notice)).await?;
+                            }
+                            anyhow::Ok(())
+                        }.await;
+                        if let Err(e) = result {
                             error!(session = %self.writer.session_id, "recording a quiet notice: {e:#}");
                             return;
                         }
                     }
                     Some(ActorMsg::Notice(n)) => {
-                        let notice = c6_proto::Notice { title: n.title, message: n.message, priority: n.priority, quiet: false };
+                        let notice = c6_proto::Notice { title: n.title, message: n.message, priority: n.priority, quiet: false, ..Default::default() };
                         if let Err(e) = self.writer.append(session_event::Kind::Notice(notice)).await {
                             error!(session = %self.writer.session_id, "recording a notice: {e:#}");
                             return;
@@ -6310,6 +6323,7 @@ impl Actor {
                                 let focus = spec_prompt(&self.spec, "session.idle_compact", c6_agent::IDLE_COMPACT_PROMPT);
                                 if let Err(e) = self.writer.append(session_event::Kind::Notice(c6_proto::Notice {
                                     title: "Idle compaction attempted".into(), message: key.call_ms.to_string(),
+                                    command_id: String::new(),
                                     priority: "low".into(), quiet: true,
                                 })).await {
                                     error!(session = %self.writer.session_id, "claiming idle compaction: {e:#}");
@@ -6326,6 +6340,7 @@ impl Actor {
                             }
                             if let Err(e) = self.writer.append(session_event::Kind::Notice(c6_proto::Notice {
                                 title: "Cache maintenance attempted".into(), message: key.call_ms.to_string(),
+                                command_id: String::new(),
                                 priority: "low".into(), quiet: true,
                             })).await {
                                 error!(session = %self.writer.session_id, "claiming keep-warm request: {e:#}");
@@ -6368,6 +6383,7 @@ impl Actor {
                                     writer.append(session_event::Kind::Usage(usage)).await?;
                                     writer.append(session_event::Kind::Notice(c6_proto::Notice {
                                         title: "Kept the cache warm".into(), message: String::new(), priority: "low".into(), quiet: true,
+                                        command_id: String::new(),
                                     })).await?;
                                     Ok(CacheWarmAction::Recorded)
                                 })));
@@ -6926,6 +6942,7 @@ impl Actor {
             self.writer
                 .append(session_event::Kind::Notice(c6_proto::Notice {
                     title: crate::notice_guard::CONTINUED_TITLE.into(),
+                    command_id: String::new(),
                     message: serde_json::json!({
                         "notice_quiet_seconds": self.spec.notice_quiet_seconds,
                         "notice_max_wait_seconds": self.spec.notice_max_wait_seconds,
@@ -7263,6 +7280,7 @@ impl Actor {
                         self.writer
                             .append(session_event::Kind::Notice(c6_proto::Notice {
                                 title: crate::notice_guard::WORKSPACE_TREE_TITLE.into(),
+                                command_id: String::new(),
                                 message: tree,
                                 priority: "low".into(),
                                 quiet: true,
@@ -7293,6 +7311,7 @@ impl Actor {
             self.writer
                 .append(session_event::Kind::Notice(c6_proto::Notice {
                     title: format!("{} paused", self.started.title),
+                    command_id: String::new(),
                     message: if reason.starts_with("paused: spending limit") {
                         format!("{reason}. Continue with Deliver now or your next message; change the cap in Agents → Limits.")
                     } else {
@@ -8485,7 +8504,15 @@ impl Actor {
             });
         }
         self.session_tools.set_hooks(if self.runs_claude_code() { None } else { own_loop_hooks(&self.policies, &self.hooks) });
-        self.writer.append(session_event::Kind::Notice(c6_proto::Notice { title, message, priority: "low".into(), quiet: true })).await?;
+        self.writer
+            .append(session_event::Kind::Notice(c6_proto::Notice {
+                title,
+                message,
+                priority: "low".into(),
+                quiet: true,
+                ..Default::default()
+            }))
+            .await?;
         for message in errors {
             self.writer.append(session_event::Kind::Error(ErrorEvent { message })).await?;
         }
@@ -9075,6 +9102,7 @@ impl ClaudeTrim {
             Ok(Some((count, after))) => {
                 sink.append(session_event::Kind::Notice(c6_proto::Notice {
                     title: format!("Trimmed {count} old tool outputs from Claude Code's context"),
+                    command_id: String::new(),
                     message: format!(
                         "{}k → {}k tokens (estimated; full outputs remain in carbon6's log).",
                         self.tokens / 1000,
@@ -9173,6 +9201,7 @@ async fn maintain_claude_context(
             if changed {
                 sink.append(session_event::Kind::Notice(c6_proto::Notice {
                     title: "Claude Code started again".into(),
+                    command_id: String::new(),
                     message: "to apply carbon6's settings as they are now (its tools, guidance or hooks); the conversation continues."
                         .into(),
                     priority: "low".into(),
@@ -9390,6 +9419,7 @@ async fn claude_turn(
     if restarted && bin.is_some() {
         sink.append(session_event::Kind::Notice(c6_proto::Notice {
             title: "Claude Code started again".into(),
+            command_id: String::new(),
             message: "to apply carbon6's settings as they are now (its tools, guidance or hooks); the conversation continues.".into(),
             priority: "low".into(),
             quiet: true,
@@ -9540,6 +9570,7 @@ async fn claude_turn(
     if idle_input.is_some() && end.reason == Some(TurnEndReason::Completed) {
         sink.append(session_event::Kind::Notice(c6_proto::Notice {
             title: "Compacted while idle".into(),
+            command_id: String::new(),
             message: "Claude Code compacted its context (token sizes not reported). Rewind is available before this maintenance turn."
                 .into(),
             priority: "low".into(),

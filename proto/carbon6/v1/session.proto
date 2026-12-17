@@ -189,6 +189,9 @@ message Notice {
   // Shown in the transcript only, not sent as a notification (the
   // worker's own notes, such as Claude Code starting again).
   bool quiet = 4;
+  // A head-issued transcript-only notice acknowledges this command durably.
+  // Empty for worker-originated notices.
+  string command_id = 5;
 }
 
 // A tool call a policy holds for your approval, and what became of it.

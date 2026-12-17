@@ -266,8 +266,11 @@ proposal requires a new approval.
 When the agent asks to move **its own session** during a turn, Allow saves the
 exact request and source sequence on the decision until the next idle boundary.
 The decision shows that it is waiting, and workers with `quiet_notice_v1` also
-record a transcript notice without starting another turn. Waiting survives a
-head restart. New user input or another approved move supersedes it; archiving
+record a transcript notice without starting another turn. Its command ID is
+acknowledged atomically with the journaled notice, so it cannot block the idle
+boundary; replay does not duplicate the notice. Older workers still receive
+the decision result without this command. Waiting survives a head restart.
+New user input or another approved move supersedes it; archiving
 cancels it even if the session is reopened. At idle the head runs the normal
 placement checks again, including worker capabilities and the original source
 sequence. The worker still enforces child quiescence. A refusal is final.

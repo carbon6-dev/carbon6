@@ -2902,6 +2902,7 @@ mod notice_settings_tests {
         assert_eq!(json["notice_tokens_per_hour"], 0);
         assert_eq!(json["liveness_sweep_seconds"], 30);
         assert_eq!(json["liveness_worker_grace_seconds"], 180);
+        assert_eq!(json["placement_wait_seconds"], 1800);
         assert_eq!(json["liveness_model_silence_seconds"], 600);
         assert_eq!(json["liveness_tree_silence_seconds"], 1800);
         assert_eq!(json["liveness_process_sample_seconds"], 30);

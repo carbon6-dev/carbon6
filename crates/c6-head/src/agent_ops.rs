@@ -1314,6 +1314,7 @@ async fn decide_placement(st: &HeadState, d: &c6_api::Decision, allow: bool) -> 
                 command_id: id.clone(),
                 session_id: target.into(),
                 kind: Some(c6_proto::session_command::Kind::QuietNotice(c6_proto::Notice {
+                    command_id: id.clone(),
                     title: d.title.clone(),
                     message,
                     quiet: true,
@@ -1693,6 +1694,13 @@ mod tests {
             };
             let pending = approve().await;
             let until = pending.context["placement_until"].as_i64().unwrap();
+            assert!(pending.context["placement_result"].as_str().unwrap().contains("turn ends"));
+            let commands: i64 = sqlx::query_scalar("SELECT count(*) FROM commands WHERE session_id = ?")
+                .bind(session)
+                .fetch_one(&st.store.pool)
+                .await
+                .unwrap();
+            assert_eq!(commands, 0, "older workers retain the decision result without an unsupported quiet command");
             assert_eq!(until - pending.context["placement_consumed_at"].as_i64().unwrap(), 1_800_000);
             let read = |id| crate::decisions::get(st, id);
             let expected = match session {

@@ -880,7 +880,9 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     }
     let mut kinds: Vec<Kind> = notices
         .into_iter()
-        .map(|n| Kind::Notice(c6_proto::Notice { title: d.title.clone(), message: n, priority: "low".into(), quiet: true }))
+        .map(|n| {
+            Kind::Notice(c6_proto::Notice { title: d.title.clone(), message: n, priority: "low".into(), quiet: true, ..Default::default() })
+        })
         .collect();
     kinds.push(Kind::TurnEnded(c6_proto::TurnEnded { turn, reason: TurnEndReason::Completed as i32 }));
     append(st, &s.session_id, kinds).await?;

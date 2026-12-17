@@ -3760,7 +3760,7 @@ echo "$code" > "$C6_HELD_CODE""#
             }) && !events.iter().any(|event| matches!(&event.kind,
                 Some(session_event::Kind::Notice(note)) if note.quiet && note.title == "Cache maintenance attempted" && note.message == call_ms.to_string())) {
                 sink.append(session_event::Kind::Notice(c6_proto::Notice {
-                    title: "Cache maintenance attempted".into(), message: call_ms.to_string(), quiet: true,
+                    command_id: String::new(), title: "Cache maintenance attempted".into(), message: call_ms.to_string(), quiet: true,
                     priority: "low".into(),
                 })).await?;
             }
@@ -4145,6 +4145,7 @@ echo "$code" > "$C6_HELD_CODE""#
         warn!(%session, extra = %extra.join("; "), "Claude Code has what carbon6 did not allow");
         sink.append(session_event::Kind::Notice(c6_proto::Notice {
             title: "Claude Code has tools carbon6 did not allow".into(),
+            command_id: String::new(),
             message: format!(
                 "Besides {} and carbon6's tools, this Claude Code process has {}. carbon6 refuses their calls, but this Claude Code may not honour all of carbon6's launch flags.",
                 native.join(", "),
@@ -4188,6 +4189,7 @@ echo "$code" > "$C6_HELD_CODE""#
                 if !std::mem::replace(&mut self.old_send_now, true) {
                     sink.append(session_event::Kind::Notice(c6_proto::Notice {
                         title: "Send now stopped the turn".into(),
+                        command_id: String::new(),
                         message: "This Claude Code doesn't know Send now, so it may have taken it as Stop: the turn ended, and Claude Code's own background agents may have stopped with it. Your message starts the next turn. Update Claude Code (claude update) so Send now spares them.".into(),
                         priority: "low".into(),
                         quiet: true,
@@ -4509,6 +4511,7 @@ echo "$code" > "$C6_HELD_CODE""#
                         told(sink, texts, None).await?;
                         sink.append(session_event::Kind::Notice(c6_proto::Notice {
                             title: "Stopped before replying".into(),
+                            command_id: String::new(),
                             message: "Right after you stopped the agent, Claude Code started a turn by itself for this notice; carbon6 stopped it before the agent replied. The agent reads it with your next message.".into(),
                             priority: "low".into(),
                             quiet: true,

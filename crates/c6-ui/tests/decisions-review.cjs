@@ -218,6 +218,17 @@ async function check(browser, origin, viewport) {
       'unattributed-pressure fallback offers no deleting action');
     assert.equal(await card(401).getByRole('textbox', { name: /folder numbers/i }).count(), 0,
       'fallback does not request folder numbers (the ordinary answer comment remains available)');
+    const placementPending = 'The place change is approved and will be tried when this turn ends.';
+    cards.set(402, { ...base, id: 402, title: 'Move the synthetic session?', state: 'answered',
+      answer: { option: 'Allow' }, options: [{ label: 'Allow', does: 'Move the session at an idle boundary.' }],
+      context: { op: 'sessions.place.change', placement_until: 1800000, placement_result: placementPending } });
+    await page.goto(`${origin}/r/home/decisions/402`, { waitUntil: 'domcontentloaded' });
+    await card(402).getByText(placementPending, { exact: true }).waitFor();
+    const placementCompleted = 'Placement completed for the synthetic session.';
+    finish(402, { context: { op: 'sessions.place.change', placement_result: placementCompleted } });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await card(402).getByText(placementCompleted, { exact: true }).waitFor();
+    assert.equal(await card(402).getByText(placementPending, { exact: true }).count(), 0);
     assert.deepEqual(f.errors, []);
     console.log(`PASS decisions Review ${browser.browserType().name()} ${viewport.width}px`);
   } finally { await f?.context.close(); }

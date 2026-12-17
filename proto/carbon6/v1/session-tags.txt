@@ -491,3 +491,5 @@ carbon6.v1.ClaudeAuthReport 5 string credential_revision
 carbon6.v1.ChangePlace 9 bool stop_children
 carbon6.v1.Rewind 3 bool stop_children
 carbon6.v1.CreateSession 68 optional:string principles_policy_json
+carbon6.v1.SessionCommand 28 Notice quiet_notice
+carbon6.v1.Notice 5 string command_id

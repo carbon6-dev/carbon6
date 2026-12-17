@@ -364,11 +364,33 @@ async fn approved_self_placement_survives_head_restart_until_turn_end() {
         env.events(&id).await.into_iter().find(|e| matches!(&e.kind, EventKind::Notice { message, .. } if message.contains("turn ends")))
     })
     .await;
+    let notice_id = format!("placement-wait:{decision}");
+    let (notice_state, data): (String, Vec<u8>) =
+        sqlx::query_as("SELECT state, data FROM commands WHERE id = ?").bind(&notice_id).fetch_one(st.store.pool()).await.unwrap();
+    assert_eq!(notice_state, "done", "the journaled quiet notice must retire its command before the idle boundary");
+    let notice = c6_proto::decode_stored_command(&data).unwrap();
+    worker.sessions.handle(notice.clone()).await.unwrap();
     env.head.take().unwrap().shutdown().await.unwrap();
     env.head = Some(env.listeners.start(cfg(env.head_dir.path())).await);
     let st = &env.head.as_ref().unwrap().state;
     let pending = c6_head::decisions::get(st, decision).await.unwrap().unwrap();
     assert_eq!(pending.context["placement_until"], approved.context["placement_until"]);
+    worker.sessions.handle(notice).await.unwrap();
+    worker
+        .sessions
+        .handle(c6_proto::SessionCommand {
+            session_id: id.clone(),
+            command_id: "quiet-replay-barrier".into(),
+            kind: Some(c6_proto::session_command::Kind::QuietNotice(c6_proto::Notice {
+                message: "replay barrier".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    eventually("quiet replay barrier journaled", async || worker.journal.is_applied("quiet-replay-barrier").await.unwrap().then_some(()))
+        .await;
     env.mock.push(Reply::Text("noted".into()));
     gate.notify_one();
     let settled = eventually("approved move completed", async || {
@@ -380,6 +402,7 @@ async fn approved_self_placement_survives_head_restart_until_turn_end() {
     .await;
     assert!(settled.context["placement_result"].as_str().unwrap().contains("completed"), "{}", settled.context);
     let events = env.events(&id).await;
+    assert_eq!(events.iter().filter(|e| matches!(&e.kind, EventKind::Notice { message, .. } if message.contains("turn ends"))).count(), 1);
     assert_eq!(events.iter().filter(|e| matches!(e.kind, EventKind::PlaceChanged { .. })).count(), 1);
     assert_eq!(Path::new(&env.detail(&id).await.unwrap().session.cwd), cwd.as_path());
     stop.cancel();

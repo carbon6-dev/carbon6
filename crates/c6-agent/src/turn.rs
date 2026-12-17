@@ -307,7 +307,15 @@ impl Turn<'_> {
     }
 
     async fn context_notice(&self, title: &str, message: String) -> anyhow::Result<()> {
-        self.sink.append(session_event::Kind::Notice(Notice { title: title.into(), message, priority: "low".into(), quiet: true })).await?;
+        self.sink
+            .append(session_event::Kind::Notice(Notice {
+                title: title.into(),
+                message,
+                priority: "low".into(),
+                quiet: true,
+                ..Default::default()
+            }))
+            .await?;
         Ok(())
     }
 

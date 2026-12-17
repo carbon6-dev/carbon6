@@ -2345,6 +2345,7 @@ async fn write_event_in(tx: &mut sqlx::SqliteConnection, session_id: &str, event
         Some(session_event::Kind::PlaceChanged(p)) => Some(&p.command_id),
         Some(session_event::Kind::SubagentModelSet(m)) => Some(&m.command_id),
         Some(session_event::Kind::SubagentReported(r)) => Some(&r.command_id),
+        Some(session_event::Kind::Notice(n)) if n.quiet => Some(&n.command_id),
         _ => None,
     };
     if let Some(id) = command_id.filter(|id| !id.is_empty()) {
