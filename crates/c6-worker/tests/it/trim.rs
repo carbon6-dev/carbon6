@@ -26,8 +26,18 @@ async fn a_subagents_old_tool_output_is_trimmed_past_its_threshold() {
     let here = tempfile::tempdir().unwrap();
     // The model reports each request's real size. A 100,000-token window:
     // the subagent trims past half of it, before compaction (70%).
+    // Scope the inventory to what this fixture uses. An unrelated catalog
+    // expansion must not consume the window reserved for its tool outputs.
     env.mock.real_usage();
     let small: Value = env.post("connections", json!({"name": "small", "base_url": env.mock.base_url(), "context_window": 100000})).await;
+    let route = env
+        .http
+        .put(format!("{}/settings/routes", env.api))
+        .json(&json!([{"name":"trim fixture","connection":small["id"],"model":"m","tools":["task","bash"]}]))
+        .send()
+        .await
+        .unwrap();
+    assert!(route.status().is_success(), "{}", route.text().await.unwrap());
     let calls = 24;
     env.mock.push(Reply::ToolCalls(vec![("task".into(), json!({"description": "dig", "prompt": "DIG-TASK: list rows"}).to_string())]));
     for n in 0..calls {
@@ -36,11 +46,8 @@ async fn a_subagents_old_tool_output_is_trimmed_past_its_threshold() {
     env.mock.push(Reply::Text("Dug through it all.".into()));
     env.mock.push(Reply::Text("The subagent finished.".into()));
     let s: Session = serde_json::from_value(
-        env.post(
-            "sessions",
-            json!({"worker_id": env.wid, "cwd": here.path(), "connection_id": small["id"], "model": "m", "prompt": "start digging"}),
-        )
-        .await,
+        env.post("sessions", json!({"worker_id": env.wid, "cwd": here.path(), "connection_id": small["id"], "prompt": "start digging"}))
+            .await,
     )
     .unwrap();
     eventually("the subagent to report", async || {
@@ -49,7 +56,16 @@ async fn a_subagents_old_tool_output_is_trimmed_past_its_threshold() {
     .await;
     // The subagent's last request: what its conversation had become.
     let reqs = env.mock.requests();
-    let last = reqs.iter().rfind(|r| r.to_string().contains("DIG-TASK") && results(r).len() == calls).expect("the last request");
+    let mut inventory: Vec<_> = reqs[0]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+    inventory.sort_unstable();
+    assert_eq!(inventory, ["bash", "task"], "the trimming fixture has a bounded, explicit tool inventory");
+    let last = reqs.iter().rfind(|r| r.to_string().contains("DIG-TASK") && results(r).len() == calls).unwrap_or_else(|| {
+        panic!(
+            "the last request: max tool results={}, compaction requests={}",
+            reqs.iter().map(|r| results(r).len()).max().unwrap_or_default(),
+            reqs.iter().filter(|r| r.to_string().contains("will be replaced by a summary")).count()
+        );
+    });
     let outs = results(last);
     let stubbed: Vec<usize> = (0..calls).filter(|&n| outs[n].contains("Earlier output of bash")).collect();
     assert!(!stubbed.is_empty(), "past the threshold, old outputs are trimmed: {}", &outs[6][..80.min(outs[6].len())]);
