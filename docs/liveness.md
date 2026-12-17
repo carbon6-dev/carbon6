@@ -265,7 +265,8 @@ worker-link fields; upgrade workers for background-process tree coverage.
 
    For CI watches and long builds, set `expected_seconds` on the background
    shell launch (applies to each wait on that task) or on `wait_for` (just
-   that wait). The larger declaration, capped by `background_progress.max_expected_seconds`,
+   that wait). The larger declaration, capped by `background_progress.max_expected_seconds`
+   (at most six hours; a realm may lower it),
    can raise but never shorten the history-based budget. For example, use
    `expected_seconds: 2400` and `timeout: 3600` for a 40-minute CI watch.
    The declaration does not change the timeout or suppress hang detection.

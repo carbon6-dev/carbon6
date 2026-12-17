@@ -1761,6 +1761,17 @@ mod tests {
         }
         bg.sink.configure(crate::subscriptions::ProgressSettings { max_expected_seconds: 5000, ..Default::default() });
         assert_eq!(bg.process_waits()[0].expected_seconds, Some(5000));
+        bg.sink.configure(crate::subscriptions::ProgressSettings { max_expected_seconds: u64::MAX, ..Default::default() });
+        assert_eq!(bg.process_waits()[0].expected_seconds, Some(21600), "configuration cannot widen the six-hour declaration cap");
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("2400"), json!(null)] {
+            let wait = json!({"task":"bg1", "until":"finished", "timeout":3600, "expected_seconds":invalid});
+            assert!(crate::WaitFor::default().call(&ctx, wait).await.is_error);
+            let launch = json!({"command":"exit 99", "run_in_background":true, "expected_seconds":invalid});
+            // Explicit null means no declaration for the optional launch field.
+            if !invalid.is_null() {
+                assert!(crate::bash::Bash.call(&ctx, launch).await.is_error);
+            }
+        }
     }
 
     #[test]
@@ -2262,17 +2273,22 @@ mod tests {
             bg.set_shell_owner(owner.clone());
             // Bound the gate too, in case a registration regression bypasses
             // the test owner's cleanup callback entirely.
-            bg.spawn(
+            bg.spawn_expected(
                 "printf before; n=0; while [ ! -e release ]; do n=$((n + 1)); [ \"$n\" -lt 1000 ] || exit 99; sleep 0.01; done; printf after; printf error >&2; exit 7",
                 dir.path(),
                 true,
                 &CancellationToken::new(),
+                Some(2400),
             )
             .await
             .unwrap()
         });
         let meta: HeldMeta = serde_json::from_slice(&std::fs::read(held.join(&id).join("meta.json")).unwrap()).unwrap();
         assert!(meta.pgid > 0);
+        assert_eq!(meta.expected_seconds, Some(2400));
+        let mut legacy = serde_json::to_value(&meta).unwrap();
+        legacy.as_object_mut().unwrap().remove("expected_seconds");
+        assert_eq!(serde_json::from_value::<HeldMeta>(legacy).unwrap().expected_seconds, None);
         assert_eq!(owner.reserved.lock().unwrap().as_slice(), std::slice::from_ref(&id));
         assert_eq!(*owner.launched.lock().unwrap(), [(id.clone(), Some(meta.pgid))]);
         assert!(owner.abandoned.lock().unwrap().is_empty());
@@ -2286,6 +2302,7 @@ mod tests {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             bg.set_sink(Some(tx));
             assert!(bg.adopt(&id));
+            assert_eq!(bg.get(&id).unwrap().expected_seconds, Some(2400), "restart retains the declared duration");
             assert_eq!(bg.subscription_target(&id).unwrap(), id, "adoption restores the observer without a duplicate lifecycle start");
             assert!(bg.snapshot(&id).unwrap().running);
             std::fs::write(dir.path().join("release"), "").unwrap();

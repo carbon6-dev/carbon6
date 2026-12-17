@@ -148,6 +148,7 @@ impl Subscriptions {
     pub fn configure(&self, mut settings: ProgressSettings) {
         // A user-supplied duration must not overflow an Instant on a worker.
         settings.stall_seconds = settings.stall_seconds.min(365 * 86400);
+        settings.max_expected_seconds = settings.max_expected_seconds.min(6 * 60 * 60);
         *self.settings.lock().unwrap() = settings;
         for task in self.state.lock().unwrap().tasks.values() {
             task.changed.notify_one();
