@@ -657,7 +657,12 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
         return crate::decisions::delegated(st, session, op.name, &args).await;
     }
     if let Some(area) = crate::authority::authorize(st, session, realm, op, &args).await? {
-        return crate::authority::AREA.scope(area, run(st, op, args, realm, root)).await;
+        // Unlike an unrestricted console caller, even a root-realm grant
+        // stays in its own realm. Preserve the actual child as actor.
+        let actor = format!("session:{session}");
+        let caller = crate::realms::Caller::in_realm(realm);
+        let dispatch = crate::assistant::execute_for_caller(st, op, args, &actor, caller);
+        return crate::authority::AREA.scope(area, ACTOR.scope(actor.clone(), dispatch)).await;
     }
     let mut class = class_of(op, &args);
     if class == Class::Never {
