@@ -1331,18 +1331,25 @@ impl Store {
 
     async fn set_archived_at(&self, id: &str, archived: bool, now_ms: i64) -> anyhow::Result<bool> {
         // With its side chats and subagents, all the way down.
-        let r = sqlx::query(concat!(same_realm_tree_sql!(),
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let targets: Vec<String> = sqlx::query_scalar(concat!(same_realm_tree_sql!(),
             "UPDATE sessions SET archived = ?, archived_at_ms = CASE WHEN ? = 0 THEN NULL WHEN archived = 0 THEN ? ELSE COALESCE(archived_at_ms, ?) END \
-             WHERE id IN (SELECT id FROM tree)",
+             WHERE id IN (SELECT id FROM tree) RETURNING id",
         ))
         .bind(id)
         .bind(archived as i64)
         .bind(archived as i64)
         .bind(now_ms)
         .bind(now_ms)
-        .execute(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(r.rows_affected() > 0)
+        if archived {
+            for target in &targets {
+                crate::agent_ops::cancel_placement(&mut tx, target, "Cancelled because the session was archived.").await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(!targets.is_empty())
     }
 
     /// Reopen the whole shared conversation tree. Use

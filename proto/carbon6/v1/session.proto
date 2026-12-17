@@ -649,6 +649,8 @@ message SessionCommand {
     CapabilityObservation capability_observation = 26;
     // Requires the incognito capability. Drops the private actor and its state.
     CloseIncognito close_incognito = 27;
+    // Transcript only; never starts a turn. Requires quiet_notice_v1.
+    Notice quiet_notice = 28;
   }
 }
 

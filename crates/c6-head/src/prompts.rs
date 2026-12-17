@@ -159,6 +159,16 @@ pub const DEFAULTS: &[Prompt] = &[
         default: c6_tools::subscriptions::POLLING_NOTE,
     },
     Prompt {
+        name: "session.place_pending",
+        description: "Quiet session notice when an approved place change must wait for idle.",
+        default: "Place change approved; will apply when this turn ends.",
+    },
+    Prompt {
+        name: "session.place_expired",
+        description: "Sent to the session and user when an approved place change waited too long.",
+        default: "The approved place change expired before the session was ready. No move was queued.",
+    },
+    Prompt {
         name: "session.place_changed",
         description: "Told to the agent after a placement change. Substitutions: {{from}}, {{to}}.",
         default: "The session's working directory moved from {{from}} to {{to}}. Continue the same conversation in the new directory.",

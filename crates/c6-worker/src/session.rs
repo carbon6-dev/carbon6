@@ -355,6 +355,7 @@ pub(crate) enum ActorMsg {
     },
     /// The agent sent you a notification.
     Notice(c6_tools::Notice),
+    QuietNotice(c6_proto::Notice),
     CapabilityObservation(c6_proto::CapabilityObservation),
     MachineReclaim {
         folders: String,
@@ -2062,6 +2063,11 @@ impl SessionManager {
             Some(session_command::Kind::SpecsReady(_)) => {
                 self.specs_ready();
                 Ok(())
+            }
+            Some(session_command::Kind::QuietNotice(mut notice)) => {
+                notice.quiet = true;
+                let actor = self.actor(&cmd.session_id).await.map_err(internal)?.ok_or("unknown session on this worker")?;
+                actor.send(ActorMsg::QuietNotice(notice)).map_err(|_| "session stopped before recording notice".into())
             }
             Some(session_command::Kind::CapabilityObservation(observation)) => {
                 let actor = self.actor(&cmd.session_id).await.map_err(internal)?.ok_or("unknown session on this worker")?;
@@ -6119,6 +6125,12 @@ impl Actor {
                         set_subagent_default(&mut self.spec, model);
                         *self.subagent_default.lock().unwrap() = crate::subagent::SubagentDefault::of(&self.spec);
                         info!(session = %self.writer.session_id, "subagent model set");
+                    }
+                    Some(ActorMsg::QuietNotice(notice)) => {
+                        if let Err(e) = self.writer.append(session_event::Kind::Notice(notice)).await {
+                            error!(session = %self.writer.session_id, "recording a quiet notice: {e:#}");
+                            return;
+                        }
                     }
                     Some(ActorMsg::Notice(n)) => {
                         let notice = c6_proto::Notice { title: n.title, message: n.message, priority: n.priority, quiet: false };

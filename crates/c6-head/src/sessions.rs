@@ -3857,6 +3857,11 @@ async fn ingest_batch(
     }
     crate::memex::on_events(st, &batch.session_id, &ing.events).await;
     crate::decisions::on_events(st, &batch.session_id, &ing.events).await;
+    if ing.events.iter().any(|e| matches!(e.kind, Some(session_event::Kind::TurnEnded(_))))
+        && let Err(error) = crate::agent_ops::resume_placements(st, Some(&batch.session_id), c6_core::now_ms()).await
+    {
+        tracing::warn!(%error, "resuming approved place change");
+    }
     crate::idle::on_activity(st, &batch.session_id, &ing.events).await;
     crate::goals::on_events(st, &batch.session_id, &ing.events).await;
     crate::naming::on_events(st, &batch.session_id, &ing.events).await;

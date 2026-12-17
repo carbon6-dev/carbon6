@@ -261,7 +261,21 @@ consent for the exact request. The agent supplies the destination, the current
 placement sequence, and optionally a reason. Allow submits the approved request
 once through the same checked path as a direct user move; it does not override
 idle or placement checks. Not now or expiry changes nothing, and a changed
-proposal requires a new approval. The requesting agent receives the outcome as
+proposal requires a new approval.
+
+When the agent asks to move **its own session** during a turn, Allow saves the
+exact request and source sequence on the decision until the next idle boundary.
+The decision shows that it is waiting, and workers with `quiet_notice_v1` also
+record a transcript notice without starting another turn. Waiting survives a
+head restart. New user input or another approved move supersedes it; archiving
+cancels it even if the session is reopened. At idle the head runs the normal
+placement checks again, including worker capabilities and the original source
+sequence. The worker still enforces child quiescence. A refusal is final.
+The wait expires after 30 minutes by default (Settings → Approved place change
+wait, `placement_wait_seconds` in the realm's subagent limits); the session and
+user are notified. Direct user moves still require idle and never wait.
+
+The requesting agent receives the outcome as
 a notice. Guidance belongs in editable prompts, not hard-coded instructions.
 
 ## Verification

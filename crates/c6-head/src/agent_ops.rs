@@ -1064,16 +1064,17 @@ pub(crate) async fn link_placement_command(tx: &mut sqlx::SqliteConnection, targ
         return Ok(());
     };
     let linked = sqlx::query(
-        "UPDATE decisions SET context = json_set(context, '$.placement_command_id', ?1) WHERE id = ?2 \
+        "UPDATE decisions SET context = json_set(json_remove(context, '$.placement_until', '$.placement_result'), '$.placement_command_id', ?1) WHERE id = ?2 \
          AND json_extract(context, '$.op') = ?3 AND json_extract(context, '$.input.id') = ?4 \
          AND realm = (SELECT realm FROM sessions WHERE id = ?4) \
          AND json_extract(context, '$.placement_consumed') = 1 AND json_extract(context, '$.placement_command_id') IS NULL \
-         AND json_extract(context, '$.placement_result') IS NULL",
+         AND (json_extract(context, '$.placement_result') IS NULL OR json_extract(context, '$.placement_until') > ?5)",
     )
     .bind(command_id)
     .bind(id)
     .bind(CHANGE_PLACE)
     .bind(target)
+    .bind(now_ms())
     .execute(tx)
     .await?;
     anyhow::ensure!(linked.rows_affected() == 1, "placement command does not match an unused approval submission");
@@ -1114,6 +1115,7 @@ pub(crate) async fn finish_placement_command(
 /// The decision context is the outbox. A stable, unique input command id
 /// bridges a crash between queuing that input and marking the outbox sent.
 pub(crate) async fn sweep_placement_notices(st: &HeadState) -> anyhow::Result<()> {
+    resume_placements(st, None, now_ms()).await?;
     // The head may have stopped after claiming Allow but before enqueue.
     // This update and the transactional link exclude each other: if it
     // wins, the result fences off even a still-running submission.
@@ -1135,6 +1137,7 @@ pub(crate) async fn sweep_placement_notices(st: &HeadState) -> anyhow::Result<()
          JOIN sessions s ON s.id = json_extract(d.context, '$.session') AND s.realm = d.realm \
          WHERE d.ref LIKE 'agentop:%' AND json_extract(d.context, '$.op') = ? \
          AND json_extract(d.context, '$.placement_result') IS NOT NULL \
+         AND json_extract(d.context, '$.placement_until') IS NULL \
          AND json_extract(d.context, '$.placement_notified') IS NULL \
          AND s.archived = 0 AND s.observed = 0 AND s.status NOT IN ('failed', 'stopped') ORDER BY d.id",
     )
@@ -1171,16 +1174,95 @@ pub(crate) async fn sweep_placement_notices(st: &HeadState) -> anyhow::Result<()
     Ok(())
 }
 
+/// A waiting approval lives on the decision with its frozen request. Removing
+/// the deadline and setting a terminal result fences even an in-flight submit
+/// at link_placement_command, in the same transaction as the superseding write.
+pub(crate) async fn cancel_placement(tx: &mut sqlx::SqliteConnection, session: &str, reason: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE decisions SET context = json_set(json_remove(context, '$.placement_until'), \
+         '$.placement_result', ?, '$.placement_notified', json('true')) WHERE ref GLOB 'agentop:*' \
+         AND json_extract(context, '$.op') = ? AND json_extract(context, '$.input.id') = ? \
+         AND json_extract(context, '$.placement_until') IS NOT NULL",
+    )
+    .bind(reason)
+    .bind(CHANGE_PLACE)
+    .bind(session)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Turn end is the fast path. The decision sweep also catches restart,
+/// expiry during a long turn, and command acknowledgments after turn end.
+pub(crate) async fn resume_placements(st: &HeadState, session: Option<&str>, now: i64) -> anyhow::Result<()> {
+    let waiting: Vec<(i64, String, String, i64)> = sqlx::query_as(
+        "SELECT d.id, s.id, s.worker_id, json_extract(d.context, '$.placement_until') FROM decisions d \
+         JOIN sessions s ON s.id = json_extract(d.context, '$.input.id') \
+         WHERE d.ref GLOB 'agentop:*' AND json_extract(d.context, '$.op') = ?1 \
+         AND json_extract(d.context, '$.placement_consumed') = 1 AND json_extract(d.context, '$.session') = s.id \
+         AND (?2 IS NULL OR s.id = ?2) AND json_extract(d.context, '$.placement_until') IS NOT NULL \
+         AND (json_extract(d.context, '$.placement_until') <= ?3 OR (s.status = 'idle' AND NOT EXISTS \
+           (SELECT 1 FROM commands WHERE session_id = s.id AND state IN ('pending','held'))))",
+    )
+    .bind(CHANGE_PLACE)
+    .bind(session)
+    .bind(now)
+    .fetch_all(&st.store.pool)
+    .await?;
+    for (id, target, worker, until) in waiting {
+        let Some(d) = crate::decisions::get(st, id).await? else { continue };
+        if d.context["placement_until"] != until || d.context["realm"] != d.realm || d.context["once"] != true {
+            continue;
+        }
+        if now >= until {
+            let message = crate::prompts::get(st, "session.place_expired", &d.realm).await;
+            let expired = sqlx::query(
+                "UPDATE decisions SET context = json_set(json_remove(context, '$.placement_until'), '$.placement_result', ?) \
+                 WHERE id = ? AND json_extract(context, '$.placement_until') = ?",
+            )
+            .bind(&message)
+            .bind(id)
+            .bind(until)
+            .execute(&st.store.pool)
+            .await?;
+            if expired.rows_affected() == 1
+                && let Some(s) = st.store.session(&target).await?
+                && !s.incognito
+            {
+                st.notifier.send(crate::notify::Note {
+                    event: "notice",
+                    title: s.title.clone(),
+                    message,
+                    priority: "normal",
+                    session_id: Some(target),
+                    labels: s.all_labels(),
+                    ..Default::default()
+                });
+            }
+        } else if st.registry.get(worker.parse()?).is_some() {
+            submit_placement(st, &d).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn decide_placement(st: &HeadState, d: &c6_api::Decision, allow: bool) -> anyhow::Result<()> {
     let c = &d.context;
-    let (realm, root, session) =
-        (c["realm"].as_str().unwrap_or_default(), c["root"].as_str().unwrap_or_default(), c["session"].as_str().unwrap_or_default());
+    let realm = c["realm"].as_str().unwrap_or_default();
+    let target = c["input"]["id"].as_str().unwrap_or_default();
     if d.realm != realm || !c["once"].as_bool().unwrap_or(false) {
         return Err(crate::bad_request("this isn't an exact placement approval"));
     }
 
     // Claim the card durably before any attempt. A refused attempt is not
     // reusable, either; ask for a new approval rather than retrying silently.
+    let wait = if allow && c["session"] == target {
+        let seconds = crate::sessions::subagent_limits(st, Some(realm)).await?.placement_wait_seconds;
+        Some((i64::from(seconds.clamp(1, 86400)) * 1000, crate::prompts::get(st, "session.place_pending", realm).await))
+    } else {
+        None
+    };
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
     let now = now_ms();
     let claimed: Option<i64> = sqlx::query_scalar(
         "UPDATE decisions SET context = CASE WHEN ?1 THEN json_set(context, '$.placement_consumed', json('true'), '$.placement_consumed_at', ?2) \
@@ -1197,15 +1279,68 @@ async fn decide_placement(st: &HeadState, d: &c6_api::Decision, allow: bool) -> 
     .bind(d.id)
     .bind(realm)
     .bind(CHANGE_PLACE)
-    .fetch_optional(&st.store.pool)
+    .fetch_optional(&mut *tx)
     .await?;
     if claimed.is_none() {
         return Err(crate::bad_request("this placement approval is no longer available; ask for a new exact request"));
     }
     if !allow {
+        tx.commit().await?;
         return Ok(());
     }
+    cancel_placement(&mut tx, target, "Superseded by a new placement approval.").await?;
+    if let Some((timeout, message)) = wait
+        && let Some(worker) = sqlx::query_scalar::<_, String>(
+            "SELECT worker_id FROM sessions WHERE id = ? AND realm = ? AND archived = 0 AND status NOT IN ('idle','stopped','failed')",
+        )
+        .bind(target)
+        .bind(realm)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        use prost::Message;
+        sqlx::query("UPDATE decisions SET context = json_set(context, '$.placement_until', ?, '$.placement_result', ?) WHERE id = ?")
+            .bind(now + timeout)
+            .bind(&message)
+            .bind(d.id)
+            .execute(&mut *tx)
+            .await?;
+        // Only the worker may append to its transcript. A normal input here
+        // would start another turn, racing the very boundary we're awaiting.
+        let worker_id = worker.parse()?;
+        if st.registry.get(worker_id).is_some_and(|w| w.capabilities.iter().any(|cap| cap == "quiet_notice_v1")) {
+            let id = format!("placement-wait:{}", d.id);
+            let data = c6_proto::SessionCommand {
+                command_id: id.clone(),
+                session_id: target.into(),
+                kind: Some(c6_proto::session_command::Kind::QuietNotice(c6_proto::Notice {
+                    title: d.title.clone(),
+                    message,
+                    quiet: true,
+                    priority: "low".into(),
+                })),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            crate::store::insert_command(
+                &mut tx,
+                &crate::store::NewCommand { id: &id, session_id: target, worker_id, data, text: None },
+                false,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        st.registry.deliver(worker_id);
+        return Ok(());
+    }
+    tx.commit().await?;
+    submit_placement(st, d).await
+}
 
+async fn submit_placement(st: &HeadState, d: &c6_api::Decision) -> anyhow::Result<()> {
+    let c = &d.context;
+    let (realm, root, session) =
+        (c["realm"].as_str().unwrap_or_default(), c["root"].as_str().unwrap_or_default(), c["session"].as_str().unwrap_or_default());
     let submitted = async {
         let input = placement_input(&c["input"])?;
         if input != c["input"] || input["body"]["expected_place_seq"] != c["source_place_seq"] {
@@ -1227,11 +1362,13 @@ async fn decide_placement(st: &HeadState, d: &c6_api::Decision, allow: bool) -> 
     // Preserve a previously queued command if the response failed after
     // enqueue. Its worker outcome still owns the notice in that case.
     sqlx::query(
-        "UPDATE decisions SET context = json_set(context, '$.placement_result', ?) \
-         WHERE id = ? AND json_extract(context, '$.placement_command_id') IS NULL AND json_extract(context, '$.placement_result') IS NULL",
+        "UPDATE decisions SET context = json_set(json_remove(context, '$.placement_until'), '$.placement_result', ?) \
+         WHERE id = ? AND json_extract(context, '$.placement_command_id') IS NULL \
+         AND (json_extract(context, '$.placement_result') IS NULL OR json_extract(context, '$.placement_until') > ?)",
     )
     .bind(&result)
     .bind(d.id)
+    .bind(now_ms())
     .execute(&st.store.pool)
     .await?;
     Ok(())
@@ -1504,6 +1641,105 @@ mod tests {
         assert_eq!(kind_needed(catalog::find("calendar.events").unwrap()), Some("event"));
         assert_eq!(kind_needed(catalog::find("chat.messages").unwrap()), Some("chat"));
         assert_eq!(kind_needed(catalog::find("work.add").unwrap()), None);
+    }
+
+    #[tokio::test]
+    async fn pending_self_placement_is_single_use_and_expires_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        let worker: c6_core::WorkerId = "00000000-0000-0000-0000-000000000001".parse().unwrap();
+        sqlx::query("INSERT INTO workers (id, name, hostname, os, arch, cert_serial, enrolled_at) VALUES (?, 'test', '', '', '', '', 0)")
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        // Connected, but no placement capability: revalidation must refuse, not enqueue.
+        let _guard = st.registry.attach(worker, now_ms(), tx, vec![], "worker").await;
+        for session in ["expire", "supersede", "archive", "refuse"] {
+            sqlx::query(
+                "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm) \
+                         VALUES (?, ?, 'test', '/old', '', '', 'idle', 0, 0, 'home')",
+            )
+            .bind(session)
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+            let start = c6_proto::SessionEvent {
+                seq: 1,
+                ts_ms: 1,
+                kind: Some(c6_proto::session_event::Kind::Started(c6_proto::SessionStarted { cwd: "/old".into(), ..Default::default() })),
+            };
+            st.store.ingest(worker, session, &[start]).await.unwrap().unwrap();
+            sqlx::query("UPDATE sessions SET status = 'running' WHERE id = ?").bind(session).execute(&st.store.pool).await.unwrap();
+            let approve = || async {
+                let input =
+                    json!({"id":session, "body":{"kind":"target", "worker":worker.to_string(), "expected_place_seq":1,"cwd":"/new"}});
+                let id = call_for(st, session, CHANGE_PLACE, input).await.unwrap()["asked"].as_i64().unwrap();
+                crate::decisions::answer(st, id, &c6_api::DecisionAnswer { option: Some("Allow".into()), ..Default::default() }, "test")
+                    .await
+                    .unwrap()
+            };
+            let pending = approve().await;
+            let until = pending.context["placement_until"].as_i64().unwrap();
+            assert_eq!(until - pending.context["placement_consumed_at"].as_i64().unwrap(), 1_800_000);
+            let read = |id| crate::decisions::get(st, id);
+            let expected = match session {
+                "expire" => {
+                    resume_placements(st, Some(session), until - 1).await.unwrap();
+                    assert_eq!(read(pending.id).await.unwrap().unwrap().context["placement_until"], until);
+                    resume_placements(st, Some(session), until).await.unwrap();
+                    resume_placements(st, Some(session), until + 1).await.unwrap();
+                    sweep_placement_notices(st).await.unwrap();
+                    sweep_placement_notices(st).await.unwrap();
+                    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM commands WHERE id = ?")
+                        .bind(format!("placement-decision:{}", pending.id))
+                        .fetch_one(&st.store.pool)
+                        .await
+                        .unwrap();
+                    assert_eq!(count, 1);
+                    "expired"
+                }
+                "supersede" => {
+                    let next = approve().await;
+                    crate::sessions::send_input_as(
+                        st,
+                        session,
+                        &c6_api::SendMessage { text: "stay here".into(), ..Default::default() },
+                        "human".into(),
+                        "",
+                        None,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(read(next.id).await.unwrap().unwrap().context["placement_result"].as_str().unwrap().contains("user input"));
+                    "new placement approval"
+                }
+                "archive" => {
+                    st.store.set_archived(session, true).await.unwrap();
+                    st.store.set_archived(session, false).await.unwrap();
+                    "archived"
+                }
+                _ => "does not support changing place",
+            };
+            sqlx::query("UPDATE sessions SET status = 'idle' WHERE id = ?").bind(session).execute(&st.store.pool).await.unwrap();
+            resume_placements(st, Some(session), now_ms()).await.unwrap();
+            let result = read(pending.id).await.unwrap().unwrap().context;
+            assert!(result["placement_until"].is_null() && result["placement_command_id"].is_null(), "{result}");
+            assert!(result["placement_result"].as_str().unwrap().contains(expected), "{result}");
+        }
     }
 
     #[tokio::test]

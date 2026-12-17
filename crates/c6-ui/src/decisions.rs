@@ -988,6 +988,9 @@ pub(crate) fn DecisionCard(
                 </div>
             })}
             {presentation.map(|p| structured_case(&d, p, recommended.as_deref(), deadline.as_deref()))}
+            {(d.context["op"] == "sessions.place.change").then(|| d.context["placement_result"].as_str().map(str::to_owned)).flatten().map(|result| view! {
+                <p class="text-sm font-medium">{result}</p>
+            })}
             {(!structured && !cleanup && !d.document.is_empty()).then(|| view! { <div class="md text-sm text-zinc-700 dark:text-zinc-300" on:click=crate::mentions::link_clicks() inner_html=crate::markdown::to_html(&d.document)></div> })}
             {(!structured && !d.document.is_empty()).then(|| view! { <crate::components::CopyButton text=d.document.clone() label="Copy decision as Markdown" /> })}
             // A task card: exactly what the new session would be told.

@@ -275,6 +275,7 @@ pub(crate) fn capabilities(worker: &Worker, claude_code: bool, runtime: bool) ->
     c.push("send_now".into());
     c.push("user_input_prompt_v1".into());
     c.push("same_worker_placement_v1".into());
+    c.push("quiet_notice_v1".into());
     c.push(c6_proto::INCOGNITO_CAPABILITY.into());
     c.push(c6_api::principles::POLICY_CAPABILITY.into());
     if runtime && worker.runs_kit_jobs() {

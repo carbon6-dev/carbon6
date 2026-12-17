@@ -336,6 +336,56 @@ async fn journal_failure_keeps_a_background_completion_before_its_first_event() 
 }
 
 #[tokio::test]
+async fn approved_self_placement_survives_head_restart_until_turn_end() {
+    let mut env = Env::new().await;
+    let state = tempfile::tempdir().unwrap();
+    env.enroll(state.path()).await;
+    let (worker, stop) = run_worker(state.path()).await;
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let cwd = destination.path().canonicalize().unwrap();
+    let gate = env.mock.push_gated(Reply::Text("finished".into()));
+    let id = env.create(&worker, source.path(), "hold this turn").await;
+    eventually("running", async || env.detail(&id).await.filter(|d| d.session.status == SessionStatus::Running)).await;
+    let path = format!("{}/sessions/{id}/placement", env.api);
+    let places: Value = env.http.get(&path).send().await.unwrap().json().await.unwrap();
+    let body = json!({"kind":"target", "worker":worker.identity.meta.worker_id.0, "cwd":cwd, "expected_place_seq":places[0]["seq"]});
+    assert_eq!(env.http.post(&path).json(&body).send().await.unwrap().status(), reqwest::StatusCode::CONFLICT);
+    let st = &env.head.as_ref().unwrap().state;
+    let ask = c6_head::agent_ops::call_for(st, &id, "sessions.place.change", json!({"id":id,"body":body})).await.unwrap();
+    let decision = ask["asked"].as_i64().unwrap();
+    let approved =
+        c6_head::decisions::answer(st, decision, &c6_api::DecisionAnswer { option: Some("Allow".into()), ..Default::default() }, "test")
+            .await
+            .unwrap();
+    assert!(approved.context["placement_command_id"].is_null());
+    assert!(approved.context["placement_result"].as_str().unwrap().contains("turn ends"));
+    eventually("quiet notice while running", async || {
+        env.events(&id).await.into_iter().find(|e| matches!(&e.kind, EventKind::Notice { message, .. } if message.contains("turn ends")))
+    })
+    .await;
+    env.head.take().unwrap().shutdown().await.unwrap();
+    env.head = Some(env.listeners.start(cfg(env.head_dir.path())).await);
+    let st = &env.head.as_ref().unwrap().state;
+    let pending = c6_head::decisions::get(st, decision).await.unwrap().unwrap();
+    assert_eq!(pending.context["placement_until"], approved.context["placement_until"]);
+    env.mock.push(Reply::Text("noted".into()));
+    gate.notify_one();
+    let settled = eventually("approved move completed", async || {
+        c6_head::decisions::get(st, decision)
+            .await
+            .unwrap()
+            .filter(|d| d.context["placement_until"].is_null() && d.context["placement_result"].is_string())
+    })
+    .await;
+    assert!(settled.context["placement_result"].as_str().unwrap().contains("completed"), "{}", settled.context);
+    let events = env.events(&id).await;
+    assert_eq!(events.iter().filter(|e| matches!(e.kind, EventKind::PlaceChanged { .. })).count(), 1);
+    assert_eq!(Path::new(&env.detail(&id).await.unwrap().session.cwd), cwd.as_path());
+    stop.cancel();
+}
+
+#[tokio::test]
 async fn head_restarts_during_a_long_turn() {
     let mut env = Env::new().await;
     let state = tempfile::tempdir().unwrap();

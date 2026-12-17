@@ -143,6 +143,7 @@ async fn interval(db: &mut SqliteConnection, id: &str, reason: Option<&str>, now
 /// transaction. A second nudge, a decision answer, or our own input isn't a miss.
 pub(crate) async fn enqueue_user(st: &HeadState, c: &NewCommand<'_>) -> anyhow::Result<()> {
     let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    crate::agent_ops::cancel_placement(&mut tx, c.session_id, "Superseded by new user input.").await?;
     let idle: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sessions s JOIN session_idle i ON i.session_id = s.id \
          WHERE s.id = ? AND s.status = 'idle' AND s.archived = 0 AND i.enabled IS NOT 0 AND EXISTS \

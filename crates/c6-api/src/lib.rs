@@ -2593,6 +2593,8 @@ pub struct SubagentLimits {
     /// How long to wait for a Keep going idle check, in seconds.
     #[serde(default = "default_idle_check_timeout_seconds")]
     pub idle_check_timeout_seconds: u32,
+    #[serde(default = "default_placement_wait_seconds")]
+    pub placement_wait_seconds: u32,
     /// Deadline for a delegated tree stop or quiescence check, in seconds.
     #[serde(default = "default_remote_quiescence_timeout_seconds")]
     pub remote_quiescence_timeout_seconds: u32,
@@ -2764,6 +2766,9 @@ fn default_idle_check_max_turns() -> u32 {
     DEFAULT_IDLE_CHECK_MAX_TURNS
 }
 
+fn default_placement_wait_seconds() -> u32 {
+    30 * 60
+}
 fn default_idle_check_timeout_seconds() -> u32 {
     DEFAULT_IDLE_CHECK_TIMEOUT_SECONDS
 }
@@ -2811,6 +2816,7 @@ impl Default for SubagentLimits {
             liveness_escalate_seconds: DEFAULT_LIVENESS_ESCALATE_SECONDS,
             idle_check_max_turns: DEFAULT_IDLE_CHECK_MAX_TURNS,
             idle_check_timeout_seconds: DEFAULT_IDLE_CHECK_TIMEOUT_SECONDS,
+            placement_wait_seconds: default_placement_wait_seconds(),
             remote_quiescence_timeout_seconds: default_remote_quiescence_timeout_seconds(),
             max_message_hops: DEFAULT_MAX_MESSAGE_HOPS,
             messages_per_hour: DEFAULT_MESSAGES_PER_HOUR,
