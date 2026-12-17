@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: @ARCH@
 Maintainer: @MAINTAINER@
 Installed-Size: @SIZE@
-Depends: @SHLIBS@, bubblewrap, ca-certificates, git
+Depends: @SHLIBS@, bubblewrap, ca-certificates, git, socat
 Recommends: openssh-client, procps, python3, poppler-utils, unrtf
 Section: net
 Priority: optional

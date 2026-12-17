@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: @ARCH@
 Maintainer: @MAINTAINER@
 Installed-Size: @SIZE@
-Depends: @SHLIBS@, adduser, bubblewrap, ca-certificates
+Depends: @SHLIBS@, adduser, bubblewrap, ca-certificates, socat
 Section: net
 Priority: optional
 Homepage: https://github.com/carbon6-dev/carbon6

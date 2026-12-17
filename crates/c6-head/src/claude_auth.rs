@@ -67,7 +67,7 @@ async fn check_head(st: &HeadState, id: &str, revision: &str, realm: Option<&str
     let binary = st.bwrap.get().map(|p| p.as_path());
     #[cfg(not(test))]
     let binary = None;
-    if rejected == Some(true) || (cfg!(target_os = "linux") && !c6_worker::claude_code::bwrap_available(binary).await) {
+    if rejected == Some(true) || (cfg!(target_os = "linux") && !c6_worker::claude_code::sandbox_available(binary).await) {
         if rejected.is_none()
             && let Some(realm) = realm
         {
@@ -208,7 +208,7 @@ async fn record_inner(
         st.notifier.send(crate::notify::Note {
             event: "failed",
             title: if bubblewrap {
-                format!("Claude Code needs bubblewrap: {name}")
+                format!("Claude Code needs bubblewrap and socat: {name}")
             } else {
                 format!("Claude Code authentication failed: {name}")
             },

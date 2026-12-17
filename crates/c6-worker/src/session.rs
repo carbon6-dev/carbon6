@@ -16659,7 +16659,10 @@ mod handoff_tests {
             let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
             let head = Arc::new(Head { recovery, ..Default::default() });
             let link = Arc::new(HeadLink::local(head.clone()));
-            link.bwrap.set("/usr/bin/true".into()).unwrap();
+            link.bwrap.set(dir.path().to_owned()).unwrap();
+            for name in ["bwrap", "socat"] {
+                std::os::unix::fs::symlink("/usr/bin/true", dir.path().join(name)).unwrap();
+            }
             let spec = CreateSession { model: Some(model("test-connection", "opus", "claude_code")), incognito, ..Default::default() };
             let started = SessionStarted { tool_profile: crate::claude_code::PROFILE.into(), ..Default::default() };
             journal.create_session("session", &spec, &ev(1, session_event::Kind::Started(started.clone()))).await.unwrap();

@@ -350,8 +350,7 @@ esac
         .await
         .unwrap();
         let st = &head.state;
-        let bwrap = dir.path().join("bwrap");
-        st.bwrap.set(bwrap.clone()).unwrap();
+        st.bwrap.set(dir.path().to_owned()).unwrap();
         sqlx::query("INSERT INTO connections (id, name, kind, base_url, created_at) VALUES ('cc', 'cc', 'claude_code', '', 0)")
             .execute(&st.store.pool)
             .await
@@ -372,7 +371,9 @@ esac
             }
             assert_eq!(st.notifier.sent_count(), before + 1);
             assert!(auth::status(st, "cc").await.unwrap());
-            std::os::unix::fs::symlink("/usr/bin/true", &bwrap).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", dir.path().join("bwrap")).unwrap();
+            assert!(auth::ensure_ready(st, "cc").await.unwrap_err().to_string().contains("bubblewrap socat"));
+            std::os::unix::fs::symlink("/usr/bin/true", dir.path().join("socat")).unwrap();
             auth::ensure_ready(st, "cc").await.unwrap();
             assert!(!auth::status(st, "cc").await.unwrap());
         }

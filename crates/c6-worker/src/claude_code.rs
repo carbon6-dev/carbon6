@@ -83,14 +83,20 @@ pub struct Observer {
 pub(crate) const OAUTH_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// Probe as the service user, without passing any connection credentials.
-pub async fn bwrap_available(binary: Option<&Path>) -> bool {
-    let mut cmd = tokio::process::Command::new(binary.unwrap_or_else(|| Path::new("bwrap")));
-    cmd.arg("--version").env_remove(OAUTH_ENV).kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+pub(crate) async fn runnable(binary: &Path, arg: &str) -> bool {
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.arg(arg).env_remove(OAUTH_ENV).kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     matches!(tokio::time::timeout(std::time::Duration::from_secs(3), cmd.status()).await, Ok(Ok(status)) if status.success())
 }
 
+pub async fn sandbox_available(dir: Option<&Path>) -> bool {
+    let dir = dir.unwrap_or_else(|| Path::new(""));
+    runnable(&dir.join("bwrap"), "--version").await && runnable(&dir.join("socat"), "-V").await
+}
+
 pub fn bubblewrap_error(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("bubblewrap is required")
+    let text = text.to_ascii_lowercase();
+    text.contains("bubblewrap is required") || text.contains("socat not installed")
 }
 
 #[derive(Debug)]
@@ -105,7 +111,7 @@ impl std::fmt::Display for MissingBubblewrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Claude Code needs bubblewrap on {} (OS user {}) to use the connection's token: install it with `sudo apt-get install -y bubblewrap`.",
+            "Claude Code needs bubblewrap and socat on {} (OS user {}) to use the connection's token: install them with `sudo apt-get install -y bubblewrap socat`.",
             self.host, self.user
         )
     }
@@ -165,7 +171,7 @@ impl Observer {
         #[cfg(not(test))]
         let binary = None;
         if cfg!(target_os = "linux") && !g.claude_oauth_token.is_empty() {
-            if !bwrap_available(binary).await {
+            if !sandbox_available(binary).await {
                 self.report(g.claude_credential_revision, false, true, false).await;
                 return Err(MissingBubblewrap::here().into());
             }
@@ -5808,6 +5814,7 @@ pub(crate) mod tests {
 
     #[test]
     fn cli_auth_errors_are_recognized_only_in_diagnostic_frames() {
+        assert!(bubblewrap_error("Sandbox dependencies not available: socat not installed"));
         for message in ["Not logged in", "Failed to authenticate", "login reached its time limit", "API Error: 401"] {
             assert!(auth_error_text(message));
             assert!(auth_error_frame(&serde_json::json!({"type":"result", "is_error":true, "errors":[message]})));
@@ -6641,8 +6648,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{}}
         let mut observer = observer(dir.path(), tools).await;
         let obs = Arc::get_mut(&mut observer).unwrap();
         obs.link = Arc::new(crate::link::HeadLink::local(head.clone()));
-        let bwrap = dir.path().join("bwrap");
-        obs.link.bwrap.set(bwrap.clone()).unwrap();
+        obs.link.bwrap.set(dir.path().to_owned()).unwrap();
         obs.spec.model = Some(c6_proto::ModelSpec { connection_id: "claude-connection".into(), ..Default::default() });
         #[cfg(target_os = "linux")]
         {
@@ -6651,7 +6657,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{}}
             assert!(error.contains("sudo apt-get install -y bubblewrap"));
             assert!(error.contains(effective_os_user()));
             assert!(head.reports.lock().unwrap().pop().unwrap().bubblewrap_check);
-            std::os::unix::fs::symlink("/usr/bin/true", &bwrap).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", dir.path().join("bwrap")).unwrap();
+            assert!(obs.cli_credential().await.err().unwrap().to_string().contains("bubblewrap socat"));
+            assert!(head.reports.lock().unwrap().pop().unwrap().bubblewrap_check);
+            std::os::unix::fs::symlink("/usr/bin/true", dir.path().join("socat")).unwrap();
         }
 
         // Only the root exists on the head. A delegated actor can launch

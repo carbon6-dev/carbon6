@@ -215,7 +215,7 @@ The files on a release:
 | File | What it is |
 |---|---|
 | `c6h_<v>_amd64.deb`, `_arm64.deb` (and `c6w`, `c6`; `c6m` until 0.2.2, since the memex is part of the head) | Ubuntu packages with systemd units, for 22.04 and later |
-| `carbon6-<v>-linux-amd64.tar.gz`, `-arm64` | the four binaries, for Linux without packages. For Claude Code OAuth tokens install `bubblewrap` separately on the head and workers (`sudo apt-get install -y bubblewrap`). |
+| `carbon6-<v>-linux-amd64.tar.gz`, `-arm64` | the four binaries, for Linux without packages. For Claude Code OAuth tokens install both sandbox dependencies separately on the head and workers (`sudo apt-get install -y bubblewrap socat`). |
 | `c6h-<v>.arm64_big_sur.bottle.tar.gz` (and the others) | Homebrew bottles for Apple Silicon, macOS 11 and later |
 | `c6h-<v>-darwin-arm64.tar.gz` (and the others) | each binary for macOS without Homebrew; also the formulas' source |
 | `c6h.rb` and the other formulas | the formulas, as pushed to the tap |

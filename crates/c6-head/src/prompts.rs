@@ -31,7 +31,7 @@ pub const DEFAULTS: &[Prompt] = &[
     Prompt {
         name: crate::claude_auth::BWRAP_PROMPT,
         description: "Claude Code subprocess isolation dependency. Substitutions: {{connection}}, {{worker}}, {{os_user}}.",
-        default: "Claude Code needs bubblewrap on {{worker}} (OS user {{os_user}}) to use the token for {{connection}}. Install it with `sudo apt-get install -y bubblewrap` and check `bwrap --version` as that user. If the CLI still rejects isolation, check its configuration and select Retry authentication in Settings → Connections.",
+        default: "Claude Code needs bubblewrap and socat on {{worker}} (OS user {{os_user}}) to use the token for {{connection}}. Install them with `sudo apt-get install -y bubblewrap socat` and check `bwrap --version` and `socat -V` as that user. If the CLI still rejects isolation, check its configuration and select Retry authentication in Settings → Connections.",
     },
     Prompt {
         name: crate::claude_auth::NOTICE_PROMPT,
