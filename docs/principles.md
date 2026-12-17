@@ -4,6 +4,19 @@ Status: proposed. Implements [§2.2](obligations-principles-decisions.md#22-prin
 and the self-check and receipt interfaces for [§2.6](obligations-principles-decisions.md#26-review-are-the-principles-upheld).
 Independent integration review and periodic audits are follow-up work.
 
+Current cutover: accepted policy selection, quiet-boundary recall delivery and
+typed session receipts are enabled for workers advertising `principles_policy_v1`.
+The project panel shows pending, acknowledged, obsolete, unsupported, offline and
+conflict counts. Selection is deterministic and bounded to 32 rules and 8,000
+serialized bytes (an approximate 2,000-token budget), with explicit pinned/changed
+rule overflow and full paged retrieval. Paging rejects revision or membership
+changes. Read-only private policy never creates a durable recall or receipt.
+Existing-work scans, self-check submissions, frozen review inputs and integration
+gates are not part of this cutover. Memory notes remain memory unless explicitly
+converted through the existing human acceptance/history path. `carbon6` scope
+requires the human-controlled `product_project` in realm principles settings;
+it never means every project or every realm.
+
 ## Store and ownership
 
 Add head SQLite migrations and shared `c6-api` types. Use stable scope refs,

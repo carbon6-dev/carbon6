@@ -73,6 +73,19 @@ and saved routing constraints. **Mixed** has explicit provenance.
 | 63 | `topology_prompt` | Derived: rendered lead or role instructions and playbook for either runtime. |
 | 64 | `running_capabilities` | Derived from durable capability-run ancestry: names excluded from this session's effective capabilities, tools and guards. Not caller-supplied labels. |
 | 67 | `incognito` | State: the session is memory-only. A refresh cannot switch it into or out of private mode. |
+| 68 | `principles_policy_json` | Derived, gated by `principles_policy_v1`: authorized deterministic policy selection, revision/digest and pending recall identities for this session and ownership epoch. Never inherited as a parent's policy. |
+
+Accepted principles refresh at a quiet boundary without changing the assigned
+role. The worker journals the applied snapshot before queuing one recall notice
+per obligation/ownership epoch. A replacement snapshot cancels obsolete queued
+recalls; replay preserves that cancellation. Snapshot ingestion proves delivery,
+not acknowledgment. Only an authenticated typed `principle_receipt`, with the
+exact rule version, session, epoch, explanation and evidence, acknowledges recall.
+Private sessions receive read-only policy, never durable recall receipts.
+`principles_in_scope` pages the complete authorized set; its opaque cursor binds
+both policy revision and effective membership, rejecting a changed set rather
+than mixing pages. Prompt selection is bounded to 32 rules / 8,000 serialized
+bytes; pinned/changed-rule overflow explicitly requires full paged retrieval.
 
 Sessions automatically follow newer revisions of the same topology at their
 own quiet boundaries. Only the user can edit a topology, but no user acceptance

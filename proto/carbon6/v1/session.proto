@@ -910,6 +910,8 @@ message CreateSession {
   optional uint32 liveness_process_stall_seconds = 66;
   // Immutable session state. Requires the worker's incognito capability.
   bool incognito = 67;
+  // Derived head policy; requires principles_policy_v1. Injection is not receipt.
+  optional string principles_policy_json = 68;
 }
 
 // How a new git worktree is made: the branch ({{id}} is the session's

@@ -160,6 +160,7 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         // A side chat or subagent works for its parent's conversation.
         let target = session.parent_id.clone().unwrap_or(session_id);
         return match what {
+            "principles_in_scope" | "principle_receipt" => crate::principles::policy::session_call(st, &session, what, &params).await,
             "memory_read" | "memory_search" | "memory_remember" | "memory_forget" => {
                 crate::memory::session_call(st, &session, &what[7..], &params).await
             }
@@ -333,7 +334,7 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
 /// have their own effect check; direct put/write routes never run here.
 fn incognito_session_call(method: &str, params: &Value) -> bool {
     match method {
-        "memory_read" | "memory_search" => true,
+        "memory_read" | "memory_search" | "principles_in_scope" => true,
         "decision" => params["push_approval"].is_null(),
         "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec" | "collections" | "records_query"
         | "records_get" | "series_query" | "template_start" | "subagent_start" | "subagent_continue" | "subagent_message"

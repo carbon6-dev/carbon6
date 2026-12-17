@@ -602,7 +602,7 @@ fn ProjectPrinciples(id: String, realm: String, current: Signal<c6_api::project_
         <details class="rounded-lg border border-zinc-200 p-3 text-sm dark:border-zinc-800" data-project-principles>
             <summary class="cursor-pointer font-medium">"Principles and correction drafts"</summary>
             <div class="mt-3 space-y-3">
-                <p class="text-muted">"Rules require your explicit acceptance. This first landing stores policy only: it does not send rules to agents, scan work or enforce deadlines. Existing memory remains authoritative."</p>
+                <p class="text-muted">"Accepted rules reach supported agents at a quiet boundary, separately from memory and roles. Injection is not acknowledgment: recall receipts report applied, not relevant or conflicts. Existing work scans, self-checks and integration gates are not enabled."</p>
                 {move || error.get().map(|message| view! { <ErrorBox message /> })}
                 <p>{move || if enabled() { "Correction drafts: on for this project." } else { "Correction drafts: off (shadow counts only; no cards or notifications)." }}</p>
                 <button class=BUTTON_QUIET disabled=move || busy.get() || !matches!(settings.get(), Some(Ok(_))) on:click=toggle>
@@ -618,8 +618,12 @@ fn ProjectPrinciples(id: String, realm: String, current: Signal<c6_api::project_
                     key=|r| format!("{}:{}", r["id"], r["version"]) children=move |r| {
                         let title = r["rule"]["statement"].as_str().unwrap_or_default().to_owned();
                         let status = format!("{} · v{}", r["state"].as_str().unwrap_or("unknown"), r["version"]);
+                        let count=|key:&str|r["recalls"][key].as_u64().unwrap_or(0);
+                        let recalls=format!("Recall: {} pending · {} acknowledged · {} unsupported · {} offline · {} obsolete · {} conflicts",
+                            count("pending"),count("acknowledged"),count("unsupported"),count("offline"),count("obsolete"),count("conflicts"));
                         view! { <div class="rounded border border-zinc-200 p-2 dark:border-zinc-800">
                             <p class="whitespace-pre-wrap">{title}</p><p class="text-muted">{status}</p>
+                            <p class="text-muted" data-principle-recalls>{recalls}</p>
                             {r["card"].as_i64().map(|id| view! { <Go to=View::Decision { id } class="text-violet-600 underline">"Acceptance card"</Go> })}
                         </div> }
                     } />

@@ -552,6 +552,9 @@ impl Subagents for Runner {
         // own subagents get the same default.
         let mut spec = CreateSession {
             seed: Vec::new(),
+            // Session scope and receipts never inherit from a parent. The
+            // child's own head-authorized refresh resolves its saved identity.
+            principles_policy_json: None,
             model: Some(model_spec.clone()),
             delegation: Some(delegation),
             subagent_target: default.target.clone(),

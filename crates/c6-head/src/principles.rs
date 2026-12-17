@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
 use std::sync::Arc;
 
+pub(crate) mod policy;
+
 fn validate(p: &Proposal) -> anyhow::Result<()> {
     if p.statement.trim().is_empty()
         || p.statement.len() > 4000
@@ -35,13 +37,18 @@ fn validate(p: &Proposal) -> anyhow::Result<()> {
 
 async fn check_scope(db: &mut SqliteConnection, realm: &str, p: &Proposal) -> anyhow::Result<()> {
     let exists: bool = match p.scope.as_str() {
-        "project" | "work" => {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM records WHERE collection=? AND id=? AND realm=?)")
-                .bind(if p.scope == "project" { crate::projects::PROJECTS } else { crate::work::WORK })
-                .bind(&p.scope_ref)
-                .bind(realm)
-                .fetch_one(&mut *db)
-                .await?
+        "project" | "work" | "carbon6" => {
+            // Removing a designation must not prevent retiring its old rule.
+            // The exact active predecessor and same-realm project are still checked.
+            let designated =
+                p.scope != "carbon6" || p.action == "retire" || policy::product_project(db, realm).await?.as_deref() == Some(&p.scope_ref);
+            designated
+                && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM records WHERE collection=? AND id=? AND realm=?)")
+                    .bind(if p.scope == "work" { crate::work::WORK } else { crate::projects::PROJECTS })
+                    .bind(&p.scope_ref)
+                    .bind(realm)
+                    .fetch_one(&mut *db)
+                    .await?
         }
         "session" => {
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND realm=?)")
@@ -230,7 +237,16 @@ pub(crate) async fn decide(db: &mut SqliteConnection, d: &Decision, a: &c6_api::
         .bind(d.id)
         .execute(&mut *db)
         .await?;
-    history(db, &d.realm, &r, d.id, now).await
+    history(db, &d.realm, &r, d.id, now).await?;
+    if accepted {
+        if let Some(old) = &p.previous {
+            policy::cancel(db, &d.realm, old, now).await?;
+        }
+        if state == "active" {
+            policy::accepted(db, &d.realm, &r, &p, now).await?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn post(
@@ -249,7 +265,33 @@ async fn read(st: &HeadState, realm: &str, project: Option<&str>, id: Option<&st
     if id.is_some() && rows.is_empty() {
         return Err(not_found("no such principle"));
     }
-    Ok(Value::Array(rows.iter().map(|s| serde_json::from_str(s)).collect::<Result<_, _>>()?))
+    let mut values: Vec<Value> = rows.iter().map(|s| serde_json::from_str(s)).collect::<Result<_, _>>()?;
+    for rule in &mut values {
+        let version = format!("{}@{}", rule["id"].as_str().unwrap_or_default(), rule["version"]);
+        let recalls = sqlx::query("SELECT o.state,s.worker_id,r.conflict_card FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm \
+            LEFT JOIN principle_receipts r ON r.obligation_id=o.id WHERE o.realm=? AND o.kind='principle_recall' AND json_extract(o.subject_refs,'$.principle_version')=?")
+            .bind(realm).bind(version).fetch_all(&st.store.pool).await?;
+        let (mut pending, mut acknowledged, mut obsolete, mut unsupported, mut offline, mut conflicts) = (0, 0, 0, 0, 0, 0);
+        for recall in recalls {
+            match recall.get::<&str, _>("state") {
+                "acknowledged" => acknowledged += 1,
+                "abandoned" => obsolete += 1,
+                _ => {
+                    pending += 1;
+                    match recall.get::<String, _>("worker_id").parse().ok().and_then(|w| st.registry.get(w)) {
+                        Some(w) if !w.capabilities.iter().any(|c| c == c6_api::principles::POLICY_CAPABILITY) => unsupported += 1,
+                        None => offline += 1,
+                        _ => {}
+                    }
+                }
+            }
+            if recall.get::<Option<i64>, _>("conflict_card").is_some() {
+                conflicts += 1;
+            }
+        }
+        rule["recalls"] = json!({"pending":pending,"acknowledged":acknowledged,"obsolete":obsolete,"unsupported":unsupported,"offline":offline,"conflicts":conflicts});
+    }
+    Ok(Value::Array(values))
 }
 
 pub(crate) async fn get(

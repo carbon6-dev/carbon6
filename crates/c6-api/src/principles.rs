@@ -56,3 +56,57 @@ fn advisory() -> String {
 fn create() -> String {
     "create".into()
 }
+
+/// The head-selected policy is derived configuration, never a role assignment.
+pub const POLICY_CAPABILITY: &str = "principles_policy_v1";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRule {
+    pub reference: RuleRef,
+    pub rule: Proposal,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Recall {
+    pub obligation_id: String,
+    pub reference: RuleRef,
+    pub epoch: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub revision: i64,
+    pub digest: String,
+    pub rules: Vec<PolicyRule>,
+    pub omitted: usize,
+    pub pinned_overflow: bool,
+    pub recalls: Vec<Recall>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RecallOutcome {
+    Applied,
+    NotRelevant,
+    Conflicts,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RecallReceipt {
+    pub obligation_id: String,
+    pub principle_id: String,
+    pub version: i64,
+    pub epoch: i64,
+    pub outcome: RecallOutcome,
+    pub detail: String,
+    pub evidence_refs: Vec<String>,
+}

@@ -584,7 +584,7 @@ async fn queue_root_notice(tx: &mut sqlx::SqliteConnection, d: &api::Decision) -
 
 /// Tells you about a new decision (approvals have their own notification,
 /// with their link; those you raised yourself, and task cards, need none).
-async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
+pub(crate) async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
     // Task cards aren't urgent: they wait in their session and in Decisions.
     if reference.starts_with("approval:")
         || reference.starts_with("workflow:")

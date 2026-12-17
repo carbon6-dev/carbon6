@@ -120,6 +120,19 @@ impl Env {
         serde_json::from_str(&text).unwrap_or(Value::Null)
     }
 
+    async fn accept_principle(&self, proposal: Value) {
+        let card = self.post("principles/propose", proposal).await;
+        let response = self
+            .http
+            .post(format!("{}/decisions/{}/answer", self.api, card["id"]))
+            .header("X-C6-Realm", "home")
+            .json(&json!({"option":"Confirm"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "human fixture acceptance: {}", response.text().await.unwrap());
+    }
+
     async fn start(&self, running: &Running, prompt: &str) -> Session {
         serde_json::from_value(
             self.post(
@@ -205,6 +218,177 @@ fn tools(request: &Value) -> Vec<&str> {
 fn user_prompt_scope(prompt: &str) -> String {
     let message = json!({"content": prompt, "role": "user"}).to_string();
     message.strip_prefix("{\"content\":\"").expect("serialized Chat user message").to_owned()
+}
+
+#[tokio::test]
+async fn principle_recall_refreshes_only_when_quiet_and_receipts_follow_actual_journal_delivery() {
+    use c6_api::principles::Policy;
+
+    let env = Env::new().await;
+    let db = env.head.state.store.pool();
+    let running = env.worker().await;
+    let gate = env.mock.push_gated(Reply::Text("Original turn completed.".into()));
+    let s = env.start(&running, "PRINCIPLE-QUIET-BOUNDARY").await;
+    eventually("the original turn to reach the provider gate", async || (!env.mock.requests().is_empty()).then_some(())).await;
+    let card = env
+        .post(
+            "principles/propose",
+            json!({
+                "scope":"session", "scope_ref":s.id, "statement":"Keep the fixture interface stable."
+            }),
+        )
+        .await;
+    let response = env
+        .http
+        .post(format!("{}/decisions/{}/answer", env.api, card["id"]))
+        .header("X-C6-Realm", "home")
+        .json(&json!({"option":"Confirm"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "human fixture acceptance: {}", response.text().await.unwrap());
+    actor_barrier(&running, &s.id).await;
+    let (_, events) = journal(&running, &s.id).await;
+    assert!(
+        !refreshes(&events).iter().any(|e| matches!(&e.kind,
+        Some(session_event::Kind::SpecRefreshed(f)) if f.system_prompt.contains("Keep the fixture interface stable."))),
+        "a live turn retains its original policy"
+    );
+    env.mock.push(Reply::Text("The recall has been read; acknowledgment follows separately.".into()));
+    gate.notify_one();
+    env.ended(&s.id, 2).await;
+    let (spec, events) = journal(&running, &s.id).await;
+    let policy: Policy = serde_json::from_str(spec.principles_policy_json.as_deref().unwrap()).unwrap();
+    assert_eq!(policy.recalls.len(), 1);
+    let recall = &policy.recalls[0];
+    let command = format!("principle-recall:{}:{}", recall.obligation_id, recall.epoch);
+    let refresh = events
+        .iter()
+        .position(|e| {
+            matches!(&e.kind,
+        Some(session_event::Kind::SpecRefreshed(f)) if f.system_prompt.contains("Keep the fixture interface stable."))
+        })
+        .unwrap();
+    let notice = events
+        .iter()
+        .position(|e| {
+            matches!(&e.kind,
+        Some(session_event::Kind::NoticeQueued(n)) if n.command_id == command)
+        })
+        .unwrap();
+    assert!(refresh < notice, "policy is durably installed before recall is queued");
+    eventually("the real owner-fenced journal delivery to reach the head", async || {
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM obligations WHERE id=?").bind(&recall.obligation_id).fetch_one(db).await.ok()?;
+        (state == "delivered").then_some(())
+    })
+    .await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM principle_receipts").fetch_one(db).await.unwrap();
+    assert_eq!(count, 0, "injection, queueing and delivery do not acknowledge");
+    let receipt = json!({"obligation_id":recall.obligation_id,"principle_id":recall.reference.id,
+        "version":recall.reference.version,"epoch":recall.epoch,"outcome":"applied",
+        "detail":"The fixture interface already conforms.","evidence_refs":["fixture:interface@1"]});
+    env.mock.push(Reply::ToolCalls(vec![("principle_receipt".into(), receipt.to_string())]));
+    env.mock.push(Reply::Text("Receipt recorded.".into()));
+    env.say(&s.id, "PRINCIPLE-ACKNOWLEDGE").await;
+    env.ended(&s.id, 3).await;
+    let (state, count): (String, i64) =
+        sqlx::query_as("SELECT state,(SELECT count(*) FROM principle_receipts WHERE obligation_id=o.id) FROM obligations o WHERE id=?")
+            .bind(&recall.obligation_id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let results: Vec<_> = env
+        .mock
+        .requests()
+        .into_iter()
+        .flat_map(|r| r["messages"].as_array().cloned().unwrap_or_default().into_iter().filter(|m| m["role"] == "tool"))
+        .collect();
+    assert_eq!((state.as_str(), count), ("acknowledged", 1), "fixture tool results: {results:?}");
+    running.stop().await;
+    let running = env.worker().await;
+    env.mock.push(Reply::Text("Still acknowledged after restart.".into()));
+    env.say(&s.id, "PRINCIPLE-RESTART").await;
+    env.ended(&s.id, 4).await;
+    let (_, events) = journal(&running, &s.id).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(&e.kind,
+        Some(session_event::Kind::User(n)) if n.command_id == command))
+            .count(),
+        1
+    );
+    running.stop().await;
+    env.head.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn principle_policy_is_resolved_for_a_childs_first_turn_and_private_sessions_remain_read_only() {
+    let env = Env::new().await;
+    let project = env.post("projects", json!({"title":"Principle fixture", "plan":false})).await;
+    let pid = project["id"].as_str().unwrap();
+    env.accept_principle(json!({"scope":"project","scope_ref":pid,"statement":"PROJECT-FIRST-TURN-POLICY"})).await;
+    env.accept_principle(json!({"scope":"all_agents","scope_ref":"home","statement":"REALM-READ-ONLY-POLICY"})).await;
+    let running = env.worker().await;
+    env.mock.push(Reply::Text("Initial project policy received.".into()));
+    let parent: Session = serde_json::from_value(
+        env.post(
+            "sessions",
+            json!({
+                "worker_id":running.worker().identity.meta.worker_id.0,"cwd":env.project.path(),
+                "connection_id":env.connection,"model":"original-model","prompt":"PRINCIPLE-PARENT",
+                "work":format!("project:{pid}")
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    env.ended(&parent.id, 1).await;
+    assert!(system(&env.mock.requests()[0]).contains("PROJECT-FIRST-TURN-POLICY"));
+    env.mock.push(Reply::Text("Parent-only recall read.".into()));
+    env.accept_principle(json!({"scope":"session","scope_ref":parent.id,"statement":"PARENT-ONLY-POLICY"})).await;
+    env.ended(&parent.id, 2).await;
+    let child_prompt = "PRINCIPLE-CHILD\nCheck the project interface.";
+    let child_scope = user_prompt_scope(&format!("{child_prompt}\n\n---\n{}", c6_agent::SUBAGENT_NOTE));
+    env.mock.push(Reply::ToolCalls(vec![("task".into(), json!({"description":"Check project policy","prompt":child_prompt}).to_string())]));
+    env.mock.push_about(&child_scope, Reply::Text("Child checked the project policy.".into()));
+    env.mock.push_about(r#""tool_call_id":"call_0_task""#, Reply::Text("Child report received.".into()));
+    env.say(&parent.id, "PRINCIPLE-LAUNCH-CHILD").await;
+    env.ended(&parent.id, 3).await;
+    let requests = env.mock.requests();
+    let child = requests.iter().find(|r| r["messages"].to_string().contains(&child_scope)).expect("the real child first turn");
+    assert!(system(child).contains("PROJECT-FIRST-TURN-POLICY"));
+    assert!(!system(child).contains("PARENT-ONLY-POLICY"), "session scope is not inherited with the parent's prompt");
+    assert!(tools(child).contains(&"principles_in_scope"));
+    env.mock.push(Reply::ToolCalls(vec![("principles_in_scope".into(), "{}".into())]));
+    env.mock.push(Reply::Text("Private policy read.".into()));
+    let private: Session = serde_json::from_value(
+        env.post(
+            "sessions",
+            json!({
+                "worker_id":running.worker().identity.meta.worker_id.0,"cwd":env.project.path(),
+                "connection_id":env.connection,"model":"original-model","prompt":"PRINCIPLE-PRIVATE",
+                "incognito":true
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    env.ended(&private.id, 1).await;
+    let requests = env.mock.requests();
+    let private_request = &requests[requests.len() - 2];
+    assert!(system(private_request).contains("REALM-READ-ONLY-POLICY"));
+    assert!(!system(private_request).contains("PROJECT-FIRST-TURN-POLICY"));
+    assert!(tools(private_request).contains(&"principles_in_scope"));
+    assert!(!tools(private_request).contains(&"principle_receipt"));
+    let reads: Vec<_> = requests.last().unwrap()["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").collect();
+    assert!(reads.iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains("REALM-READ-ONLY-POLICY"))));
+    let durable: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM sessions WHERE id=?1)+(SELECT count(*) FROM obligations WHERE owner_session_id=?1)+(SELECT count(*) FROM principle_receipts WHERE actor_session=?1)")
+        .bind(&private.id).fetch_one(env.head.state.store.pool()).await.unwrap();
+    assert_eq!(durable, 0, "read-only private policy produces no durable session, recall or receipt");
+    running.stop().await;
+    env.head.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -755,6 +939,13 @@ async fn a_worker_without_the_capability_receives_neither_attach_nor_pre_input_r
         }
     })
     .await;
+    env.accept_principle(json!({"scope":"session","scope_ref":s.id,"statement":"LEGACY-PENDING-POLICY"})).await;
+    let rule: String =
+        sqlx::query_scalar("SELECT id FROM principles WHERE scope_ref=?").bind(&s.id).fetch_one(env.head.state.store.pool()).await.unwrap();
+    let recalls: Value = env.http.get(format!("{}/principles/{rule}", env.api)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(recalls[0]["recalls"]["pending"], 1);
+    assert_eq!(recalls[0]["recalls"]["unsupported"], 1);
+    assert_eq!(recalls[0]["recalls"]["acknowledged"], 0);
     env.say(&s.id, "SPEC-LEGACY-NEXT").await;
     within("the old worker's ordinary input", async {
         loop {

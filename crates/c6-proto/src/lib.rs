@@ -51,6 +51,7 @@ impl CreateSession {
             base_prompt,
             project_contract_json,
             project_contract_prompt,
+            principles_policy_json,
             running_capabilities,
             mcp_servers_json,
             skills_json,

@@ -84,6 +84,9 @@ pub(crate) async fn put(
         return Err(crate::bad_request("invalid correction limits").into());
     }
     crate::store::SETTINGS_REALM.scope(realm, st.store.set_setting("principles", &text)).await?;
+    // Product-project designation is a policy scope input, not just a draft
+    // detector setting. Existing agents recompute it at their quiet boundary.
+    st.registry.config_changed();
     Ok(Json(s))
 }
 

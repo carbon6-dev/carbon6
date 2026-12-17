@@ -20,6 +20,7 @@ mod names;
 pub mod notify;
 mod patch;
 mod plan;
+pub mod principles;
 pub mod process;
 pub mod profiles;
 pub mod publish;

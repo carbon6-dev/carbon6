@@ -26,6 +26,7 @@ pub(crate) struct Live(Arc<Mutex<HashMap<String, Entry>>>);
 
 struct Entry {
     row: SessionRow,
+    topology_role: Option<String>,
     events: VecDeque<SessionEvent>,
     bytes: usize,
     missing_since: Option<i64>,
@@ -33,7 +34,7 @@ struct Entry {
 
 impl Entry {
     fn new(row: SessionRow) -> Self {
-        Self { row, events: VecDeque::new(), bytes: 0, missing_since: None }
+        Self { row, topology_role: None, events: VecDeque::new(), bytes: 0, missing_since: None }
     }
 }
 
@@ -48,6 +49,12 @@ impl Live {
 
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
+    }
+
+    /// Assigned role outlives the bounded transcript, but never this private
+    /// entry. Policy reads must not silently fall back to a different role.
+    pub(crate) fn topology_role(&self, id: &str) -> Option<String> {
+        self.0.lock().unwrap().get(id)?.topology_role.clone()
     }
 
     pub(crate) fn rows(&self) -> Vec<SessionRow> {
@@ -124,6 +131,7 @@ impl Live {
             }
             match &ev.kind {
                 Some(Kind::Started(s)) => {
+                    entry.topology_role = (!s.topology_role.is_empty()).then(|| s.topology_role.clone());
                     row.status = "idle".into();
                     row.repo.clone_from(&s.repo);
                     row.folder.clone_from(&s.cwd);

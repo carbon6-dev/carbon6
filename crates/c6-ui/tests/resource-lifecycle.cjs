@@ -252,6 +252,7 @@ async function principles(f, state) {
   assert.equal(state.principleWrites[0].scope_ref, 'widget');
   await panel.getByText('Document public interfaces.', { exact: true }).waitFor();
   await panel.getByText('proposed · v1', { exact: true }).waitFor();
+  await panel.getByText('Recall: 2 pending · 1 acknowledged · 1 unsupported · 1 offline · 1 obsolete · 1 conflicts', { exact: true }).waitFor();
   assert.equal(state.contractWrites.length, 0, 'proposing a rule never accepts it or edits the contract');
   await page.screenshot({ path: path.join(output, `${f.theme}-principles.png`), fullPage: true });
 }
@@ -259,7 +260,10 @@ async function principles(f, state) {
 async function check(browser, origin, engine, theme, kind) {
   let f;
   const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
-    principleWrites: [], principleRows: [], principleSettings: { enabled_projects: ['other-project'], fallback: false },
+    principleWrites: [], principleRows: [{ id: 'accepted-rule', version: 1, state: 'active', card: 41,
+      rule: { statement: 'Keep public interfaces stable.' },
+      recalls: { pending: 2, acknowledged: 1, unsupported: 1, offline: 1, obsolete: 1, conflicts: 1 } }],
+    principleSettings: { enabled_projects: ['other-project'], fallback: false },
     contractWrites: [], rejectContract: false, lineWrites: [], lineView: { columns: [], ledger: [] }, rejectLine: false,
     project: { id: 'widget', realm: 'home', version: 1, title: 'Widget project', status: 'active', state: 'quiet',
       labels: [], created_at: 1, updated_at: 1,
@@ -290,7 +294,8 @@ async function check(browser, origin, engine, theme, kind) {
                 assert.equal(route.request().method(), 'POST');
                 const rule = route.request().postDataJSON();
                 state.principleWrites.push(rule);
-                state.principleRows.push({ id: 'synthetic-rule', version: 1, state: 'proposed', card: 42, rule });
+                state.principleRows.push({ id: 'synthetic-rule', version: 1, state: 'proposed', card: 42, rule,
+                  recalls: { pending: 0, acknowledged: 0, unsupported: 0, offline: 0, obsolete: 0, conflicts: 0 } });
                 await route.fulfill({ json: { id: 42, realm: 'home', kind: 'principle_proposal', title: 'Review principle',
                   source: 'you', priority: 'normal', state: 'open', created_at: 1, updated_at: 1 } });
               });

@@ -845,6 +845,8 @@ async fn session_spec(
     };
     let mut config = session_config(st, row, contract.as_ref()).await?;
     config.memories_json = crate::memory::index(st, row, project.as_deref(), selected.or(journal_topology.as_deref())).await;
+    config.principles_policy_json =
+        Some(crate::principles::policy::snapshot(st, row, project.as_deref(), topology_role_json.as_deref()).await?);
     materialize_runtime_settings(&mut config, project.as_deref(), selected.or(journal_topology.as_deref()));
     let mut spec = CreateSession {
         incognito: row.incognito,
@@ -1020,6 +1022,8 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
                     let mut spec = session_config(st, row, contract.as_ref()).await?;
                     let topology = refresh_topology(st, row, &mut spec).await?;
                     spec.memories_json = crate::memory::index(st, row, project.as_deref(), topology.as_deref()).await;
+                    spec.principles_policy_json =
+                        Some(crate::principles::policy::snapshot(st, row, project.as_deref(), spec.topology_role_json.as_deref()).await?);
                     materialize_runtime_settings(&mut spec, project.as_deref(), topology.as_deref());
                     Ok::<_, anyhow::Error>(spec)
                 })
@@ -1603,6 +1607,9 @@ pub(crate) fn prepare_worker_subagents(capabilities: &[String], command: &mut Se
         _ => None,
     };
     if let Some(spec) = spec {
+        if !capabilities.iter().any(|c| c == api::principles::POLICY_CAPABILITY) {
+            spec.principles_policy_json = None;
+        }
         check_worker_subagent_target(capabilities, spec.subagent_target.as_ref())?;
         if !spec.subagent_connections_json.is_empty() {
             let (mut connections, roles) = subagent_catalog(&spec.subagent_connections_json)?;

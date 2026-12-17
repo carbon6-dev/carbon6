@@ -1540,6 +1540,11 @@ impl Store {
                 .await?;
             crate::search::index_event(&mut tx, session_id, &ev).await?;
             crate::analytics::mark(&mut tx, session_id, &ev).await?;
+            if matches!(&ev.kind, Some(Kind::SpecRefreshed(_))) {
+                let realm: String =
+                    sqlx::query_scalar("SELECT realm FROM sessions WHERE id=?").bind(session_id).fetch_one(&mut *tx).await?;
+                crate::principles::policy::delivered(&mut tx, &realm, session_id, epoch, &ev).await?;
+            }
             notice_holds_changed |= apply_notice_hold(&mut tx, session_id, &ev).await?;
             last = ev.seq;
             match &ev.kind {

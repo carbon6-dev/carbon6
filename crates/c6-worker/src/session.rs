@@ -3342,6 +3342,19 @@ fn withdrawn_input(sources: &HashSet<String>, input: &PendingInput) -> bool {
         || input.command_id.strip_prefix("task:").and_then(|s| s.rsplit_once(':')).is_some_and(|(id, _)| sources.contains(id))
 }
 
+fn policy_notice_id(recall: &c6_api::principles::Recall) -> String {
+    format!("principle-recall:{}:{}", recall.obligation_id, recall.epoch)
+}
+
+fn current_policy_notice(input: &PendingInput, policy: Option<&str>) -> bool {
+    if !input.command_id.starts_with("principle-recall:") {
+        return true;
+    }
+    policy
+        .and_then(|p| serde_json::from_str::<c6_api::principles::Policy>(p).ok())
+        .is_some_and(|p| p.recalls.iter().any(|r| policy_notice_id(r) == input.command_id))
+}
+
 /// A missing actor after restart is not evidence that its work stopped.
 /// Require a durable turn boundary, no pending notices, and closed raw tasks.
 fn rewind_child_history_stopped(id: &str, events: &[SessionEvent], registry: &[c6_tools::TaskInfo]) -> anyhow::Result<()> {
@@ -3567,6 +3580,14 @@ fn requested_progress_input(input: &PendingInput, events: &[SessionEvent]) -> Op
 /// the session.
 fn notices_of(events: &[SessionEvent]) -> (Vec<i64>, Vec<String>, Vec<(PendingInput, bool)>) {
     let events = c6_agent::effective_events(events);
+    let policy = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            Some(session_event::Kind::SpecRefreshed(fresh)) => fresh.spec.as_ref().map(|s| s.principles_policy_json.as_deref()),
+            _ => None,
+        })
+        .flatten();
     let mut noticed = Vec::new();
     let mut latest = HashMap::new();
     let mut taken = HashSet::new();
@@ -3629,6 +3650,11 @@ fn notices_of(events: &[SessionEvent]) -> (Vec<i64>, Vec<String>, Vec<(PendingIn
                 task_notice: n.task_notice.clone(),
                 ..Default::default()
             };
+            // The journaled replacement snapshot durably cancels obsolete
+            // versions and ownership epochs, including after a crash.
+            if !current_policy_notice(&input, policy) {
+                return None;
+            }
             if let Some(child) = progress_child(&input) {
                 if latest_progress.get(child).copied() != Some(id.as_str())
                     || !substantive_progress(&input)
@@ -5251,6 +5277,23 @@ impl Actor {
                     self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
+            // Recover a crash after SpecRefreshed but before NoticeQueued even
+            // when the next pull returns "unchanged" (no RefreshSpec message).
+            if running.is_none()
+                && pending_spec.is_none()
+                && self.spec_ready()
+                && self.claude.as_ref().is_none_or(|p| p.trim_quiet())
+                && self
+                    .spec
+                    .principles_policy_json
+                    .as_deref()
+                    .and_then(|p| serde_json::from_str::<c6_api::principles::Policy>(p).ok())
+                    .is_some_and(|p| p.recalls.iter().any(|r| !self.noticed.contains(&policy_notice_id(r))))
+                && let Err(e) = Box::pin(self.policy_notices()).await
+            {
+                error!(session = %self.writer.session_id, "recovering policy recall notices: {e:#}");
+                return;
+            }
             // Recovery's editable continuation text must be rendered from the
             // refreshed prompts, not captured before the attach handshake.
             if self.spec_ready()
@@ -5751,7 +5794,11 @@ impl Actor {
                         // input, and an equivalent snapshot can cancel older
                         // pending non-topology settings without a restart.
                         let derived = candidate.derived();
-                        pending_spec = (self.needs_config_rebuild || derived != self.spec.derived()).then(|| Box::new(derived));
+                        let missing_recall_notice = derived.principles_policy_json.as_deref()
+                            .and_then(|p| serde_json::from_str::<c6_api::principles::Policy>(p).ok())
+                            .is_some_and(|p| p.recalls.iter().any(|r| !self.noticed.contains(&policy_notice_id(r))));
+                        pending_spec = (self.needs_config_rebuild || derived != self.spec.derived() || missing_recall_notice)
+                            .then(|| Box::new(derived));
                     }
                     Some(ActorMsg::SpecsReady(generation)) => {
                         self.config_ready = true;
@@ -7880,7 +7927,7 @@ impl Actor {
     }
 
     fn withdrawn_input(&self, input: &PendingInput) -> bool {
-        withdrawn_input(&self.withdrawn, input)
+        withdrawn_input(&self.withdrawn, input) || !current_policy_notice(input, self.spec.principles_policy_json.as_deref())
     }
 
     /// Keep the actor and inbox alive. Only a possibly destructive failure
@@ -8315,7 +8362,7 @@ impl Actor {
                 let built = self.manager.session_tool_set(&self.writer.session_id, &spec, &self.started, ToolProfile::Claude).await;
                 self.tools = built.tools.into_iter().filter(|tool| tool.spec().name.starts_with("mcp__")).collect();
             }
-            return Ok(());
+            return self.policy_notices().await;
         }
         let sid = self.writer.session_id.clone();
         let cwd = self.session_tools.cwd();
@@ -8331,7 +8378,9 @@ impl Actor {
         let (prompt, tools, errors) = if self.runs_claude_code() {
             let built = self.manager.session_tool_set(&sid, &spec, &self.started, ToolProfile::Claude).await;
             let tools: Vec<_> = built.tools.into_iter().filter(|tool| tool.spec().name.starts_with("mcp__")).collect();
-            let prompt = if self.spec.topology_assignment() != spec.topology_assignment() {
+            let prompt = if self.spec.topology_assignment() != spec.topology_assignment()
+                || self.spec.principles_policy_json != spec.principles_policy_json
+            {
                 let bridge: Vec<_> = claude_code_subagent_tools(&spec, &labels).into_iter().chain(tools.iter().cloned()).collect();
                 claude_code_system_prompt(&spec, &labels, &bridge)
             } else {
@@ -8374,7 +8423,10 @@ impl Actor {
             .or_else(|| contract_only_refresh_notice(&self.spec, &spec))
             .map_or(("Session configuration refreshed".into(), message), |title| (title, String::new()));
         let topology_changed = self.spec.topology_assignment() != spec.topology_assignment();
-        if topology_changed && let Some(mut process) = self.claude.take() {
+        let policy_changed = self.spec.principles_policy_json != spec.principles_policy_json;
+        if (topology_changed || policy_changed)
+            && let Some(mut process) = self.claude.take()
+        {
             // Native prompt and restrictions are process launch settings.
             // The existing quiet check rules out in-flight tool calls;
             // confirm the old group is gone before proceeding under new policy.
@@ -8424,6 +8476,34 @@ impl Actor {
         self.writer.append(session_event::Kind::Notice(c6_proto::Notice { title, message, priority: "low".into(), quiet: true })).await?;
         for message in errors {
             self.writer.append(session_event::Kind::Error(ErrorEvent { message })).await?;
+        }
+        self.policy_notices().await?;
+        Ok(())
+    }
+
+    async fn policy_notices(&mut self) -> anyhow::Result<()> {
+        let current = self.spec.principles_policy_json.as_deref();
+        self.deferred.retain(|(input, _)| current_policy_notice(input, current));
+        self.inbox.lock().unwrap().queue.retain(|(input, _)| current_policy_notice(input, current));
+        self.unrecorded_notices.retain(|(input, _)| current_policy_notice(input, current));
+        let Some(policy) = self.spec.principles_policy_json.as_deref() else { return Ok(()) };
+        let policy: c6_api::principles::Policy = serde_json::from_str(policy)?;
+        for recall in policy.recalls {
+            let command_id = policy_notice_id(&recall);
+            if self.noticed.contains(&command_id) {
+                continue;
+            }
+            let text = format!(
+                "Policy recall: principle {} version {}. Receipt identity: obligation_id {}, principle_id {}, version {}, epoch {}.\n\n{}",
+                recall.reference.id,
+                recall.reference.version,
+                recall.obligation_id,
+                recall.reference.id,
+                recall.reference.version,
+                recall.epoch,
+                spec_prompt(&self.spec, "principle.active_recall", c6_tools::principles::ACTIVE_RECALL_GUIDANCE)
+            );
+            Box::pin(self.notice(PendingInput { command_id, text, ..Default::default() }, false, true)).await?;
         }
         Ok(())
     }
@@ -9971,6 +10051,12 @@ fn builtin_tools(
     tools.push(Arc::new(c6_tools::Remember::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::memory::Retrieve(true)));
     tools.push(Arc::new(c6_tools::memory::Retrieve(false)));
+    if spec.principles_policy_json.is_some() {
+        tools.push(Arc::new(c6_tools::principles::Principles(true)));
+        if !spec.incognito {
+            tools.push(Arc::new(c6_tools::principles::Principles(false)));
+        }
+    }
     tools.push(Arc::new(c6_tools::Forget::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::Notify::new(profile == ToolProfile::Claude)));
     // Questions for the user, for later (never stop to ask).
@@ -10220,7 +10306,14 @@ fn claude_code_extras(spec: &CreateSession, labels: &[String], chrome: Option<Pa
 /// Every carbon6 tool a Claude Code session may be given (for Settings →
 /// Agents), with its description's first sentence, the defaults first.
 pub fn claude_code_tool_names() -> Vec<(String, String)> {
-    let spec = CreateSession { memex_tools: true, memex_mail: true, memex_chat: true, memex_calendar: true, ..Default::default() };
+    let spec = CreateSession {
+        memex_tools: true,
+        memex_mail: true,
+        memex_chat: true,
+        memex_calendar: true,
+        principles_policy_json: Some("{}".into()),
+        ..Default::default()
+    };
     let first = |d: &str| d.split(". ").next().unwrap_or(d).trim_end_matches('.').to_owned() + ".";
     let mut out: Vec<(String, String)> = vec![
         ("Task".into(), "Starts carbon6 subagents, on any connection and model the session may use.".into()),
@@ -10824,6 +10917,8 @@ impl c6_tools::HeadCaller for SessionHead {
                 | "session.memory_search"
                 | "session.memory_remember"
                 | "session.memory_forget"
+                | "session.principles_in_scope"
+                | "session.principle_receipt"
         ) {
             &self.session_id
         } else {
@@ -10852,6 +10947,7 @@ fn incognito_head_write(method: &str) -> bool {
             | "memex.knowledge.verify"
             | "memex.knowledge.set"
             | "session.capability"
+            | "session.principle_receipt"
     )
 }
 
@@ -11283,15 +11379,42 @@ pub(crate) fn append_project_contract_prompt(prompt: &mut String, spec: &CreateS
         prompt.push_str("\n\n");
         prompt.push_str(section);
     }
+    if let Some(section) = policy_prompt(spec) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&section);
+    }
+}
+
+fn policy_prompt(spec: &CreateSession) -> Option<String> {
+    let policy: c6_api::principles::Policy = serde_json::from_str(spec.principles_policy_json.as_deref()?).ok()?;
+    let mut section = format!(
+        "# Accepted principles\n\nPolicy revision {}; selection {}. This is policy, not a role change. Injection does not acknowledge recall. Read principles_in_scope for the full authorized set and check forms.\n",
+        policy.revision, policy.digest
+    );
+    for r in policy.rules {
+        section.push_str(&format!(
+            "\n[{} v{}; {}; applicability {}] {}\n",
+            r.reference.id,
+            r.reference.version,
+            r.rule.severity,
+            serde_json::to_string(&r.rule.applicability).unwrap_or_default(),
+            r.rule.statement
+        ));
+    }
+    if policy.omitted > 0 {
+        section.push_str(&format!("\n{} additional applicable rules omitted from this bounded selection. Full paged retrieval is required before self-check. Pinned overflow: {}.\n",policy.omitted,policy.pinned_overflow));
+    }
+    Some(section)
 }
 
 pub(crate) fn without_project_contract_prompt<'a>(prompt: &'a str, spec: &CreateSession) -> &'a str {
-    [spec.project_contract_prompt.as_deref(), spec.topology_prompt.as_deref()]
+    let policy = policy_prompt(spec);
+    [policy.as_deref(), spec.project_contract_prompt.as_deref(), spec.topology_prompt.as_deref()]
         .into_iter()
         .flatten()
         .map(str::trim)
         .filter(|section| !section.is_empty())
-        .fold(prompt, |prompt, section| prompt.strip_suffix(section).and_then(|p| p.strip_suffix("\n\n")).unwrap_or(prompt))
+        .fold(prompt, |prompt, section| prompt.trim_end().strip_suffix(section).and_then(|p| p.strip_suffix("\n\n")).unwrap_or(prompt))
 }
 
 /// Local named agents replace the inherited system prompt at creation. The
@@ -13781,6 +13904,75 @@ mod notice_tests {
             wake,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn policy_recall_notice_replay_cancels_obsolete_versions_and_ownership_epochs() {
+        use c6_api::principles::{Policy, Recall, RuleRef};
+        let recall =
+            Recall { obligation_id: "fixture-recall".into(), reference: RuleRef { id: "fixture-rule".into(), version: 1 }, epoch: 0 };
+        let old = policy_notice_id(&recall);
+        let mut moved = recall;
+        moved.epoch = 1;
+        let current = policy_notice_id(&moved);
+        assert_ne!(old, current);
+        let policy = serde_json::to_string(&Policy { recalls: vec![moved], ..Default::default() }).unwrap();
+        let refresh = session_event::Kind::SpecRefreshed(c6_proto::SpecRefreshed {
+            spec: Some(CreateSession { principles_policy_json: Some(policy.clone()), ..Default::default() }),
+            ..Default::default()
+        });
+        let events = vec![ev(1, 1, queued(&old, true)), ev(2, 2, refresh), ev(3, 3, queued(&current, true))];
+        let (_, _, pending) = notices_of(&events);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0.command_id, current);
+        assert!(!current_policy_notice(&PendingInput { command_id: old, ..Default::default() }, Some(&policy)));
+        assert!(!current_policy_notice(&pending[0].0, Some(&serde_json::to_string(&Policy::default()).unwrap())));
+        assert!(current_policy_notice(&PendingInput { command_id: "ordinary".into(), ..Default::default() }, None));
+        assert!(incognito_head_write("session.principle_receipt"));
+        assert!(!incognito_head_write("session.principles_in_scope"));
+    }
+
+    #[test]
+    fn parent_policy_prompt_is_removed_even_with_generated_trailing_newlines() {
+        use c6_api::principles::{Policy, PolicyRule, Proposal, RuleRef};
+        let policy = Policy {
+            rules: vec![PolicyRule {
+                reference: RuleRef { id: "parent-only".into(), version: 1 },
+                rule: Proposal { statement: "PARENT-ONLY-POLICY".into(), ..Default::default() },
+            }],
+            ..Default::default()
+        };
+        let spec = CreateSession { principles_policy_json: Some(serde_json::to_string(&policy).unwrap()), ..Default::default() };
+        let mut prompt = "Raw parent instructions".to_owned();
+        append_project_contract_prompt(&mut prompt, &spec);
+        assert!(prompt.contains("PARENT-ONLY-POLICY"));
+        assert_eq!(without_project_contract_prompt(&prompt, &spec), "Raw parent instructions");
+        prompt.push_str("\n\n");
+        assert_eq!(without_project_contract_prompt(&prompt, &spec), "Raw parent instructions");
+    }
+
+    #[test]
+    fn policy_tools_reach_the_claude_code_bridge_but_keep_private_and_route_restrictions() {
+        let mut spec = CreateSession {
+            principles_policy_json: Some("{}".into()),
+            claude_code: Some(c6_proto::ClaudeCodeToolChoice { automatic: true, ..Default::default() }),
+            ..Default::default()
+        };
+        let names = |spec: &CreateSession| claude_code_subagent_tools(spec, &[]).iter().map(|t| t.spec().name).collect::<Vec<_>>();
+        for name in ["principles_in_scope", "principle_receipt"] {
+            assert!(names(&spec).iter().any(|n| n == name));
+            assert!(claude_code_tool_names().iter().any(|(n, _)| n == name), "custom choices must offer policy tools");
+        }
+        spec.incognito = true;
+        assert!(names(&spec).iter().any(|n| n == "principles_in_scope"));
+        assert!(!names(&spec).iter().any(|n| n == "principle_receipt"));
+        spec.incognito = false;
+        spec.tools = vec!["principles_in_scope".into()];
+        assert!(names(&spec).iter().any(|n| n == "principles_in_scope"));
+        assert!(!names(&spec).iter().any(|n| n == "principle_receipt"));
+        spec.tools.clear();
+        spec.claude_code = Some(c6_proto::ClaudeCodeToolChoice { tools: vec!["doc".into()], ..Default::default() });
+        assert!(!names(&spec).iter().any(|n| n.starts_with("principle")));
     }
 
     fn user(id: &str) -> session_event::Kind {
