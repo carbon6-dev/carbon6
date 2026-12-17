@@ -499,7 +499,20 @@ pub async fn for_session(st: &HeadState, session: &str, p: &Value) -> anyhow::Re
     let root = root_of(st, session).await;
     let name = p["op"].as_str().unwrap_or("").trim();
     if name.is_empty() {
-        return Ok(json!({"text": find_text(p["find"].as_str().unwrap_or(""))}));
+        let query = p["find"].as_str().unwrap_or("");
+        let mut areas = std::collections::HashSet::new();
+        for op in catalog::ranked(query, None) {
+            if let Some(area) = crate::authority::area_for(op, &Value::Null) {
+                areas.insert(area);
+            }
+        }
+        let mut granted = Vec::new();
+        for area in areas {
+            if crate::authority::effective(&st.store.pool, session, area).await?.is_some() {
+                granted.push(area);
+            }
+        }
+        return Ok(json!({"text": find_scoped(query,&granted)}));
     }
     if name == "decisions.escalate" {
         return crate::decisions::delegated(st, session, name, &p["input"]).await;
@@ -1480,7 +1493,12 @@ async fn tell_session(st: &HeadState, session: &str, decision: i64, text: String
 }
 
 /// Operations matching words, with how an agent may use each.
+#[cfg(test)]
 fn find_text(query: &str) -> String {
+    find_scoped(query, &[])
+}
+
+fn find_scoped(query: &str, granted: &[&str]) -> String {
     let v = catalog::discover(query, None);
     let mut out = String::new();
     if let Some(areas) = v["areas"].as_array() {
@@ -1492,12 +1510,14 @@ fn find_text(query: &str) -> String {
     }
     // Only what an agent may use: the user's own operations would crowd out
     // the ones it can call.
-    let found: Vec<&Op> = catalog::ranked(query, None).into_iter().filter(|o| class(o) != Class::Never).take(10).collect();
+    let covered = |op: &Op| crate::authority::area_for(op, &Value::Null).is_some_and(|area| granted.contains(&area));
+    let found: Vec<&Op> = catalog::ranked(query, None).into_iter().filter(|o| class(o) != Class::Never || covered(o)).take(10).collect();
     if found.is_empty() {
         return format!("No operations match {query:?}; try other words.");
     }
     for (i, op) in found.iter().enumerate() {
         let how = match (op.name, class(op)) {
+            _ if covered(op) => "delegated authority; checked on each call",
             (CHANGE_PLACE, _) => "changes place: asks the user each time for the exact request, even for this session",
             (_, Class::Read) => "reads",
             (_, Class::Stop) => "stops work only in a strict descendant session in the same realm",

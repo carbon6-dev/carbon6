@@ -90,7 +90,10 @@ pub(crate) async fn audit(pool: &SqlitePool, grant: i64, session: &str, op: &str
     Ok(())
 }
 
-fn area_for(op: &Op, args: &Value) -> Option<&'static str> {
+pub(crate) fn area_for(op: &Op, args: &Value) -> Option<&'static str> {
+    if op.name == "sessions.tasks.stop" && op.effect == Effect::Destructive {
+        return Some("tasks");
+    }
     if matches!(op.effect, Effect::Secret | Effect::Destructive | Effect::Read) {
         return None;
     }
@@ -102,9 +105,7 @@ fn area_for(op: &Op, args: &Value) -> Option<&'static str> {
         "connections.update" | "connections.create" if args["body"]["oauth_token"].is_null() && args["body"]["api_key"].is_null() => {
             "connections"
         }
-        "settings.transcript.put"
-        | "settings.session_bar.put"
-        | "settings.decision_clarity.put"
+        "settings.decision_clarity.put"
         | "settings.decision_backfill.put"
         | "settings.brief.put"
         | "settings.subagent_limits.put"
@@ -250,5 +251,46 @@ async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: 
             Ok(json!({"id":result.last_insert_rowid()}))
         }
         _ => Err(crate::not_found("unknown authority action")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn inherited_authority_is_scoped_and_revocable() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        let args = json!({"body":false});
+        let op = "settings.decision_clarity.put";
+        assert!(crate::agent_ops::call_for(st, "session", op, args.clone()).await.is_err());
+        sqlx::query(
+            "INSERT INTO sessions(id,parent_id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm)
+            SELECT 'child',id,worker_id,title,cwd,connection_id,model,status,0,0,realm FROM sessions WHERE id='session'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        default_grant(&mut conn, "session").await.unwrap();
+        drop(conn);
+        let grant = effective(pool, "child", "settings").await.unwrap().unwrap();
+        crate::agent_ops::call_for(st, "child", op, args.clone()).await.unwrap();
+        let action: (i64, String) =
+            sqlx::query_as("SELECT grant_id,session_id FROM authority_audit WHERE op=?").bind(op).fetch_one(pool).await.unwrap();
+        assert_eq!(action, (grant, "child".to_string()));
+        for name in ["authority.grants.grant", "authority.grants.revoke", "settings.authority.put", "auth.tokens.create"] {
+            assert!(crate::agent_ops::call_for(st, "child", name, json!({"body":{"session_id":"child"}})).await.is_err());
+        }
+        assert!(effective(pool, "child", "secrets").await.unwrap().is_none());
+        manage(st, "home", "POST", "/api/v1/authority/revoke", None, json!({"session_id":"session"})).await.unwrap();
+        assert!(effective(pool, "child", "any").await.unwrap().is_none());
+        assert!(crate::agent_ops::call_for(st, "child", op, args).await.is_err());
+        manage(st, "home", "POST", "/api/v1/authority/grants", None, json!({"session_id":"session","scopes":["projects"]})).await.unwrap();
+        assert!(effective(pool, "child", "projects").await.unwrap().is_some());
+        assert!(effective(pool, "child", "settings").await.unwrap().is_none());
+        head.shutdown().await.unwrap();
     }
 }

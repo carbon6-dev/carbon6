@@ -496,3 +496,5 @@ carbon6.v1.Notice 5 string command_id
 carbon6.v1.CredentialGrant 16 bool retry_bubblewrap
 carbon6.v1.ClaudeAuthReport 6 bool bubblewrap_check
 carbon6.v1.ClaudeAuthReport 7 bool bubblewrap_cli_rejected
+carbon6.v1.UserInput 20 optional:int64 parent_grant
+carbon6.v1.UserMessage 18 optional:int64 parent_grant
