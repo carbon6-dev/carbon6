@@ -1016,6 +1016,7 @@ pub fn list_schema(key: &str) -> Option<Value> {
 /// these).
 pub const NOT_OPERATIONS: &[(&str, &str, &str, Scope)] = &[
     ("POST", "/api/v1/projects/{id}/lines", "human-only line enrollment; agents read the ledger", Scope::Realm),
+    ("POST", "/api/v1/principles/scans/{id}/retry", "human-only bounded retry of failed or skipped pinned scan artifacts", Scope::Realm),
     ("POST", "/api/v1/projects/{id}/lines/owner", "human-only stage owner assignment", Scope::Realm),
     ("GET", "/api/v1/live", "a live WebSocket for the UI", Scope::Realm),
     ("POST", "/api/v1/ui/error", "the web UI reporting that it broke, for the head's log", Scope::Device),

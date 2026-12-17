@@ -1296,7 +1296,10 @@ pub async fn keep_todo(
     }
     let mut todo = new_todo(&d.title, d.context["prompt"].as_str().unwrap_or(""), &crate::agent_ops::by("you"))?;
     todo.from = format!("decision:{}", d.id);
-    todo.origin = origin;
+    let scan_destination = crate::principles::scans::remedy_destination(st, d).await?;
+    // The read-only scanner is evidence provenance, not the fix worker's
+    // placement. Never inherit its restricted session/folder for a remedy.
+    todo.origin = if scan_destination.is_some() { String::new() } else { origin };
     let id = match target {
         Some(id) => {
             modify(st, &id, &crate::agent_ops::by("you"), None, |f| {
@@ -1312,6 +1315,10 @@ pub async fn keep_todo(
         }
         None => {
             let mut f = WorkFields { title: check_title(new_title.unwrap_or(&d.title))?, status: "open".into(), ..Default::default() };
+            if let Some((project, template)) = scan_destination {
+                f.project = project;
+                f.start_with = template;
+            }
             add_todo_to(&mut f, todo)?;
             insert(st, &d.realm, &f, &[], &crate::agent_ops::by("you")).await?
         }

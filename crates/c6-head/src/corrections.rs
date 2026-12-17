@@ -41,6 +41,7 @@ pub(crate) struct Settings {
     context_tokens: usize,
     item_cap: usize,
     product_project: Option<String>,
+    pub(crate) scan_places: Vec<c6_api::principles::ScanPlace>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -54,6 +55,7 @@ impl Default for Settings {
             context_tokens: 2000,
             item_cap: 40,
             product_project: None,
+            scan_places: vec![],
         }
     }
 }
@@ -74,6 +76,7 @@ pub(crate) async fn put(
     }
     let asked = crate::store::SETTINGS_REALM.try_with(Clone::clone).ok();
     let realm = c.realm_for_new(asked.as_deref())?;
+    crate::principles::scans::validate_places(&st, &realm, &s.scan_places).await.map_err(|e| crate::bad_request(e.to_string()))?;
     for id in s.enabled_projects.iter().chain(s.overrides.keys()).chain(s.product_project.iter()) {
         if !crate::projects::load(&st, id).await?.is_some_and(|p| p.realm == realm) {
             return Err(crate::not_found("no such project").into());

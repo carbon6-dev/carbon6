@@ -2240,6 +2240,10 @@ pub async fn propose_principle(proposal: &c6_api::principles::Proposal) -> Resul
     send_json(Request::post("/api/v1/principles/propose"), proposal).await
 }
 
+pub async fn retry_principle_scan(id: &str) -> Result<serde_json::Value, String> {
+    send_json(Request::post(&format!("/api/v1/principles/scans/{}/retry", enc(id))), &serde_json::json!({})).await
+}
+
 use c6_api::topology::{Batch, Topology};
 
 fn topology_url(realm: &str, path: &str) -> String {

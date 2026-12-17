@@ -15,6 +15,7 @@ use sqlx::{Row, SqliteConnection};
 use std::sync::Arc;
 
 pub(crate) mod policy;
+pub(crate) mod scans;
 
 fn validate(p: &Proposal) -> anyhow::Result<()> {
     if p.statement.trim().is_empty()
@@ -244,6 +245,7 @@ pub(crate) async fn decide(db: &mut SqliteConnection, d: &Decision, a: &c6_api::
         }
         if state == "active" {
             policy::accepted(db, &d.realm, &r, &p, now).await?;
+            scans::enqueue(db, &d.realm, &r, &p, now).await?;
         }
     }
     Ok(())
@@ -290,6 +292,8 @@ async fn read(st: &HeadState, realm: &str, project: Option<&str>, id: Option<&st
             }
         }
         rule["recalls"] = json!({"pending":pending,"acknowledged":acknowledged,"obsolete":obsolete,"unsupported":unsupported,"offline":offline,"conflicts":conflicts});
+        rule["scans"] =
+            scans::read(st, realm, rule["id"].as_str().unwrap_or_default(), rule["version"].as_i64().unwrap_or_default()).await?;
     }
     Ok(Value::Array(values))
 }

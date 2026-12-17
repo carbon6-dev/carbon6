@@ -9,10 +9,10 @@ use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
-struct Context {
+pub(super) struct Context {
     sessions: BTreeSet<String>,
     works: BTreeSet<String>,
-    projects: BTreeSet<String>,
+    pub(super) projects: BTreeSet<String>,
     refs: BTreeSet<String>,
     role: String,
     product: Option<String>,
@@ -46,7 +46,7 @@ pub(super) async fn product_project(db: &mut SqliteConnection, realm: &str) -> a
     Ok(value.and_then(|v| serde_json::from_str::<Value>(&v).ok()).and_then(|v| v["product_project"].as_str().map(str::to_owned)))
 }
 
-async fn context(db: &mut SqliteConnection, row: &SessionRow, project: Option<&str>) -> anyhow::Result<Context> {
+pub(super) async fn context(db: &mut SqliteConnection, row: &SessionRow, project: Option<&str>) -> anyhow::Result<Context> {
     let mut c = Context { role: row.agent.clone(), ..Default::default() };
     if let Some(data) = sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM events WHERE session_id=? ORDER BY seq LIMIT 1")
         .bind(&row.id)
@@ -125,7 +125,7 @@ async fn context(db: &mut SqliteConnection, row: &SessionRow, project: Option<&s
     Ok(c)
 }
 
-fn applies(p: &Proposal, row: &SessionRow, c: &Context) -> bool {
+pub(super) fn applies(p: &Proposal, row: &SessionRow, c: &Context) -> bool {
     let scope = match p.scope.as_str() {
         "session" => p.scope_ref == row.id,
         "work" => c.works.contains(&p.scope_ref),
@@ -198,7 +198,7 @@ pub(super) async fn accepted(db: &mut SqliteConnection, realm: &str, rule: &Rule
         // Keep the recipient snapshot atomic with acceptance, but bound each
         // materialized page. Imported and head-assistant rows cannot act on it.
         let rows: Vec<SessionRow> = sqlx::query_as(
-            "SELECT * FROM sessions WHERE realm=? AND archived=0 AND observed=0 AND status!='failed' AND id>? ORDER BY id LIMIT 128",
+            "SELECT * FROM sessions WHERE realm=? AND archived=0 AND observed=0 AND status!='failed' AND id>? AND id NOT IN (SELECT session_id FROM principle_scan_sessions) ORDER BY id LIMIT 128",
         )
         .bind(realm)
         .bind(&after)
@@ -226,6 +226,7 @@ pub(super) async fn cancel(db: &mut SqliteConnection, realm: &str, rule: &RuleRe
     sqlx::query("UPDATE obligations SET state='abandoned',outcome='obsolete_policy',abandoned_at=?,state_since=?,deadline_at=NULL,revision=revision+1 \
         WHERE realm=? AND kind='principle_recall' AND json_extract(subject_refs,'$.principle_version')=? AND state NOT IN ('acknowledged','abandoned')")
         .bind(now).bind(now).bind(realm).bind(format!("{}@{}", rule.id, rule.version)).execute(&mut *db).await?;
+    super::scans::cancel(db, realm, rule, now).await?;
     Ok(())
 }
 

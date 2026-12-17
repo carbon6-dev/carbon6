@@ -1569,7 +1569,7 @@ impl SessionManager {
             let home = dirs::home_dir().unwrap_or_default().display().to_string();
             let labels = session_labels(&spec.labels, &to.repo, &to.cwd, &home, &spawn_model(spec), "");
             let date = time::OffsetDateTime::now_utc().date().to_string();
-            let base = build_system_prompt(&spec.base_prompt, cwd, &date);
+            let base = build_session_system_prompt(spec, &spec.base_prompt, cwd, &date);
             let built = own_runtime(&self.link, session, &preparing, cwd, &labels, base, "resume").await;
             anyhow::ensure!(built.errors.is_empty(), "destination tool preparation failed: {}", built.errors.join("; "));
             (built.prompt, built.tools.iter().map(|t| t.spec().name).collect(), built.profile.as_str().to_owned())
@@ -2197,7 +2197,7 @@ impl SessionManager {
         let home = dirs::home_dir().map(|h| h.display().to_string()).unwrap_or_default();
         let model_name = spec.model.as_ref().map(|m| m.model.clone()).unwrap_or_default();
         let labels = session_labels(&spec.labels, &repo, &cwd.display().to_string(), &home, &model_name, "");
-        let system_prompt = build_system_prompt(&spec.base_prompt, &cwd, &date);
+        let system_prompt = build_session_system_prompt(&spec, &spec.base_prompt, &cwd, &date);
         self.finish_create(
             session_id,
             command_id,
@@ -7843,7 +7843,7 @@ impl Actor {
         to.repo = repo_slug(&cwd).await;
         let labels = session_labels(&self.spec.labels, &to.repo, &to.cwd, &self.started.home, &spawn_model(&self.spec), "");
         let date = time::OffsetDateTime::now_utc().date().to_string();
-        let base_prompt = build_system_prompt(&self.spec.base_prompt, &cwd, &date);
+        let base_prompt = build_session_system_prompt(&self.spec, &self.spec.base_prompt, &cwd, &date);
         let mut preparing = self.spec.clone();
         preparing.hooks_json.clear();
         let built = own_runtime(&self.link, &self.on_behalf_of, &preparing, &cwd, &labels, base_prompt, "resume").await;
@@ -8425,7 +8425,7 @@ impl Actor {
             // original provenance, never an already refreshed runtime prompt.
             let events = if spec.delegation.is_some() { self.journal.events_after(&sid, 0, u32::MAX).await? } else { Vec::new() };
             let instructions = named_child_instructions(&spec, &events);
-            let base = build_system_prompt(instructions.as_deref().unwrap_or(&spec.base_prompt), &cwd, &date);
+            let base = build_session_system_prompt(&spec, instructions.as_deref().unwrap_or(&spec.base_prompt), &cwd, &date);
             let saved = spec.delegation.as_ref().map(|_| crate::subagent::saved_tools(&self.spec, &self.started));
             let built =
                 own_runtime_with_tool_ceiling(&self.link, &self.on_behalf_of, &spec, &local, &labels, base, "refresh", saved.as_deref())
@@ -8602,7 +8602,7 @@ impl Actor {
             let cwd = PathBuf::from(&self.started.cwd);
             let labels = session_labels(&spec.labels, &self.started.repo, &self.started.cwd, &self.started.home, &model.model, "");
             let date = time::OffsetDateTime::now_utc().date().to_string();
-            let base = build_system_prompt(&spec.base_prompt, &cwd, &date);
+            let base = build_session_system_prompt(&spec, &spec.base_prompt, &cwd, &date);
             let built = own_runtime(&self.link, &self.on_behalf_of, &spec, &cwd, &labels, base, "resume").await;
             let handoff = c6_proto::Handoff {
                 tool_profile: built.profile.as_str().to_owned(),
@@ -9779,6 +9779,16 @@ pub(crate) struct OwnRuntime {
     pub tools: Vec<Arc<dyn Tool>>,
     pub prompt: String,
     pub errors: Vec<String>,
+}
+
+fn build_session_system_prompt(spec: &CreateSession, base: &str, cwd: &Path, date: &str) -> String {
+    if spec.tools == [c6_api::principles::SCAN_NO_TOOLS] {
+        // Scan input is a frozen inventory. Reading AGENTS.md/CLAUDE.md here
+        // would silently import mutable instructions outside that inventory.
+        base.trim_end().to_owned()
+    } else {
+        build_system_prompt(base, cwd, date)
+    }
 }
 
 /// Builds `OwnRuntime` for a session working in `local`, at creation
@@ -14010,6 +14020,29 @@ mod notice_tests {
         assert_eq!(without_project_contract_prompt(&prompt, &spec), "Raw parent instructions");
         prompt.push_str("\n\n");
         assert_eq!(without_project_contract_prompt(&prompt, &spec), "Raw parent instructions");
+    }
+
+    #[tokio::test]
+    async fn principle_scan_sentinel_builds_no_tools_for_any_managed_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = CreateSession {
+            tools: vec![c6_api::principles::SCAN_NO_TOOLS.into()],
+            memex_tools: false,
+            skills_json: "[]".into(),
+            mcp_servers_json: "[]".into(),
+            ..Default::default()
+        };
+        std::fs::write(dir.path().join("AGENTS.md"), "MUTABLE OUTSIDE-INVENTORY INSTRUCTIONS").unwrap();
+        let prompt = build_session_system_prompt(&spec, "Pinned-only scan", dir.path(), "2026-12-17");
+        assert_eq!(prompt, "Pinned-only scan");
+        let ordinary = build_session_system_prompt(&CreateSession::default(), "Ordinary session", dir.path(), "2026-12-17");
+        assert!(ordinary.contains("MUTABLE OUTSIDE-INVENTORY INSTRUCTIONS"), "ordinary sessions retain project instructions");
+        for profile in [ToolProfile::Generic, ToolProfile::Claude, ToolProfile::Codex] {
+            let built = build_tools(&spec, dir.path(), profile, &[], &[]).await;
+            assert!(built.tools.is_empty(), "scanner must not expose any {profile:?} tools");
+            assert!(built.skills.is_empty());
+            assert!(built.errors.is_empty());
+        }
     }
 
     #[test]

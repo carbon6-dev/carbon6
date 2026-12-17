@@ -495,6 +495,7 @@ async fn start_bound(
     // Watchers take up where they were (docs/watchers.md).
     watchers::spawn(state.clone());
     corrections::spawn(state.clone());
+    principles::scans::spawn(state.clone());
     liveness::spawn(state.clone());
     tasks.spawn(incognito::run(state.clone()));
     {

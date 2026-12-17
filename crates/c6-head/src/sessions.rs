@@ -202,12 +202,12 @@ pub async fn create(st: &HeadState, req: api::CreateSession) -> anyhow::Result<a
 
 /// Creates a session with server-authenticated provenance on its first input.
 pub async fn create_from(st: &HeadState, req: api::CreateSession, caller: &crate::realms::Caller) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, caller.api_origin(), caller.human_origin(st.auth.required), false).await
+    create_linked_with_origin(st, req, "", None, caller.api_origin(), caller.human_origin(st.auth.required), false, None).await
 }
 
 /// Only a task-card start records this provenance on its initial command.
 pub async fn create_from_task_card(st: &HeadState, req: api::CreateSession) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, None, false, true).await
+    create_linked_with_origin(st, req, "", None, None, false, true, None).await
 }
 
 /// A session acting as an app instance in its realm (docs/apps.md §5.3),
@@ -233,11 +233,17 @@ pub struct Link {
 /// A session, linked to a parent's call when `link` is set: the parent's
 /// call waits on its first turn.
 pub async fn create_linked(st: &HeadState, req: api::CreateSession, instance: &str, link: Option<Link>) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, instance, link, None, false, false).await
+    create_linked_with_origin(st, req, instance, link, None, false, false, None).await
+}
+
+/// Internal-only; the run is claimed atomically with the session and commands.
+pub(crate) async fn create_scan(st: &HeadState, req: api::CreateSession, run: String) -> anyhow::Result<api::Session> {
+    create_linked_with_origin(st, req, "", None, None, false, false, Some(run)).await
 }
 
 /// The HTTP caller's provenance for the initial prompt, never request-body
 /// fields. Internal callers keep using create_linked with unknown origin.
+#[allow(clippy::too_many_arguments)]
 async fn create_linked_with_origin(
     st: &HeadState,
     req: api::CreateSession,
@@ -246,6 +252,7 @@ async fn create_linked_with_origin(
     api_origin: Option<c6_proto::ApiMessageOrigin>,
     human_origin: bool,
     task_card: bool,
+    scan: Option<String>,
 ) -> anyhow::Result<api::Session> {
     let worker_id = WorkerId(req.worker_id);
     let worker = st.store.worker(worker_id).await?.ok_or_else(|| bad_request("no such worker"))?;
@@ -390,6 +397,12 @@ async fn create_linked_with_origin(
         None => row,
     };
     let mut spec = session_spec(st, &row, Vec::new(), Some(&req)).await?;
+    if scan.is_some() {
+        let connection = st.store.effective_connection(&row.connection_id).await?.ok_or_else(|| bad_request("scan connection missing"))?;
+        anyhow::ensure!(connection.kind != "claude_code" && row.ssh_target.is_empty(), "scan requires a local managed-model session");
+        crate::principles::scans::restrict(&mut spec)?;
+        row.tools = serde_json::to_string(&spec.tools)?;
+    }
     if incognito && (spec.worktree || !spec.ssh_target.is_empty()) {
         return Err(bad_request(
             "Incognito sessions need a local folder or scratch space; they do not start SSH sessions or make worktrees",
@@ -453,7 +466,7 @@ async fn create_linked_with_origin(
     if !incognito && let (Some(l), Some(_)) = (&link, prompt) {
         st.store.add_remote_delegation(&input_id, &row.id, &l.parent_id, &l.parent_call_id).await?;
     }
-    let brief = Brief { labels: brief_labels, text: prompt.unwrap_or("").to_owned() };
+    let brief = scan.is_none().then(|| Brief { labels: brief_labels, text: prompt.unwrap_or("").to_owned() });
     // Your session with its first line for a title is named after its
     // first turn (waiting for it before that can end).
     if !incognito && link.is_none() && named_by_first_line {
@@ -467,7 +480,7 @@ async fn create_linked_with_origin(
         task_card_origin: if task_card { c6_proto::TaskCardOrigin::Start as i32 } else { 0 },
         ..Default::default()
     });
-    insert(st, row, spec, first, input_id, Some(brief), link.and_then(|l| l.capability)).await
+    insert(st, row, spec, first, input_id, brief, link.and_then(|l| l.capability), scan).await
 }
 
 /// A conversation with the assistant (it runs in the head).
@@ -607,7 +620,7 @@ async fn create_assistant_with_origin(
     };
     crate::naming::expect(st, &row.id).await?;
     let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
-    let session = insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None).await?;
+    let session = insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None, None).await?;
     crate::assistant::started(&session.id);
     Ok(session)
 }
@@ -705,7 +718,7 @@ async fn create_side_chat_with_origin(
     let seed = fork_seed(st, &parent, req.anchor_seq).await?;
     let spec = session_spec(st, &row, seed, None).await?;
     let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
-    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None).await
+    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None, None).await
 }
 
 fn check_effort(effort: Option<String>) -> anyhow::Result<Option<String>> {
@@ -872,6 +885,7 @@ async fn session_spec(
         ..Default::default()
     };
     spec.apply_derived(&config);
+    crate::principles::scans::restrict_saved(st, row, &mut spec).await?;
     Ok(spec)
 }
 
@@ -1025,6 +1039,7 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
                     spec.principles_policy_json =
                         Some(crate::principles::policy::snapshot(st, row, project.as_deref(), spec.topology_role_json.as_deref()).await?);
                     materialize_runtime_settings(&mut spec, project.as_deref(), topology.as_deref());
+                    crate::principles::scans::restrict_saved(st, row, &mut spec).await?;
                     Ok::<_, anyhow::Error>(spec)
                 })
                 .await?
@@ -1437,6 +1452,7 @@ struct Brief {
 /// tells the worker. With a `brief` to ask the memex for, its commands are
 /// held until that is in the Create, in the background, so creating it
 /// doesn't wait on the memex.
+#[allow(clippy::too_many_arguments)]
 async fn insert(
     st: &HeadState,
     row: SessionRow,
@@ -1445,6 +1461,7 @@ async fn insert(
     input_id: String,
     brief: Option<Brief>,
     capability: Option<crate::project_contract::RunStart>,
+    scan: Option<String>,
 ) -> anyhow::Result<api::Session> {
     let worker_id: WorkerId = row.worker_id.parse()?;
     let session_id = row.id.clone();
@@ -1458,7 +1475,7 @@ async fn insert(
         ownership_epoch: 0,
     };
     if row.incognito {
-        anyhow::ensure!(capability.is_none(), "tracked capability runs are not available in incognito sessions");
+        anyhow::ensure!(capability.is_none() && scan.is_none(), "tracked runs are not available in incognito sessions");
         let mut live = vec![create];
         if let Some(input) = first {
             live.push(SessionCommand::decode(input_command(&input_id, &session_id, input).as_slice())?);
@@ -1470,17 +1487,22 @@ async fn insert(
     let mut commands = vec![NewCommand { id: &create_id, session_id: &session_id, worker_id, data: create.encode_to_vec(), text: None }];
     let text = first.as_ref().map(|input| input.text.clone());
     if let Some(mut input) = first {
-        input.prompt = mentioned(st, &row, &input.text).await;
+        // Pinned artifact text is data, not a request to expand mentions or
+        // slash commands against mutable, out-of-inventory content.
+        if scan.is_none() {
+            input.prompt = mentioned(st, &row, &input.text).await;
+            input = with_command(st, &realm, labels.clone(), input).await?;
+        }
         commands.push(NewCommand {
             id: &input_id,
             session_id: &session_id,
             worker_id,
-            data: input_command(&input_id, &session_id, with_command(st, &realm, labels.clone(), input).await?),
+            data: input_command(&input_id, &session_id, input),
             text: text.as_deref(),
         });
     }
     // Persist the run with the session and its first commands, before dispatch.
-    let colour = st.store.create_session_with_capability(&row, &commands, brief.is_some(), capability.as_ref()).await?;
+    let colour = st.store.create_session_with_capability(&row, &commands, brief.is_some(), capability.as_ref(), scan.as_deref()).await?;
     match brief {
         Some(brief) => hand_over_later(st, worker_id, create, &realm, brief).await,
         None => st.registry.deliver(worker_id),
@@ -4169,6 +4191,11 @@ pub async fn set_topology_pin(st: &HeadState, session_id: &str, pinned: bool) ->
 /// The journal's topology still determines membership if a role was removed
 /// and we leave the worker's last applied role unchanged.
 async fn refresh_topology(st: &HeadState, row: &SessionRow, spec: &mut CreateSession) -> anyhow::Result<Option<String>> {
+    // Internal scan roles are durable restrictions, not editable catalog
+    // topologies. Reconstruct them without resolving a synthetic catalog ID.
+    if crate::principles::scans::restrict_saved(st, row, spec).await? {
+        return Ok(None);
+    }
     let Some((owner, original)) = original_topology(st, row).await? else { return Ok(None) };
     let original = journal_topology(&original)?;
     let topology = match pinned_topology(st, row, &owner).await? {

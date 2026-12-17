@@ -551,6 +551,47 @@ fn ProjectPrinciples(id: String, realm: String, current: Signal<c6_api::project_
     let error = RwSignal::new(None::<String>);
     let statement = RwSignal::new(String::new());
     let card = RwSignal::new(None::<i64>);
+    let scan_place = RwSignal::new(None::<String>);
+    let place_text = move || {
+        scan_place.get().unwrap_or_else(|| {
+            let value = settings
+                .get()
+                .and_then(Result::ok)
+                .and_then(|s| s["scan_places"].as_array()?.iter().find(|p| p["project"] == id.get_value()).cloned())
+                .unwrap_or_else(|| serde_json::json!({"project":id.get_value(),"worker":"","cwd":"","connection":"","model":""}));
+            serde_json::to_string_pretty(&value).unwrap_or_default()
+        })
+    };
+    let save_place = move |_| {
+        let text = place_text();
+        let parsed = serde_json::from_str::<c6_api::principles::ScanPlace>(&text);
+        let place = match parsed {
+            Ok(p) if p.project == id.get_value() => p,
+            _ => {
+                error.set(Some("Scan placement must be valid JSON for this project.".into()));
+                return;
+            }
+        };
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            let result = async {
+                let mut s = api::get_setting_in("principles", realm.get_value()).await?;
+                let mut places = s["scan_places"].as_array().cloned().unwrap_or_default();
+                places.retain(|p| p["project"] != id.get_value());
+                places.push(serde_json::to_value(place).map_err(|e| e.to_string())?);
+                s["scan_places"] = serde_json::Value::Array(places);
+                api::put_setting_in("principles", realm.get_value(), s).await
+            }
+            .await;
+            match result {
+                Ok(_) => scan_place.set(None),
+                Err(e) => error.set(Some(e)),
+            };
+            busy.set(false);
+            tick.update(|t| *t += 1);
+        });
+    };
     let toggle = move |_| {
         let on = !enabled();
         busy.set(true);
@@ -602,33 +643,83 @@ fn ProjectPrinciples(id: String, realm: String, current: Signal<c6_api::project_
         <details class="rounded-lg border border-zinc-200 p-3 text-sm dark:border-zinc-800" data-project-principles>
             <summary class="cursor-pointer font-medium">"Principles and correction drafts"</summary>
             <div class="mt-3 space-y-3">
-                <p class="text-muted">"Accepted rules reach supported agents at a quiet boundary, separately from memory and roles. Injection is not acknowledgment: recall receipts report applied, not relevant or conflicts. Existing work scans, self-checks and integration gates are not enabled."</p>
+                <p class="text-muted">"Accepted rules reach supported agents at a quiet boundary, separately from memory and roles. Injection is not acknowledgment. Existing-work scans use pinned inputs and a dedicated read-only session; missing placement or grants means incomplete coverage, not a pass. Self-checks and integration gates are not enabled."</p>
                 {move || error.get().map(|message| view! { <ErrorBox message /> })}
                 <p>{move || if enabled() { "Correction drafts: on for this project." } else { "Correction drafts: off (shadow counts only; no cards or notifications)." }}</p>
                 <button class=BUTTON_QUIET disabled=move || busy.get() || !matches!(settings.get(), Some(Ok(_))) on:click=toggle>
                     {move || if enabled() { "Turn correction drafts off" } else { "Enable correction drafts for this project" }}
                 </button>
                 {move || settings.get().and_then(Result::err).map(|e| view! { <p role="alert">{e}</p> })}
+                <details data-principle-scan-place>
+                    <summary class="cursor-pointer">"Dedicated scan placement"</summary>
+                    <p class="text-muted">"Configure an explicit worker ID, separate folder, managed-model connection and model. Never use an active owner's checkout. Saving does not retry a past scan or change any artifact."</p>
+                    <textarea class=INPUT aria-label="Principle scan placement JSON" prop:value=place_text
+                        on:input=move |ev|scan_place.set(Some(event_target_value(&ev))) />
+                    <button class=BUTTON_QUIET disabled=move || busy.get() || !matches!(settings.get(),Some(Ok(_))) on:click=save_place>"Save dedicated scan placement"</button>
+                </details>
                 <textarea class=INPUT aria-label="Proposed project principle" placeholder="A rule you want to review and accept"
                     prop:value=move || statement.get() on:input=move |ev| statement.set(event_target_value(&ev)) />
                 <button class=BUTTON disabled=move || busy.get() || statement.get().trim().is_empty() on:click=propose>"Propose principle"</button>
                 {move || card.get().map(|id| view! { <Go to=View::Decision { id } class="text-violet-600 underline">"Review proposed principle"</Go> })}
                 {move || rules.get().and_then(Result::err).map(|e| view! { <p role="alert">{e}</p> })}
                 <For each=move || rules.get().and_then(Result::ok).unwrap_or_default()
-                    key=|r| format!("{}:{}", r["id"], r["version"]) children=move |r| {
+                    key=|r| r.to_string() children=move |r| {
                         let title = r["rule"]["statement"].as_str().unwrap_or_default().to_owned();
                         let status = format!("{} · v{}", r["state"].as_str().unwrap_or("unknown"), r["version"]);
                         let count=|key:&str|r["recalls"][key].as_u64().unwrap_or(0);
                         let recalls=format!("Recall: {} pending · {} acknowledged · {} unsupported · {} offline · {} obsolete · {} conflicts",
                             count("pending"),count("acknowledged"),count("unsupported"),count("offline"),count("obsolete"),count("conflicts"));
+                        let scans=r["scans"].as_array().cloned().unwrap_or_default();
                         view! { <div class="rounded border border-zinc-200 p-2 dark:border-zinc-800">
                             <p class="whitespace-pre-wrap">{title}</p><p class="text-muted">{status}</p>
                             <p class="text-muted" data-principle-recalls>{recalls}</p>
+                            <For each=move || scans.clone()
+                                key=|s|s.to_string()
+                                children=move |s|view!{<PrincipleScan scan=s tick busy error />} />
                             {r["card"].as_i64().map(|id| view! { <Go to=View::Decision { id } class="text-violet-600 underline">"Acceptance card"</Go> })}
                         </div> }
                     } />
             </div>
         </details>
+    }
+}
+
+#[component]
+fn PrincipleScan(scan: serde_json::Value, tick: RwSignal<u32>, busy: RwSignal<bool>, error: RwSignal<Option<String>>) -> impl IntoView {
+    let id = scan["id"].as_str().unwrap_or_default().to_owned();
+    let state = scan["state"].as_str().unwrap_or("unknown").to_owned();
+    let retryable = matches!(state.as_str(), "skipped" | "incomplete") && scan["attempt"].as_u64().unwrap_or(0) < 2;
+    let summary = format!(
+        "Existing-work scan: {state} · {} findings · attempt {}",
+        scan["findings"].as_u64().unwrap_or(0),
+        scan["attempt"].as_u64().unwrap_or(0) + 1
+    );
+    let coverage = scan["coverage"].as_array().cloned().unwrap_or_default();
+    let retry = move |_| {
+        let id = id.clone();
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            if let Err(e) = api::retry_principle_scan(&id).await {
+                error.set(Some(e));
+            }
+            busy.set(false);
+            tick.update(|t| *t += 1);
+        });
+    };
+    view! {
+        <div data-principle-scan class="mt-2 rounded border border-zinc-200 p-2 dark:border-zinc-800">
+            <p>{summary}</p>
+            {scan["session"].as_str().map(|id|view!{<Go to=View::Session{id:id.to_owned(),target:None} class="text-violet-600 underline">"Read-only scan session"</Go>})}
+            {scan["card"].as_i64().map(|id|view!{<Go to=View::Decision{id} class="text-violet-600 underline">"Review grouped remedies"</Go>})}
+            <details><summary class="cursor-pointer">"Pinned coverage and skipped reasons"</summary>
+                <For each=move || coverage.clone() key=|a|a["ref"].as_str().unwrap_or_default().to_owned() children=|a| {
+                    let text=format!("{} @ {}: {} — {}",a["ref"].as_str().unwrap_or_default(),a["revision"].as_str().unwrap_or("unpinned"),a["status"].as_str().unwrap_or("unknown"),a["reason"].as_str().unwrap_or_default());
+                    view!{<p class="break-words text-muted">{text}</p>}
+                } />
+            </details>
+            {retryable.then(||view!{<button class=BUTTON_QUIET disabled=move || busy.get() on:click=retry>"Retry failed or skipped pins"</button>})}
+        </div>
     }
 }
 

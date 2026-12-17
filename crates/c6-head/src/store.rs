@@ -809,7 +809,7 @@ impl Store {
     /// wait for `release_held`. Returns its colour (picked here when `s`
     /// has none).
     pub async fn create_session(&self, s: &SessionRow, commands: &[NewCommand<'_>], held: bool) -> anyhow::Result<String> {
-        self.create_session_with_capability(s, commands, held, None).await
+        self.create_session_with_capability(s, commands, held, None, None).await
     }
 
     pub(crate) async fn create_session_with_capability(
@@ -818,6 +818,7 @@ impl Store {
         commands: &[NewCommand<'_>],
         held: bool,
         capability: Option<&crate::project_contract::RunStart>,
+        scan: Option<&str>,
     ) -> anyhow::Result<String> {
         anyhow::ensure!(!s.incognito, "incognito sessions must not enter the durable store");
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -865,6 +866,9 @@ impl Store {
                 .bind(&run.id).bind(&s.parent_id).bind(&s.id).bind(&run.project)
                 .bind(&run.name).bind(&run.contract).bind(run.created_at)
                 .bind(&run.caller_context).bind(&run.input_key).execute(&mut *tx).await?;
+        }
+        if let Some(run) = scan {
+            crate::principles::scans::admit(&mut tx, run, s).await?;
         }
         for c in commands {
             insert_command(&mut tx, c, held).await?;

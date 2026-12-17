@@ -347,6 +347,32 @@ pub async fn open(st: &HeadState, d: &api::DecisionIn, realm: &str, reference: &
     open_replacing(st, d, realm, reference, &[]).await
 }
 
+/// Internal recall outbox: fence a grouped remedy card with its durable result.
+/// Unlike ordinary `open`, an answered card still consumes this reference.
+/// The caller commits, then bumps attention; there is no per-artifact announce.
+pub(crate) async fn open_scan_on(
+    tx: &mut sqlx::SqliteConnection,
+    d: &api::DecisionIn,
+    realm: &str,
+    reference: &str,
+    now: i64,
+) -> anyhow::Result<i64> {
+    validate_case(d)?;
+    anyhow::ensure!(reference.starts_with("task:principle-scan:") && d.kind == "task", "invalid scan remedy card");
+    if let Some(id) = sqlx::query_scalar("SELECT id FROM decisions WHERE realm=? AND ref=? ORDER BY id LIMIT 1")
+        .bind(realm)
+        .bind(reference)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        return Ok(id);
+    }
+    Ok(sqlx::query_scalar("INSERT INTO decisions(kind,title,document,context,source,priority,grp,created_at,updated_at,realm,options,form,ref) VALUES(?,?,?,?,?,'low','Principle scan remedies',?,?,?,?,?,?) RETURNING id")
+        .bind(&d.kind).bind(&d.title).bind(&d.document).bind(serde_json::to_string(&d.context)?)
+        .bind(&d.source).bind(now).bind(now).bind(realm).bind(serde_json::to_string(&d.options)?)
+        .bind(serde_json::to_string(&d.form)?).bind(reference).fetch_one(tx).await?)
+}
+
 fn validate_case(d: &api::DecisionIn) -> anyhow::Result<()> {
     if d.title.trim().is_empty() || d.title.trim().len() > 500 {
         return Err(bad_request("a decision needs a title (up to 500 characters)"));

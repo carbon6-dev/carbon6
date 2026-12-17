@@ -11,8 +11,39 @@ conflict counts. Selection is deterministic and bounded to 32 rules and 8,000
 serialized bytes (an approximate 2,000-token budget), with explicit pinned/changed
 rule overflow and full paged retrieval. Paging rejects revision or membership
 changes. Read-only private policy never creates a durable recall or receipt.
-Existing-work scans, self-check submissions, frozen review inputs and integration
-gates are not part of this cutover. Memory notes remain memory unless explicitly
+Existing-work acceptance also records a bounded scan inventory. Workers advertising
+`principles_scan_v1` can supply immutable committed content; a scan starts only at
+an explicit permitted dedicated placement configured in realm principles settings
+(`scan_places`: project, worker, absolute cwd, managed connection, model). Missing
+placement records skipped coverage and launches nothing. The project panel shows
+coverage, pinned revisions, grouped remedy cards and explicit retries. Native CLI
+connections and SSH snapshots are not supported for this scan.
+
+Scans expose no tools, secrets, MCP servers, hooks or inherited memory/context.
+Their restrictions survive refresh and retry. Run admission, initial commands and
+the result obligation commit together; a completed original turn must return an
+exact run/rule/pin-bound JSON result with verbatim evidence. Changed artifacts or
+obsolete rules cannot produce actionable findings. Accepted remedy cards create
+work in the still-active project, using its current valid integrator template
+where configured, without inheriting the scanner's folder or changing artifacts.
+Otherwise the card remains an explicit user-assigned remedy; it never starts a
+fix session automatically. Documents, contracts, policy and exceptions still need
+their ordinary human approvals.
+
+Limits are 200 sessions/projects, 100 docs/open work/recent decision candidates,
+24,000 bytes per artifact and 256,000 content bytes per attempt. Dirty content,
+binary/symlink/gitlink files and omitted files are not claimed as checked. The
+cursor binds the frozen inventory and lists remaining refs; it is not an automatic
+fresh-inventory pager. Stale and beyond-cap coverage stays incomplete. Only failed,
+skipped or unreachable known artifacts can be explicitly retried, twice, without
+rescanning checked artifacts; each attempt has a 40-minute wall-clock budget.
+Work-scoped scans include explicitly attached documents and decisions, but do not
+implicitly include shared project artifacts. Project-scoped decisions require an
+explicit project link; all-agent scans include recent durable realm decisions.
+No periodic audits or integration gate are enabled.
+
+Self-check submissions and frozen review inputs are not part of this cutover.
+Memory notes remain memory unless explicitly
 converted through the existing human acceptance/history path. `carbon6` scope
 requires the human-controlled `product_project` in realm principles settings;
 it never means every project or every realm.

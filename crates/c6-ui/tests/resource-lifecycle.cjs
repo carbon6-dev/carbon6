@@ -17,6 +17,8 @@ const choose = (name, values, fallback = values) => {
 const engines = choose('ENGINE', ['chromium', 'webkit', 'both'], ['both']).flatMap(e => e === 'both' ? ['chromium', 'webkit'] : [e]);
 const themes = choose('THEME', ['light', 'dark']);
 const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles']);
+const viewport = process.env.RESOURCE_VIEWPORT || 'desktop';
+assert(['desktop', 'phone'].includes(viewport), 'Invalid RESOURCE_VIEWPORT');
 const layout = view => ({ tiles: [{ key: 2, columns: [{ key: 3, view }], cursor: 0,
   active: 3, used: 3, back: [], forward: [], stack: 0, minimized: false }], focus: 0, next: 4, full: false });
 const savedMessage = text => ({ id: 'saved-one', text, created_at: 1,
@@ -234,9 +236,13 @@ async function contract(f, state) {
 async function principles(f, state) {
   f.phase = 'project principles opt-in and proposal';
   const page = f.page, panel = page.locator('[data-project-principles]');
-  await panel.locator('summary').click();
+  await panel.locator('summary').first().click();
   await panel.getByText('Correction drafts: off (shadow counts only; no cards or notifications).', { exact: true }).waitFor();
   assert.equal(state.principleWrites.length, 0, 'opening the panel changes no policy');
+  await panel.locator('[data-principle-scan-place] > summary').click();
+  const placement = { project: 'widget', worker: 'fixture-worker', cwd: '/fixture/scan', connection: 'fixture', model: 'fixture' };
+  const editor = panel.getByRole('textbox', { name: 'Principle scan placement JSON' });
+  await editor.fill(JSON.stringify(placement));
   await panel.getByRole('button', { name: 'Enable correction drafts for this project', exact: true }).click();
   await panel.getByText('Correction drafts: on for this project.', { exact: true }).waitFor();
   assert.deepEqual(state.principleSettings.enabled_projects, ['other-project', 'widget']);
@@ -244,6 +250,24 @@ async function principles(f, state) {
   await panel.getByRole('button', { name: 'Turn correction drafts off', exact: true }).click();
   await panel.getByText('Correction drafts: off (shadow counts only; no cards or notifications).', { exact: true }).waitFor();
   assert.deepEqual(state.principleSettings.enabled_projects, ['other-project']);
+  assert.deepEqual(JSON.parse(await editor.inputValue()), placement, 'placement draft survives unrelated settings refetches');
+  const scan = panel.locator('[data-principle-scan]');
+  await scan.getByText('Existing-work scan: skipped · 0 findings · attempt 1', { exact: true }).waitFor();
+  await scan.locator('summary').click();
+  await scan.getByText('work:fixture @ 7: skipped — no configured dedicated scan place', { exact: true }).waitFor();
+  assert.equal(state.scanRetries, 0, 'viewing incomplete coverage does not dispatch a scan');
+  state.rejectScanPlace = true;
+  await panel.getByRole('button', { name: 'Save dedicated scan placement', exact: true }).click();
+  await panel.getByText('Fixture scan placement rejected', { exact: true }).waitFor();
+  assert.deepEqual(JSON.parse(await editor.inputValue()), placement, 'rejected placement save preserves the draft');
+  assert.deepEqual(state.principleSettings.scan_places, [{ project: 'other-project', worker: 'other' }]);
+  await panel.getByRole('button', { name: 'Save dedicated scan placement', exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('[data-principle-scan-place] button').disabled);
+  assert.deepEqual(state.principleSettings.scan_places, [{ project: 'other-project', worker: 'other' }, placement]);
+  assert.equal(state.principleSettings.fallback, false);
+  await scan.getByRole('button', { name: 'Retry failed or skipped pins', exact: true }).click();
+  await panel.getByText('Existing-work scan: queued · 0 findings · attempt 2', { exact: true }).waitFor();
+  assert.equal(state.scanRetries, 1, 'only explicit retry dispatches a bounded retry');
   await panel.getByRole('textbox', { name: 'Proposed project principle' }).fill('Document public interfaces.');
   await panel.getByRole('button', { name: 'Propose principle', exact: true }).click();
   await panel.getByRole('link', { name: 'Review proposed principle', exact: true }).waitFor();
@@ -260,16 +284,18 @@ async function principles(f, state) {
 async function check(browser, origin, engine, theme, kind) {
   let f;
   const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
-    principleWrites: [], principleRows: [{ id: 'accepted-rule', version: 1, state: 'active', card: 41,
+    scanRetries: 0, principleWrites: [], principleRows: [{ id: 'accepted-rule', version: 1, state: 'active', card: 41,
       rule: { statement: 'Keep public interfaces stable.' },
+      scans: [{ id: 'fixture-scan', state: 'skipped', attempt: 0, findings: 0,
+        coverage: [{ ref: 'work:fixture', revision: '7', status: 'skipped', reason: 'no configured dedicated scan place' }] }],
       recalls: { pending: 2, acknowledged: 1, unsupported: 1, offline: 1, obsolete: 1, conflicts: 1 } }],
-    principleSettings: { enabled_projects: ['other-project'], fallback: false },
+    principleSettings: { enabled_projects: ['other-project'], fallback: false, scan_places: [{ project: 'other-project', worker: 'other' }] },
     contractWrites: [], rejectContract: false, lineWrites: [], lineView: { columns: [], ledger: [] }, rejectLine: false,
     project: { id: 'widget', realm: 'home', version: 1, title: 'Widget project', status: 'active', state: 'quiet',
       labels: [], created_at: 1, updated_at: 1,
       contract_history: [{ version: 1, provenance: { by: 'you', at: 1 },
         content: { architecture_rules: [{ value: 'Keep widget checks local.', provenance: { by: 'you', at: 1 } }] } }] } };
-  const label = `${engine}-${theme}-${kind}`;
+  const label = `${engine}-${theme}-${kind}${viewport === 'phone' ? '-phone' : ''}`;
   const directory = path.join(output, label);
   fs.mkdirSync(directory, { recursive: true });
   const isChat = kind === 'chat' || kind === 'stale';
@@ -278,15 +304,25 @@ async function check(browser, origin, engine, theme, kind) {
   console.log(`START ${label}`);
   try {
     await within(label, async () => {
-      f = await fixture(browser, origin, { width: 1440, height: 1000 }, theme,
+      f = await fixture(browser, origin, viewport === 'phone' ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, theme,
         { choice: 'off', effective: 'off', os: 'no-preference' }, progress => { f = progress; }, {}, {
           path: isChat ? '/chat' : isContract ? '/projects/widget' : `/${kind}`, instrumentation: false,
           ready: isChat ? 'input[placeholder="Filter conversations"]' : isContract ? 'details:has([aria-label="Project contract JSON"]) > summary' : '[role="switch"]',
           layout: layout(isChat ? { view: 'chat' } : isContract ? { view: 'projects', id: 'widget' } : { view: kind, id: '' }),
           setup: async ({ context }) => {
             if (isPrinciples) {
+              await context.route('**/api/v1/principles/scans/fixture-scan/retry', async route => {
+                assert.equal(route.request().method(), 'POST');
+                state.scanRetries++;
+                Object.assign(state.principleRows[0].scans[0], { state: 'queued', attempt: 1 });
+                await route.fulfill({ json: { id: 'fixture-scan', retrying: 1 } });
+              });
               await context.route('**/api/v1/settings/principles**', async route => {
                 assert.equal(new URL(route.request().url()).searchParams.get('realm'), 'home');
+                if (route.request().method() === 'PUT' && state.rejectScanPlace) {
+                  state.rejectScanPlace = false;
+                  return route.fulfill({ status: 400, json: { error: 'Fixture scan placement rejected' } });
+                }
                 if (route.request().method() === 'PUT') state.principleSettings = route.request().postDataJSON();
                 await route.fulfill({ json: state.principleSettings });
               });

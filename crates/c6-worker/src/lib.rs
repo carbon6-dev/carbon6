@@ -278,6 +278,7 @@ pub(crate) fn capabilities(worker: &Worker, claude_code: bool, runtime: bool) ->
     c.push("quiet_notice_v1".into());
     c.push(c6_proto::INCOGNITO_CAPABILITY.into());
     c.push(c6_api::principles::POLICY_CAPABILITY.into());
+    c.push(c6_api::principles::SCAN_CAPABILITY.into());
     if runtime && worker.runs_kit_jobs() {
         c.push("kits".into());
     }

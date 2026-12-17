@@ -351,6 +351,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .merge(crate::projects::routes())
         .route("/api/v1/principles/propose", post(crate::principles::post))
         .route("/api/v1/principles/{id}", get(crate::principles::get))
+        .route("/api/v1/principles/scans/{id}/retry", post(crate::principles::scans::retry))
         .route("/api/v1/projects/{id}/principles", get(crate::principles::project))
         .merge(crate::lines::routes())
         .merge(crate::topologies::routes())

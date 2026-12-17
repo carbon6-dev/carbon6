@@ -185,7 +185,7 @@ pub async fn handle(worker: &Arc<Worker>, method: &str, params: Value) -> anyhow
         "fs.find" => fs_find(serde_json::from_value(params)?).await,
         // Outside a repository, git methods answer `{"repo": false}` rather
         // than failing, so the UI can say so plainly.
-        "git.status" | "git.diff" | "git.log" => {
+        "git.status" | "git.diff" | "git.log" | "git.snapshot" => {
             let dir = path_param(&params)?;
             if !in_repo(&dir).await? {
                 return Ok(json!({"repo": false}));
@@ -193,6 +193,7 @@ pub async fn handle(worker: &Arc<Worker>, method: &str, params: Value) -> anyhow
             match method {
                 "git.status" => git_status(&dir).await,
                 "git.diff" => git_diff(&dir, params["file"].as_str()).await,
+                "git.snapshot" => git_snapshot(&dir, params["commit"].as_str()).await,
                 _ => git_log(&dir).await,
             }
         }
@@ -601,6 +602,7 @@ fn hostname() -> String {
 
 async fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     let out = session_command("git")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"])
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -636,9 +638,12 @@ async fn git_status(dir: &Path) -> anyhow::Result<Value> {
     let out = git(dir, &["status", "--porcelain=v2", "--branch", "--untracked-files=all"]).await?;
     let root = git(dir, &["rev-parse", "--show-toplevel"]).await?.trim().to_owned();
     let (mut branch, mut upstream, mut ahead, mut behind) = (None, None, 0i64, 0i64);
+    let mut commit = None;
     let mut files = Vec::new();
     for line in out.lines() {
-        if let Some(rest) = line.strip_prefix("# branch.head ") {
+        if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            commit = (rest != "(initial)").then(|| rest.to_owned());
+        } else if let Some(rest) = line.strip_prefix("# branch.head ") {
             branch = Some(rest.to_owned());
         } else if let Some(rest) = line.strip_prefix("# branch.upstream ") {
             upstream = Some(rest.to_owned());
@@ -666,7 +671,86 @@ async fn git_status(dir: &Path) -> anyhow::Result<Value> {
             files.push(json!({"path": path, "index": "U", "worktree": "U"}));
         }
     }
-    Ok(json!({"root": root, "branch": branch, "upstream": upstream, "ahead": ahead, "behind": behind, "files": files}))
+    Ok(json!({"root": root, "branch": branch, "commit": commit, "upstream": upstream, "ahead": ahead, "behind": behind, "files": files}))
+}
+
+/// An immutable commit, not the mutable checkout. Limit object sizes before
+/// reading blobs; no checkout, fetch, filters, diff drivers or submodule walk.
+async fn git_snapshot(dir: &Path, pin: Option<&str>) -> anyhow::Result<Value> {
+    let status = git_status(dir).await?;
+    let commit = pin.or_else(|| status["commit"].as_str()).context("repository has no commit")?;
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("snapshot requires a full commit ID");
+    }
+    let (tree, truncated) = git_bounded(dir, &["ls-tree", "-rz", "--full-tree", commit], 1024 * 1024).await?;
+    let repository = git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?.trim().to_owned();
+    let mut content = String::new();
+    let mut omitted = usize::from(truncated);
+    let mut files = 0;
+    for (index, entry) in tree.split_terminator('\0').filter(|e| !e.is_empty()).enumerate() {
+        if index >= 100 {
+            omitted += 1;
+            continue;
+        }
+        let Some((meta, path)) = entry.split_once('\t') else { bail!("invalid git tree") };
+        let fields: Vec<_> = meta.split_whitespace().collect();
+        // Symlinks and gitlinks are metadata, never dereferenced.
+        if fields.len() != 3 || !matches!(fields[0], "100644" | "100755") {
+            omitted += 1;
+            continue;
+        }
+        let oid = fields[2];
+        let size: usize = git(dir, &["cat-file", "-s", oid]).await?.trim().parse()?;
+        if files >= 100 || size > 24000 || content.len() + path.len() + size + 32 > 24000 {
+            omitted += 1;
+            continue;
+        }
+        let (blob, truncated) = git_bounded(dir, &["cat-file", "blob", oid], 24000).await?;
+        if truncated {
+            omitted += 1;
+            continue;
+        }
+        if blob.contains('\0') || blob.contains('\u{fffd}') {
+            omitted += 1;
+            continue;
+        }
+        content.push_str(&format!("\nFILE {path:?}\n{blob}\n"));
+        files += 1;
+    }
+    let hash = c6_core::sha256_hex(content.as_bytes());
+    Ok(json!({"root":status["root"],"repository":repository,"branch":status["branch"],"commit":commit,"content":content,
+        "content_hash":hash,"files":files,"omitted":omitted,"dirty":!status["files"].as_array().is_none_or(Vec::is_empty),
+        "dirty_snapshot":"unavailable"}))
+}
+
+async fn git_bounded(dir: &Path, args: &[&str], limit: usize) -> anyhow::Result<(String, bool)> {
+    use tokio::io::AsyncReadExt;
+    let mut child = session_command("git")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut bytes = Vec::new();
+    child.stdout.take().context("missing git stdout")?.take((limit + 1) as u64).read_to_end(&mut bytes).await?;
+    let truncated = bytes.len() > limit;
+    if truncated {
+        child.kill().await?;
+        bytes.truncate(limit);
+    }
+    let status = child.wait().await?;
+    if !truncated && !status.success() {
+        bail!("bounded git read failed");
+    }
+    if truncated && let Some(end) = bytes.iter().rposition(|b| *b == 0) {
+        bytes.truncate(end + 1);
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
 /// Unified diff of the working tree against HEAD, including untracked files.
@@ -777,6 +861,7 @@ mod tests {
                 "quiet_notice_v1",
                 "incognito",
                 "principles_policy_v1",
+                "principles_scan_v1",
                 "kits"
             ]
         );
@@ -789,7 +874,8 @@ mod tests {
                 "same_worker_placement_v1",
                 "quiet_notice_v1",
                 "incognito",
-                "principles_policy_v1"
+                "principles_policy_v1",
+                "principles_scan_v1"
             ]
         );
         worker.overrides.lock().unwrap().kit_jobs = Some(false);
@@ -805,11 +891,34 @@ mod tests {
                 "same_worker_placement_v1",
                 "quiet_notice_v1",
                 "incognito",
-                "principles_policy_v1"
+                "principles_policy_v1",
+                "principles_scan_v1"
             ]
         );
         let e = handle(&worker, "kit.job", json!({"spec": {}, "command": []})).await.unwrap_err();
         assert!(e.to_string().contains("C6_KIT_JOBS=off"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_caps_do_not_read_binary_oversized_or_symlink_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        sh(d, "git init -q -b main && git config user.email t@t && git config user.name t").await;
+        std::fs::write(d.join("a.txt"), "pinned regular content").unwrap();
+        std::fs::write(d.join("big.txt"), "x".repeat(24001)).unwrap();
+        std::fs::write(d.join("binary"), b"binary\0content").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("big.txt", d.join("link")).unwrap();
+        sh(d, "git add . && git commit -qm fixture").await;
+        sh(d, "printf '#!/bin/sh\ntouch fsmonitor-ran\n' > .git/scan-fsmonitor && chmod +x .git/scan-fsmonitor && git config core.fsmonitor .git/scan-fsmonitor").await;
+        let snapshot = git_snapshot(d, None).await.unwrap();
+        let content = snapshot["content"].as_str().unwrap();
+        assert!(content.contains("pinned regular content"));
+        assert!(!content.contains("big.txt") && !content.contains("binary") && !content.contains("FILE \"link\""));
+        assert!(snapshot["omitted"].as_u64().unwrap() >= 2);
+        assert_eq!(snapshot["content_hash"], c6_core::sha256_hex(content.as_bytes()));
+        assert!(!d.join("fsmonitor-ran").exists(), "snapshot status must not execute repository fsmonitor hooks");
+        assert!(content.len() <= 24000);
     }
 
     #[tokio::test]
@@ -821,6 +930,15 @@ mod tests {
 
         let st = git_status(d).await.unwrap();
         assert_eq!(st["branch"], "main");
+        let pin = git(d, &["rev-parse", "HEAD"]).await.unwrap().trim().to_owned();
+        assert_eq!(st["commit"], pin);
+        let snapshot = git_snapshot(d, Some(&pin)).await.unwrap();
+        assert_eq!(snapshot["commit"], pin);
+        assert_eq!(snapshot["dirty"], true);
+        assert_eq!(snapshot["dirty_snapshot"], "unavailable");
+        assert!(snapshot["content"].as_str().unwrap().contains("old.txt"));
+        assert!(!snapshot["content"].as_str().unwrap().contains("untracked.txt"));
+        assert!(git_snapshot(d, Some("--all")).await.is_err());
         let files: Vec<(String, String)> = st["files"]
             .as_array()
             .unwrap()

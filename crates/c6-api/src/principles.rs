@@ -110,3 +110,56 @@ pub struct RecallReceipt {
     pub detail: String,
     pub evidence_refs: Vec<String>,
 }
+
+/// Workers with immutable, bounded git snapshots. Never infer support from
+/// version strings, or ask an older worker to execute an arbitrary shell.
+pub const SCAN_CAPABILITY: &str = "principles_scan_v1";
+/// An explicit deny-all tool route; an empty route enables every tool.
+pub const SCAN_NO_TOOLS: &str = "__principle_scan_no_tools__";
+
+/// A user-configured, dedicated scan location. Not a live owner's checkout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ScanPlace {
+    pub project: String,
+    pub worker: String,
+    pub cwd: String,
+    pub connection: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ScanArtifact {
+    pub reference: String,
+    pub revision: String,
+    pub content_hash: String,
+    pub status: String,
+    pub reason: String,
+    pub content: String,
+    pub source: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ScanFinding {
+    pub artifact: String,
+    pub revision: String,
+    pub content_hash: String,
+    pub detail: String,
+    /// Exact excerpts from the pinned artifact, not arbitrary URLs or paths.
+    pub evidence: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ScanResult {
+    pub run_id: String,
+    pub principle: RuleRef,
+    pub checked: Vec<String>,
+    pub findings: Vec<ScanFinding>,
+}
