@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 use crate::HeadListeners;
 
+mod remote_children;
+
 struct TestWorker {
     id: Uuid,
     state: PathBuf,
