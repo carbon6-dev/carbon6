@@ -199,8 +199,9 @@ idempotent on identical replay. Explicit `bends: []` differs from an omitted
 field. Scanner, private, commons, stale-owner and cross-realm writes are denied.
 The editable `principle.self_check` instruction is included in policy-aware
 session prompts; unsupported/free-form artifacts get instruction, not invented
-receipts. Worker-local children without independent head identity do not expose
-the new write tools.
+receipts. Local and restored children retain the same tools and send evidence
+under their own saved head identity, never their parent's inherited helper
+identity. Private write calls are denied before dispatch as well as at the head.
 
 The project panel shows missing/stale/current author checks for attached
 `plan`/`spec` documents, bend evidence and mitigation, recent receipts and frozen
@@ -224,7 +225,12 @@ Candidate/base must be full immutable commit IDs. The author must actually
 belong to the named project/work and own an existing open obligation; capture
 does not change that obligation. The full rules/check forms, policy identity,
 contract version/content and resolved scope inputs are stored together, or
-capture fails (512 KB cap, no silent truncation). An identical retry of the
+capture fails (512 KB cap, no silent truncation). This step takes a **known**
+open author-owned obligation ID; it does not create an obligation, discover
+one automatically, or claim a reviewer has started. General obligation
+discovery/creation and reviewer dispatch remain separate work. Without the
+prerequisite, keep the baseline visibly missing instead of inventing an ID.
+An identical retry of the
 latest capture returns its existing snapshot even if current policy changed;
 a changed capture for the same obligation must name its latest
 baseline and give a reason. Rebase cannot remove or weaken a previously frozen

@@ -1243,6 +1243,9 @@ async fn a_lost_subagent_is_restored_from_the_head() {
         _ => panic!(),
     };
     assert!(tools.iter().any(|t| t == "task"), "it may start its own (depth 1 of 3): {tools:?}");
+    for name in ["self_check", "principle_review_baseline"] {
+        assert!(tools.iter().any(|t| t == name), "the child's own review evidence tools survive restoration: {tools:?}");
+    }
     stop.cancel();
     drop(worker);
     tokio::time::sleep(Duration::from_millis(200)).await;

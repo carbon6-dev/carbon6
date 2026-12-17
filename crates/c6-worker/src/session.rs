@@ -10132,11 +10132,8 @@ fn builtin_tools(
         tools.push(Arc::new(c6_tools::principles::Principles(true)));
         if !spec.incognito {
             tools.push(Arc::new(c6_tools::principles::Principles(false)));
-            // Worker-local children have no independent head identity.
-            if spec.delegation.is_none() {
-                tools.push(Arc::new(c6_tools::principles::ReviewTool::SelfCheck));
-                tools.push(Arc::new(c6_tools::principles::ReviewTool::Baseline));
-            }
+            tools.push(Arc::new(c6_tools::principles::ReviewTool::SelfCheck));
+            tools.push(Arc::new(c6_tools::principles::ReviewTool::Baseline));
         }
     }
     tools.push(Arc::new(c6_tools::Forget::new(profile == ToolProfile::Claude)));
@@ -11004,6 +11001,8 @@ impl c6_tools::HeadCaller for SessionHead {
                 | "session.memory_forget"
                 | "session.principles_in_scope"
                 | "session.principle_receipt"
+                | "session.self_check"
+                | "session.principle_review_baseline"
         ) {
             &self.session_id
         } else {
@@ -11033,6 +11032,8 @@ fn incognito_head_write(method: &str) -> bool {
             | "memex.knowledge.set"
             | "session.capability"
             | "session.principle_receipt"
+            | "session.self_check"
+            | "session.principle_review_baseline"
     )
 }
 
@@ -14069,20 +14070,63 @@ mod notice_tests {
             ..Default::default()
         };
         let names = |spec: &CreateSession| claude_code_subagent_tools(spec, &[]).iter().map(|t| t.spec().name).collect::<Vec<_>>();
-        for name in ["principles_in_scope", "principle_receipt"] {
+        for name in ["principles_in_scope", "principle_receipt", "self_check", "principle_review_baseline"] {
             assert!(names(&spec).iter().any(|n| n == name));
             assert!(claude_code_tool_names().iter().any(|(n, _)| n == name), "custom choices must offer policy tools");
         }
         spec.incognito = true;
         assert!(names(&spec).iter().any(|n| n == "principles_in_scope"));
         assert!(!names(&spec).iter().any(|n| n == "principle_receipt"));
+        assert!(!names(&spec).iter().any(|n| matches!(n.as_str(), "self_check" | "principle_review_baseline")));
         spec.incognito = false;
         spec.tools = vec!["principles_in_scope".into()];
         assert!(names(&spec).iter().any(|n| n == "principles_in_scope"));
         assert!(!names(&spec).iter().any(|n| n == "principle_receipt"));
+        assert!(!names(&spec).iter().any(|n| matches!(n.as_str(), "self_check" | "principle_review_baseline")));
         spec.tools.clear();
         spec.claude_code = Some(c6_proto::ClaudeCodeToolChoice { tools: vec!["doc".into()], ..Default::default() });
         assert!(!names(&spec).iter().any(|n| n.starts_with("principle")));
+        assert!(!names(&spec).iter().any(|n| n == "self_check"));
+    }
+
+    #[tokio::test]
+    async fn review_writes_use_the_actual_child_identity_and_private_calls_never_dispatch() {
+        struct ReviewHead;
+        #[async_trait]
+        impl crate::link::LocalHead for ReviewHead {
+            async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+                assert!(matches!(method, "session.self_check" | "session.principle_review_baseline"));
+                assert_eq!(params["session_id"], "child");
+                Ok(serde_json::json!({"actor":"child"}))
+            }
+            async fn credential(&self, _connection_id: &str) -> c6_proto::CredentialGrant {
+                panic!("review evidence never calls a provider")
+            }
+        }
+        struct ParentHead;
+        #[async_trait]
+        impl c6_tools::HeadCaller for ParentHead {
+            async fn call(&self, _method: &str, _params: serde_json::Value) -> Result<serde_json::Value, String> {
+                panic!("author evidence must not inherit the parent's helper identity")
+            }
+        }
+        let head = SessionHead {
+            incognito: false,
+            link: Arc::new(HeadLink::local(Arc::new(ReviewHead))),
+            session_id: "child".into(),
+            on_behalf_of: "parent".into(),
+            inherited: Some(Arc::new(ParentHead)),
+            tools: Default::default(),
+        };
+        for method in ["session.self_check", "session.principle_review_baseline"] {
+            let result = c6_tools::HeadCaller::call(&head, method, serde_json::json!({"session_id":"forged"})).await.unwrap();
+            assert_eq!(result["actor"], "child");
+            assert!(incognito_head_write(method));
+        }
+        let private = SessionHead { incognito: true, ..head };
+        for method in ["session.self_check", "session.principle_review_baseline"] {
+            assert!(c6_tools::HeadCaller::call(&private, method, serde_json::json!({})).await.is_err());
+        }
     }
 
     fn user(id: &str) -> session_event::Kind {

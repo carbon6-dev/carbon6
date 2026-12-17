@@ -295,6 +295,8 @@ async function principles(f, state) {
   await reviews.getByText('Current author check — no bends declared (not independent review)', { exact: true }).waitFor();
   assert.equal(state.contractWrites.length, 0, 'reading checks or frozen inputs never edits policy');
   await page.screenshot({ path: path.join(output, `${f.theme}-principles.png`), fullPage: true });
+  await reviews.getByRole('link', { name: 'Inspect immutable full snapshot (JSON)', exact: true }).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(output, `${f.theme}-principle-review-baseline.png`), fullPage: true });
 }
 
 async function authority(f, state) {
@@ -462,7 +464,7 @@ async function check(browser, origin, engine, theme, kind) {
               if (url.pathname === '/api/v1/projects/widget/principles/reviews' && request.method() === 'GET') {
                 if (state.rejectReview) {
                   state.rejectReview = false;
-                  return route.fulfill({ status: 403, body: 'Fixture review read rejected' });
+                  return route.fulfill({ status: 403, json: { error: 'Fixture review read rejected' } });
                 }
                 return route.fulfill({ json: { checks: [], truncated: true, integration_gate: false,
                   presentations: [
