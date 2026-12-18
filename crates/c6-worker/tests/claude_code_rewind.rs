@@ -148,7 +148,13 @@ impl WorkerProcess {
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async {
-                let worker = Worker::open(&state, Identity::load(&state).unwrap()).await.unwrap();
+                // This fixture deliberately restarts workers and gates CLI
+                // initialization. Host load is not part of rewind semantics;
+                // it must not defer admission and trigger real start alerts.
+                let worker =
+                    Worker::open_with_resource_sampler(&state, Identity::load(&state).unwrap(), c6_worker::ResourceMeasurement::default)
+                        .await
+                        .unwrap();
                 let id = worker.identity.meta.worker_id.to_string();
                 let sessions = worker.sessions.clone();
                 let (tx, mut rx) = watch::channel(ConnState::Connecting);
@@ -1493,7 +1499,14 @@ async fn claude_rewind_resets_native_history_before_acknowledging_and_fails_clos
     .await;
     assert_eq!(rewinds(&api.events(&retry_id).await), 2);
     let prompts = records(retry.path(), "prompt");
-    assert_eq!(prompts.len(), 4);
+    let obligations: Vec<(String, String, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT idempotency_key,state,started_at,escalation_level FROM obligations WHERE owner_session_id=? ORDER BY created_at,id",
+    )
+    .bind(&retry_id)
+    .fetch_all(head.state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(prompts.len(), 4, "prompts={prompts:?}; obligations={obligations:?}");
     let last = prompts.last().unwrap();
     clean_context(last);
     assert!(last["history"].to_string().contains("AFTER_EXPLICIT_RETRY"), "confirmed receipts must not rewind future input");
