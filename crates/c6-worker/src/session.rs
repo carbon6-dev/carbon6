@@ -4492,6 +4492,10 @@ async fn forward_tasks(
 
 #[async_trait]
 impl EventSink for TurnSink {
+    fn exact_obligations(&self) -> bool {
+        self.writer.exact_obligations()
+    }
+
     async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64> {
         if matches!(&kind, session_event::Kind::TurnEnded(_))
             && let Some(fence) = &self.task_fence
@@ -10871,6 +10875,10 @@ impl Writer {
 
 #[async_trait]
 impl EventSink for Writer {
+    fn exact_obligations(&self) -> bool {
+        self.link.obligations_exact.load(Ordering::Relaxed)
+    }
+
     async fn append(&self, mut kind: session_event::Kind) -> anyhow::Result<u64> {
         let mut next = self.next_seq.lock().await;
         if self.link.obligations_exact.load(Ordering::Relaxed) {

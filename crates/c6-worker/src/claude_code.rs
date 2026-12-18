@@ -4344,7 +4344,7 @@ echo "$code" > "$C6_HELD_CODE""#
             sink.append(session_event::Kind::TurnStarted(TurnStarted { turn: self.mapper.turn, ..Default::default() })).await?;
             *started = true;
         }
-        if w.recorded {
+        if w.recorded && sink.exact_obligations() {
             sink.append(session_event::Kind::InputDelivered(c6_proto::InputDelivered {
                 command_id: w.input.command_id.clone(),
                 started_turn: Some(self.mapper.turn),
@@ -5862,10 +5862,14 @@ pub(crate) mod tests {
     }
 
     #[derive(Default)]
-    struct VecSink(Mutex<Vec<SessionEvent>>);
+    struct VecSink(Mutex<Vec<SessionEvent>>, bool);
 
     #[async_trait]
     impl EventSink for VecSink {
+        fn exact_obligations(&self) -> bool {
+            self.1
+        }
+
         async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64> {
             let mut v = self.0.lock().unwrap();
             let seq = v.len() as u64 + 1;
@@ -11143,7 +11147,7 @@ while True:
     async fn exact_cli_start_requires_uuid_confirmation_not_stdin_or_the_ownership_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let bin = live_claude(dir.path());
-        let vec_sink = Arc::new(VecSink::default());
+        let vec_sink = Arc::new(VecSink(Default::default(), true));
         let sink: Arc<dyn EventSink> = vec_sink.clone();
         let mut p = spawn(&bin, dir.path(), "confirmation", false, None);
         p.mapper.turn = 11;

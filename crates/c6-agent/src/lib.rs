@@ -95,6 +95,12 @@ working: its report will arrive as a notice when it finishes.";
 /// return; ephemeral events are best-effort live updates.
 #[async_trait]
 pub trait EventSink: Send + Sync {
+    /// Both journal peers negotiated exact obligation evidence. Legacy sinks
+    /// must retain their event stream, not receive empty confirmation markers.
+    fn exact_obligations(&self) -> bool {
+        false
+    }
+
     /// Appends a durable event and returns its seq.
     async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64>;
 
