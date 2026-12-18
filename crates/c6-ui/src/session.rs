@@ -4495,7 +4495,7 @@ fn ObligationEvidence(session: String) -> impl IntoView {
                     prop:open=move || open.get() on:toggle=move |ev| open.set(event_target::<web_sys::HtmlDetailsElement>(&ev).open())>
                     <summary class="cursor-pointer">{format!("Obligations: {} pending · {} stuck · {} need you", page.counts.pending, page.counts.stuck, page.counts.needs_user)}</summary>
                     <div class="space-y-2 pt-2">
-                        <label><input type="checkbox" prop:checked=move || history.get() on:change=move |ev| { cursor.set(None); history.set(event_target_checked(&ev)); } />" Include history"</label>
+                        <label><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || history.get() on:change=move |ev| { cursor.set(None); history.set(event_target_checked(&ev)); } />" Include history"</label>
                         <p class="text-muted">"Queued is not started; delivered is not consumed. This view does not retry or cancel work."</p>
                         {page.latest_snapshot.map(|text| view! { <pre class="whitespace-pre-wrap break-words" data-testid="obligation-snapshot">{text}</pre> })}
                         <ul class="space-y-2">{page.items.into_iter().map(|item| view! {
