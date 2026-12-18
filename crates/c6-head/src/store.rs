@@ -2801,8 +2801,17 @@ impl Store {
     /// Cancels a queued input (the user withdrew it): it is never delivered.
     /// `false` if it is no longer pending.
     pub async fn cancel_pending_command(&self, id: &str) -> anyhow::Result<bool> {
-        let r = sqlx::query("UPDATE commands SET state = 'done' WHERE id = ? AND state = 'pending'").bind(id).execute(&self.pool).await?;
-        Ok(r.rows_affected() > 0)
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let session: Option<String> =
+            sqlx::query_scalar("UPDATE commands SET state = 'done' WHERE id = ? AND state = 'pending' RETURNING session_id")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(session) = &session {
+            crate::obligations::exact::command_cancelled(&mut tx, session, id).await?;
+        }
+        tx.commit().await?;
+        Ok(session.is_some())
     }
 
     /// A durable UserMessage means the worker already owns this input,
@@ -2850,6 +2859,9 @@ impl Store {
         .await?
         .rows_affected()
             > 0;
+        if retired {
+            crate::obligations::exact::command_cancelled(&mut tx, session_id, command_id).await?;
+        }
         tx.commit().await?;
         Ok(retired)
     }
@@ -3252,6 +3264,46 @@ pub(crate) mod tests {
         let deadline: Option<i64> =
             sqlx::query_scalar("SELECT deadline_at FROM obligations WHERE idempotency_key='new'").fetch_one(store.pool()).await.unwrap();
         assert_eq!(deadline, None);
+    }
+
+    #[tokio::test]
+    async fn exact_execution_hold_survives_restart_and_cancelled_input_has_an_outcome_without_start() {
+        use c6_proto::{SessionEvent, WorkStartGate, session_event::Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head.db");
+        let store = Store::open(&path).await.unwrap();
+        let worker = WorkerId::new();
+        let mut s = session("s", worker);
+        s.status = "idle".into();
+        store.create_session(&s, &[], false).await.unwrap();
+        crate::obligations::exact::worker_capability(store.pool(), worker, true, 0).await.unwrap();
+        for id in ["held-input", "cancel-input"] {
+            exact_input(&store, worker, "s", id).await;
+        }
+        let ev = |seq, kind| SessionEvent { seq, ts_ms: 0, kind: Some(kind) };
+        store.ingest(worker, "s", &[ev(1, Kind::WorkStartGate(WorkStartGate { command_id: "reset".into(), held: true }))]).await.unwrap();
+        store.pool.close().await;
+        let store = Store::open(&path).await.unwrap();
+        store
+            .ingest(worker, "s", &[ev(2, Kind::WorkStartGate(WorkStartGate { command_id: "unrelated-reset".into(), held: false }))])
+            .await
+            .unwrap();
+        let deadlines: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM obligations WHERE deadline_at IS NOT NULL").fetch_one(store.pool()).await.unwrap();
+        assert_eq!(deadlines, 0, "a hold persists until its own control or confirmed reset clears it");
+        assert!(store.take_back_pending_input("s", "cancel-input").await.unwrap());
+        store.ingest(worker, "s", &[ev(3, Kind::Rewound(Default::default()))]).await.unwrap();
+        let cancelled: (String, Option<i64>, String, Option<i64>) =
+            sqlx::query_as("SELECT state,started_at,outcome,deadline_at FROM obligations WHERE idempotency_key='cancel-input'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(cancelled, ("acknowledged".into(), None, "cancelled_before_start".into(), None));
+        let due: Option<i64> = sqlx::query_scalar("SELECT deadline_at FROM obligations WHERE idempotency_key='held-input'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(due.is_some(), "confirmed reset makes queued input eligible again");
     }
 
     #[tokio::test]

@@ -201,6 +201,11 @@ given a start SLA. Slash controls have no execution-start SLA. Held commands
 and inputs queued behind an unrelated open turn have no running start clock;
 counted background tasks alone are not an open turn. Reassignment fences by
 the current ownership epoch. Missing historical evidence remains missing.
+An explicit negotiated `WorkStartGate` holds eligibility during a pending or
+failed native rewind. It survives head/worker restart, is cleared only by its
+own control or confirmed reset, and is not inferred from error prose. Confirmed
+queue cancellation records a terminal cancellation outcome in the same head
+transaction, without inventing a start or leaving a start timer behind.
 
 The start budget snapshots a bounded per-realm `obligations.start_ms` override
 (1 second–1 hour), otherwise same-realm/action/role p95 after 20 successful,

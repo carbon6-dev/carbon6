@@ -36,7 +36,16 @@ message SessionEvent {
     InputDelivered input_delivered = 32;
     PlaceChanged place_changed = 33;
     SpecRefreshed spec_refreshed = 34;
+    WorkStartGate work_start_gate = 35;
   }
+}
+
+// obligations_exact_v1: an explicit execution hold, not inactivity. A rewind
+// must not send queued model input until its native reset is confirmed. The
+// stable control command owns this gate; successful Rewound clears it too.
+message WorkStartGate {
+  string command_id = 1;
+  bool held = 2;
 }
 
 // Derived configuration only. Session identity, placement, model and history

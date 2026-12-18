@@ -5287,6 +5287,15 @@ impl Actor {
         // Rewinds wait for the running turn to stop. Do not let a retry
         // replace the original receipt while cancellation is still pending.
         let mut rewind_blocked = matches!(&reset, Some((r, 0)) if !r.failure.is_empty());
+        if rewind_blocked && self.writer.exact_obligations() {
+            let command_id = reset.as_ref().expect("blocked reset").0.command_id.clone();
+            if let Err(error) =
+                self.writer.append(session_event::Kind::WorkStartGate(c6_proto::WorkStartGate { command_id, held: true })).await
+            {
+                error!(session = %self.writer.session_id, %error, "recording recovered execution hold");
+                return;
+            }
+        }
         let mut adoption = None::<HeldAdoptionRecovery>;
         let adoption_budget = recovery_budget(self.spec.session_recovery_seconds);
         let adoption_writer = self.writer.clone();
@@ -7946,6 +7955,11 @@ impl Actor {
     /// Rewinds the conversation to before event `to_seq`, restoring files
     /// to the checkpoint taken before it if asked to.
     async fn rewind(&mut self, command_id: String, to_seq: u64, restore_files: bool) -> anyhow::Result<()> {
+        if self.writer.exact_obligations() {
+            self.writer
+                .append(session_event::Kind::WorkStartGate(c6_proto::WorkStartGate { command_id: command_id.clone(), held: true }))
+                .await?;
+        }
         let sid = self.writer.session_id.clone();
         let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
         if self.runs_claude_code() {
@@ -8023,6 +8037,12 @@ impl Actor {
             .await?;
         *next += 1;
         self.writer.logged.store(*next, std::sync::atomic::Ordering::SeqCst);
+        drop(next);
+        if self.writer.exact_obligations() {
+            self.writer
+                .append(session_event::Kind::WorkStartGate(c6_proto::WorkStartGate { command_id: command_id.into(), held: blocked }))
+                .await?;
+        }
         for id in rejected {
             self.link.reject_owned(&self.writer.session_id, &id, &message, self.writer.ownership_epoch);
         }

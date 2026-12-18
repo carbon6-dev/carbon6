@@ -39,7 +39,7 @@ pub(crate) async fn eligible(tx: &mut SqliteConnection, now: i64) -> Result<()> 
         "SELECT o.id,o.realm,o.owner_role,o.budget_basis,o.deadline_at,o.escalation_level,c.state,\
          json_extract(o.subject_refs,'$.action') AS action,\
          o.exact_capable AND coalesce(w.capable,0) AND s.ownership_epoch=o.owner_epoch AND c.ownership_epoch=s.ownership_epoch \
-         AND c.state!='held' AND coalesce(o.import_grace_until,0)<=?1 \
+         AND c.state!='held' AND t.hold_command IS NULL AND coalesce(o.import_grace_until,0)<=?1 \
          AND coalesce((json_extract(o.subject_refs,'$.action')='create' OR t.active=0 OR (t.active IS NULL AND s.status!='running') \
           OR EXISTS(SELECT 1 FROM json_each(t.pending_inputs) WHERE value=o.idempotency_key)),0) AS eligible \
          FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm \
@@ -231,7 +231,7 @@ pub(crate) async fn record(tx: &mut SqliteConnection, session: &str, raw: &Sessi
             report_receipt(tx, session, &u.command_id, ev, false).await?;
         }
         Some(Kind::TurnStarted(t)) => {
-            sqlx::query("INSERT INTO obligation_turns VALUES(?,?,1,?) ON CONFLICT(session_id) DO UPDATE SET turn=excluded.turn,active=1,pending_inputs=excluded.pending_inputs")
+            sqlx::query("INSERT INTO obligation_turns(session_id,turn,active,pending_inputs) VALUES(?,?,1,?) ON CONFLICT(session_id) DO UPDATE SET turn=excluded.turn,active=1,pending_inputs=excluded.pending_inputs")
                 .bind(session)
                 .bind(t.turn as i64)
                 .bind(serde_json::to_string(&t.pending_command_ids)?)
@@ -249,7 +249,7 @@ pub(crate) async fn record(tx: &mut SqliteConnection, session: &str, raw: &Sessi
                     terminal(tx, session, &input, ev, &format!("before_start:{}", t.reason), true).await?;
                 }
             }
-            sqlx::query("INSERT INTO obligation_turns VALUES(?,?,0,'[]') ON CONFLICT(session_id) DO UPDATE SET turn=excluded.turn,active=0,pending_inputs='[]'")
+            sqlx::query("INSERT INTO obligation_turns(session_id,turn,active,pending_inputs) VALUES(?,?,0,'[]') ON CONFLICT(session_id) DO UPDATE SET turn=excluded.turn,active=0,pending_inputs='[]'")
                 .bind(session)
                 .bind(t.turn as i64)
                 .execute(&mut *tx)
@@ -279,12 +279,48 @@ pub(crate) async fn record(tx: &mut SqliteConnection, session: &str, raw: &Sessi
         }
         Some(Kind::SubagentReported(r)) if r.status != "waiting" => report_receipt(tx, session, &r.command_id, ev, r.consumed).await?,
         Some(Kind::NoticeQueued(n)) => report_receipt(tx, session, &n.command_id, ev, false).await?,
+        Some(Kind::WorkStartGate(gate)) if !gate.command_id.is_empty() => {
+            if gate.held {
+                sqlx::query("INSERT INTO obligation_turns(session_id,turn,active,hold_command) VALUES(?,0,0,?) ON CONFLICT(session_id) DO UPDATE SET hold_command=excluded.hold_command")
+                    .bind(session).bind(&gate.command_id).execute(tx).await?;
+            } else {
+                sqlx::query("UPDATE obligation_turns SET hold_command=NULL WHERE session_id=? AND hold_command=?")
+                    .bind(session)
+                    .bind(&gate.command_id)
+                    .execute(tx)
+                    .await?;
+            }
+        }
         Some(Kind::Rewound(_)) => {
             // Rewind closes eligibility's open-turn projection, not the raw
             // receipts already committed for prior work.
-            sqlx::query("UPDATE obligation_turns SET active=0,pending_inputs='[]' WHERE session_id=?").bind(session).execute(tx).await?;
+            sqlx::query("UPDATE obligation_turns SET active=0,pending_inputs='[]',hold_command=NULL WHERE session_id=?")
+                .bind(session)
+                .execute(tx)
+                .await?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Called only after the authoritative queue operation has confirmed removal,
+/// under the same write lock. Cancellation is an outcome, not elapsed-time
+/// abandonment or invented execution.
+pub(crate) async fn command_cancelled(tx: &mut SqliteConnection, session: &str, command: &str) -> Result<()> {
+    let now = now_ms();
+    let reference = format!("command:{command}:cancelled");
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM obligations WHERE kind='command' AND owner_session_id=? AND idempotency_key=? AND state='created'",
+    )
+    .bind(session)
+    .bind(command)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in ids {
+        for stage in ["finished", "delivered", "acknowledged"] {
+            advance(tx, &id, stage, now, &reference, "cancelled_before_start").await?;
+        }
     }
     Ok(())
 }
