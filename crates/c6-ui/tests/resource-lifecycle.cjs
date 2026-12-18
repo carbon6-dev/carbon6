@@ -16,7 +16,7 @@ const choose = (name, values, fallback = values) => {
 };
 const engines = choose('ENGINE', ['chromium', 'webkit', 'both'], ['both']).flatMap(e => e === 'both' ? ['chromium', 'webkit'] : [e]);
 const themes = choose('THEME', ['light', 'dark']);
-const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles', 'authority', 'command-start', 'report-delivery', 'observer']);
+const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles', 'authority', 'command-start', 'report-delivery', 'observer', 'obligations']);
 const viewport = process.env.RESOURCE_VIEWPORT || 'desktop';
 assert(['desktop', 'phone'].includes(viewport), 'Invalid RESOURCE_VIEWPORT');
 const layout = view => ({ tiles: [{ key: 2, columns: [{ key: 3, view }], cursor: 0,
@@ -417,9 +417,36 @@ async function observer(f) {
   assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart|abandon)$/.test(r)), 'read-only evidence has no lifecycle effects');
 }
 
+async function obligations(f, state) {
+  const { page } = f;
+  f.phase = 'authorized obligation snapshot, paging, history and explicit user abandonment';
+  const panel = page.getByTestId('obligation-evidence');
+  await panel.locator('> summary').click();
+  await panel.getByTestId('obligation-snapshot').waitFor();
+  await panel.getByRole('link', { name: 'session parent', exact: true }).waitFor();
+  assert.equal(state.abandons.length, 0, 'opening evidence cannot mutate work');
+  await panel.getByRole('button', { name: 'Next obligations', exact: true }).click();
+  await panel.locator('[data-obligation="fixture-second-obligation"]').waitFor();
+  await panel.getByRole('button', { name: 'First page', exact: true }).click();
+  await panel.locator('[data-obligation="fixture-long-obligation-identity-for-wrap-and-readability"]').waitFor();
+  await panel.getByLabel('Include history').check();
+  await panel.locator('[data-obligation="fixture-history"]').waitFor();
+  await panel.getByLabel('Include history').uncheck();
+  await panel.locator('[data-obligation="fixture-history"]').waitFor({ state: 'detached' });
+  await panel.getByText('Abandon this obligation…', { exact: true }).click();
+  const abandon = panel.getByRole('button', { name: 'Abandon obligation', exact: true });
+  assert(await abandon.isDisabled(), 'reason is mandatory');
+  await panel.getByRole('textbox', { name: 'Abandonment reason' }).fill('Synthetic fixture is no longer needed');
+  await page.screenshot({ path: path.join(output, `${f.theme}-obligations-evidence.png`), fullPage: true });
+  await abandon.click();
+  await panel.getByText('Obligations: 0 pending · 0 stuck · 0 need you', { exact: true }).waitFor();
+  assert.deepEqual(state.abandons, [{ expected_revision: 7, reason: 'Synthetic fixture is no longer needed' }]);
+  assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart)$/.test(r)), 'abandonment never cancels or retries work');
+}
+
 async function check(browser, origin, engine, theme, kind) {
   let f;
-  const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
+  const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false, abandons: [],
     authoritySettings: { enabled: true, realm_enabled: true, timeout_minutes: 15 },
     authorityGrant: 1, reopens: 0, authorityAnswers: 0, rejectAuthority: false,
     authorityGrants: [{ id: 1, session_id: 'parent', scopes: 'all', includes_descendants: true,
@@ -444,7 +471,7 @@ async function check(browser, origin, engine, theme, kind) {
   const isChat = kind === 'chat' || kind === 'stale';
   const isPrinciples = kind === 'principles';
   const isAuthority = kind === 'authority';
-  const isStart = kind === 'command-start' || kind === 'report-delivery' || kind === 'observer';
+  const isStart = kind === 'command-start' || kind === 'report-delivery' || kind === 'observer' || kind === 'obligations';
   const isContract = kind === 'contract' || isPrinciples;
   console.log(`START ${label}`);
   try {
@@ -456,6 +483,30 @@ async function check(browser, origin, engine, theme, kind) {
           layout: layout(isChat ? { view: 'chat' } : isContract ? { view: 'projects', id: 'widget' } : isStart ? { view: 'session', id: 'parent' } : { view: kind, id: '' }),
           setup: async ({ context }) => {
             if (isStart) {
+              await context.route('**/api/v1/sessions/parent/obligations**', async route => {
+                assert.equal(route.request().method(), 'GET');
+                const url = new URL(route.request().url());
+                const counts = { pending: 0, stuck: 0, needs_user: 0, escalations: 0, retries: 0, abandoned: state.abandons.length,
+                  started_samples: 0, start_latency_ms: 0, receipt_samples: 0, receipt_latency_ms: 0 };
+                const json = { observed_at: 50000, counts, items: [], next_cursor: null, latest_snapshot: null };
+                if (kind === 'obligations' && !state.abandons.length) {
+                  Object.assign(counts, { pending: 1, stuck: 1, needs_user: 1, escalations: 3, retries: 2 });
+                  const item = { id: 'fixture-long-obligation-identity-for-wrap-and-readability', kind: 'handoff', owner: 'parent',
+                    owner_role: 'lead', waiter_type: 'user', waiter: 'user', stage: 'delivered', outcome: 'completed',
+                    state_since: 1000, age_ms: 49000, due_at: 2000, stuck: true, needs_user: true,
+                    blocker: 'consumption_evidence_missing', episode: 3, revision: 7, refs: [{ kind: 'session', id: 'parent', version: null }] };
+                  json.items = [{ ...item, id: url.searchParams.has('cursor') ? 'fixture-second-obligation' : item.id }];
+                  json.next_cursor = url.searchParams.has('cursor') ? null : 'fixture-stable-cursor';
+                  json.latest_snapshot = 'Obligation snapshot at 50000 (head evidence): 1 pending; 1 stuck; 1 need user.\nQueued is not started; delivered is not consumed.';
+                  if (url.searchParams.get('history') === 'true') json.items.push({ ...item, id: 'fixture-history', stage: 'acknowledged' });
+                }
+                await route.fulfill({ json });
+              });
+              await context.route('**/api/v1/obligations/*/abandon', async route => {
+                assert.equal(route.request().method(), 'POST');
+                state.abandons.push(route.request().postDataJSON());
+                await route.fulfill({ json: { abandoned: true, underlying_work_cancelled: false } });
+              });
               await context.route('**/api/v1/sessions/parent/keep-going', async route => {
                 assert.equal(route.request().method(), 'GET');
                 await route.fulfill({ json: { enabled: false, state: '', why: '', left: '' } });
@@ -619,6 +670,7 @@ async function check(browser, origin, engine, theme, kind) {
       else if (isAuthority) await authority(f, state);
       else if (kind === 'report-delivery') await reportDelivery(f);
       else if (kind === 'observer') await observer(f);
+      else if (kind === 'obligations') await obligations(f, state);
       else if (isStart) {
         await commandStart(f);
         assert.equal(await f.page.getByText(/invalid length .*SessionIdle/).count(), 0, 'no rendered keep-going decode error');

@@ -169,6 +169,23 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             }
             "batches" => crate::batches::for_session(st, from, &session, &params).await,
             "handoff" => crate::obligations::handoffs::for_session(st, &session, &params).await,
+            "obligations_list" => {
+                // Worker authentication above binds this to the real caller;
+                // arbitrary session/project targets are not accepted.
+                let mut query = params.clone();
+                query.as_object_mut().ok_or_else(|| bad_request("expected an object"))?.remove("session_id");
+                let query: c6_api::obligations::ListQuery = serde_json::from_value(query)?;
+                Ok(serde_json::to_value(
+                    crate::obligations::reads::list(
+                        st,
+                        &crate::realms::Caller::in_realm(&session.realm),
+                        crate::obligations::reads::Scope::Own(&session.id),
+                        &query,
+                        c6_core::now_ms(),
+                    )
+                    .await?,
+                )?)
+            }
             "capability" => crate::project_contract::capability(st, &session, &params).await,
             "contract_failure" => crate::project_contract::failure(st, &session, &params).await,
             "updates" => match (params.get("every_minutes"), params.get("off")) {

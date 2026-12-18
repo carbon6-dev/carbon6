@@ -9,6 +9,7 @@ pub(crate) mod exact;
 pub(crate) mod handoffs;
 pub(crate) mod outbox;
 pub(crate) mod phases;
+pub(crate) mod reads;
 pub(crate) mod ticks;
 pub(crate) mod waits;
 

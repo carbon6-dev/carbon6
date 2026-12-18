@@ -8,6 +8,7 @@ pub mod labels;
 pub mod lines;
 pub mod machines;
 pub mod marks;
+pub mod obligations;
 pub mod principles;
 pub mod project_contract;
 pub mod projects;

@@ -1,6 +1,7 @@
 //! An actual scheduled wake is one occurrence. Schedule configuration is not
 //! an obligation, and a completed model turn without public output is not a
-//! status report. The deterministic renderer cuts over separately in step 5.
+//! status report. New ticks publish a deterministic head snapshot; optional
+//! model narrative is not an evidence source for that native publication.
 
 use anyhow::Result;
 use c6_proto::{SessionEvent, content_block::Block, session_event::Kind};
@@ -25,9 +26,22 @@ pub(crate) async fn register(tx: &mut SqliteConnection, session: &str, command: 
     Ok(())
 }
 
+pub(crate) async fn publish(tx: &mut SqliteConnection, session: &str, command: &str, snapshot: &str, scope: &str, now: i64) -> Result<()> {
+    let id: Option<String> = sqlx::query_scalar("UPDATE obligations SET subject_refs=json_set(subject_refs,'$.snapshot',?,'$.snapshot_scope',json(?)) WHERE owner_session_id=? AND kind='status_tick' AND idempotency_key=? AND state NOT IN ('acknowledged','abandoned') AND json_type(subject_refs,'$.snapshot') IS NULL RETURNING id")
+        .bind(snapshot).bind(scope).bind(session).bind(command).fetch_optional(&mut *tx).await?;
+    let Some(id) = id else { return Ok(()) };
+    let reference = format!("head:snapshot:{command}");
+    // The native effect is the committed publication on the head, available
+    // through the status read even without a worker/model. No execution start
+    // or model-consumption receipt is fabricated.
+    advance(tx, &id, "finished", now, &reference, "snapshot_published").await?;
+    advance(tx, &id, "delivered", now, &reference, "").await?;
+    advance(tx, &id, "acknowledged", now, &reference, "").await
+}
+
 pub(super) async fn start(tx: &mut SqliteConnection, session: &str, command: &str, now: i64, reference: &str) -> Result<()> {
     let id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM obligations WHERE owner_session_id=? AND kind='status_tick' AND idempotency_key=? AND state!='abandoned'",
+        "SELECT id FROM obligations WHERE owner_session_id=? AND kind='status_tick' AND idempotency_key=? AND state NOT IN ('acknowledged','abandoned')",
     )
     .bind(session)
     .bind(command)

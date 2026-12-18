@@ -152,6 +152,10 @@ async fn tick(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
     let (next, fire) = next_tick(now, step, last_message(&mut tx, id, now, step).await?);
     if fire {
         let cmd_id = command_id(id, now);
+        // Capture before registering this occurrence so the tick cannot count
+        // itself. The persisted snapshot is the status authority; a model may
+        // add narrative, but cannot settle anything by claiming progress.
+        let (snapshot, snapshot_scope) = crate::obligations::reads::snapshot(st, &mut tx, &s.realm, id, now).await?;
         // Use the durable report transport, but not a child completion or
         // ordinary user message (either can settle existing waits).
         let cmd = SessionCommand {
@@ -165,7 +169,7 @@ async fn tick(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
                     title: "Periodic status update".into(),
                     ..Default::default()
                 }),
-                report: text,
+                report: format!("{snapshot}\n\nOptional narrative guidance (not status evidence):\n{text}"),
                 wake: true,
                 ..Default::default()
             })),
@@ -173,6 +177,7 @@ async fn tick(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
         let command = NewCommand { id: &cmd_id, session_id: id, worker_id: worker, data: cmd.encode_to_vec(), text: None };
         crate::store::insert_command(&mut tx, &command, false).await?;
         crate::obligations::ticks::register(&mut tx, id, &cmd_id, now).await?;
+        crate::obligations::ticks::publish(&mut tx, id, &cmd_id, &snapshot, &snapshot_scope, now).await?;
     }
     sqlx::query("UPDATE session_updates SET next_due_at = ?, last_update_at = ? WHERE session_id = ?")
         .bind(next)
@@ -218,7 +223,15 @@ mod tests {
         .fetch_one(st.store.pool())
         .await
         .unwrap();
-        assert_eq!(evidence, ("created".into(), true, true));
+        assert_eq!(evidence, ("acknowledged".into(), true, false));
+        let snapshot: String =
+            sqlx::query_scalar("SELECT json_extract(subject_refs,'$.snapshot') FROM obligations WHERE idempotency_key=?")
+                .bind(&command)
+                .fetch_one(st.store.pool())
+                .await
+                .unwrap();
+        assert!(snapshot.contains("head evidence"));
+        assert!(!snapshot.contains(&command), "the occurrence cannot include itself");
         // After transport acceptance a recent public reply suppresses the next
         // due occurrence. No speculative future promise is left behind.
         sqlx::query("UPDATE commands SET state='done' WHERE id=?").bind(command).execute(st.store.pool()).await.unwrap();

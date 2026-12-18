@@ -105,6 +105,7 @@ const READ_OK: &[&str] = &[
 
 /// Yours alone, wherever they are.
 const NEVER: &[&str] = &[
+    "obligations.abandon",
     "projects.contract.set",
     "topologies.create",
     "topologies.edit",
@@ -1642,6 +1643,9 @@ mod tests {
         assert_eq!(c("principles.get"), Class::Read);
         assert_eq!(c("projects.principles.list"), Class::Read);
         assert_eq!(c("projects.contract.set"), Class::Never);
+        assert_eq!(c("obligations.abandon"), Class::Never);
+        assert_eq!(c("sessions.obligations.list"), Class::Read);
+        assert_eq!(c("projects.obligations.list"), Class::Read);
         assert_eq!(c("projects.work"), Class::Change);
         assert_eq!(c("docs.archive_many"), Class::Make);
         assert_eq!(c(CHANGE_PLACE), Class::Change);

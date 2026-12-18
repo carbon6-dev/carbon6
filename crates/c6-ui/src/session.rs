@@ -3923,6 +3923,7 @@ fn Transcript(
                     view! { <crate::decisions::SessionDecisions session=id.get_value() /> }.into_any()
                 }}
                 <RecoveryBanner recovery session_id=id.get_value() />
+                <ObligationEvidence session=id.get_value() />
                 {chrome.map(|chrome| {
                     let live = api::live();
                     let pending = Signal::derive(move || live.session(&chrome.id.get_value())
@@ -4469,6 +4470,92 @@ fn ObserverEvidence(pending: Signal<Option<c6_api::PendingObserver>>) -> impl In
                 }}</div>
             </div>
         })}
+    }
+}
+
+#[component]
+fn ObligationEvidence(session: String) -> impl IntoView {
+    let live = api::live();
+    let history = RwSignal::new(false);
+    let cursor = RwSignal::new(None::<String>);
+    let open = RwSignal::new(false);
+    let refresh = RwSignal::new(0_u32);
+    let page = LocalResource::new(move || {
+        live.sessions.track();
+        live.attention.track();
+        live.connected.track();
+        refresh.track();
+        api::session_obligations(session.clone(), history.get(), cursor.get())
+    });
+    view! {
+        {move || page.get().map(|result| match result {
+            Err(_) => view! { <div class="text-sm text-muted" role="status">"Obligation evidence unavailable; no completion inferred."</div> }.into_any(),
+            Ok(page) => view! {
+                <details class="min-w-0 rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700" data-testid="obligation-evidence"
+                    prop:open=move || open.get() on:toggle=move |ev| open.set(event_target::<web_sys::HtmlDetailsElement>(&ev).open())>
+                    <summary class="cursor-pointer">{format!("Obligations: {} pending · {} stuck · {} need you", page.counts.pending, page.counts.stuck, page.counts.needs_user)}</summary>
+                    <div class="space-y-2 pt-2">
+                        <label><input type="checkbox" prop:checked=move || history.get() on:change=move |ev| { cursor.set(None); history.set(event_target_checked(&ev)); } />" Include history"</label>
+                        <p class="text-muted">"Queued is not started; delivered is not consumed. This view does not retry or cancel work."</p>
+                        {page.latest_snapshot.map(|text| view! { <pre class="whitespace-pre-wrap break-words" data-testid="obligation-snapshot">{text}</pre> })}
+                        <ul class="space-y-2">{page.items.into_iter().map(|item| view! {
+                            <li class="min-w-0 break-words" data-obligation=item.id.clone()>
+                                <strong>{format!("{} · {} · {}",item.kind,item.stage,item.id)}</strong>
+                                <div>{format!("Owner: {}; waiter: {}; since {}; due {}; episode {} · revision {}",item.owner.as_deref().unwrap_or("unassigned or unavailable"),item.waiter.as_deref().unwrap_or("unavailable"),item.state_since,item.due_at.map_or_else(|| "unbounded".into(), |d|d.to_string()),item.episode,item.revision)}</div>
+                                <div class="text-muted">{item.blocker.unwrap_or_default()}</div>
+                                <div class="flex flex-wrap gap-2">{item.refs.into_iter().filter_map(|reference| {
+                                    let href = match reference.kind.as_str() {
+                                        "session" => format!("/sessions/{}",api::enc(&reference.id)),
+                                        "output" => format!("/sessions/{}#e{}",api::enc(&reference.id),reference.version.unwrap_or(0)),
+                                        "document" => format!("/api/v1/docs/{}/read?at={}&view=markdown",api::enc(&reference.id),reference.version.unwrap_or(0)),
+                                        _ => return None,
+                                    };
+                                    let version = reference.version.map_or_else(String::new, |v|format!(" · version {v}"));
+                                    Some(view! { <a class="underline" href=href>{format!("{} {}{}",reference.kind,reference.id,version)}</a> })
+                                }).collect_view()}</div>
+                                {(!matches!(item.stage.as_str(), "acknowledged" | "abandoned")).then(|| view! {
+                                    <ObligationAbandon id=item.id.clone() revision=item.revision on_done=Callback::new(move |()| {cursor.set(None); refresh.update(|n|*n+=1);}) />
+                                })}
+                            </li>
+                        }).collect_view()}</ul>
+                        <div class="flex flex-wrap gap-2">
+                            <Show when=move || cursor.get().is_some()><button class=UBTN on:click=move |_| cursor.set(None)>"First page"</button></Show>
+                            {page.next_cursor.map(|next| view! {<button class=UBTN on:click=move |_| cursor.set(Some(next.clone()))>"Next obligations"</button>})}
+                        </div>
+                        <p class="text-muted">{format!("Scorecard: {} escalations · {} retries · {} abandoned; start latency total {} ms / {} samples; receipt latency total {} ms / {} samples",page.counts.escalations,page.counts.retries,page.counts.abandoned,page.counts.start_latency_ms,page.counts.started_samples,page.counts.receipt_latency_ms,page.counts.receipt_samples)}</p>
+                    </div>
+                </details>
+            }.into_any(),
+        })}
+    }
+}
+
+#[component]
+fn ObligationAbandon(id: String, revision: i64, on_done: Callback<()>) -> impl IntoView {
+    let id = StoredValue::new(id);
+    let reason = RwSignal::new(String::new());
+    let sending = RwSignal::new(false);
+    let error = RwSignal::new(String::new());
+    view! {
+        <details class="pt-1">
+            <summary class="cursor-pointer text-muted">"Abandon this obligation…"</summary>
+            <p>"Closes only this obligation and its reminders. Does not cancel underlying work, retry delivery, or record a receipt."</p>
+            <label>"Reason"<input class="w-full min-w-0 border rounded px-2 py-1" aria-label="Abandonment reason" prop:value=move || reason.get()
+                on:input=move |ev| reason.set(event_target_value(&ev)) /></label>
+            <button class=UBTN disabled=move || sending.get() || reason.get().trim().is_empty() on:click=move |_| {
+                if sending.get_untracked() || reason.get_untracked().trim().is_empty() { return; }
+                sending.set(true);
+                error.set(String::new());
+                spawn_local(async move {
+                    match api::abandon_obligation(&id.get_value(), revision, reason.get_untracked()).await {
+                        Ok(_) => on_done.run(()),
+                        Err(message) => { let _ = error.try_set(message); }
+                    }
+                    let _ = sending.try_set(false);
+                });
+            }>"Abandon obligation"</button>
+            <p role="status">{move || error.get()}</p>
+        </details>
     }
 }
 

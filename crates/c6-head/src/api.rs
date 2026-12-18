@@ -131,6 +131,9 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/todos", post(add_session_todo))
         .route("/api/v1/sessions/{id}/goal", get(get_goal).put(set_goal).patch(patch_goal).delete(clear_goal))
         .route("/api/v1/sessions/{id}/updates", get(get_session_updates).put(set_session_updates).delete(clear_session_updates))
+        .route("/api/v1/sessions/{id}/obligations", get(get_session_obligations))
+        .route("/api/v1/projects/{id}/obligations", get(get_project_obligations))
+        .route("/api/v1/obligations/{id}/abandon", post(abandon_obligation))
         .route("/api/v1/sessions/{id}/keep-going", get(get_keep_going).put(set_keep_going))
         .route("/api/v1/sessions/{id}/followups", get(list_followups).post(add_followup))
         .route("/api/v1/sessions/{id}/followups/send", post(send_followups))
@@ -6167,6 +6170,34 @@ async fn get_session_updates(
     let session = visible_session(&st, &caller, &id).await?;
     crate::status_updates::top_level(&session)?;
     Ok(Json(crate::status_updates::get(&st, &id).await?))
+}
+
+async fn get_session_obligations(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<api::obligations::ListQuery>,
+) -> ApiResult<Json<api::obligations::Page>> {
+    Ok(Json(crate::obligations::reads::list(&st, &caller, crate::obligations::reads::Scope::Session(&id), &q, now_ms()).await?))
+}
+
+async fn get_project_obligations(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<api::obligations::ListQuery>,
+) -> ApiResult<Json<api::obligations::Page>> {
+    Ok(Json(crate::obligations::reads::list(&st, &caller, crate::obligations::reads::Scope::Project(&id), &q, now_ms()).await?))
+}
+
+async fn abandon_obligation(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(request): Json<api::obligations::Abandon>,
+) -> ApiResult<Json<serde_json::Value>> {
+    crate::obligations::reads::abandon(&st, &caller, &id, &request, now_ms()).await?;
+    Ok(Json(serde_json::json!({"abandoned": true, "underlying_work_cancelled": false})))
 }
 
 async fn set_session_updates(

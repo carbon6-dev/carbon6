@@ -19,6 +19,7 @@ pub mod memory;
 pub mod messages;
 mod names;
 pub mod notify;
+pub mod obligations;
 mod patch;
 mod plan;
 pub mod principles;

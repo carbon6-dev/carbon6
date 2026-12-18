@@ -343,3 +343,37 @@ checks stay independent. Legacy delegation storage and its compatibility view
 remain for old readers and rollback; they are not dropped in this release.
 The session transcript's read-only observer evidence is exact owner-, realm-
 and epoch-scoped and does not enumerate hidden children.
+
+### Step 5 implementation boundary
+
+Session and captured-project reads use the same authorization/redaction path as
+the bound `obligations_list` tool and deterministic periodic snapshots. Session
+reads traverse only delegated children, not side chats, external template roots
+or cross-realm links; the tool is owner/waiter-only for the actual calling
+session. Aggregate counts precede pagination. Open rows are the default;
+history is opt-in. A cursor carries the full stuck/deadline/since/ID ordering
+tuple. Raw subject metadata, summaries and provider errors are not returned.
+Document links require a readable actual version, Output links require a
+visible session and the exact published journal entry, and unavailable targets
+are redacted. Historical rendered snapshots are hidden when their captured
+session visibility scope no longer matches.
+
+An actual fired tick atomically captures and publishes its head-derived
+snapshot and queues the existing optional narrative wake. The native effect
+is the committed snapshot available through the read API and session strip;
+it can finish, deliver and acknowledge that occurrence without model output.
+It does not mint an execution start or claim model consumption. Older
+model-driven occurrences retain their original evidence policy. Cadence,
+recent-public-reply skip and pending-command suppression remain unchanged.
+Snapshots exclude their own occurrence and show counts plus the oldest
+blockers, owners, evidence times and due times. Editable narrative guidance
+cannot settle an observer or change another obligation's state.
+
+The existing session detail strip provides an expandable list, authorized
+links, cursor navigation, opt-in history and scorecard counts/latency totals
+with sample counts. Explicit abandonment is human-only both at the API and
+catalog-agent boundary, requires the expected revision and a nonempty reason,
+and records the actor/reason/version as an event. It closes evidence reminders
+without altering source commands, cancellation state or start/result/receipt
+timestamps. Source outcomes such as observer expiry remain separate from
+user abandonment. Legacy storage and old-worker fallback are retained.

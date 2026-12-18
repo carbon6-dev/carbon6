@@ -333,6 +333,8 @@ fn filter_tools(tools: Vec<Arc<dyn Tool>>, parent: Option<(&[Arc<dyn Tool>], boo
                 // parent inventories as well as freshly assembled tools.
                 && !name.eq_ignore_ascii_case("updates")
                 && !name.eq_ignore_ascii_case("handoff")
+                && !name.eq_ignore_ascii_case("obligations_list")
+                && !name.eq_ignore_ascii_case("ObligationsList")
                 && agent.is_none_or(|a| a.allows(&name))
                 && parent.is_none_or(|(tools, search)| {
                     tools.iter().any(|t| c6_tools::tool_allowed(&[t.spec().name], &name))
@@ -2260,11 +2262,14 @@ mod tests {
             let parent = CreateSession::default();
             let built = crate::session::build_tools(&parent, dir.path(), profile, &[], &[]).await;
             assert!(built.tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("handoff")));
+            assert!(built.tools.iter().any(|t| c6_tools::tool_allowed(&["obligations_list".into()], &t.spec().name)));
             let cloned = filter_tools(built.tools.clone(), None, None);
             assert!(!cloned.iter().any(|t| t.spec().name.eq_ignore_ascii_case("handoff")));
+            assert!(!cloned.iter().any(|t| c6_tools::tool_allowed(&["obligations_list".into()], &t.spec().name)));
             let child = CreateSession { delegation: Some(Delegation::default()), ..parent };
             let rebuilt = crate::session::build_tools(&child, dir.path(), profile, &[], &[]).await;
             assert!(!rebuilt.tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("handoff")));
+            assert!(!rebuilt.tools.iter().any(|t| c6_tools::tool_allowed(&["obligations_list".into()], &t.spec().name)));
         }
     }
 

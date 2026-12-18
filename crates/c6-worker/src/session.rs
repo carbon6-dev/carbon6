@@ -10250,6 +10250,7 @@ fn builtin_tools(
     if spec.delegation.is_none() {
         if !spec.incognito {
             tools.push(Arc::new(c6_tools::handoffs::Handoff(profile == ToolProfile::Claude)));
+            tools.push(Arc::new(c6_tools::obligations::ObligationsList(profile == ToolProfile::Claude)));
         }
         tools.push(Arc::new(c6_tools::updates::Updates::new(
             profile == ToolProfile::Claude,
@@ -11200,6 +11201,7 @@ impl c6_tools::HeadCaller for SessionHead {
                 | "session.decision_withdraw"
                 | "session.updates"
                 | "session.handoff"
+                | "session.obligations_list"
                 | "session.memory_read"
                 | "session.memory_search"
                 | "session.memory_remember"
@@ -11237,6 +11239,7 @@ fn incognito_head_write(method: &str) -> bool {
             | "memex.knowledge.set"
             | "session.capability"
             | "session.handoff"
+            | "session.obligations_list"
             | "session.principle_receipt"
             | "session.self_check"
             | "session.principle_review_baseline"
@@ -14396,7 +14399,10 @@ mod notice_tests {
         #[async_trait]
         impl crate::link::LocalHead for ReviewHead {
             async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-                assert!(matches!(method, "session.self_check" | "session.principle_review_baseline" | "session.handoff"));
+                assert!(matches!(
+                    method,
+                    "session.self_check" | "session.principle_review_baseline" | "session.handoff" | "session.obligations_list"
+                ));
                 assert_eq!(params["session_id"], "child");
                 Ok(serde_json::json!({"actor":"child"}))
             }
@@ -14419,13 +14425,13 @@ mod notice_tests {
             inherited: Some(Arc::new(ParentHead)),
             tools: Default::default(),
         };
-        for method in ["session.self_check", "session.principle_review_baseline", "session.handoff"] {
+        for method in ["session.self_check", "session.principle_review_baseline", "session.handoff", "session.obligations_list"] {
             let result = c6_tools::HeadCaller::call(&head, method, serde_json::json!({"session_id":"forged"})).await.unwrap();
             assert_eq!(result["actor"], "child");
             assert!(incognito_head_write(method));
         }
         let private = SessionHead { incognito: true, ..head };
-        for method in ["session.self_check", "session.principle_review_baseline", "session.handoff"] {
+        for method in ["session.self_check", "session.principle_review_baseline", "session.handoff", "session.obligations_list"] {
             assert!(c6_tools::HeadCaller::call(&private, method, serde_json::json!({})).await.is_err());
         }
     }
