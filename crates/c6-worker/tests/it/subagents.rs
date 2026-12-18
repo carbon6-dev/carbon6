@@ -1243,6 +1243,10 @@ async fn a_lost_subagent_is_restored_from_the_head() {
         _ => panic!(),
     };
     assert!(tools.iter().any(|t| t == "task"), "it may start its own (depth 1 of 3): {tools:?}");
+    assert!(
+        !tools.iter().any(|t| t.eq_ignore_ascii_case("handoff")),
+        "a local child must not inherit the parent's persistent hand-off identity"
+    );
     for name in ["self_check", "principle_review_baseline"] {
         assert!(tools.iter().any(|t| t == name), "the child's own review evidence tools survive restoration: {tools:?}");
     }
@@ -1274,6 +1278,7 @@ async fn a_lost_subagent_is_restored_from_the_head() {
     let mut b = tools.clone();
     b.sort();
     assert_eq!(a, b, "the same tools");
+    assert!(!offered.iter().any(|t| t.eq_ignore_ascii_case("handoff")), "restoration must not widen head-owned tools");
     // Its messages would go in its top-level session's name.
     assert!(!offered.iter().any(|t| t == "message_session" || t == "list_sessions"), "{offered:?}");
     stop2.cancel();

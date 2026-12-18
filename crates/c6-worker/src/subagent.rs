@@ -328,8 +328,11 @@ fn filter_tools(tools: Vec<Arc<dyn Tool>>, parent: Option<(&[Arc<dyn Tool>], boo
                 // Nor into messages to other sessions, sent in its top-level
                 // session's name (docs/background.md §6).
                 && !c6_tools::messages::is_message_tool(&name)
-                // Local subagents have no own head-side update schedule.
+                // Local subagents have no own head-side update schedule or
+                // persistent artifact hand-off identity. Apply this to cloned
+                // parent inventories as well as freshly assembled tools.
                 && !name.eq_ignore_ascii_case("updates")
+                && !name.eq_ignore_ascii_case("handoff")
                 && agent.is_none_or(|a| a.allows(&name))
                 && parent.is_none_or(|(tools, search)| {
                     tools.iter().any(|t| c6_tools::tool_allowed(&[t.spec().name], &name))
@@ -2248,6 +2251,21 @@ mod tests {
         parent.delegation = None;
         started.hosted_search_off = true;
         assert!(!web_search_allowed(&parent, &started, None), "an unnamed child inherits the denial");
+    }
+
+    #[tokio::test]
+    async fn local_child_filters_head_owned_handoffs_in_cloned_and_rebuilt_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        for profile in [ToolProfile::Generic, ToolProfile::Claude] {
+            let parent = CreateSession::default();
+            let built = crate::session::build_tools(&parent, dir.path(), profile, &[], &[]).await;
+            assert!(built.tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("handoff")));
+            let cloned = filter_tools(built.tools.clone(), None, None);
+            assert!(!cloned.iter().any(|t| t.spec().name.eq_ignore_ascii_case("handoff")));
+            let child = CreateSession { delegation: Some(Delegation::default()), ..parent };
+            let rebuilt = crate::session::build_tools(&child, dir.path(), profile, &[], &[]).await;
+            assert!(!rebuilt.tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("handoff")));
+        }
     }
 
     #[tokio::test]
