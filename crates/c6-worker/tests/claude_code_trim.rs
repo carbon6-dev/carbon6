@@ -292,6 +292,21 @@ impl Api {
         self.http.get(format!("{}/sessions/{id}", self.url)).send().await.unwrap().error_for_status().unwrap().json().await.unwrap()
     }
 
+    async fn trim_published(&self, id: &str) -> Vec<Event> {
+        // Maintenance appends its notice to the worker journal before launching
+        // the replacement CLI, but that local launch is not a head-upload barrier.
+        // Wait for the durable head evidence before inspecting its event prefix.
+        eventually("the quiet-boundary trim notice to reach the head journal", async || {
+            let events = self.events(id).await;
+            let errors: Vec<_> = events.iter().filter(|e| matches!(e.kind, EventKind::Error { .. })).collect();
+            assert!(errors.is_empty(), "unexpected trim session errors: {errors:?}");
+            let count = trims(&events);
+            assert!(count <= 1, "maintenance must publish exactly one trim notice");
+            (count == 1).then_some(events)
+        })
+        .await
+    }
+
     async fn idle(&self, id: &str, turns: usize) -> Vec<Event> {
         eventually("the trim fixture turn to finish and clear its input", async || {
             let detail: SessionDetail = self.http.get(format!("{}/sessions/{id}", self.url)).send().await.ok()?.json().await.ok()?;
@@ -400,7 +415,8 @@ async fn idle_maintenance_regressions(api: &Api, worker: &Worker, connection: &V
         }
 
         let starts = wait_launches(project.path(), 2).await;
-        let events = api.idle(id, 1).await;
+        api.idle(id, 1).await;
+        let events = api.trim_published(id).await;
         assert_eq!(trims(&events), 1, "{name}: draining the last idle line retries maintenance without a user input");
         assert_native_trim(project.path());
         assert_eq!(starts[1]["resume"], starts[0]["sid"], "{name}: maintenance resumes the same native ID");
@@ -513,7 +529,7 @@ async fn native_context_is_trimmed_only_between_quiet_turns_and_resumed_without_
         }
         api.idle(id, 1).await;
         let initial = wait_launches(project.path(), if should_trim { 2 } else { 1 }).await;
-        let first = api.events(id).await;
+        let first = if should_trim { api.trim_published(id).await } else { api.events(id).await };
         assert_eq!(trims(&first), usize::from(should_trim), "{name}: trim immediately when the first turn becomes quiet");
         assert!(
             first.iter().any(|e| matches!(&e.kind, EventKind::Usage { input_tokens, context_window, .. }
@@ -578,7 +594,7 @@ async fn native_context_is_trimmed_only_between_quiet_turns_and_resumed_without_
         api.idle(id, 2).await;
         let trimmed_after_second = should_trim || name == "background";
         let starts = wait_launches(project.path(), if trimmed_after_second { 2 } else { 1 }).await;
-        let second = api.events(id).await;
+        let second = if trimmed_after_second { api.trim_published(id).await } else { api.events(id).await };
         if name == "background" {
             assert!(
                 second.iter().any(|e| matches!(&e.kind, EventKind::BackgroundTask { kind, state, .. }
@@ -720,7 +736,7 @@ async fn native_context_is_trimmed_only_between_quiet_turns_and_resumed_without_
     api.idle(id, 1).await;
     let source_cwd = PathBuf::from(api.detail(id).await.session.cwd);
     wait_launches(&source_cwd, 2).await;
-    assert_eq!(trims(&api.events(id).await), 1, "the native context is trimmed at the first quiet boundary before move");
+    assert_eq!(trims(&api.trim_published(id).await), 1, "the native context is trimmed at the first quiet boundary before move");
     api.post(&format!("/sessions/{id}/messages"), json!({"text": "TRIM_BEFORE_MOVE"})).await;
     let events = api.idle(id, 2).await;
     assert_eq!(trims(&events), 1);
