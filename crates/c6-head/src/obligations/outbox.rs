@@ -120,7 +120,7 @@ pub(crate) async fn register(tx: &mut SqliteConnection, report: &str, inputs: &[
 /// Destination journal evidence, never transport enqueue or actor receipt.
 pub(crate) async fn receipt(tx: &mut SqliteConnection, session: &str, report: &str, seq: u64, now: i64, consumed: bool) -> Result<()> {
     let rows = sqlx::query(
-        "SELECT b.id,b.obligation_id,b.receipt_ref,b.grace_ms FROM obligation_outbox b JOIN obligations o ON o.id=b.obligation_id \
+        "SELECT b.id,b.obligation_id,b.receipt_ref,b.grace_ms,o.realm FROM obligation_outbox b JOIN obligations o ON o.id=b.obligation_id \
          JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch \
          JOIN sessions p ON p.id=b.audience AND p.realm=o.realm WHERE b.intent='report' AND b.audience=? \
          AND (b.command_id=? OR 'subagent:'||b.command_id=?) AND b.state!='acknowledged' AND o.state!='abandoned'",
@@ -138,7 +138,14 @@ pub(crate) async fn receipt(tx: &mut SqliteConnection, session: &str, report: &s
             super::exact::advance(tx, &id, "acknowledged", now, &reference, "").await?;
         }
         if consumed || row.get::<Option<String>, _>("receipt_ref").is_none() {
-            let deadline = if consumed { None } else { Some(now + row.get::<i64, _>("grace_ms")) };
+            let deadline = if consumed {
+                None
+            } else {
+                // A queued notice must have at least the realm's start window
+                // to reach an execution boundary before the first nudge.
+                let floor = super::exact::setting(tx, row.get("realm"), "start_ms", 30000, 1000, 3600000).await?;
+                Some(now + row.get::<i64, _>("grace_ms").max(floor))
+            };
             sqlx::query("UPDATE obligation_outbox SET state=?,receipt_ref=coalesce(receipt_ref,?),lease_until=NULL,next_action_at=NULL,error_class=NULL,rung=0,deadline_at=? WHERE id=?")
                 .bind(if consumed { "acknowledged" } else { "delivered" }).bind(&reference)
                 .bind(deadline).bind(row.get::<String,_>("id"))
@@ -367,9 +374,11 @@ async fn sweep_with_health(st: &HeadState, now: i64, healthy: impl Fn(WorkerId, 
         let text = format!(
             "Report {command}, obligation {obligation}, owner {owner}, destination {audience}. {detail} Elapsed time does not abandon this promise."
         );
+        // The parent is also the destination. Never queue a second notice
+        // there asking it to consume its own already delivered notice.
         let recipient = match rung {
-            1 => Some(&owner),
-            2 if audience != owner => Some(&audience),
+            1 if phase != "ack" || owner != audience => Some(&owner),
+            2 if phase != "ack" && audience != owner => Some(&audience),
             _ => None,
         };
         if let Some(recipient) = recipient
@@ -551,7 +560,7 @@ mod tests {
             .bind(report)
             .fetch_one(st.store.pool())
             .await
-            .unwrap()
+            .unwrap_or_else(|error| panic!("report outbox row {report}: {error}"))
     }
 
     fn refusal(report: &str, reason: &str) -> CommandRejected {
@@ -703,6 +712,94 @@ mod tests {
         sqlx::query("UPDATE sessions SET realm='other' WHERE id='child'").execute(st.store.pool()).await.unwrap();
         hydrate(st, &mut sessions).await.unwrap();
         assert!(sessions[0].pending_report.is_none(), "no cross-realm report summary");
+    }
+
+    #[tokio::test]
+    async fn cli_report_confirmation_consumes_only_the_echoed_window_once() {
+        use session_event::Kind as Event;
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = prepare(st, true).await;
+        let normal = "subagent:child:7:call";
+        let loss = "liveness:lost:child:incident:call";
+        queue(st, worker, normal, "first-message").await;
+        // The durable queue rejects stale/unknown loss incidents. Preserve
+        // that fence rather than bypassing it to construct the report window.
+        sqlx::query("INSERT INTO liveness_incidents(id,session_id,kind,cause,observed_at,last_seq) SELECT 'incident',id,'lost','fixture',0,last_seq FROM sessions WHERE id='child'")
+            .execute(st.store.pool()).await.unwrap();
+        queue(st, worker, loss, "second-message").await;
+        let ev = |seq, kind| SessionEvent { seq, ts_ms: 1, kind: Some(kind) };
+        let delivered = |id: &str, started_turn| Event::InputDelivered(c6_proto::InputDelivered { command_id: id.into(), started_turn });
+        let input = format!("subagent:{normal}");
+        let incident = "subagent:liveness:lost:child:incident";
+        let admission = [
+            ev(1, Event::NoticeQueued(c6_proto::NoticeQueued { command_id: input.clone(), ..Default::default() })),
+            ev(2, Event::User(c6_proto::UserMessage { command_id: input.clone(), ..Default::default() })),
+            ev(3, Event::TurnStarted(c6_proto::TurnStarted { turn: 1, pending_command_ids: vec![input.clone()], ..Default::default() })),
+            ev(
+                4,
+                Event::SubagentReported(c6_proto::SubagentReported {
+                    command_id: loss.into(),
+                    status: "lost".into(),
+                    ..Default::default()
+                }),
+            ),
+            ev(5, delivered(incident, None)),
+        ];
+        st.store.ingest(worker, "session", &admission).await.unwrap();
+        for report in [normal, loss] {
+            assert_eq!(row(st, report).await.get::<String, _>("state"), "delivered");
+        }
+        let due: i64 = row(st, loss).await.get("deadline_at");
+        st.store.ingest(worker, "session", &[ev(6, delivered(&input, Some(1)))]).await.unwrap();
+        assert_eq!(row(st, normal).await.get::<String, _>("state"), "acknowledged");
+        assert_eq!(row(st, loss).await.get::<String, _>("state"), "delivered");
+        let echo = [ev(7, delivered(incident, Some(1)))];
+        assert!(st.store.ingest_at_epoch(worker, "session", 1, &echo).await.unwrap().is_none());
+        assert_eq!(row(st, loss).await.get::<String, _>("state"), "delivered");
+        st.store.ingest(worker, "session", &echo).await.unwrap();
+        st.store.ingest(worker, "session", &echo).await.unwrap();
+        st.store.ingest(worker, "session", &[ev(8, delivered(incident, Some(1)))]).await.unwrap();
+        assert_eq!(row(st, loss).await.get::<String, _>("state"), "acknowledged");
+        let seq: i64 = sqlx::query_scalar("SELECT acknowledged_seq FROM obligation_report_links WHERE report_id=?")
+            .bind(loss)
+            .fetch_one(st.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(seq, 7);
+        sweep(st, due + 1000000).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM obligation_events WHERE stage='report_stalled'")
+                .fetch_one(st.store.pool())
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_consumption_waits_for_start_floor_and_only_nudges_owner_once() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = prepare(st, true).await;
+        sqlx::query("INSERT OR REPLACE INTO settings (key,value) VALUES ('obligations.start_ms@home','300000')")
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        queue(st, worker, "report", "message").await;
+        let mut tx = st.store.pool().begin().await.unwrap();
+        receipt(&mut tx, "session", "report", 1, 1000, false).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(row(st, "report").await.get::<i64, _>("deadline_at"), 301000);
+        for now in [301000, 301000, 421000, 421000] {
+            sweep(st, now).await.unwrap();
+        }
+        assert_eq!(row(st, "report").await.get::<i64, _>("rung"), 2);
+        let recipients: Vec<String> = sqlx::query_scalar("SELECT session_id FROM commands WHERE id LIKE 'obligation:%:ack:%'")
+            .fetch_all(st.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(recipients, ["child"]);
     }
 
     #[tokio::test]

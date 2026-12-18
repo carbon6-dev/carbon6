@@ -168,6 +168,29 @@ async fn start(tx: &mut SqliteConnection, session: &str, input: &str, turn: u64,
         advance(tx, &id, "started", ev.ts_ms, &reference, "").await?;
     }
     report_receipt(tx, session, input, ev, true).await?;
+    // remote_report queues one loss notice per incident, not one per
+    // waiter. Only a confirmed input consumes the represented commands.
+    // Match the entire incident and child (child IDs can contain colons).
+    if let Some(loss) = input.strip_prefix("subagent:liveness:lost:")
+        && let Some((child, incident)) = loss.rsplit_once(':')
+        && !incident.is_empty()
+    {
+        let reports: Vec<String> = sqlx::query_scalar(
+            "SELECT b.command_id FROM obligation_outbox b JOIN obligations o ON o.id=b.obligation_id \
+             JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch \
+             WHERE b.intent='report' AND b.state!='acknowledged' AND b.audience=? AND s.id=? \
+             AND b.command_id>=? AND b.command_id<?",
+        )
+        .bind(session)
+        .bind(child)
+        .bind(format!("liveness:lost:{loss}:"))
+        .bind(format!("liveness:lost:{loss};"))
+        .fetch_all(&mut *tx)
+        .await?;
+        for report in reports {
+            report_receipt(tx, session, &report, ev, true).await?;
+        }
+    }
     super::waits::receipt(tx, session, input, true, ev.ts_ms, &reference).await?;
     super::cards::receipt(tx, session, input, true, ev.ts_ms, &reference).await?;
     super::ticks::start(tx, session, input, ev.ts_ms, &reference).await?;
