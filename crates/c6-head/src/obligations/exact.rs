@@ -79,15 +79,20 @@ pub(crate) async fn eligible(tx: &mut SqliteConnection, now: i64) -> Result<()> 
             .bind(format!("obligations.start_ms@{realm}"))
             .fetch_optional(&mut *tx)
             .await?;
-        let (budget, basis) = if let Some(value) = explicit.and_then(|v| v.parse::<i64>().ok()) {
+        let (mut budget, mut basis) = if let Some(value) = explicit.and_then(|v| v.parse::<i64>().ok()) {
             (value.clamp(1000, 3600000), "configured_start")
-        } else if samples.len() >= 20 {
-            let mut samples = samples;
-            samples.sort_unstable();
-            (samples[(samples.len() * 95).div_ceil(100) - 1].clamp(1000, 3600000), "history_p95_start")
         } else {
             (30000, "default_start")
         };
+        if samples.len() >= 20 {
+            let mut samples = samples;
+            samples.sort_unstable();
+            let p95 = samples[(samples.len() * 95).div_ceil(100) - 1].clamp(1000, 3600000);
+            if p95 > budget {
+                (budget, basis) = (p95, "history_p95_start");
+            }
+        }
+        // start_grace_ms captures the separate delay between escalation rungs.
         let grace = setting(tx, &realm, "receipt_ms", 120000, 1000, 3600000).await?;
         sqlx::query("UPDATE obligations SET budget_ms=?,budget_basis=?,deadline_at=?,next_action_at=?,start_eligible_at=?,start_grace_ms=coalesce(start_grace_ms,?),revision=revision+1 WHERE id=? AND state='created' AND deadline_at IS NULL")
             .bind(budget).bind(basis).bind(now+budget).bind(now+budget).bind(now).bind(grace).bind(id).execute(&mut *tx).await?;
@@ -468,7 +473,9 @@ pub(crate) fn spawn(st: Arc<HeadState>) {
 pub(crate) async fn sweep(st: &HeadState, now: i64) -> Result<()> {
     let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
     eligible(&mut tx, now).await?;
-    let rows=sqlx::query("SELECT o.id,o.realm,o.owner_session_id,o.owner_epoch,o.idempotency_key,o.escalation_level,o.start_grace_ms,s.parent_id FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch WHERE o.kind='command' AND o.state='created' AND o.deadline_at<=? AND o.next_action_at<=? ORDER BY o.next_action_at,o.id LIMIT 64")
+    let rows=sqlx::query("SELECT o.id,o.realm,o.owner_session_id,o.owner_epoch,o.idempotency_key,o.escalation_level,o.start_grace_ms,s.parent_id,
+        o.waiter_type='session' AND o.waiter_id=o.owner_session_id AS self_owned
+        FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch WHERE o.kind='command' AND o.state='created' AND o.deadline_at<=? AND o.next_action_at<=? ORDER BY o.next_action_at,o.id LIMIT 64")
         .bind(now).bind(now).fetch_all(&mut *tx).await?;
     let mut wakes = Vec::new();
     let mut notes = Vec::new();
@@ -477,7 +484,14 @@ pub(crate) async fn sweep(st: &HeadState, now: i64) -> Result<()> {
         let id: String = row.get("id");
         let owner: String = row.get("owner_session_id");
         let realm: String = row.get("realm");
-        let level: i64 = row.get::<i64, _>("escalation_level") + 1;
+        let mut level = row.get::<i64, _>("escalation_level") + 1;
+        let parent = row.get::<Option<String>, _>("parent_id").filter(|p| p != &owner);
+        if level == 1 && row.get::<bool, _>("self_owned") {
+            level = 2;
+        }
+        if level == 2 && parent.is_none() {
+            level = 3;
+        }
         if level > 3 {
             continue;
         }
@@ -491,7 +505,7 @@ pub(crate) async fn sweep(st: &HeadState, now: i64) -> Result<()> {
         let recipient = if level == 1 {
             Some(owner.clone())
         } else if level == 2 {
-            row.get::<Option<String>, _>("parent_id").filter(|p| p != &owner)
+            parent
         } else {
             None
         };
@@ -567,6 +581,9 @@ mod tests {
         let worker = WorkerId::new();
         sqlx::query("UPDATE sessions SET worker_id=? WHERE id='session'").bind(worker.to_string()).execute(st.store.pool()).await.unwrap();
         worker_capability(st.store.pool(), worker, true, 0).await.unwrap();
+        sqlx::query("INSERT INTO obligations(realm,kind,idempotency_key,owner_role,waiter_type,waiter_id,subject_refs,state,created_at,state_since,budget_basis,start_eligible_at,started_at)
+            SELECT 'home','command','sample-'||value,'','session','session',json_object('action','input'),'acknowledged',0,0,'default_start',0,3700
+            FROM json_each('[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]')").execute(st.store.pool()).await.unwrap();
         let command = c6_proto::SessionCommand {
             command_id: "accepted".into(),
             session_id: "session".into(),
@@ -583,10 +600,15 @@ mod tests {
             })
             .await
             .unwrap();
-        let due: i64 = sqlx::query_scalar("SELECT deadline_at FROM obligations WHERE idempotency_key='accepted'")
-            .fetch_one(st.store.pool())
-            .await
-            .unwrap();
+        let (due, eligible): (i64, i64) =
+            sqlx::query_as("SELECT deadline_at,start_eligible_at FROM obligations WHERE idempotency_key='accepted'")
+                .fetch_one(st.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(due - eligible, 30_000);
+        let sent = st.notifier.sent_count();
+        sweep(st, eligible + 14_000).await.unwrap();
+        assert_eq!(st.notifier.sent_count(), sent);
         let ev = |seq, kind| SessionEvent { seq, ts_ms: due - 100, kind: Some(kind) };
         // CLI ownership/actor receipts do not disarm its deadline or start it.
         st.store
@@ -614,15 +636,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(level, 0);
-        let sent = st.notifier.sent_count();
-        for now in [due, due, due + 120000, due + 120000, due + 240000, due + 240000] {
+        sweep(st, due).await.unwrap();
+        assert_eq!(st.notifier.sent_count(), sent + 1);
+        for now in [due, due + 120000, due + 120000, due + 240000, due + 240000] {
             sweep(st, now).await.unwrap();
         }
         let events: i64 = sqlx::query_scalar("SELECT count(*) FROM obligation_events WHERE stage='start_stalled'")
             .fetch_one(st.store.pool())
             .await
             .unwrap();
-        assert_eq!(events, 3);
+        assert_eq!(events, 1);
+        let notices: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM commands WHERE session_id='session' AND id LIKE 'obligation:%:start:%'")
+                .fetch_one(st.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(notices, 0);
         assert_eq!(st.notifier.sent_count(), sent + 1);
         assert_eq!(attention(st, Some("home")).await.unwrap().len(), 1);
         assert_eq!(attention_count(st, "home").await.unwrap(), 1);

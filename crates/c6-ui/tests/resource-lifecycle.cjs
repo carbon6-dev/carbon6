@@ -302,6 +302,7 @@ async function principles(f, state) {
 async function authority(f, state) {
   const { page } = f;
   f.phase = 'authority settings and grant/revoke controls';
+  await page.getByText('Authority backfill: granted 1, skipped 2 (unknown origin: 2)', { exact: true }).waitFor();
   const enabled = page.getByRole('checkbox', { name: 'Grant authority to future signed-in starts', exact: true });
   await enabled.uncheck();
   await page.getByRole('button', { name: 'Save settings', exact: true }).click();
@@ -523,7 +524,8 @@ async function check(browser, origin, engine, theme, kind) {
                 if (action === 'audit') return route.fulfill({ json: { actions: [{ grant_id: 1, session_id: 'parent',
                   op: 'decisions.answer', target: '71', at: 2 }] } });
                 if (action === 'grants' && request.method() === 'GET')
-                  return route.fulfill({ json: { grants: state.authorityGrants, effective_grant_id: state.authorityGrant } });
+                  return route.fulfill({ json: { grants: state.authorityGrants, effective_grant_id: state.authorityGrant,
+                    backfill: 'Authority backfill: granted 1, skipped 2 (unknown origin: 2)' } });
                 if (action === 'reopen') {
                   assert.deepEqual(request.postDataJSON(), { id: 71 });
                   state.reopens++;

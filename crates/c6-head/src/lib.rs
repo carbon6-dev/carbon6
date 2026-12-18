@@ -467,6 +467,7 @@ async fn start_bound(
 
     // Freeze existing open cards before accepting sessions created after the
     // upgrade; migration itself is bounded and runs in the background.
+    authority::backfill(&state, state.auth.required).await?;
     decision_backfill::prepare(&state).await?;
 
     // Scheduled automations.

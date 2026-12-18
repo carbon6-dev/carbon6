@@ -207,14 +207,17 @@ own control or confirmed reset, and is not inferred from error prose. Confirmed
 queue cancellation records a terminal cancellation outcome in the same head
 transaction, without inventing a start or leaving a start timer behind.
 
-The start budget snapshots a bounded per-realm `obligations.start_ms` override
-(1 second–1 hour), otherwise same-realm/action/role p95 after 20 successful,
-unstalled samples (up to 200 recent), otherwise 30 seconds. Eligible time,
+The start budget snapshots a per-realm `obligations.start_ms` floor
+(1 second–1 hour, default 30 seconds). Same-realm/action/role p95 after 20
+successful, unstalled samples (up to 200 recent, capped at one hour) can
+only lengthen that budget. Eligible time,
 basis and budget are retained. A 5-second sweep first queues a durable owner
 notice, then a distinct parent notice after the captured
 `obligations.receipt_ms` grace (default 120 seconds), then one attention row
-and one push attempt after another grace. An absent/identical recipient is
-skipped without duplicate delivery. A push without destination dedupe is
+and one push attempt after another grace. `start_grace_ms` stores this
+between-rung delay, not the start floor. When owner and waiter are the same
+session, the first overdue sweep skips the owner and goes directly to the
+parent, or to user attention if there is no distinct parent. A push without destination dedupe is
 attempted at most once; its attention row remains durable. Only exact phase
 advance resolves the episode; this does not abandon work or retry mutation.
 

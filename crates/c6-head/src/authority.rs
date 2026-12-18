@@ -52,6 +52,136 @@ pub(crate) async fn default_grant(conn: &mut SqliteConnection, session: &str) ->
     Ok(())
 }
 
+#[derive(Default)]
+struct Counts {
+    granted: usize,
+    skipped: std::collections::BTreeMap<String, usize>,
+}
+
+impl Counts {
+    fn summary(&self) -> String {
+        let reasons = self.skipped.iter().map(|(reason, n)| format!("{reason}: {n}")).collect::<Vec<_>>().join(", ");
+        let mut text = format!("Authority backfill: granted {}, skipped {}", self.granted, self.skipped.values().sum::<usize>());
+        if !reasons.is_empty() {
+            text.push_str(&format!(" ({reasons})"));
+        }
+        text
+    }
+}
+
+fn excluded_label(label: &str) -> bool {
+    matches!(
+        label.split(':').next(),
+        Some("trigger" | "watcher" | "schedule" | "webhook" | "mail" | "chat" | "intake" | "side-chat" | "principle-scan" | "incognito")
+    )
+}
+
+// sessions::insert queues Create and the opening input consecutively in one
+// transaction. The input UUIDv7 is allocated before the Create UUIDv7;
+// later sends get fresh IDs. Never search for a human follow-up.
+async fn opening_input(conn: &mut SqliteConnection, id: &str) -> anyhow::Result<Option<&'static str>> {
+    use c6_proto::session_command::Kind;
+    let pair: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT c.data,i.data FROM commands c JOIN commands i ON i.seq=c.seq+1 AND i.session_id=c.session_id
+         WHERE c.seq=(SELECT min(seq) FROM commands WHERE session_id=?) AND i.enqueued_after_seq=0
+         AND substr(i.id,15,1)='7' AND substr(c.id,15,1)='7' AND i.id<c.id",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    let unknown = Some("unknown origin");
+    let Some((create, input)) = pair else { return Ok(unknown) };
+    let (Ok(create), Ok(input)) = (c6_proto::decode_stored_command(&create), c6_proto::decode_stored_command(&input)) else {
+        return Ok(unknown);
+    };
+    if create.session_id != id || input.session_id != id {
+        return Ok(unknown);
+    }
+    let (Some(Kind::Create(spec)), Some(Kind::Input(first))) = (create.kind, input.kind) else { return Ok(unknown) };
+    if spec.incognito {
+        return Ok(Some("incognito"));
+    }
+    if !spec.seed.is_empty() || spec.labels.iter().any(|l| excluded_label(l)) {
+        return Ok(Some("excluded start"));
+    }
+    if !first.human_origin || first.api_origin.is_some() || first.task_card_origin != 0 || !first.delegated_by.is_empty() {
+        return Ok(Some("no human start"));
+    }
+    Ok(None)
+}
+
+pub(crate) async fn backfill(st: &HeadState, auth_required: bool) -> anyhow::Result<()> {
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM authority_backfill WHERE realm='')").fetch_one(&mut *tx).await? {
+        return Ok(());
+    }
+    let rows = sqlx::query(
+        "SELECT id,realm,labels,CASE
+         WHEN realm='commons' OR EXISTS(SELECT 1 FROM authority_settings WHERE realm IN ('',s.realm) AND enabled=0) THEN 'excluded realm'
+         WHEN EXISTS(SELECT 1 FROM authority_grants WHERE session_id=s.id) THEN 'grant history'
+         WHEN EXISTS(SELECT 1 FROM principle_scan_sessions WHERE session_id=s.id) THEN 'principle scan'
+         WHEN parent_call_id IS NOT NULL OR fork_seq IS NOT NULL OR remote_template!='' OR (root_id IS NOT NULL AND root_id!=id) THEN 'linked start'
+         WHEN created_at >= coalesce((SELECT unixepoch(installed_on)*1000 FROM _sqlx_migrations WHERE version=104),0) THEN 'after rollout'
+         END AS reason FROM sessions s WHERE archived=0 AND parent_id IS NULL AND authority_parent_id IS NULL AND realm!=''",
+    ).fetch_all(&mut *tx).await?;
+    let mut counts = HashMap::<String, Counts>::new();
+    counts.entry(String::new()).or_default();
+    let now = now_ms();
+    for row in &rows {
+        let id: &str = row.get("id");
+        let realm: &str = row.get("realm");
+        let reason = if let Some(reason) = row.get::<Option<String>, _>("reason") {
+            Some(reason)
+        } else if !auth_required {
+            Some("sign-in optional".into())
+        } else if !serde_json::from_str::<Vec<String>>(row.get("labels")).is_ok_and(|labels| !labels.iter().any(|l| excluded_label(l))) {
+            Some("excluded or invalid labels".into())
+        } else {
+            opening_input(&mut tx, id).await?.map(String::from)
+        };
+        if reason.is_none() {
+            let grant = sqlx::query(
+                "INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,granted_by,granted_at,origin)
+                VALUES(?,?,1,'all','backfill',?,'backfill')",
+            )
+            .bind(realm)
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO authority_audit(grant_id,session_id,op,target,at) VALUES(?,?,'grant.backfill',?,?)")
+                .bind(grant.last_insert_rowid())
+                .bind(id)
+                .bind(id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for key in [realm, ""] {
+            let count = counts.entry(key.to_owned()).or_default();
+            if let Some(reason) = &reason {
+                *count.skipped.entry(reason.clone()).or_default() += 1;
+            } else {
+                count.granted += 1;
+            }
+        }
+    }
+    for (realm, count) in &counts {
+        sqlx::query("INSERT INTO authority_backfill VALUES(?,?)").bind(realm).bind(count.summary()).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    if !rows.is_empty() {
+        st.notifier.send(crate::notify::Note {
+            event: "notice",
+            priority: "normal",
+            title: "Delegated authority updated".into(),
+            message: counts[""].summary(),
+            ..Default::default()
+        });
+    }
+    Ok(())
+}
+
 /// A narrower explicit grant or a revoke masks inherited authority. Do not
 /// fall through to an older, wider grant when the nearest grant expires.
 pub(crate) async fn effective(pool: &SqlitePool, session: &str, area: &str) -> anyhow::Result<Option<i64>> {
@@ -212,7 +342,9 @@ async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: 
                 "includes_descendants":r.get::<bool,_>("includes_descendants"),"origin":r.get::<String,_>("origin"),"granted_by":r.get::<String,_>("granted_by"),
                 "granted_at":r.get::<i64,_>("granted_at"),"expires_at":r.get::<Option<i64>,_>("expires_at"),"revoked_at":r.get::<Option<i64>,_>("revoked_at")
             })).collect();
-            Ok(json!({"grants":grants,"effective_grant_id":effective_id}))
+            let backfill: Option<String> =
+                sqlx::query_scalar("SELECT summary FROM authority_backfill WHERE realm=?").bind(realm).fetch_optional(pool).await?;
+            Ok(json!({"grants":grants,"effective_grant_id":effective_id,"backfill":backfill}))
         }
         ("GET", "/api/v1/authority/audit") => {
             let actions:Vec<Value>=sqlx::query("SELECT a.* FROM authority_audit a JOIN authority_grants g ON a.grant_id=g.id WHERE g.realm=? ORDER BY a.id DESC LIMIT 200").bind(realm).fetch_all(pool).await?.into_iter().map(|r|json!({
@@ -268,6 +400,102 @@ async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn backfill_migration_preserves_grants_and_audit_references() {
+        use sqlx::Connection;
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0104_authority_grants.sql")).execute(&mut conn).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO authority_grants VALUES(41,'home','root',1,'work',99,'user',10,20,'explicit');
+             INSERT INTO authority_audit VALUES(71,41,'root','work.edit','target',15);",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0112_authority_backfill.sql")).execute(&mut conn).await.unwrap();
+        let grant: (i64, String, String, i64, i64) =
+            sqlx::query_as("SELECT id,scopes,origin,expires_at,revoked_at FROM authority_grants").fetch_one(&mut conn).await.unwrap();
+        assert_eq!(grant, (41, "work".into(), "explicit".into(), 99, 20));
+        let audit: (i64, i64, String, String, i64) =
+            sqlx::query_as("SELECT id,grant_id,op,target,at FROM authority_audit").fetch_one(&mut conn).await.unwrap();
+        assert_eq!(audit, (71, 41, "work.edit".into(), "target".into(), 15));
+        assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&mut conn).await.unwrap().is_empty());
+        sqlx::query("INSERT INTO authority_grants VALUES(42,'home','other',1,'all',NULL,'backfill',30,NULL,'backfill')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn backfill_only_proven_user_roots_once() {
+        use c6_proto::session_command::Kind;
+        use prost::Message;
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        sqlx::query("DELETE FROM authority_backfill").execute(pool).await.unwrap();
+        for (n, name) in ["old", "child", "trigger", "watcher", "scan", "private", "explicit", "revoked", "automated", "archived", "later"]
+            .into_iter()
+            .enumerate()
+        {
+            sqlx::query("INSERT INTO sessions(id,parent_id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm,labels,archived)
+                SELECT ?,?,worker_id,title,cwd,connection_id,model,status,1,1,realm,?,? FROM sessions WHERE id='session'")
+                .bind(name).bind((name=="child").then_some("old")).bind(json!([format!("{name}:fixture")]).to_string())
+                .bind(name=="archived").execute(pool).await.unwrap();
+            for (index, kind) in [
+                Kind::Create(c6_proto::CreateSession { incognito: name == "private", ..Default::default() }),
+                Kind::Input(c6_proto::UserInput { human_origin: name != "automated", ..Default::default() }),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let order = if name == "later" { index } else { 1 - index };
+                let cmd = c6_proto::SessionCommand {
+                    command_id: format!("00000000-0001-700{order}-8000-{n:012}"),
+                    session_id: name.into(),
+                    kind: Some(kind),
+                    ..Default::default()
+                };
+                sqlx::query("INSERT INTO commands(id,session_id,worker_id,data,created_at,state) VALUES(?,?,'',?,1,'done')")
+                    .bind(&cmd.command_id)
+                    .bind(name)
+                    .bind(cmd.encode_to_vec())
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        sqlx::query("INSERT INTO principle_scans(id,realm,principle_id,version,project_id,created_at,updated_at) VALUES('run','home','rule',1,'',0,0)").execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO principle_scan_sessions(session_id,run_id,attempt) VALUES('scan','run',0)").execute(pool).await.unwrap();
+        for (name, path) in [("explicit", "/api/v1/authority/grants"), ("revoked", "/api/v1/authority/revoke")] {
+            manage(st, "home", "POST", path, None, json!({"session_id":name,"scopes":["work"]})).await.unwrap();
+        }
+        backfill(st, true).await.unwrap();
+        backfill(st, true).await.unwrap();
+        assert_eq!(st.notifier.sent_title_count("notice", "Delegated authority updated"), 1);
+        let grants: Vec<String> =
+            sqlx::query_scalar("SELECT session_id FROM authority_grants WHERE origin='backfill'").fetch_all(pool).await.unwrap();
+        assert_eq!(grants, ["old"]);
+        let grant: (String, bool, String) =
+            sqlx::query_as("SELECT scopes,includes_descendants,granted_by FROM authority_grants WHERE origin='backfill'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(grant, ("all".into(), true, "backfill".into()));
+        assert!(effective(pool, "child", "push").await.unwrap().is_some());
+        let listed = manage(st, "home", "GET", "/api/v1/authority/grants", None, json!({})).await.unwrap();
+        assert!(listed["backfill"].as_str().unwrap().starts_with("Authority backfill: granted 1,"));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authority_audit WHERE op='grant.backfill'").fetch_one(pool).await.unwrap(),
+            1
+        );
+        assert!(effective(pool, "explicit", "work").await.unwrap().is_some());
+        assert!(effective(pool, "explicit", "settings").await.unwrap().is_none());
+        assert!(effective(pool, "revoked", "work").await.unwrap().is_none());
+        crate::agent_ops::call_for(st, "child", "settings.decision_clarity.put", json!({"body":false})).await.unwrap();
+        head.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn management_requires_an_authenticated_browser_even_when_sign_in_is_optional() {

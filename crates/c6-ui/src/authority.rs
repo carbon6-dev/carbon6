@@ -17,6 +17,7 @@ pub struct Settings {
 
 #[derive(Clone, Deserialize)]
 pub struct Grants {
+    backfill: Option<String>,
     grants: Vec<Grant>,
     effective_grant_id: Option<i64>,
 }
@@ -186,6 +187,7 @@ pub fn AuthorityPage() -> impl IntoView {
                     Some(Ok(list)) => {
                         let effective = list.effective_grant_id;
                         view! {
+                            {list.backfill.map(|summary| view! { <p>{summary}</p> })}
                             {(!session.get().is_empty()).then(|| view! {
                                 <p>{effective.map_or_else(|| "No effective grant".into(), |id| format!("Using grant #{id}"))}</p>
                                 <button class=BUTTON disabled=move || busy.get() || effective.is_some() || !matches!(settings.get(), Some(Ok(s)) if s.realm_enabled)

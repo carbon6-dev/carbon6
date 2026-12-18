@@ -4,6 +4,14 @@ When you start a retained conversation or Ask while signed in, the head grants i
 
 Automation, intake, API tokens, unsigned requests and incognito sessions get no default. Incognito sessions cannot hold grants. The shared `commons` realm gets no default. This version has no other realm membership model.
 
+## One-time upgrade
+
+On upgrade, the head checks unarchived, persistent roots predating the authority migration. It never replaces grant history (including revocations), or grants in disabled realms or `commons`. Incognito sessions are memory-only. Linked, automated, watcher, intake and scan starts are excluded. Labels can exclude a session but never prove a user start.
+
+The head requires sign-in to be enabled and a retained Create command immediately followed by a head-marked human opening input, before any session events. The input ID must predate the Create ID, as it does for opening prompts. Historical human markers do not record whether sign-in was optional at the time. Missing or ambiguous evidence, including sessions started without a prompt, is skipped. Review skipped sessions manually using the controls below.
+
+Each grant covers all ordinary areas and descendants and records `grant.backfill` in the audit. One notification summarizes the upgrade across realms; **Authority** retains the realm's totals and skip reasons. The completion marker commits with the grants, so restarting or re-enabling authority will not repeat the pass.
+
 ## Controls
 
 Use **Acts with your authority** in the session menu to grant or revoke. **Authority** lists grant history and recent actions. Turning off the default affects future starts. Turning off a realm suspends authority there, including existing grants. Turning it back on restores still-valid grants.
