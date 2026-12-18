@@ -112,6 +112,7 @@ pub(crate) fn recoverable(reason: &str) -> bool {
     reason.starts_with("worker journal unavailable: acquiring ")
         || reason.starts_with("worker journal unavailable: beginning transaction ")
         || reason == "pool timed out while waiting for an open connection"
+        || reason == "parent stopped before taking the report"
 }
 
 async fn claim_alert(pool: &sqlx::SqlitePool, worker: &str, kind: &str, episode: i64) -> sqlx::Result<bool> {
@@ -244,5 +245,7 @@ mod tests {
         assert!(!recoverable("worker journal unavailable: probe timed out running SQLite"));
         assert!(!recoverable("Rewind could not be confirmed: worker journal unavailable: acquiring durable pool"));
         assert!(!recoverable("unknown session"));
+        assert!(recoverable("parent stopped before taking the report"));
+        assert!(!recoverable("parent stopped before recording the report"), "a dropped acknowledgment is ambiguous");
     }
 }

@@ -699,6 +699,9 @@ async fn ordered_work(
             Some(worker_msg::Msg::ClaudeAuth(report)) => sessions::on_claude_auth(&st, worker_id, report).await,
             Some(worker_msg::Msg::Rejected(r)) => {
                 if crate::journal_watchdog::recoverable(&r.reason) && !st.store.is_incognito(&r.session_id) {
+                    if crate::obligations::outbox::rejected(&st, worker_id, &r, c6_core::now_ms()).await.map_err(attach_error)? {
+                        continue;
+                    }
                     let pulse = *journal.borrow();
                     let seq = retry_sqlite_busy(|| st.store.pending_rejected_seq(worker_id, &r)).await.map_err(attach_error)?;
                     if let Some(seq) = seq.filter(|seq| *seq <= delivered) {
@@ -947,6 +950,20 @@ async fn deliver_pending_while(
                 if tx.send(Ok(head(head_msg::Msg::Command(refresh)))).await.is_err() {
                     return Ok(false);
                 }
+            }
+            if !crate::obligations::outbox::dispatch(
+                st,
+                worker_id,
+                &cmd.command_id,
+                row.ownership_epoch,
+                has(capabilities, c6_proto::OBLIGATIONS_EXACT_CAPABILITY),
+                c6_core::now_ms(),
+            )
+            .await
+            .map_err(command_read_error)?
+            {
+                *delivered = row.seq;
+                continue;
             }
             if tx.send(Ok(head(head_msg::Msg::Command(cmd)))).await.is_err() {
                 return Ok(false);

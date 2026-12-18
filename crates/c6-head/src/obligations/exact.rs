@@ -24,7 +24,7 @@ pub(crate) async fn worker_capability(pool: &SqlitePool, worker: WorkerId, capab
     Ok(())
 }
 
-async fn setting(tx: &mut SqliteConnection, realm: &str, key: &str, default: i64, floor: i64, ceiling: i64) -> Result<i64> {
+pub(super) async fn setting(tx: &mut SqliteConnection, realm: &str, key: &str, default: i64, floor: i64, ceiling: i64) -> Result<i64> {
     let value: Option<String> =
         sqlx::query_scalar("SELECT value FROM settings WHERE key=?").bind(format!("obligations.{key}@{realm}")).fetch_optional(tx).await?;
     Ok(value.and_then(|v| v.parse().ok()).unwrap_or(default).clamp(floor, ceiling))
@@ -117,7 +117,7 @@ async fn reconcile_inputs(tx: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
-async fn advance(tx: &mut SqliteConnection, id: &str, stage: &str, at: i64, reference: &str, outcome: &str) -> Result<()> {
+pub(super) async fn advance(tx: &mut SqliteConnection, id: &str, stage: &str, at: i64, reference: &str, outcome: &str) -> Result<()> {
     let source = format!("exact:{stage}");
     let n = sqlx::query("INSERT OR IGNORE INTO obligation_events VALUES(?,?,?,?,?)")
         .bind(id)
@@ -358,6 +358,7 @@ pub(crate) async fn report_intent(tx: &mut SqliteConnection, report: &str, sourc
 }
 
 async fn report_receipt(tx: &mut SqliteConnection, session: &str, report: &str, ev: &SessionEvent, consumed: bool) -> Result<()> {
+    super::outbox::receipt(tx, session, report, ev.seq, ev.ts_ms, consumed).await?;
     let rows: Vec<(String,String,String)>=sqlx::query_as("SELECT child_id,source_id,report_id FROM obligation_report_links WHERE parent_id=? AND (report_id=? OR 'subagent:'||report_id=? ) AND acknowledged_seq IS NULL")
         .bind(session).bind(report).bind(report).fetch_all(&mut *tx).await?;
     for (child, source, report) in rows {
@@ -394,7 +395,7 @@ pub(crate) async fn hydrate(st: &HeadState, sessions: &mut [c6_api::Session]) ->
     let ids = serde_json::to_string(&sessions.iter().map(|s| &s.id).collect::<Vec<_>>())?;
     let rows=sqlx::query("SELECT o.owner_session_id,count(*) AS n,min(o.created_at) AS since,min(o.deadline_at) AS due,max(CASE WHEN o.deadline_at IS NOT NULL THEN o.escalation_level ELSE 0 END) AS rung,(SELECT x.idempotency_key FROM obligations x WHERE x.owner_session_id=o.owner_session_id AND x.owner_epoch=s.ownership_epoch AND x.kind='command' AND x.state='created' AND x.exact_capable=1 ORDER BY x.created_at,x.id LIMIT 1) AS command_id FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch WHERE o.kind='command' AND o.state='created' AND o.exact_capable=1 AND s.id IN (SELECT value FROM json_each(?)) GROUP BY o.owner_session_id")
         .bind(ids).fetch_all(st.store.pool()).await?;
-    for session in sessions {
+    for session in sessions.iter_mut() {
         session.pending_start = None;
         if let Some(r) = rows.iter().find(|r| r.get::<String, _>("owner_session_id") == session.id) {
             session.pending_start = Some(c6_api::PendingCommandStart {
@@ -406,18 +407,19 @@ pub(crate) async fn hydrate(st: &HeadState, sessions: &mut [c6_api::Session]) ->
             });
         }
     }
-    Ok(())
+    super::outbox::hydrate(st, sessions).await
 }
 
 pub(crate) async fn attention_count(st: &HeadState, realm: &str) -> Result<i64> {
-    Ok(sqlx::query_scalar("SELECT count(*) FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch WHERE o.kind='command' AND o.state='created' AND o.escalation_level=3 AND o.deadline_at IS NOT NULL AND o.realm=?")
-        .bind(realm).fetch_one(st.store.pool()).await?)
+    let starts: i64 = sqlx::query_scalar("SELECT count(*) FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch WHERE o.kind='command' AND o.state='created' AND o.escalation_level=3 AND o.deadline_at IS NOT NULL AND o.realm=?")
+        .bind(realm).fetch_one(st.store.pool()).await?;
+    Ok(starts + super::outbox::attention_count(st, realm).await?)
 }
 
 pub(crate) async fn attention(st: &HeadState, realm: Option<&str>) -> Result<Vec<c6_api::AttentionItem>> {
     let rows=sqlx::query("SELECT o.id,o.realm,o.owner_session_id,o.deadline_at,o.idempotency_key FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch WHERE o.kind='command' AND o.state='created' AND o.escalation_level=3 AND o.deadline_at IS NOT NULL AND (?1 IS NULL OR o.realm=?1) ORDER BY o.deadline_at,o.id LIMIT 500")
         .bind(realm).fetch_all(st.store.pool()).await?;
-    Ok(rows
+    let mut items: Vec<_> = rows
         .into_iter()
         .map(|r| c6_api::AttentionItem {
             key: format!("obligation:{}", r.get::<String, _>("id")),
@@ -429,7 +431,9 @@ pub(crate) async fn attention(st: &HeadState, realm: Option<&str>) -> Result<Vec
             realm: Some(r.get("realm")),
             ..Default::default()
         })
-        .collect())
+        .collect();
+    items.extend(super::outbox::attention(st, realm).await?);
+    Ok(items)
 }
 
 pub(crate) fn spawn(st: Arc<HeadState>) {
@@ -439,6 +443,9 @@ pub(crate) fn spawn(st: Arc<HeadState>) {
             tokio::select! { _=st.shutdown.cancelled()=>return, _=tick.tick()=>{} }
             if let Err(error) = sweep(&st, now_ms()).await {
                 tracing::warn!(%error,"obligation start sweep failed");
+            }
+            if let Err(error) = super::outbox::sweep(&st, now_ms()).await {
+                tracing::warn!(%error,"obligation report sweep failed");
             }
         }
     });

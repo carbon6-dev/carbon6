@@ -3930,6 +3930,13 @@ fn Transcript(
                         .and_then(|s|s.pending_start));
                     view! { <CommandStartEvidence pending /> }
                 })}
+                {chrome.map(|chrome| {
+                    let live = api::live();
+                    let pending = Signal::derive(move || live.session(&chrome.id.get_value())
+                        .or_else(|| chrome.detail.get().and_then(Result::ok).map(|d|d.session))
+                        .and_then(|s|s.pending_report));
+                    view! { <ReportDeliveryEvidence pending /> }
+                })}
             </Show>
             {move || secrets.get().into_iter().map(|c| view! { <SecretCardView card=c on_dismiss=Callback::new(move |id: String| secrets.update(|s| s.retain(|x| x.call_id != id))) /> }).collect_view()}
             // Failed deliveries belong to the transcript, before the growing
@@ -4438,6 +4445,24 @@ fn waiting_notices(evs: &[Event], now: i64) -> Vec<WaitingNotice> {
             })
         })
         .collect()
+}
+
+#[component]
+fn ReportDeliveryEvidence(pending: Signal<Option<c6_api::PendingReportDelivery>>) -> impl IntoView {
+    view! {
+        {move || pending.get().map(|p| view! {
+            <div class="min-w-0 rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700" role="status" data-testid="report-delivery-evidence">
+                <strong>{if p.state == "blocked" { "Report delivery is blocked" } else if p.stuck { "Report receipt is overdue" } else { "Report awaiting receipt" }}</strong>
+                <div class="break-words">{format!("{} report(s); report {}; {} dispatch attempt(s)",p.count,p.report_id,p.attempts)}</div>
+                <div class="text-muted">{match p.state.as_str() {
+                    "blocked" => "Reconcile or repair the destination. No automatic retry is permitted for an ambiguous or terminal failure.",
+                    "retry" => "Known pre-append failure. Waiting for backoff and fresh healthy journal evidence; the report identity is unchanged.",
+                    "delivered" => "Destination delivery is recorded. A bound consumption receipt is still missing; delivery does not prove the model read it.",
+                    _ => "Queued or sent is not delivery proof. Waiting for the destination's durable journal receipt.",
+                }}</div>
+            </div>
+        })}
+    }
 }
 
 #[component]
@@ -10300,6 +10325,35 @@ mod tests {
             pending.set(None);
             let html = view! {<CommandStartEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
             assert!(!html.contains("command-start-evidence"), "{html}");
+        });
+    }
+
+    #[test]
+    fn report_delivery_ui_distinguishes_retry_block_and_consumption() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let pending = RwSignal::new(Some(c6_api::PendingReportDelivery {
+                count: 1,
+                report_id: "report".into(),
+                state: "retry".into(),
+                attempts: 2,
+                due: Some(1000),
+                stuck: false,
+                blocker: Some("pre_append_transient".into()),
+            }));
+            for (state, expected) in [
+                ("retry", "Known pre-append failure"),
+                ("blocked", "No automatic retry"),
+                ("delivered", "delivery does not prove the model read it"),
+            ] {
+                pending.update(|p| p.as_mut().unwrap().state = state.into());
+                let html = view! {<ReportDeliveryEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
+                assert!(html.contains(expected), "{html}");
+                assert!(!html.contains("<button"), "status cannot blindly retry or abandon: {html}");
+            }
+            pending.set(None);
+            let html = view! {<ReportDeliveryEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
+            assert!(!html.contains("report-delivery-evidence"));
         });
     }
 

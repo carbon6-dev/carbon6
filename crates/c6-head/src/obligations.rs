@@ -5,6 +5,7 @@ use anyhow::{Result, ensure};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 pub(crate) mod exact;
+pub(crate) mod outbox;
 
 /// Internal parity reader, not an authorization boundary. Only exact owner
 /// and waiter matches; never traverses hidden children or resolves refs.

@@ -2419,11 +2419,13 @@ impl Store {
             insert_command(&mut tx, c, false).await?;
         }
         for input in inputs {
-            crate::obligations::exact::report_intent(&mut tx, c.id, input).await?;
             sqlx::query("UPDATE remote_delegations SET state = 'reported' WHERE command_id = ? AND state = 'waiting'")
                 .bind(input)
                 .execute(&mut *tx)
                 .await?;
+        }
+        if !exists {
+            crate::obligations::outbox::register(&mut tx, c.id, inputs, c6_core::now_ms()).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -3692,6 +3694,7 @@ pub(crate) mod tests {
                 ("usage", "SELECT count(*) FROM usage WHERE session_id IN ('private-root', 'private-child')"),
                 ("notice_holds", "SELECT count(*) FROM notice_holds WHERE session_id IN ('private-root', 'private-child')"),
                 ("obligations", "SELECT count(*) FROM obligations WHERE owner_session_id IN ('private-root', 'private-child')"),
+                ("obligation_outbox", "SELECT count(*) FROM obligation_outbox WHERE audience IN ('private-root', 'private-child')"),
                 ("obligation_turns", "SELECT count(*) FROM obligation_turns WHERE session_id IN ('private-root', 'private-child')"),
                 (
                     "obligation_work_inputs",

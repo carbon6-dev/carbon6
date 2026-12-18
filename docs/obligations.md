@@ -237,3 +237,45 @@ summary, including deliberate queueing versus an active deadline. The user
 attention list adds overdue start episodes. These are projections of the
 same records, not the general obligations API/tool or the derived periodic
 status promised in step 5.
+
+### Step 3 implementation boundary
+
+New durable task/continuation reports to a destination that negotiated
+`obligations_exact_v1` register an outbox intent in the same transaction as
+their stable transport command and covered input/report links. Both grouped
+turn relays and individual reports use this registration. One outbox row owns
+retry and escalation for a report, even when it covers several task inputs;
+the original task/report chains retain their exact receipts. Call-less reports
+without a task chain receive a report obligation, without inventing a start.
+Historical reports and reports admitted to old workers retain the legacy path;
+there is no historical notification burst or second dispatcher for those rows.
+
+The command queue remains the only transport. Its lane records actual channel
+dispatch attempts; sweep passes, offline waiting and health checks do not count
+as attempts. A known pre-append journal admission failure or a channel refusal
+before the actor took a report can be requeued with the **same ID and payload**,
+capped exponential backoff (1–60 seconds) and fresh healthy journal evidence
+from the live destination. Requeue moves only the transport sequence, so an
+already-connected lane sees it. A dropped acknowledgment or terminal refusal
+does not authorize requeue. Such a report stays blocked for reconciliation or
+authorized repair, with no retry/abandon action on its status panel. A worker
+downgrade after admission blocks rather than silently changing receipt rules.
+
+Claims have a durable lease. Expiry reconciles to awaiting receipt, never to a
+fresh operation. Existing reconnect replay retains the same command identity
+and worker journal deduplication; it is not a new outbox mutation retry. Exact
+destination receipts close delivery, then a bound consumption receipt closes
+acknowledgment. Neither readiness nor channel enqueue proves either phase.
+Only a proven phase advance starts a new receipt escalation episode. Each
+episode queues at most one owner notice, one distinct waiter notice, then one
+attention row and one non-deduplicating push attempt; the rung is committed
+before push. Ambiguous push outcomes are not retried.
+
+The existing transcript shows pending, pre-append retry, blocked and delivered
+but unacknowledged reports, including stable identity and dispatch count.
+Error classifications are static, without provider/error prose; detailed
+refusals remain on the existing transport command. Cut-over report refusals do
+not also create the legacy rejected-input report card or immediate failure
+notification. Pre-intent failures and old-worker relay failures still use the
+legacy recovery path. The general obligations API and explicit abandonment
+remain step 5; remaining wait readers and compatibility storage remain step 4.

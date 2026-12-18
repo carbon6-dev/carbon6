@@ -16,7 +16,7 @@ const choose = (name, values, fallback = values) => {
 };
 const engines = choose('ENGINE', ['chromium', 'webkit', 'both'], ['both']).flatMap(e => e === 'both' ? ['chromium', 'webkit'] : [e]);
 const themes = choose('THEME', ['light', 'dark']);
-const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles', 'authority', 'command-start']);
+const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles', 'authority', 'command-start', 'report-delivery']);
 const viewport = process.env.RESOURCE_VIEWPORT || 'desktop';
 assert(['desktop', 'phone'].includes(viewport), 'Invalid RESOURCE_VIEWPORT');
 const layout = view => ({ tiles: [{ key: 2, columns: [{ key: 3, view }], cursor: 0,
@@ -371,6 +371,29 @@ async function commandStart(f) {
   assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart|abandon)$/.test(r)), 'status display performs no lifecycle writes');
 }
 
+async function reportDelivery(f) {
+  const { page } = f;
+  f.phase = 'durable report: awaiting, retry, blocked, delivery without consumption, and exact receipt';
+  const panel = page.getByTestId('report-delivery-evidence');
+  const pending = { count: 2, report_id: 'fixture-report-with-a-long-immutable-continuation-identity', state: 'pending', attempts: 0, due: 30_000, stuck: false, blocker: null };
+  await f.setState('idle', { pending_report: pending });
+  await panel.getByText('Report awaiting receipt', { exact: true }).waitFor();
+  await panel.getByText("Queued or sent is not delivery proof. Waiting for the destination's durable journal receipt.", { exact: true }).waitFor();
+  await f.setState('idle', { pending_report: { ...pending, state: 'retry', attempts: 1, blocker: 'pre_append_transient' } });
+  await panel.getByText('Known pre-append failure. Waiting for backoff and fresh healthy journal evidence; the report identity is unchanged.', { exact: true }).waitFor();
+  await f.setState('idle', { pending_report: { ...pending, state: 'blocked', attempts: 2, stuck: true, blocker: 'blocked_reconcile_or_repair' } });
+  await panel.getByText('Report delivery is blocked', { exact: true }).waitFor();
+  await panel.scrollIntoViewIfNeeded();
+  assert.equal(await panel.getByRole('button').count(), 0, 'status cannot retry an ambiguous effect');
+  assert.equal(await page.getByText(/invalid length .*SessionIdle/).count(), 0, 'keep-going fixture must satisfy its DTO');
+  await page.screenshot({ path: path.join(output, `${f.theme}-report-delivery-blocked.png`), fullPage: true });
+  await f.setState('idle', { pending_report: { ...pending, state: 'delivered', attempts: 2 } });
+  await panel.getByText('Destination delivery is recorded. A bound consumption receipt is still missing; delivery does not prove the model read it.', { exact: true }).waitFor();
+  await f.setState('idle', { pending_report: null });
+  await panel.waitFor({ state: 'detached' });
+  assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart|abandon)$/.test(r)), 'status performs no lifecycle writes');
+}
+
 async function check(browser, origin, engine, theme, kind) {
   let f;
   const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
@@ -398,7 +421,7 @@ async function check(browser, origin, engine, theme, kind) {
   const isChat = kind === 'chat' || kind === 'stale';
   const isPrinciples = kind === 'principles';
   const isAuthority = kind === 'authority';
-  const isStart = kind === 'command-start';
+  const isStart = kind === 'command-start' || kind === 'report-delivery';
   const isContract = kind === 'contract' || isPrinciples;
   console.log(`START ${label}`);
   try {
@@ -409,6 +432,12 @@ async function check(browser, origin, engine, theme, kind) {
           ready: isChat ? 'input[placeholder="Filter conversations"]' : isContract ? 'details:has([aria-label="Project contract JSON"]) > summary' : isAuthority ? 'button:has-text("Save settings")' : isStart ? 'textarea' : '[role="switch"]',
           layout: layout(isChat ? { view: 'chat' } : isContract ? { view: 'projects', id: 'widget' } : isStart ? { view: 'session', id: 'parent' } : { view: kind, id: '' }),
           setup: async ({ context }) => {
+            if (isStart) {
+              await context.route('**/api/v1/sessions/parent/keep-going', async route => {
+                assert.equal(route.request().method(), 'GET');
+                await route.fulfill({ json: { enabled: false, state: '', why: '', left: '' } });
+              });
+            }
             if (isAuthority) {
               await context.route('**/api/v1/settings/authority**', async route => {
                 if (route.request().method() === 'PUT') state.authoritySettings = route.request().postDataJSON();
@@ -565,7 +594,11 @@ async function check(browser, origin, engine, theme, kind) {
       else if (isPrinciples) await principles(f, state);
       else if (isContract) await contract(f, state);
       else if (isAuthority) await authority(f, state);
-      else if (isStart) await commandStart(f);
+      else if (kind === 'report-delivery') await reportDelivery(f);
+      else if (isStart) {
+        await commandStart(f);
+        assert.equal(await f.page.getByText(/invalid length .*SessionIdle/).count(), 0, 'no rendered keep-going decode error');
+      }
       else await closed(f, state, kind);
       assert.deepEqual(f.errors, [], 'no external traffic, UI crashes or runtime errors');
     });

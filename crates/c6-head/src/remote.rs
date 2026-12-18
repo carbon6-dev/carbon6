@@ -899,7 +899,18 @@ async fn send_turn_reports(
     // and inserting the command, so concurrent ends and replay are idempotent.
     let capability_run: Option<String> =
         sqlx::query_scalar("SELECT id FROM project_capability_runs WHERE child_id = ?").bind(&child.id).fetch_optional(&mut *tx).await?;
-    for (id, ended) in reports {
+    for (report_index, (id, ended)) in reports.into_iter().enumerate() {
+        let mut covered = Vec::new();
+        for input in inputs {
+            let call: Option<String> = sqlx::query_scalar("SELECT call_id FROM remote_delegations WHERE command_id=? AND child_id=?")
+                .bind(input)
+                .bind(&child.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if call.as_deref() == Some(ended.call_id.as_str()) || (report_index == 0 && call.as_deref() == Some("")) {
+                covered.push(input.clone());
+            }
+        }
         // Keep explicit SendMessage waiters independent. Only the initial run
         // call and its automatic follow-up notices share the run outcome ID.
         let id = capability_run
@@ -921,6 +932,7 @@ async fn send_turn_reports(
                 false,
             )
             .await?;
+            crate::obligations::outbox::register(&mut tx, &id, &covered, c6_core::now_ms()).await?;
         }
     }
     tx.commit().await?;
@@ -1460,6 +1472,7 @@ mod tests {
                 .unwrap();
         }
         sqlx::query("UPDATE sessions SET parent_id = 'parent', last_seq = 8 WHERE id = 'child'").execute(st.store.pool()).await.unwrap();
+        crate::obligations::exact::worker_capability(st.store.pool(), worker, true, 0).await.unwrap();
         let inputs = ["input".into(), turn_report_id("child", 8)];
         for id in &inputs {
             st.store.add_remote_delegation(id, "child", "parent", "").await.unwrap();
@@ -1475,13 +1488,34 @@ mod tests {
         let snapshot = st.store.session("child").await.unwrap().unwrap();
         for (command, sent) in [("subagent:child:9:call", true), ("subagent:child:9:notice", false)] {
             assert_eq!(
-                send_turn_reports(st, &snapshot, "parent", &inputs, vec![(command.into(), DelegationEnded::default())]).await.unwrap(),
+                send_turn_reports(
+                    st,
+                    &snapshot,
+                    "parent",
+                    &inputs,
+                    vec![(command.into(), DelegationEnded { child_session_id: "child".into(), ..Default::default() })]
+                )
+                .await
+                .unwrap(),
                 sent
             );
         }
         let commands = st.store.pending_commands(worker, 0).await.unwrap();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].id, "subagent:child:9:call");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM obligation_report_links").fetch_one(st.store.pool()).await.unwrap(),
+            2,
+            "the grouped relay records exact links for every covered input"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM obligation_outbox WHERE intent='report'")
+                .fetch_one(st.store.pool())
+                .await
+                .unwrap(),
+            1,
+            "one dispatcher owns the grouped report"
+        );
         head.shutdown().await.unwrap();
     }
 
