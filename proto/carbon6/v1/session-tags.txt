@@ -453,6 +453,14 @@ carbon6.v1.SessionEvent 34 SpecRefreshed spec_refreshed
 carbon6.v1.SessionEvent 35 WorkStartGate work_start_gate
 carbon6.v1.WorkStartGate 1 string command_id
 carbon6.v1.WorkStartGate 2 bool held
+carbon6.v1.SessionEvent 36 SubscriptionWait subscription_wait
+carbon6.v1.SubscriptionWait 1 string registration_id
+carbon6.v1.SubscriptionWait 2 string command_id
+carbon6.v1.SubscriptionWait 3 string target
+carbon6.v1.SubscriptionWait 4 string condition
+carbon6.v1.SubscriptionWait 5 int64 expires_at_ms
+carbon6.v1.SubscriptionWait 6 string outcome
+carbon6.v1.TaskNotice 8 SubscriptionWait subscription
 carbon6.v1.SpecRefreshed 1 CreateSession spec
 carbon6.v1.SpecRefreshed 2 string system_prompt
 carbon6.v1.SpecRefreshed 3 repeated:string tools

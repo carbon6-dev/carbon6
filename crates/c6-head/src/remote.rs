@@ -1243,7 +1243,7 @@ pub(crate) async fn queue_obligation_notice(
     .await
 }
 
-async fn queue_task_notice(
+pub(crate) async fn queue_task_notice(
     tx: &mut sqlx::SqliteConnection,
     recipient: &SessionRow,
     id: &str,

@@ -4170,6 +4170,48 @@ fn started_role(events: &[SessionEvent]) -> Option<&str> {
     }
 }
 
+/// A hand-off role is scoped to the original delegation instance, never the
+/// editable topology catalog or a side chat/template's caller. The immutable
+/// root snapshot authorizes role names; the worker's Started assigns a member.
+pub(crate) async fn handoff_topology(
+    st: &HeadState,
+    session: &SessionRow,
+) -> anyhow::Result<Option<(String, String, api::topology::Topology)>> {
+    let mut root = session.clone();
+    let mut seen = std::collections::HashSet::new();
+    while root.parent_call_id.is_some() && root.remote_template.is_empty() {
+        anyhow::ensure!(seen.insert(root.id.clone()), "cycle in hand-off topology ancestry");
+        let Some(parent) = &root.parent_id else {
+            break;
+        };
+        let Some(parent) = st.store.session(parent).await?.filter(|s| s.realm == session.realm) else {
+            return Ok(None);
+        };
+        root = parent;
+    }
+    let Some((owner, spec)) = original_topology(st, &root).await? else {
+        return Ok(None);
+    };
+    if owner != root.id {
+        return Ok(None);
+    }
+    let topology = journal_topology(&spec)?;
+    let role = if session.id == root.id {
+        spec.topology_role_json
+            .as_deref()
+            .map(serde_json::from_str::<api::topology::Role>)
+            .transpose()?
+            .map(|r| r.name)
+            .unwrap_or_else(|| "lead".into())
+    } else {
+        started_role(&st.store.events_after(&session.id, 0, 1).await?).unwrap_or_default().into()
+    };
+    if topology.role(&role).is_none() {
+        return Ok(None);
+    }
+    Ok(Some((root.id, role, topology)))
+}
+
 fn journal_topology(spec: &CreateSession) -> anyhow::Result<api::topology::Topology> {
     Ok(serde_json::from_str(spec.topology_json.as_deref().unwrap_or_default())?)
 }

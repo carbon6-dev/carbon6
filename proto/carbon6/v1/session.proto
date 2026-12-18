@@ -37,7 +37,22 @@ message SessionEvent {
     PlaceChanged place_changed = 33;
     SpecRefreshed spec_refreshed = 34;
     WorkStartGate work_start_gate = 35;
+    SubscriptionWait subscription_wait = 36;
   }
+}
+
+// obligations_waits_v1: an attached one-shot observer, not tool-result prose.
+// The same identity travels with its durable result notice. A result settles
+// this registration only, never the observed task or external run.
+message SubscriptionWait {
+  string registration_id = 1;
+  string command_id = 2;
+  string target = 3;
+  string condition = 4;
+  int64 expires_at_ms = 5;
+  // Empty on attachment; matched/task_ended/expired/interrupted/superseded/
+  // observer_unavailable on a result notice.
+  string outcome = 6;
 }
 
 // obligations_exact_v1: an explicit execution hold, not inactivity. A rewind
@@ -380,6 +395,7 @@ message TaskNotice {
   string task_id = 6;
   // A wait settled by this notice, so recovery does not report it missing.
   string wait_command_id = 7;
+  SubscriptionWait subscription = 8;
 }
 
 message UserMessage {

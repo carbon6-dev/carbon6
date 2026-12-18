@@ -3422,7 +3422,64 @@ fn rewind_child_history_stopped(id: &str, events: &[SessionEvent], registry: &[c
 /// Publication uses the original call identity, also used by live completion,
 /// so a queued or consumed result is never replaced by a recovery report.
 fn unavailable_subscriptions(events: &[SessionEvent]) -> Vec<(PendingInput, bool)> {
+    // Promises and receipts are not rewindable conversation. Prefer typed
+    // registrations in the raw journal; legacy inference stays effective-only.
+    if let Some((attached_at, wait)) = events.iter().enumerate().rev().find_map(|(i, event)| match &event.kind {
+        Some(session_event::Kind::SubscriptionWait(wait)) => Some((i, wait)),
+        _ => None,
+    }) {
+        if events[attached_at + 1..].iter().any(|event| {
+            matches!(&event.kind,
+            Some(session_event::Kind::ToolResult(r)) if matches!(r.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for")
+            && !r.is_error && r.output.contains(c6_tools::subscriptions::WAIT_ACCEPTED)
+            && !r.output.contains(c6_tools::subscriptions::WAIT_ALREADY)
+            && format!("subscription:{}", r.call_id) != wait.command_id)
+        }) {
+            // A later admission after a capability downgrade owns the wait.
+            return unavailable_subscriptions_in(&c6_agent::effective_events(events));
+        }
+        if events.iter().any(|event| match &event.kind {
+            Some(session_event::Kind::NoticeQueued(n)) => {
+                n.command_id == wait.command_id || n.task_notice.as_ref().is_some_and(|n| n.wait_command_id == wait.command_id)
+            }
+            Some(session_event::Kind::User(u)) => u.command_id == wait.command_id,
+            _ => false,
+        }) {
+            return Vec::new();
+        }
+        let text = "Observer unavailable after worker recovery. The exact registration could not be reattached; this does not mean the observed task failed.".to_owned();
+        let mut result = wait.clone();
+        result.outcome = "observer_unavailable".into();
+        return vec![(
+            PendingInput {
+                command_id: wait.command_id.clone(),
+                command: "task-notification".into(),
+                text: text.clone(),
+                task_notice: Some(c6_proto::TaskNotice {
+                    kind: "task".into(),
+                    title: "Subscription observer unavailable".into(),
+                    status: "observer_unavailable".into(),
+                    markdown: text,
+                    subscription: Some(result),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            true,
+        )];
+    }
     unavailable_subscriptions_in(&c6_agent::effective_events(events))
+}
+
+fn subscription_evidence(e: c6_tools::subscriptions::SubscriptionEvidence) -> c6_proto::SubscriptionWait {
+    c6_proto::SubscriptionWait {
+        registration_id: e.registration_id,
+        command_id: e.command_id,
+        target: e.target,
+        condition: e.condition,
+        expires_at_ms: e.expires_at_ms,
+        outcome: e.outcome,
+    }
 }
 
 fn unavailable_subscriptions_in(events: &[SessionEvent]) -> Vec<(PendingInput, bool)> {
@@ -4497,7 +4554,8 @@ impl EventSink for TurnSink {
     }
 
     async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64> {
-        if matches!(&kind, session_event::Kind::TurnEnded(_))
+        if (matches!(&kind, session_event::Kind::TurnEnded(_))
+            || matches!(&kind, session_event::Kind::ToolResult(r) if matches!(r.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for")))
             && let Some(fence) = &self.task_fence
         {
             let (ack, ready) = tokio::sync::oneshot::channel();
@@ -5969,8 +6027,23 @@ impl Actor {
                         let _ = ack.send(());
                     }
                     Some(ActorMsg::Task(ev)) => {
+                        let subscription = ev.subscription.clone().filter(|_| self.writer.link.obligations_waits.load(Ordering::Relaxed))
+                            .map(subscription_evidence);
+                        if let Some(wait) = &ev.subscription {
+                            if wait.outcome.is_empty() {
+                                if let Some(wait) = subscription
+                                    && let Err(e) = self.writer.append(session_event::Kind::SubscriptionWait(wait)).await {
+                                    error!("recording an attached observer: {e:#}");
+                                    return;
+                                }
+                                continue;
+                            }
+                            if wait.outcome == "superseded" && subscription.is_none() {
+                                continue;
+                            }
+                        }
                         if matches!(ev.state, c6_tools::TaskState::Progress | c6_tools::TaskState::Stalled | c6_tools::TaskState::Subscription) {
-                            if ev.notify {
+                            if ev.notify || subscription.is_some() {
                                 let (task_id, settled_status) = match ev.settled_agent {
                                     Some((task_id, state)) => (task_id, Some(match state {
                                         c6_tools::TaskState::Finished => "finished",
@@ -5987,6 +6060,7 @@ impl Actor {
                                     text: format!("Background observation for {}: {}\n{}", ev.id, ev.description, ev.output),
                                     task_notice: Some(c6_proto::TaskNotice {
                                         kind: "task".into(), title: ev.description.clone(),
+                                        subscription,
                                         task_id,
                                         status: settled_status.unwrap_or(match ev.state {
                                             c6_tools::TaskState::Progress => "progress",
@@ -5997,7 +6071,7 @@ impl Actor {
                                     }),
                                     ..Default::default()
                                 };
-                                if let Err(e) = self.notice(input, turn_running, true).await {
+                                if let Err(e) = self.notice(input, turn_running, ev.notify).await {
                                     error!("delivering a background observation: {e:#}");
                                     return;
                                 }
@@ -7543,6 +7617,10 @@ impl Actor {
                 title: event.description,
                 status: "message".into(),
                 markdown: event.output,
+                subscription: event
+                    .subscription
+                    .filter(|_| self.writer.link.obligations_waits.load(Ordering::Relaxed))
+                    .map(subscription_evidence),
                 ..Default::default()
             }),
             ..Default::default()
@@ -8910,7 +8988,9 @@ impl Actor {
         // Claude Code's calls of carbon6's tools are held to the session's policies.
         let policies = self.policies.clone();
         let trim_spec = self.spec.clone();
-        let task_fence = (subagent || self.spec.depth > 0).then(|| self.task_fence.clone());
+        // Main sessions also register observers. A successful wait tool result
+        // must not become durable ahead of its attached-observer callback.
+        let task_fence = Some(self.task_fence.clone());
         let task = tokio::spawn(async move {
             let _build_use = journal.build_folder_lifecycle.clone().read_owned().await;
             let contract = if claude_code { None } else { ProjectContractGuardian::new(&sub.spec).map(Arc::new) };
@@ -10168,6 +10248,9 @@ fn builtin_tools(
     tools.push(Arc::new(c6_tools::WaitFor(spec_prompt(spec, "session.background_wait", c6_tools::subscriptions::WAIT_GUIDANCE))));
     // A worker-local subagent has no independent session on the head.
     if spec.delegation.is_none() {
+        if !spec.incognito {
+            tools.push(Arc::new(c6_tools::handoffs::Handoff(profile == ToolProfile::Claude)));
+        }
         tools.push(Arc::new(c6_tools::updates::Updates::new(
             profile == ToolProfile::Claude,
             spec_prompt(spec, "session.updates_tool", c6_tools::updates::UPDATES_GUIDANCE),
@@ -11116,6 +11199,7 @@ impl c6_tools::HeadCaller for SessionHead {
                 | "session.decision"
                 | "session.decision_withdraw"
                 | "session.updates"
+                | "session.handoff"
                 | "session.memory_read"
                 | "session.memory_search"
                 | "session.memory_remember"
@@ -11152,6 +11236,7 @@ fn incognito_head_write(method: &str) -> bool {
             | "memex.knowledge.verify"
             | "memex.knowledge.set"
             | "session.capability"
+            | "session.handoff"
             | "session.principle_receipt"
             | "session.self_check"
             | "session.principle_review_baseline"
@@ -14084,6 +14169,35 @@ mod notice_tests {
     }
 
     #[test]
+    fn typed_wait_recovery_preserves_raw_registration_and_receipts_across_rewind() {
+        let wait = c6_proto::SubscriptionWait {
+            registration_id: "registration".into(),
+            command_id: "subscription:call".into(),
+            target: "capability:run".into(),
+            condition: "progress".into(),
+            expires_at_ms: 1000,
+            ..Default::default()
+        };
+        let attached = ev(1, 1, session_event::Kind::SubscriptionWait(wait.clone()));
+        let rewind = ev(2, 2, session_event::Kind::Rewound(c6_proto::Rewound { to_seq: 0, ..Default::default() }));
+        let recovered = unavailable_subscriptions(&[attached.clone(), rewind.clone()]);
+        assert_eq!(recovered.len(), 1);
+        let result = recovered[0].0.task_notice.as_ref().unwrap().subscription.as_ref().unwrap();
+        assert_eq!(result.registration_id, wait.registration_id);
+        assert_eq!(result.outcome, "observer_unavailable");
+        let queued = ev(
+            3,
+            3,
+            session_event::Kind::NoticeQueued(c6_proto::NoticeQueued {
+                command_id: wait.command_id.clone(),
+                task_notice: recovered[0].0.task_notice.clone(),
+                ..Default::default()
+            }),
+        );
+        assert!(unavailable_subscriptions(&[attached, queued, rewind]).is_empty(), "rewind cannot erase a result receipt");
+    }
+
+    #[test]
     fn recovery_uses_the_latest_registration_not_a_duplicate_or_replaced_wait() {
         use c6_tools::subscriptions::{WAIT_ACCEPTED, WAIT_ALREADY};
         let registration = |seq, id: &str, output: String| {
@@ -14282,7 +14396,7 @@ mod notice_tests {
         #[async_trait]
         impl crate::link::LocalHead for ReviewHead {
             async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-                assert!(matches!(method, "session.self_check" | "session.principle_review_baseline"));
+                assert!(matches!(method, "session.self_check" | "session.principle_review_baseline" | "session.handoff"));
                 assert_eq!(params["session_id"], "child");
                 Ok(serde_json::json!({"actor":"child"}))
             }
@@ -14305,14 +14419,29 @@ mod notice_tests {
             inherited: Some(Arc::new(ParentHead)),
             tools: Default::default(),
         };
-        for method in ["session.self_check", "session.principle_review_baseline"] {
+        for method in ["session.self_check", "session.principle_review_baseline", "session.handoff"] {
             let result = c6_tools::HeadCaller::call(&head, method, serde_json::json!({"session_id":"forged"})).await.unwrap();
             assert_eq!(result["actor"], "child");
             assert!(incognito_head_write(method));
         }
         let private = SessionHead { incognito: true, ..head };
-        for method in ["session.self_check", "session.principle_review_baseline"] {
+        for method in ["session.self_check", "session.principle_review_baseline", "session.handoff"] {
             assert!(c6_tools::HeadCaller::call(&private, method, serde_json::json!({})).await.is_err());
+        }
+    }
+
+    #[test]
+    fn handoff_tool_requires_a_persistent_head_session() {
+        for profile in [ToolProfile::Generic, ToolProfile::Claude] {
+            let names = |spec: &CreateSession| {
+                builtin_tools(spec, profile, &[], None).0.into_iter().map(|tool| tool.spec().name.to_ascii_lowercase()).collect::<Vec<_>>()
+            };
+            let root = CreateSession::default();
+            assert!(names(&root).iter().any(|name| name == "handoff"));
+            let private = CreateSession { incognito: true, ..root.clone() };
+            assert!(!names(&private).iter().any(|name| name == "handoff"));
+            let local = CreateSession { delegation: Some(c6_proto::Delegation::default()), ..root };
+            assert!(!names(&local).iter().any(|name| name == "handoff"));
         }
     }
 
@@ -14711,6 +14840,7 @@ mod notice_tests {
         for phase in ["compile", "test"] {
             actor
                 .send(ActorMsg::Task(c6_tools::TaskEvent {
+                    subscription: None,
                     settled_agent: None,
                     id: "bg1".into(),
                     kind: c6_tools::TaskKind::Shell,
@@ -16302,6 +16432,7 @@ mod notice_tests {
         let actor = manager.actor("held").await.unwrap().unwrap();
         let finish = |task: &str, code, output: &str| {
             ActorMsg::Task(c6_tools::TaskEvent {
+                subscription: None,
                 settled_agent: None,
                 id: task.into(),
                 kind: c6_tools::TaskKind::Agent,

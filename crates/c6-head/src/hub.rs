@@ -33,6 +33,7 @@ const LINK_CAPABILITIES: &[&str] = &[
     c6_proto::LAZY_SPECS_CAPABILITY,
     c6_proto::LIVENESS_DELTA_CAPABILITY,
     c6_proto::OBLIGATIONS_EXACT_CAPABILITY,
+    c6_proto::OBLIGATIONS_WAITS_CAPABILITY,
 ];
 
 fn has(capabilities: &[String], capability: &str) -> bool {

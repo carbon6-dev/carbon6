@@ -4,8 +4,13 @@
 use anyhow::{Result, ensure};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
+pub(crate) mod cards;
 pub(crate) mod exact;
+pub(crate) mod handoffs;
 pub(crate) mod outbox;
+pub(crate) mod phases;
+pub(crate) mod ticks;
+pub(crate) mod waits;
 
 /// Internal parity reader, not an authorization boundary. Only exact owner
 /// and waiter matches; never traverses hidden children or resolves refs.

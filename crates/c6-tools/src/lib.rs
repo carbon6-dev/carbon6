@@ -10,6 +10,7 @@ pub mod batches;
 pub mod browser;
 pub mod capabilities;
 mod files;
+pub mod handoffs;
 pub mod hooks;
 pub mod kits;
 pub mod knowledge;

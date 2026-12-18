@@ -168,6 +168,7 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
                 crate::memory::session_call(st, &session, &what[7..], &params).await
             }
             "batches" => crate::batches::for_session(st, from, &session, &params).await,
+            "handoff" => crate::obligations::handoffs::for_session(st, &session, &params).await,
             "capability" => crate::project_contract::capability(st, &session, &params).await,
             "contract_failure" => crate::project_contract::failure(st, &session, &params).await,
             "updates" => match (params.get("every_minutes"), params.get("off")) {

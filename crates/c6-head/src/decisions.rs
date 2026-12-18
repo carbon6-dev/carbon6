@@ -1729,6 +1729,9 @@ async fn act(
         }
         (Some("session"), Some(session), _) => {
             // An agent asked without stopping: its answer, as a message.
+            if st.store.session(session).await?.is_none_or(|s| s.realm != d.realm) {
+                return Err(crate::not_found("no such session"));
+            }
             let mut text = answer_heading(d, origin);
             if let Some(o) = option {
                 text.push_str(&format!("\nAnswer: {o}"));
@@ -1739,7 +1742,22 @@ async fn act(
             if !note.is_empty() {
                 text.push_str(&format!("\nNote: {note}"));
             }
-            if let Err(e) = crate::sessions::send_input(st, session, &api::SendMessage { text, ..Default::default() }).await {
+            // Pin delivery before dispatch: a fast local worker can receipt
+            // the answer before record() closes the card. Card edits do not
+            // mint new delivery identities; only an explicit reopen does.
+            let episode: i64 = sqlx::query_scalar("SELECT coalesce((SELECT episode FROM obligations WHERE kind='decision' AND realm=? AND idempotency_key=CAST(? AS TEXT)),0)")
+                .bind(&d.realm).bind(d.id).fetch_one(&st.store.pool).await?;
+            let command = format!("decision-answer:{}:{episode}", d.id);
+            let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let already_queued = crate::obligations::cards::prepare_answer(&mut tx, d.id, d.updated_at, session, &command, &text).await?;
+            tx.commit().await?;
+            if already_queued {
+                return Ok(());
+            }
+            if let Err(e) =
+                crate::sessions::send_input_as(st, session, &api::SendMessage { text, ..Default::default() }, command, "", None, false)
+                    .await
+            {
                 // The answer still belongs on the card if its agent has
                 // since been archived. All other delivery failures keep
                 // the decision open, as before.
@@ -2042,12 +2060,18 @@ pub async fn sweep(st: &HeadState) {
             }
             continue;
         }
-        if let Some(o) = &option
-            && let Err(e) = act(st, &d, &reference, Some(o), &serde_json::Map::new(), "", AnswerOrigin::Deadline).await
-        {
-            warn!(decision = id, "taking the default answer: {e:#}");
-        }
-        let _ = record(st, id, "expired", &json!({"option": option}), "", "its deadline").await;
+        let effect_failed = if let Some(o) = &option {
+            match act(st, &d, &reference, Some(o), &serde_json::Map::new(), "", AnswerOrigin::Deadline).await {
+                Ok(()) => false,
+                Err(e) => {
+                    warn!(decision = id, "taking the default answer: {e:#}");
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        let _ = record(st, id, "expired", &json!({"option": option,"_effect_failed":effect_failed}), "", "its deadline").await;
     }
     if let Err(e) = crate::agent_ops::sweep_placement_notices(st).await {
         warn!("delivering placement decision notices: {e:#}");

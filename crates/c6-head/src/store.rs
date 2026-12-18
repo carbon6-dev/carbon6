@@ -3167,6 +3167,248 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn typed_subscription_projects_exact_outcome_and_receipts_without_settling_its_target() {
+        use c6_proto::{NoticeQueued, SessionEvent, SubscriptionWait, TaskNotice, UserMessage, session_event::Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head.db");
+        let store = Store::open(&path).await.unwrap();
+        let worker = WorkerId::new();
+        store.create_session(&session("s", worker), &[], false).await.unwrap();
+        store.create_session(&session("other", worker), &[], false).await.unwrap();
+        let wait = SubscriptionWait {
+            registration_id: "registration-a".into(),
+            command_id: "subscription:call".into(),
+            target: "capability:run".into(),
+            condition: "progress".into(),
+            expires_at_ms: 900000,
+            ..Default::default()
+        };
+        let event = |seq, kind| SessionEvent { seq, ts_ms: seq as i64, kind: Some(kind) };
+        let attached = event(1, Kind::SubscriptionWait(wait.clone()));
+        store.ingest(worker, "s", std::slice::from_ref(&attached)).await.unwrap();
+        store.ingest(worker, "s", &[attached]).await.unwrap();
+        let initial: (String, Option<i64>, Option<i64>, i64) = sqlx::query_as(
+            "SELECT state,started_at,deadline_at,revision FROM obligations WHERE kind='subscription' AND owner_session_id='s'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(initial.0, "started");
+        assert!(initial.1.is_some());
+        assert_eq!(initial.2, Some(wait.expires_at_ms));
+        let legacy = |seq, call: &str| {
+            event(
+                seq,
+                Kind::ToolResult(c6_proto::ToolResult {
+                    call_id: call.into(),
+                    tool: "wait_for".into(),
+                    output: c6_tools::subscriptions::WAIT_ACCEPTED.into(),
+                    ..Default::default()
+                }),
+            )
+        };
+        let mut conn = store.pool().acquire().await.unwrap();
+        assert!(crate::idle::subscription_wait(&mut conn, "s", &[legacy(2, "call")]).await.unwrap());
+        assert!(crate::idle::subscription_wait(&mut conn, "s", &[]).await.unwrap(), "rewind does not erase the typed promise");
+        assert!(!crate::idle::subscription_wait(&mut conn, "other", &[]).await.unwrap());
+        drop(conn);
+        let result = |wait: SubscriptionWait| {
+            Kind::NoticeQueued(NoticeQueued {
+                command_id: wait.command_id.clone(),
+                task_notice: Some(TaskNotice { subscription: Some(wait), ..Default::default() }),
+                ..Default::default()
+            })
+        };
+        let mut forged = wait.clone();
+        forged.target = "capability:unrelated".into();
+        forged.outcome = "matched".into();
+        store.ingest(worker, "s", &[event(2, result(forged))]).await.unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subscription' AND owner_session_id='s'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(state, "started", "a mismatched result cannot settle another registration");
+        let mut matched = wait.clone();
+        matched.outcome = "matched".into();
+        store.ingest(worker, "other", &[event(1, result(matched.clone()))]).await.unwrap();
+        store.ingest(worker, "s", &[event(3, result(matched))]).await.unwrap();
+        let row: (String, String, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT state,outcome,delivered_at,acknowledged_at FROM obligations WHERE kind='subscription' AND owner_session_id='s'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(row, ("finished".into(), "matched".into(), None, None));
+        let mut conn = store.pool().acquire().await.unwrap();
+        assert!(
+            !crate::idle::subscription_wait(&mut conn, "s", &[legacy(2, "call")]).await.unwrap(),
+            "typed result and legacy queued-result semantics agree"
+        );
+        assert!(crate::idle::subscription_wait(&mut conn, "s", &[legacy(20, "after-downgrade")]).await.unwrap());
+        let legacy_result =
+            event(21, Kind::NoticeQueued(NoticeQueued { command_id: "subscription:after-downgrade".into(), ..Default::default() }));
+        assert!(!crate::idle::subscription_wait(&mut conn, "s", &[legacy(20, "after-downgrade"), legacy_result]).await.unwrap());
+        drop(conn);
+        store
+            .ingest(
+                worker,
+                "s",
+                &[event(4, Kind::InputDelivered(c6_proto::InputDelivered { command_id: wait.command_id.clone(), ..Default::default() }))],
+            )
+            .await
+            .unwrap();
+        let row: (String, Option<i64>) = sqlx::query_as("SELECT state,acknowledged_at FROM obligations WHERE kind='subscription'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(row, ("delivered".into(), None));
+        let delivered = event(5, Kind::User(UserMessage { command_id: wait.command_id.clone(), ..Default::default() }));
+        store.ingest(worker, "s", &[delivered]).await.unwrap();
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subscription'").fetch_one(store.pool()).await.unwrap();
+        assert_eq!(state, "delivered", "an unbound User record does not prove consumption");
+        let consumed = event(
+            6,
+            Kind::TurnStarted(c6_proto::TurnStarted { turn: 1, command_ids: vec![wait.command_id.clone()], ..Default::default() }),
+        );
+        store.ingest(worker, "s", std::slice::from_ref(&consumed)).await.unwrap();
+        store.ingest(worker, "s", &[consumed]).await.unwrap();
+        store.pool().close().await;
+        let store = Store::open(&path).await.unwrap();
+        let row: (String, String, Option<i64>, i64) = sqlx::query_as(
+            "SELECT state,outcome,acknowledged_at,(SELECT count(*) FROM obligation_events e WHERE e.obligation_id=o.id AND source_event='exact:started') \
+             FROM obligations o WHERE kind='subscription'",
+        ).fetch_one(store.pool()).await.unwrap();
+        assert_eq!(row.0, "acknowledged");
+        assert_eq!(row.1, "matched");
+        assert!(row.2.is_some());
+        assert_eq!(row.3, 1);
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM obligations WHERE kind!='subscription'").fetch_one(store.pool()).await.unwrap();
+        assert_eq!(n, 0, "a progress result must not invent or finish an obligation for its target");
+    }
+
+    #[tokio::test]
+    async fn card_projection_keeps_native_dispositions_distinct_and_requires_session_answer_receipts() {
+        use c6_proto::{SessionEvent, TurnStarted, session_event::Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        let worker = WorkerId::new();
+        store.create_session(&session("s", worker), &[], false).await.unwrap();
+        for (id, reference) in [(1_i64, "native:effect"), (2, "session:s:request-identity"), (3, "session:s")] {
+            sqlx::query("INSERT INTO decisions(id,kind,title,source,created_at,updated_at,realm,state,ref,context) VALUES(?,'question','Synthetic ruling','you',1,1,'home','open',?,json_object('session','s'))")
+                .bind(id).bind(reference).execute(store.pool()).await.unwrap();
+        }
+        sqlx::query("UPDATE decisions SET state='expired',answer=json_object('option','Default'),updated_at=2 WHERE id=1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let row: (String, String, Option<i64>) =
+            sqlx::query_as("SELECT state,outcome,acknowledged_at FROM obligations WHERE kind='decision' AND idempotency_key='1'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(row, ("acknowledged".into(), "default".into(), Some(2)));
+        sqlx::query("UPDATE decisions SET state='open',answer=NULL,updated_at=7 WHERE id=1").execute(store.pool()).await.unwrap();
+        sqlx::query("UPDATE decisions SET state='expired',answer=json_object('option','Default','_effect_failed',json('true')),updated_at=8 WHERE id=1")
+            .execute(store.pool()).await.unwrap();
+        let row: (String, String, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT state,outcome,acknowledged_at,last_error FROM obligations WHERE kind='decision' AND idempotency_key='1'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(row, ("finished".into(), "effect_failed".into(), None, Some("decision_effect_unconfirmed".into())));
+        let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert!(crate::obligations::cards::prepare_answer(&mut tx, 2, 1, "other", "wrong-answer", "The answer").await.is_err());
+        assert!(!crate::obligations::cards::prepare_answer(&mut tx, 2, 1, "s", "answer-2", "The answer").await.unwrap());
+        tx.commit().await.unwrap();
+        // A destination receipt can beat the card's outcome commit.
+        let consumed = SessionEvent {
+            seq: 1,
+            ts_ms: 1,
+            kind: Some(Kind::TurnStarted(TurnStarted { turn: 1, command_ids: vec!["answer-2".into()], ..Default::default() })),
+        };
+        store.ingest(worker, "s", &[consumed]).await.unwrap();
+        sqlx::query("UPDATE decisions SET state='answered',answer=json_object('option','Yes'),updated_at=3 WHERE id=2")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let row: (String, String, Option<i64>) =
+            sqlx::query_as("SELECT state,outcome,acknowledged_at FROM obligations WHERE kind='decision' AND idempotency_key='2'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!((&row.0[..], &row.1[..]), ("acknowledged", "answered"));
+        assert!(row.2.is_some());
+        sqlx::query("UPDATE decisions SET state='answered',answer=json_object('option','Yes'),updated_at=4 WHERE id=3")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let row: (String, Option<i64>) =
+            sqlx::query_as("SELECT state,acknowledged_at FROM obligations WHERE kind='decision' AND idempotency_key='3'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(row, ("finished".into(), None), "publication or enqueue cannot prove answer consumption");
+        sqlx::query("UPDATE decisions SET state='open',answer=NULL,updated_at=5 WHERE id=2").execute(store.pool()).await.unwrap();
+        let row: (String, i64, Option<i64>, Option<String>) = sqlx::query_as("SELECT state,episode,acknowledged_at,json_extract(subject_refs,'$.answer_command') FROM obligations WHERE kind='decision' AND idempotency_key='2'")
+            .fetch_one(store.pool()).await.unwrap();
+        assert_eq!(row, ("started".into(), 1, None, None));
+        sqlx::query("UPDATE decisions SET state='withdrawn',answer=NULL,updated_at=6 WHERE id=2").execute(store.pool()).await.unwrap();
+        let row: (String, String) = sqlx::query_as("SELECT state,outcome FROM obligations WHERE kind='decision' AND idempotency_key='2'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(row, ("acknowledged".into(), "withdrawn".into()), "withdrawal is a disposition, not an answer");
+    }
+
+    #[tokio::test]
+    async fn status_tick_occurrences_need_public_report_evidence_not_private_thinking_or_turn_end() {
+        use c6_proto::{AssistantMessage, ContentBlock, SessionEvent, TurnEnded, TurnStarted, content_block::Block, session_event::Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        let worker = WorkerId::new();
+        store.create_session(&session("s", worker), &[], false).await.unwrap();
+        let event = |seq, kind| SessionEvent { seq, ts_ms: seq as i64, kind: Some(kind) };
+        for (turn, command, report) in [(1, "tick-a", None), (2, "tick-b", Some("A public update"))] {
+            let mut tx = store.pool().begin().await.unwrap();
+            crate::obligations::ticks::register(&mut tx, "s", command, 1).await.unwrap();
+            crate::obligations::ticks::register(&mut tx, "s", command, 1).await.unwrap();
+            tx.commit().await.unwrap();
+            let offset = (turn - 1) * 3;
+            let public = report.unwrap_or("");
+            let block = if public.is_empty() { Block::Thinking("Private reasoning".into()) } else { Block::Narration(public.into()) };
+            store
+                .ingest(
+                    worker,
+                    "s",
+                    &[
+                        event(offset + 1, Kind::TurnStarted(TurnStarted { turn, command_ids: vec![command.into()], ..Default::default() })),
+                        event(
+                            offset + 2,
+                            Kind::Assistant(AssistantMessage {
+                                blocks: vec![ContentBlock { block: Some(block), ..Default::default() }],
+                                ..Default::default()
+                            }),
+                        ),
+                        event(offset + 3, Kind::TurnEnded(TurnEnded { turn, ..Default::default() })),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        let rows: Vec<(String,String,String,bool,bool)> = sqlx::query_as(
+            "SELECT idempotency_key,state,outcome,delivered_at IS NOT NULL,acknowledged_at IS NOT NULL FROM obligations WHERE kind='status_tick' ORDER BY idempotency_key",
+        ).fetch_all(store.pool()).await.unwrap();
+        assert_eq!(rows.len(), 2, "only actual occurrences exist, not future schedule promises");
+        assert_eq!((&rows[0].1[..], &rows[0].2[..]), ("finished", "ended_without_public_report"));
+        assert_eq!((rows[0].3, rows[0].4), (false, false));
+        assert_eq!((&rows[1].1[..], &rows[1].2[..]), ("acknowledged", "reported"));
+        assert!(rows[1].3 && rows[1].4);
+    }
+
+    #[tokio::test]
     async fn exact_command_work_ignores_receipts_and_unrelated_turns_and_survives_replay() {
         use c6_proto::{SessionEvent, TurnEnded, TurnStarted, UserMessage, session_event::Kind};
         let dir = tempfile::tempdir().unwrap();
@@ -3475,6 +3717,60 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(state, "acknowledged", "actual notice execution consumes the report; rewind does not erase raw proof");
+    }
+
+    #[tokio::test]
+    async fn card_upgrade_preserves_unknown_legacy_effects_and_missing_session_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
+            .await
+            .unwrap();
+        let old = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(MIGRATOR.iter().filter(|m| m.version <= 110).cloned().collect()),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        old.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm) VALUES('legacy','offline','Legacy','','c','m','idle',1,1,'home')")
+            .execute(&pool).await.unwrap();
+        for (reference, state, answer) in [
+            ("native:answered", "answered", Some("{\"option\":\"yes\"}")),
+            ("native:expired", "expired", Some("{\"option\":\"yes\"}")),
+            ("session:legacy", "answered", Some("{\"option\":\"yes\"}")),
+            ("session:legacy", "withdrawn", None),
+        ] {
+            let id: i64 = sqlx::query_scalar("INSERT INTO decisions(kind,title,source,ref,created_at,updated_at,realm,state) VALUES('question','Synthetic card','you',?,1,1,'home','open') RETURNING id")
+                .bind(reference).fetch_one(&pool).await.unwrap();
+            sqlx::query("UPDATE decisions SET state=?,answer=?,updated_at=2 WHERE id=?")
+                .bind(state)
+                .bind(answer)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let before: Vec<(i64, String, Option<String>)> =
+            sqlx::query_as("SELECT id,state,answer FROM decisions ORDER BY id").fetch_all(&pool).await.unwrap();
+        pool.close().await;
+        let store = Store::open(&path).await.unwrap();
+        let after: Vec<(i64, String, Option<String>)> =
+            sqlx::query_as("SELECT id,state,answer FROM decisions ORDER BY id").fetch_all(store.pool()).await.unwrap();
+        assert_eq!(before, after, "migration must not execute or rewrite card effects");
+        let rows: Vec<(String,String,bool)> = sqlx::query_as("SELECT state,outcome,acknowledged_at IS NOT NULL FROM obligations WHERE kind='decision' ORDER BY CAST(idempotency_key AS INTEGER)")
+            .fetch_all(store.pool()).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("acknowledged".into(), "answered".into(), true),
+                ("finished".into(), "legacy_effect_unconfirmed".into(), false),
+                ("finished".into(), "answered".into(), false),
+                ("acknowledged".into(), "withdrawn".into(), true),
+            ]
+        );
+        let commands: i64 = sqlx::query_scalar("SELECT count(*) FROM commands").fetch_one(store.pool()).await.unwrap();
+        assert_eq!(commands, 0);
     }
 
     #[tokio::test]

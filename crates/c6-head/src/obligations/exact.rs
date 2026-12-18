@@ -142,8 +142,8 @@ pub(super) async fn advance(tx: &mut SqliteConnection, id: &str, stage: &str, at
           < CASE ?2 WHEN 'started' THEN 1 WHEN 'finished' THEN 2 WHEN 'delivered' THEN 3 ELSE 4 END THEN ?2 ELSE state END,\
          state_since=max(state_since,?3),deadline_at=NULL,next_action_at=NULL,revision=revision+1 \
          WHERE id=?1 AND state!='abandoned'",
-    ).bind(id).bind(stage).bind(at).bind(reference).bind(outcome).execute(tx).await?;
-    Ok(())
+    ).bind(id).bind(stage).bind(at).bind(reference).bind(outcome).execute(&mut *tx).await?;
+    super::phases::arm(tx, id, stage, at).await
 }
 
 async fn start(tx: &mut SqliteConnection, session: &str, input: &str, turn: u64, ev: &SessionEvent) -> Result<()> {
@@ -163,6 +163,9 @@ async fn start(tx: &mut SqliteConnection, session: &str, input: &str, turn: u64,
         advance(tx, &id, "started", ev.ts_ms, &reference, "").await?;
     }
     report_receipt(tx, session, input, ev, true).await?;
+    super::waits::receipt(tx, session, input, true, ev.ts_ms, &reference).await?;
+    super::cards::receipt(tx, session, input, true, ev.ts_ms, &reference).await?;
+    super::ticks::start(tx, session, input, ev.ts_ms, &reference).await?;
     Ok(())
 }
 
@@ -192,6 +195,8 @@ pub(crate) async fn record(tx: &mut SqliteConnection, session: &str, raw: &Sessi
     // Deadlines and phase timestamps use the head's clock. Worker clock skew
     // cannot create negative history samples or advance a deadline.
     let evidence = SessionEvent { seq: raw.seq, ts_ms: now_ms(), kind: None };
+    super::waits::record(tx, session, raw, evidence.ts_ms).await?;
+    super::ticks::record(tx, session, raw, evidence.ts_ms).await?;
     let ev = &evidence;
     match &raw.kind {
         Some(Kind::Started(s)) if !s.command_id.is_empty() => {
@@ -203,6 +208,8 @@ pub(crate) async fn record(tx: &mut SqliteConnection, session: &str, raw: &Sessi
             terminal(tx, session, &s.command_id, ev, "actor_started", true).await?;
         }
         Some(Kind::InputDelivered(input)) => {
+            super::handoffs::receipt(tx, session, &input.command_id, ev.ts_ms, &format!("journal:{session}:{}", ev.seq)).await?;
+            super::cards::receipt(tx, session, &input.command_id, false, ev.ts_ms, &format!("journal:{session}:{}", ev.seq)).await?;
             if let Some(turn) = input.started_turn {
                 let open: bool =
                     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM obligation_turns WHERE session_id=? AND turn=? AND active=1)")
@@ -217,6 +224,8 @@ pub(crate) async fn record(tx: &mut SqliteConnection, session: &str, raw: &Sessi
         }
         Some(Kind::User(u)) if !u.blocked.is_empty() => terminal(tx, session, &u.command_id, ev, "blocked", true).await?,
         Some(Kind::User(u)) => {
+            super::handoffs::receipt(tx, session, &u.command_id, ev.ts_ms, &format!("journal:{session}:{}", ev.seq)).await?;
+            super::cards::receipt(tx, session, &u.command_id, false, ev.ts_ms, &format!("journal:{session}:{}", ev.seq)).await?;
             if let Some(turn) = u.started_turn {
                 let open: bool =
                     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM obligation_turns WHERE session_id=? AND turn=? AND active=1)")
@@ -407,13 +416,14 @@ pub(crate) async fn hydrate(st: &HeadState, sessions: &mut [c6_api::Session]) ->
             });
         }
     }
-    super::outbox::hydrate(st, sessions).await
+    super::outbox::hydrate(st, sessions).await?;
+    super::waits::hydrate(st, sessions).await
 }
 
 pub(crate) async fn attention_count(st: &HeadState, realm: &str) -> Result<i64> {
     let starts: i64 = sqlx::query_scalar("SELECT count(*) FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch WHERE o.kind='command' AND o.state='created' AND o.escalation_level=3 AND o.deadline_at IS NOT NULL AND o.realm=?")
         .bind(realm).fetch_one(st.store.pool()).await?;
-    Ok(starts + super::outbox::attention_count(st, realm).await?)
+    Ok(starts + super::outbox::attention_count(st, realm).await? + super::phases::attention_count(st, realm).await?)
 }
 
 pub(crate) async fn attention(st: &HeadState, realm: Option<&str>) -> Result<Vec<c6_api::AttentionItem>> {
@@ -433,6 +443,7 @@ pub(crate) async fn attention(st: &HeadState, realm: Option<&str>) -> Result<Vec
         })
         .collect();
     items.extend(super::outbox::attention(st, realm).await?);
+    items.extend(super::phases::attention(st, realm).await?);
     Ok(items)
 }
 
@@ -446,6 +457,9 @@ pub(crate) fn spawn(st: Arc<HeadState>) {
             }
             if let Err(error) = super::outbox::sweep(&st, now_ms()).await {
                 tracing::warn!(%error,"obligation report sweep failed");
+            }
+            if let Err(error) = super::phases::sweep(&st, now_ms()).await {
+                tracing::warn!(%error,"obligation phase sweep failed");
             }
         }
     });

@@ -3937,6 +3937,13 @@ fn Transcript(
                         .and_then(|s|s.pending_report));
                     view! { <ReportDeliveryEvidence pending /> }
                 })}
+                {chrome.map(|chrome| {
+                    let live = api::live();
+                    let pending = Signal::derive(move || live.session(&chrome.id.get_value())
+                        .or_else(|| chrome.detail.get().and_then(Result::ok).map(|d|d.session))
+                        .and_then(|s|s.pending_observer));
+                    view! { <ObserverEvidence pending /> }
+                })}
             </Show>
             {move || secrets.get().into_iter().map(|c| view! { <SecretCardView card=c on_dismiss=Callback::new(move |id: String| secrets.update(|s| s.retain(|x| x.call_id != id))) /> }).collect_view()}
             // Failed deliveries belong to the transcript, before the growing
@@ -4445,6 +4452,24 @@ fn waiting_notices(evs: &[Event], now: i64) -> Vec<WaitingNotice> {
             })
         })
         .collect()
+}
+
+#[component]
+fn ObserverEvidence(pending: Signal<Option<c6_api::PendingObserver>>) -> impl IntoView {
+    view! {
+        {move || pending.get().map(|p| view! {
+            <div class="min-w-0 rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700" role="status" data-testid="observer-evidence">
+                <strong>{if p.state == "started" { "Observer attached" } else { "Observer result awaiting consumption" }}</strong>
+                <div class="break-words">{format!("{} unsettled wait(s); registration {}",p.count,p.registration_id)}</div>
+                <div class="break-words">{format!("Target {}; condition {}",p.target,p.condition)}</div>
+                <div class="text-muted">{if let Some(outcome) = p.outcome {
+                    format!("Wait outcome: {outcome}. This settles only the registration, not the observed task. A queued notice is not consumption proof.")
+                } else {
+                    "The worker owns this one-shot observer and its expiry. No polling or second head-side timeout is running.".into()
+                }}</div>
+            </div>
+        })}
+    }
 }
 
 #[component]
@@ -10325,6 +10350,37 @@ mod tests {
             pending.set(None);
             let html = view! {<CommandStartEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
             assert!(!html.contains("command-start-evidence"), "{html}");
+        });
+    }
+
+    #[test]
+    fn observer_evidence_distinguishes_registration_outcome_and_consumption() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let pending = RwSignal::new(Some(c6_api::PendingObserver {
+                count: 1,
+                registration_id: "exact-registration".into(),
+                target: "capability:run".into(),
+                condition: "progress".into(),
+                state: "started".into(),
+                outcome: None,
+                expires_at: 1000,
+            }));
+            let html = view! {<ObserverEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
+            assert!(html.contains("Observer attached") && html.contains("No polling or second head-side timeout"), "{html}");
+            for outcome in ["matched", "expired", "superseded", "observer_unavailable"] {
+                pending.update(|p| {
+                    let p = p.as_mut().unwrap();
+                    p.state = "finished".into();
+                    p.outcome = Some(outcome.into());
+                });
+                let html = view! {<ObserverEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
+                assert!(html.contains("Observer result awaiting consumption") && html.contains(outcome), "{html}");
+                assert!(html.contains("not the observed task") && !html.contains("<button"), "{html}");
+            }
+            pending.set(None);
+            let html = view! {<ObserverEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
+            assert!(!html.contains("observer-evidence"));
         });
     }
 

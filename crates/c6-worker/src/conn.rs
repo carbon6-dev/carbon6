@@ -49,6 +49,7 @@ const LINK_CAPABILITIES: &[&str] = &[
     c6_proto::LAZY_SPECS_CAPABILITY,
     c6_proto::LIVENESS_DELTA_CAPABILITY,
     c6_proto::OBLIGATIONS_EXACT_CAPABILITY,
+    c6_proto::OBLIGATIONS_WAITS_CAPABILITY,
 ];
 /// Largest message either way (a `Restore` carries a whole session log).
 pub(crate) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
@@ -271,6 +272,10 @@ async fn attach_once(
         .link
         .obligations_exact
         .store(head_caps.iter().any(|c| c == c6_proto::OBLIGATIONS_EXACT_CAPABILITY), std::sync::atomic::Ordering::Relaxed);
+    worker
+        .link
+        .obligations_waits
+        .store(head_caps.iter().any(|c| c == c6_proto::OBLIGATIONS_WAITS_CAPABILITY), std::sync::atomic::Ordering::Relaxed);
     worker.link.connected(tx.clone());
     // After connecting: the sessions this wakes pull their configuration now.
     worker.sessions.configure_lazy(head_caps.iter().any(|c| c == c6_proto::LAZY_SPECS_CAPABILITY), config_rev);

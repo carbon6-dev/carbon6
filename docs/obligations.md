@@ -279,3 +279,67 @@ not also create the legacy rejected-input report card or immediate failure
 notification. Pre-intent failures and old-worker relay failures still use the
 legacy recovery path. The general obligations API and explicit abandonment
 remain step 5; remaining wait readers and compatibility storage remain step 4.
+
+### Step 4 implementation boundary
+
+`obligations_waits_v1` separately negotiates typed one-shot observer evidence.
+Registration carries an immutable ID, input command, target, condition and
+expiry. The existing worker task relay is fenced before the accepted tool
+result and turn end are journaled. Replacement emits a quiet `superseded`
+outcome; duplicate waits retain their original identity and deadline. Outcomes
+include matched, task-ended, expired, interrupted and observer-unavailable.
+They settle the registration, never the underlying task. Restart recovery uses
+raw registration and receipt evidence, including across rewind; old journals
+and capability downgrades retain the legacy reader.
+
+The head projects registration, outcome, destination delivery and exact bound
+consumption separately in the authenticated ingest transaction. The observer
+owns its timer: the head does not poll its target or fabricate a timeout result.
+After expiry plus the captured receipt grace, a bounded indexed sweep can
+escalate missing evidence. Handoffs and started status-tick occurrences use the
+same three-rung missing-evidence escalation: current responsible session or
+unassigned role's lead, distinct lead/parent, then durable attention and one
+persisted push attempt. Episodes reset only on evidenced phase advance or an
+explicit assignment change. Notices reuse the command transport; a missed
+bound never authorizes retry, cancellation or abandonment.
+
+The `handoff`/`Handoff` tool admits an explicit artifact/version and intended
+action. Version 1 accepts an existing document history revision or an issuer's
+own published Output journal sequence, not arbitrary paths, Git labels or
+unverified external versions. A direct receiver must be available in the same
+realm. A role is resolved only in the issuer's original topology instance;
+side chats, standalone templates and another instance cannot claim it. Create
+does not start work: claim, decline, reassignment, completion and issuer
+acknowledgment are explicit revision-fenced transitions. Reassignment notifies
+the former owner that its assignment was withdrawn. Completion delivery is
+journal-evidenced, not acknowledgment; only the issuer's explicit acceptance
+settles the outcome. The tool adds no build, push, document-write or other
+authority. Worker-local actors without an independent head session and
+incognito sessions are not offered this persistent tool. Hand-off notices
+and overdue attention use the existing UI; generic listing and lifecycle
+controls remain step 5.
+
+Cards keep their sole existing deadline/default/effect driver. Their committed
+disposition projects an outcome; session answers bind the existing transport
+before dispatch and require exact destination receipts. Explicit reopening
+starts a new episode. Failed default effects remain unconfirmed. Migration of
+closed shadow cards does not replay effects, infer historical default success
+or mint missing session receipts. Historical source-session closures without
+answer bindings remain finished with unknown delivery.
+
+Only an actually fired periodic tick admits a status occurrence, in the same
+transaction as its command. Schedule configuration and skipped ticks do not.
+Exact starts and public text/narration reports are evidence; private thinking
+and a bare turn end are not. Older workers without correlated starts retain
+unknown evidence rather than an inferred report. Cadence, recent-message skip
+policy and pending-tick suppression are unchanged. The deterministic renderer
+still cuts over separately in step 5.
+
+Idle reads typed subscriptions when available, with the capability-downgrade
+fallback. Delegation waiting reads the existing `obligation_waits` compatibility
+view, preserving legacy queue-completion semantics without calling it model
+consumption. Actual running sessions/tasks, held commands and open decision
+checks stay independent. Legacy delegation storage and its compatibility view
+remain for old readers and rollback; they are not dropped in this release.
+The session transcript's read-only observer evidence is exact owner-, realm-
+and epoch-scoped and does not enumerate hidden children.

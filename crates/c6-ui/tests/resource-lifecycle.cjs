@@ -16,7 +16,7 @@ const choose = (name, values, fallback = values) => {
 };
 const engines = choose('ENGINE', ['chromium', 'webkit', 'both'], ['both']).flatMap(e => e === 'both' ? ['chromium', 'webkit'] : [e]);
 const themes = choose('THEME', ['light', 'dark']);
-const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles', 'authority', 'command-start', 'report-delivery']);
+const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles', 'authority', 'command-start', 'report-delivery', 'observer']);
 const viewport = process.env.RESOURCE_VIEWPORT || 'desktop';
 assert(['desktop', 'phone'].includes(viewport), 'Invalid RESOURCE_VIEWPORT');
 const layout = view => ({ tiles: [{ key: 2, columns: [{ key: 3, view }], cursor: 0,
@@ -394,6 +394,29 @@ async function reportDelivery(f) {
   assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart|abandon)$/.test(r)), 'status performs no lifecycle writes');
 }
 
+async function observer(f) {
+  const { page } = f;
+  f.phase = 'typed observer attachment, wait-only outcomes, pending consumption, and receipt';
+  const panel = page.getByTestId('observer-evidence');
+  const pending = { count: 2, registration_id: 'fixture-observer-with-a-long-immutable-registration-identity',
+    target: 'capability:fixture-run-pinned-to-its-original-reference', condition: 'progress', state: 'started', outcome: null, expires_at: 30_000 };
+  await f.setState('idle', { pending_observer: pending });
+  await panel.getByText('Observer attached', { exact: true }).waitFor();
+  await panel.getByText('The worker owns this one-shot observer and its expiry. No polling or second head-side timeout is running.', { exact: true }).waitFor();
+  for (const outcome of ['matched', 'expired', 'superseded', 'observer_unavailable']) {
+    await f.setState('idle', { pending_observer: { ...pending, state: 'finished', outcome } });
+    await panel.getByText('Observer result awaiting consumption', { exact: true }).waitFor();
+    await panel.getByText(`Wait outcome: ${outcome}. This settles only the registration, not the observed task. A queued notice is not consumption proof.`, { exact: true }).waitFor();
+  }
+  assert.equal(await panel.getByRole('button').count(), 0, 'evidence cannot poll, retry or abandon');
+  assert.equal(await page.getByText(/invalid length .*SessionIdle/).count(), 0);
+  await panel.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(output, `${f.theme}-observer-unavailable.png`), fullPage: true });
+  await f.setState('idle', { pending_observer: null });
+  await panel.waitFor({ state: 'detached' });
+  assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart|abandon)$/.test(r)), 'read-only evidence has no lifecycle effects');
+}
+
 async function check(browser, origin, engine, theme, kind) {
   let f;
   const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
@@ -421,7 +444,7 @@ async function check(browser, origin, engine, theme, kind) {
   const isChat = kind === 'chat' || kind === 'stale';
   const isPrinciples = kind === 'principles';
   const isAuthority = kind === 'authority';
-  const isStart = kind === 'command-start' || kind === 'report-delivery';
+  const isStart = kind === 'command-start' || kind === 'report-delivery' || kind === 'observer';
   const isContract = kind === 'contract' || isPrinciples;
   console.log(`START ${label}`);
   try {
@@ -595,6 +618,7 @@ async function check(browser, origin, engine, theme, kind) {
       else if (isContract) await contract(f, state);
       else if (isAuthority) await authority(f, state);
       else if (kind === 'report-delivery') await reportDelivery(f);
+      else if (kind === 'observer') await observer(f);
       else if (isStart) {
         await commandStart(f);
         assert.equal(await f.page.getByText(/invalid length .*SessionIdle/).count(), 0, 'no rendered keep-going decode error');
