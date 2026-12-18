@@ -4344,6 +4344,13 @@ echo "$code" > "$C6_HELD_CODE""#
             sink.append(session_event::Kind::TurnStarted(TurnStarted { turn: self.mapper.turn, ..Default::default() })).await?;
             *started = true;
         }
+        if w.recorded {
+            sink.append(session_event::Kind::InputDelivered(c6_proto::InputDelivered {
+                command_id: w.input.command_id.clone(),
+                started_turn: Some(self.mapper.turn),
+            }))
+            .await?;
+        }
         Ok(())
     }
 
@@ -4520,7 +4527,7 @@ echo "$code" > "$C6_HELD_CODE""#
                             alive &= sent.is_ok();
                             // It is with the agent now, not yet confirmed.
                             if sent.is_ok() && !command_id.is_empty() {
-                                sink.append(session_event::Kind::InputDelivered(c6_proto::InputDelivered { command_id })).await?;
+                                sink.append(session_event::Kind::InputDelivered(c6_proto::InputDelivered { command_id, ..Default::default() })).await?;
                             }
                             // Send now: at once.
                             if let Ok(uuid) = &sent
@@ -11130,6 +11137,32 @@ while True:
         c6_testkit::within("the same attempt to confirm whole-group absence", retirement).await.unwrap();
         assert!(!record.exists());
         assert!(journal.claude_processes("s").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn exact_cli_start_requires_uuid_confirmation_not_stdin_or_the_ownership_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = live_claude(dir.path());
+        let vec_sink = Arc::new(VecSink::default());
+        let sink: Arc<dyn EventSink> = vec_sink.clone();
+        let mut p = spawn(&bin, dir.path(), "confirmation", false, None);
+        p.mapper.turn = 11;
+        let uuid = p.send_in_turn(input("initial", "first"), None, true, &CancellationToken::new()).await.unwrap();
+        assert!(vec_sink.0.lock().unwrap().is_empty(), "stdin/recorded admission is not execution");
+        let mut started = false;
+        p.confirm("unrelated-uuid", &mut started, &sink).await.unwrap();
+        assert!(vec_sink.0.lock().unwrap().is_empty());
+        p.confirm(&uuid, &mut started, &sink).await.unwrap();
+        p.confirm(&uuid, &mut started, &sink).await.unwrap();
+        {
+            let events = vec_sink.0.lock().unwrap();
+            assert_eq!(events.len(), 2, "one boundary, no duplicate user or confirmation");
+            assert!(matches!(&events[0].kind,Some(session_event::Kind::TurnStarted(t)) if t.command_ids.is_empty()));
+            assert!(
+                matches!(&events[1].kind,Some(session_event::Kind::InputDelivered(d)) if d.command_id=="initial" && d.started_turn==Some(11))
+            );
+        }
+        p.close().await;
     }
 
     #[tokio::test]

@@ -891,6 +891,7 @@ mod tests {
             child_session_id: "child:remote".into(),
             call_id: "call".into(),
             status: "lost".into(),
+            ..Default::default()
         }));
         log.push(Kind::BackgroundTask(BackgroundTask {
             task_id: "bg2".into(),

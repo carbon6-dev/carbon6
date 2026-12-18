@@ -16,7 +16,7 @@ const choose = (name, values, fallback = values) => {
 };
 const engines = choose('ENGINE', ['chromium', 'webkit', 'both'], ['both']).flatMap(e => e === 'both' ? ['chromium', 'webkit'] : [e]);
 const themes = choose('THEME', ['light', 'dark']);
-const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles', 'authority']);
+const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'contract', 'principles', 'authority', 'command-start']);
 const viewport = process.env.RESOURCE_VIEWPORT || 'desktop';
 assert(['desktop', 'phone'].includes(viewport), 'Invalid RESOURCE_VIEWPORT');
 const layout = view => ({ tiles: [{ key: 2, columns: [{ key: 3, view }], cursor: 0,
@@ -349,6 +349,28 @@ async function authority(f, state) {
   await page.screenshot({ path: path.join(output, `${f.theme}-authority-session-menu.png`), fullPage: true });
 }
 
+async function commandStart(f) {
+  const { page } = f;
+  f.phase = 'exact command start: queued, eligible, stalled, and proven start';
+  const panel = page.getByTestId('command-start-evidence');
+  const pending = { count: 2, command_id: 'fixture-accepted-command-with-a-long-immutable-identity', since: 1, due: null, stuck: false };
+  await f.setState('idle', { pending_start: pending });
+  await panel.getByText('Accepted work awaiting execution', { exact: true }).waitFor();
+  await panel.getByText('Queued behind current work or held. No start deadline is running.', { exact: true }).waitFor();
+  await panel.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(output, `${f.theme}-command-start-queued.png`), fullPage: true });
+  await f.setState('idle', { pending_start: { ...pending, due: 30_000 } });
+  await panel.getByText('Waiting for a command-correlated work-start marker. An actor receipt is not a start.', { exact: true }).waitFor();
+  await f.setState('idle', { pending_start: { ...pending, due: 30_000, stuck: true } });
+  await panel.getByText('Accepted work has not started', { exact: true }).waitFor();
+  await panel.scrollIntoViewIfNeeded();
+  assert.equal(await panel.getByRole('button').count(), 0, 'evidence read cannot retry or abandon work');
+  await page.screenshot({ path: path.join(output, `${f.theme}-command-start-stalled.png`), fullPage: true });
+  await f.setState('working', { pending_start: null });
+  await panel.waitFor({ state: 'detached' });
+  assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart|abandon)$/.test(r)), 'status display performs no lifecycle writes');
+}
+
 async function check(browser, origin, engine, theme, kind) {
   let f;
   const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
@@ -376,15 +398,16 @@ async function check(browser, origin, engine, theme, kind) {
   const isChat = kind === 'chat' || kind === 'stale';
   const isPrinciples = kind === 'principles';
   const isAuthority = kind === 'authority';
+  const isStart = kind === 'command-start';
   const isContract = kind === 'contract' || isPrinciples;
   console.log(`START ${label}`);
   try {
     await within(label, async () => {
       f = await fixture(browser, origin, viewport === 'phone' ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, theme,
         { choice: 'off', effective: 'off', os: 'no-preference' }, progress => { f = progress; }, {}, {
-          path: isChat ? '/chat' : isContract ? '/projects/widget' : `/${kind}`, instrumentation: false,
-          ready: isChat ? 'input[placeholder="Filter conversations"]' : isContract ? 'details:has([aria-label="Project contract JSON"]) > summary' : isAuthority ? 'button:has-text("Save settings")' : '[role="switch"]',
-          layout: layout(isChat ? { view: 'chat' } : isContract ? { view: 'projects', id: 'widget' } : { view: kind, id: '' }),
+          path: isChat ? '/chat' : isContract ? '/projects/widget' : isStart ? '/sessions/parent' : `/${kind}`, instrumentation: false,
+          ready: isChat ? 'input[placeholder="Filter conversations"]' : isContract ? 'details:has([aria-label="Project contract JSON"]) > summary' : isAuthority ? 'button:has-text("Save settings")' : isStart ? 'textarea' : '[role="switch"]',
+          layout: layout(isChat ? { view: 'chat' } : isContract ? { view: 'projects', id: 'widget' } : isStart ? { view: 'session', id: 'parent' } : { view: kind, id: '' }),
           setup: async ({ context }) => {
             if (isAuthority) {
               await context.route('**/api/v1/settings/authority**', async route => {
@@ -528,7 +551,7 @@ async function check(browser, origin, engine, theme, kind) {
               }
               await route.fulfill({ json });
             });
-          if (!isChat && !isContract && !isAuthority) await context.route(`**/api/v1/${kind}**`, async route => {
+          if (!isChat && !isContract && !isAuthority && !isStart) await context.route(`**/api/v1/${kind}**`, async route => {
               const request = route.request(), url = new URL(request.url());
               if (url.origin !== origin || url.pathname !== `/api/v1/${kind}`) return route.fallback();
               assert.equal(request.method(), 'GET');
@@ -542,6 +565,7 @@ async function check(browser, origin, engine, theme, kind) {
       else if (isPrinciples) await principles(f, state);
       else if (isContract) await contract(f, state);
       else if (isAuthority) await authority(f, state);
+      else if (isStart) await commandStart(f);
       else await closed(f, state, kind);
       assert.deepEqual(f.errors, [], 'no external traffic, UI crashes or runtime errors');
     });

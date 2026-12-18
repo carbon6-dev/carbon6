@@ -184,3 +184,51 @@ adapter parity, authorization and redaction, idle/status behavior and UI size.
 | 3. Retry and escalate from the obligation | Switch task/report and continuation retry/alerting to the outbox; remove duplicate report-alert path for those rows. Keep journal health detection and transport replay. |
 | 4. Switch remaining waits | Add typed subscription/observer and hand-off adapters; wire card and tick outcomes. Switch idle wait readers after parity; replace duplicated head waiting/report state with a compatibility adapter. Drop legacy storage in a later migration only after old readers and rollback window are gone. |
 | 5. Show derived status | Ship API/catalog, tool and strip, render periodic snapshots and remove model-only status inference; expose latency, escalation, retry and abandonment counts for the scorecard. |
+
+### Step 2 implementation boundary
+
+`obligations_exact_v1` is negotiated in both directions. Native turn starts
+name their exact admitted command IDs; confirmed joining inputs pin the open
+turn. Claude Code's pre-launch ownership bundle names **pending** IDs, not
+started IDs. A matching CLI UUID confirmation records `InputDelivered.started_turn`;
+ordinary stdin/actor receipts never do. Initial commands therefore remain
+eligible for start detection while their CLI input is unconfirmed. A failed
+pre-start turn can supply an outcome without inventing a start.
+
+Capability is captured at command admission and retained across disconnects.
+Historical commands and admissions to old workers are never retroactively
+given a start SLA. Slash controls have no execution-start SLA. Held commands
+and inputs queued behind an unrelated open turn have no running start clock;
+counted background tasks alone are not an open turn. Reassignment fences by
+the current ownership epoch. Missing historical evidence remains missing.
+
+The start budget snapshots a bounded per-realm `obligations.start_ms` override
+(1 second–1 hour), otherwise same-realm/action/role p95 after 20 successful,
+unstalled samples (up to 200 recent), otherwise 30 seconds. Eligible time,
+basis and budget are retained. A 5-second sweep first queues a durable owner
+notice, then a distinct parent notice after the captured
+`obligations.receipt_ms` grace (default 120 seconds), then one attention row
+and one push attempt after another grace. An absent/identical recipient is
+skipped without duplicate delivery. A push without destination dedupe is
+attempted at most once; its attention row remains durable. Only exact phase
+advance resolves the episode; this does not abandon work or retry mutation.
+
+Local report projection retains each raw matched receipt and its exact input
+window, including continuation IDs and opposite child/parent upload order.
+Remote report intent is committed with its legacy transport command; queue
+insertion proves readiness only. Destination journal admission proves delivery;
+the bound structured `SubagentReported.consumed` receipt, or exact execution
+of its notice input, proves acknowledgment. Bound continuation acceptance
+includes an exact background task's terminal notice, correlated by task,
+child and invocation; this is the waiter adapter's receipt, not proof that
+the model read it. Queuing an unbound fallback notice alone does not
+acknowledge its report. A bare turn end
+does not finish a subagent with outstanding counted work. Renamed delegation
+commands retain their original obligation identity. Legacy report delivery,
+retry and old-worker inference remain in place until step 3.
+
+The existing session transcript displays a bounded accepted/not-started
+summary, including deliberate queueing versus an active deadline. The user
+attention list adds overdue start episodes. These are projections of the
+same records, not the general obligations API/tool or the derived periodic
+status promised in step 5.

@@ -146,6 +146,7 @@ async fn waiting(st: &HeadState, realm: Option<&str>) -> anyhow::Result<Vec<api:
     .fetch_all(&st.store.pool)
     .await?;
     let mut out = waiting_items(st, rows).await?;
+    out.extend(crate::obligations::exact::attention(st, realm).await?);
     let notices = sqlx::query(
         "SELECT id, title, realm, at, lost FROM session_notice_attention \
          WHERE (?1 IS NULL OR realm = ?1) ORDER BY at DESC, id LIMIT 500",
@@ -458,7 +459,8 @@ pub async fn waiting_count(st: &HeadState, realm: &str) -> anyhow::Result<i64> {
     .fetch_one(&st.store.pool)
     .await?;
     let recovery = crate::sessions::recovery_attention(st, None).await?;
-    Ok(waiting + recovery.into_iter().filter(|s| s.realm == realm && !s.notice_waiting).count() as i64)
+    let starts = crate::obligations::exact::attention_count(st, realm).await?;
+    Ok(waiting + starts + recovery.into_iter().filter(|s| s.realm == realm && !s.notice_waiting).count() as i64)
 }
 
 /// What waits on you in each realm the caller may know about: counts only,

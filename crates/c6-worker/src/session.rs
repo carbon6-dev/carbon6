@@ -3857,6 +3857,15 @@ pub fn delivered_local_report_inputs<'a>(
     events: &'a [SessionEvent],
     pending: &HashSet<String>,
 ) -> Vec<&'a c6_proto::UserMessage> {
+    delivered_local_report_receipts(child, events, pending).into_iter().map(|(input, _)| input).collect()
+}
+
+/// The raw receipt proving each exact input window, including continuations.
+pub fn delivered_local_report_receipts<'a>(
+    child: &str,
+    events: &'a [SessionEvent],
+    pending: &HashSet<String>,
+) -> Vec<(&'a c6_proto::UserMessage, &'a SessionEvent)> {
     let prefix = format!("subagent:local:{child}:");
     let mut delivered = Vec::new();
     let mut remaining = pending.clone();
@@ -3876,7 +3885,12 @@ pub fn delivered_local_report_inputs<'a>(
             continue;
         }
         if let Some((_, _, inputs)) = pending_local_reports(child, &events[..i]).into_iter().find(|(id, _, _)| id == &receipt.command_id) {
-            delivered.extend(inputs.into_iter().filter(|input| !input.delegated_by.is_empty() && remaining.remove(&input.command_id)));
+            delivered.extend(
+                inputs
+                    .into_iter()
+                    .filter(|input| !input.delegated_by.is_empty() && remaining.remove(&input.command_id))
+                    .map(|input| (input, event)),
+            );
             if remaining.is_empty() {
                 break;
             }
@@ -5207,10 +5221,15 @@ impl Actor {
                 }
                 self.withdrawn = withdrawn_sources(&events);
                 let mut observation = CacheObservation::default();
+                let mut work_inputs = WorkInputs::default();
                 for event in &events {
                     observation.observe(event);
+                    if let Some(kind) = &event.kind {
+                        work_inputs.observe(kind);
+                    }
                 }
                 *self.writer.cache_observation.lock().unwrap() = observation;
+                *self.writer.work_inputs.lock().unwrap() = work_inputs;
             }
             Err(e) => {
                 error!("loading withdrawn task sources: {e:#}");
@@ -5683,7 +5702,7 @@ impl Actor {
                         // step: it is with the agent. (A Claude Code turn says so
                         // when it writes it to its process.)
                         if running.is_some() && !self.runs_claude_code() && !stops {
-                            let delivered = c6_proto::InputDelivered { command_id };
+                            let delivered = c6_proto::InputDelivered { command_id, ..Default::default() };
                             if let Err(e) = self.writer.append(session_event::Kind::InputDelivered(delivered)).await {
                                 error!(session = %self.writer.session_id, "recording a delivered input: {e:#}");
                                 return;
@@ -6649,6 +6668,7 @@ impl Actor {
                     command_id: command_id.clone(),
                     child_session_id: sid.clone(),
                     status: crate::subagent::status_of(outcome.reason, &outcome.report).into(),
+                    consumed: true,
                     ..Default::default()
                 }))
                 .await?;
@@ -6732,8 +6752,9 @@ impl Actor {
         }
         let events = self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await?;
         let mut next = 0;
-        while let Some(receipt) = self.remote_receipts.get(next).cloned() {
+        while let Some(mut receipt) = self.remote_receipts.get(next).cloned() {
             if report_recorded(&events, &receipt.call_id, &receipt.child_session_id, &receipt.status) {
+                receipt.consumed = true;
                 self.writer.append(session_event::Kind::SubagentReported(receipt)).await?;
                 self.remote_receipts.remove(next);
             } else {
@@ -6767,7 +6788,8 @@ impl Actor {
                 .await;
         }
         if ended.task_notice.as_ref().is_some_and(|n| {
-            n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "orphan" | "hung" | "budget" | "escalate")
+            n.kind == "obligation"
+                || n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "orphan" | "hung" | "budget" | "escalate")
         }) {
             let reported = c6_proto::SubagentReported {
                 command_id: command_id.clone(),
@@ -6798,6 +6820,7 @@ impl Actor {
                     child_session_id: ended.child_session_id,
                     call_id: ended.call_id,
                     status: "withdrawn".into(),
+                    ..Default::default()
                 }))
                 .await?;
             return Ok(());
@@ -6841,6 +6864,7 @@ impl Actor {
                 call_id: String::new(),
                 child_session_id: ended.child_session_id,
                 status: "waiting".into(),
+                ..Default::default()
             };
             self.notice(
                 PendingInput {
@@ -6858,11 +6882,12 @@ impl Actor {
             return Ok(());
         }
         let reason = TurnEndReason::try_from(ended.reason).unwrap_or(TurnEndReason::Unspecified);
-        let reported = c6_proto::SubagentReported {
+        let mut reported = c6_proto::SubagentReported {
             command_id,
             call_id: ended.call_id.clone(),
             child_session_id: ended.child_session_id.clone(),
             status: crate::subagent::status_of(reason, &ended.report).into(),
+            ..Default::default()
         };
         if reported.status == "lost"
             && let Some(incident) = crate::notice_guard::liveness_report_id(&reported.command_id, &reported.child_session_id)
@@ -6896,6 +6921,7 @@ impl Actor {
         if let Some(ended) = unanswered {
             let events = self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await?;
             if report_recorded(&events, &reported.call_id, &reported.child_session_id, &reported.status) {
+                reported.consumed = true;
                 self.writer.append(session_event::Kind::SubagentReported(reported)).await?;
                 return Ok(());
             }
@@ -10614,6 +10640,48 @@ pub(crate) struct Writer {
     cache_observation: Mutex<CacheObservation>,
     cache_capture: Mutex<(bool, u64)>,
     cache_clock: (std::sync::atomic::AtomicI64, tokio::time::Instant),
+    work_inputs: Mutex<WorkInputs>,
+}
+
+/// Raw execution evidence, not rewindable conversation or actor admission.
+/// Mutated only after the corresponding journal transaction commits.
+#[derive(Clone, Default)]
+struct WorkInputs {
+    pending: Vec<String>,
+    active: Option<u64>,
+}
+
+impl WorkInputs {
+    fn prepare(&self, kind: &mut session_event::Kind) {
+        match kind {
+            session_event::Kind::User(input) => {
+                input.started_turn = (input.blocked.is_empty() && !input.command_id.is_empty()).then_some(self.active).flatten();
+            }
+            session_event::Kind::TurnStarted(start) => start.command_ids.clone_from(&self.pending),
+            _ => {}
+        }
+    }
+
+    fn observe(&mut self, kind: &session_event::Kind) {
+        match kind {
+            session_event::Kind::User(input)
+                if input.blocked.is_empty() && !input.command_id.is_empty() && input.started_turn.is_none() =>
+            {
+                if !self.pending.contains(&input.command_id) {
+                    self.pending.push(input.command_id.clone());
+                }
+            }
+            session_event::Kind::TurnStarted(start) => {
+                self.pending.clear();
+                self.active = Some(start.turn);
+            }
+            session_event::Kind::TurnEnded(_) | session_event::Kind::Rewound(_) => {
+                self.pending.clear();
+                self.active = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Rebuilt from the same usage/turn journal that drives accounting. Background
@@ -10727,6 +10795,7 @@ impl Writer {
             cache_observation: Default::default(),
             cache_capture: Mutex::new((true, 50_000)),
             cache_clock: (std::sync::atomic::AtomicI64::new(c6_core::now_ms()), tokio::time::Instant::now()),
+            work_inputs: Default::default(),
         }
     }
 
@@ -10802,8 +10871,17 @@ impl Writer {
 
 #[async_trait]
 impl EventSink for Writer {
-    async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64> {
+    async fn append(&self, mut kind: session_event::Kind) -> anyhow::Result<u64> {
         let mut next = self.next_seq.lock().await;
+        if self.link.obligations_exact.load(Ordering::Relaxed) {
+            self.work_inputs.lock().unwrap().prepare(&mut kind);
+        } else {
+            match &mut kind {
+                session_event::Kind::InputDelivered(input) => input.started_turn = None,
+                session_event::Kind::SubagentReported(report) => report.consumed = false,
+                _ => {}
+            }
+        }
         // Streamed text first: it must not arrive after what it streamed.
         self.link.flush_ephemeral();
         let ev = SessionEvent { seq: *next, ts_ms: self.now_ms(), kind: Some(kind) };
@@ -10815,6 +10893,7 @@ impl EventSink for Writer {
             1
         };
         *next += count;
+        self.work_inputs.lock().unwrap().observe(ev.kind.as_ref().expect("event kind"));
         self.cache_observation.lock().unwrap().observe(&ev);
         self.logged.store(*next, std::sync::atomic::Ordering::SeqCst);
         Ok(ev.seq)
@@ -10824,17 +10903,31 @@ impl EventSink for Writer {
         let mut next = self.next_seq.lock().await;
         self.journal_result(self.journal.check_ownership(&self.session_id, self.ownership_epoch).await).await?;
         self.link.flush_ephemeral();
-        let kinds = inputs
-            .iter()
-            .map(PendingInput::event)
-            .chain(std::iter::once(session_event::Kind::TurnStarted(TurnStarted { turn, ..Default::default() })));
+        let pending_command_ids = if self.link.obligations_exact.load(Ordering::Relaxed) {
+            inputs.iter().filter(|i| !i.command_id.is_empty()).map(|i| i.command_id.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let kinds = inputs.iter().map(PendingInput::event).chain(std::iter::once(session_event::Kind::TurnStarted(TurnStarted {
+            turn,
+            pending_command_ids,
+            ..Default::default()
+        })));
+        let mut work_inputs = self.work_inputs.lock().unwrap().clone();
         let events: Vec<_> = kinds
             .enumerate()
-            .map(|(offset, kind)| SessionEvent { seq: *next + offset as u64, ts_ms: self.now_ms(), kind: Some(kind) })
+            .map(|(offset, kind)| {
+                // This is the CLI's pre-launch ownership bundle, not proof
+                // that its process took these inputs. UUID confirmation emits
+                // InputDelivered.started_turn at the actual adapter boundary.
+                work_inputs.observe(&kind);
+                SessionEvent { seq: *next + offset as u64, ts_ms: self.now_ms(), kind: Some(kind) }
+            })
             .collect();
         self.journal_result(self.journal.append_turn_owned(&self.session_id, &events, self.ownership_epoch).await)
             .await
             .context("worker journal could not record the turn; agent work was not sent")?;
+        *self.work_inputs.lock().unwrap() = work_inputs;
         for event in &events {
             self.cache_observation.lock().unwrap().observe(event);
         }
@@ -11154,6 +11247,72 @@ fn capability_origin(raw: &str) -> Option<String> {
 mod capability_context_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn work_start_ids_follow_the_actual_boundary_not_actor_receipts() {
+        use session_event::Kind;
+        let input = |id: &str| PendingInput { command_id: id.into(), ..Default::default() }.event();
+        let mut state = WorkInputs::default();
+        let mut a = input("a");
+        state.prepare(&mut a);
+        state.observe(&a);
+        state.observe(&Kind::InputDelivered(c6_proto::InputDelivered { command_id: "not-taken".into(), ..Default::default() }));
+        let mut start = Kind::TurnStarted(TurnStarted { turn: 7, ..Default::default() });
+        state.prepare(&mut start);
+        assert!(matches!(&start,Kind::TurnStarted(t) if t.command_ids==["a"]));
+        state.observe(&start);
+        let mut b = input("b");
+        state.prepare(&mut b);
+        assert!(matches!(&b,Kind::User(u) if u.started_turn==Some(7)));
+        state.observe(&b);
+        let mut blocked = PendingInput { command_id: "blocked".into(), ..Default::default() }.event();
+        if let Kind::User(u) = &mut blocked {
+            u.blocked = "denied".into();
+        }
+        state.prepare(&mut blocked);
+        state.observe(&blocked);
+        assert!(matches!(blocked,Kind::User(u) if u.started_turn.is_none()));
+        state.observe(&Kind::TurnEnded(TurnEnded { turn: 7, reason: 0 }));
+        let mut unrelated = Kind::TurnStarted(TurnStarted { turn: 8, ..Default::default() });
+        state.prepare(&mut unrelated);
+        assert!(matches!(unrelated,Kind::TurnStarted(t) if t.command_ids.is_empty()));
+        state.observe(&input("withdrawn"));
+        state.observe(&Kind::Rewound(c6_proto::Rewound::default()));
+        let mut next = Kind::TurnStarted(TurnStarted { turn: 9, ..Default::default() });
+        state.prepare(&mut next);
+        assert!(matches!(next,Kind::TurnStarted(t) if t.command_ids.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn exact_writer_separates_cli_admission_native_execution_and_legacy_receipts() {
+        use session_event::Kind;
+        for capable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+            let started = SessionEvent { seq: 1, kind: Some(Kind::Started(SessionStarted::default())), ..Default::default() };
+            journal.create_session("s", &CreateSession::default(), &started).await.unwrap();
+            let link = Arc::new(HeadLink::default());
+            link.obligations_exact.store(capable, Ordering::Relaxed);
+            let writer = Writer::new("s".into(), journal.clone(), link, 2);
+            let input = PendingInput { command_id: "cli".into(), ..Default::default() };
+            writer.start_turn(1, &[input]).await.unwrap();
+            writer
+                .append(Kind::InputDelivered(c6_proto::InputDelivered { command_id: "cli".into(), started_turn: Some(1) }))
+                .await
+                .unwrap();
+            writer.append(Kind::TurnEnded(TurnEnded { turn: 1, reason: 1 })).await.unwrap();
+            writer.append(PendingInput { command_id: "native".into(), ..Default::default() }.event()).await.unwrap();
+            writer.append(Kind::TurnStarted(TurnStarted { turn: 2, ..Default::default() })).await.unwrap();
+            let events = journal.events_after("s", 1, u32::MAX).await.unwrap();
+            assert!(matches!(&events[0].kind, Some(Kind::User(u)) if u.started_turn.is_none()));
+            let Some(Kind::TurnStarted(cli)) = &events[1].kind else { panic!("CLI boundary") };
+            assert!(cli.command_ids.is_empty(), "ownership bundle is not execution");
+            assert_eq!(cli.pending_command_ids, if capable { vec!["cli".to_owned()] } else { vec![] });
+            assert!(matches!(&events[2].kind, Some(Kind::InputDelivered(d)) if d.started_turn==capable.then_some(1)));
+            let Some(Kind::TurnStarted(native)) = &events[5].kind else { panic!("native boundary") };
+            assert_eq!(native.command_ids, if capable { vec!["native".to_owned()] } else { vec![] });
+        }
+    }
 
     #[test]
     fn read_only_git_probes_allow_other_owners_and_disable_fsmonitor() {
@@ -14325,7 +14484,7 @@ mod notice_tests {
         for (id, kind) in [
             ("waking-notice", queued("message", true)),
             ("unstarted-user", user("next")),
-            ("input-in-flight", Kind::InputDelivered(c6_proto::InputDelivered { command_id: "next".into() })),
+            ("input-in-flight", Kind::InputDelivered(c6_proto::InputDelivered { command_id: "next".into(), ..Default::default() })),
             ("open-turn", turn()),
             ("open-task", Kind::BackgroundTask(BackgroundTask { task_id: "task".into(), state: "started".into(), ..Default::default() })),
             (
@@ -14404,7 +14563,7 @@ mod notice_tests {
                     ..Default::default()
                 }),
             ),
-            ev(4, now, Kind::TurnStarted(TurnStarted { turn: 1, context_window: 0 })),
+            ev(4, now, Kind::TurnStarted(TurnStarted { turn: 1, context_window: 0, ..Default::default() })),
             ev(
                 5,
                 now,

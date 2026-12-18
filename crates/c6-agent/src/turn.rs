@@ -141,7 +141,7 @@ pub async fn run_turn(
 ) -> anyhow::Result<TurnEndReason> {
     session_tools.polling.lock().unwrap().turn_started();
     session_tools.background.subscriptions().take_yield();
-    sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window })).await?;
+    sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window, ..Default::default() })).await?;
     let t = Turn { turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
     let reason = t.run(tools, session_tools, conv, pending).await?;
     sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
@@ -161,7 +161,7 @@ pub async fn compact_turn(
     focus: &str,
     cancel: &CancellationToken,
 ) -> anyhow::Result<TurnEndReason> {
-    sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window })).await?;
+    sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window, ..Default::default() })).await?;
     let t = Turn { turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
     let reason = if conv.history.is_empty() {
         t.fail("there is nothing to compact yet".into()).await?
@@ -190,7 +190,7 @@ pub async fn idle_compact_turn(
     focus: &str,
     cancel: &CancellationToken,
 ) -> anyhow::Result<TurnEndReason> {
-    sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window })).await?;
+    sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window, ..Default::default() })).await?;
     let t = Turn { turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
     let prompt = if focus.trim().is_empty() { IDLE_COMPACT_PROMPT } else { focus };
     let reason = match t.compact_idle(conv, prompt).await? {

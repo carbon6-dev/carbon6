@@ -4,6 +4,8 @@
 use anyhow::{Result, ensure};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
+pub(crate) mod exact;
+
 /// Internal parity reader, not an authorization boundary. Only exact owner
 /// and waiter matches; never traverses hidden children or resolves refs.
 #[derive(Debug, FromRow)]
@@ -159,24 +161,27 @@ pub async fn record_principle_recall(
 pub(crate) async fn command(tx: &mut SqliteConnection, id: &str, data: &[u8], imported: Option<i64>) -> Result<()> {
     use c6_proto::session_command::Kind;
     let Ok(cmd) = c6_proto::decode_stored_command(data) else { return Ok(()) };
-    let action = match cmd.kind {
-        Some(Kind::Create(_)) => "create",
-        Some(Kind::Input(_)) => "input",
+    let (action, executable) = match cmd.kind {
+        Some(Kind::Create(_)) => ("create", true),
+        Some(Kind::Input(input)) => ("input", !input.text.trim_start().starts_with('/')),
         _ => return Ok(()),
     };
     sqlx::query(
         "INSERT INTO obligations(realm,kind,idempotency_key,owner_session_id,owner_role,owner_epoch,waiter_type,waiter_id,\
-         subject_refs,created_at,state_since,budget_basis,import_grace_until) \
+         subject_refs,created_at,state_since,budget_basis,import_grace_until,exact_capable) \
          SELECT s.realm,'command',c.id,s.id,s.agent,s.ownership_epoch,'session',s.id,json_object('command',c.id,'action',?),\
-         c.created_at,c.created_at,CASE WHEN c.state='held' THEN 'held' ELSE 'exact_start_unavailable' END,? \
+         c.created_at,c.created_at,CASE WHEN c.state='held' THEN 'held' ELSE 'exact_start_unavailable' END,?,\
+         ? AND coalesce((SELECT capable FROM obligation_workers WHERE worker_id=s.worker_id),0) \
          FROM commands c JOIN sessions s ON s.id=c.session_id WHERE c.id=? AND c.state IN ('pending','held') \
          ON CONFLICT(realm,kind,idempotency_key) DO NOTHING",
     )
     .bind(action)
     .bind(imported)
+    .bind(executable && imported.is_none())
     .bind(id)
-    .execute(tx)
+    .execute(&mut *tx)
     .await?;
+    exact::eligible(tx, c6_core::now_ms()).await?;
     Ok(())
 }
 

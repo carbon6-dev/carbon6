@@ -81,6 +81,9 @@ message PlaceChanged {
 // head shows it as with the agent rather than queued.
 message InputDelivered {
   string command_id = 1;
+  // obligations_exact_v1: an adapter-confirmed execution boundary, not the
+  // ordinary actor/stdin receipt. CLI UUID confirmation pins the open turn.
+  optional uint64 started_turn = 2;
 }
 
 // The head brought a remote subagent's report (DelegationEnded) to this
@@ -94,6 +97,10 @@ message SubagentReported {
   string child_session_id = 3;
   // completed, interrupted, failed or lost.
   string status = 4;
+  // obligations_exact_v1: the matching result was durably accepted by its
+  // bound tool/task continuation, not merely queued as an unbound fallback
+  // notice. This is a waiter-adapter receipt, not proof the model read it.
+  bool consumed = 5;
 }
 
 // A notice for the agent (a background task's end, a subagent's report)
@@ -410,6 +417,9 @@ message UserMessage {
   // Task/SendMessage provenance at dispatch, never permission to act.
   // Absent on other/legacy inputs; zero means no confirmed grant.
   optional int64 parent_grant = 18;
+  // Negotiated obligations_exact_v1: this input joined this already-open
+  // turn at its execution boundary. A receipt without this is not a start.
+  optional uint64 started_turn = 19;
 }
 
 enum TaskCardOrigin {
@@ -435,6 +445,12 @@ message Attachment {
 message TurnStarted {
   uint64 turn = 1;
   uint64 context_window = 2; // 0 = not recorded
+  // Negotiated obligations_exact_v1. Only the unblocked inputs actually
+  // admitted to this turn; never all pending commands for the session.
+  repeated string command_ids = 3;
+  // The CLI's ownership bundle precedes process confirmation. These inputs
+  // are eligible but NOT started; only a confirmed started_turn starts them.
+  repeated string pending_command_ids = 4;
 }
 
 message AssistantMessage {

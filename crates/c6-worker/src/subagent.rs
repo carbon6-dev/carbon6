@@ -1091,6 +1091,7 @@ impl Runner {
                 child_session_id: child_id.to_owned(),
                 call_id: call_id.clone(),
                 status: "waiting".into(),
+                ..Default::default()
             }))
             .await
             .map_err(|e| format!("could not record the local subagent wait: {e:#}"))?;

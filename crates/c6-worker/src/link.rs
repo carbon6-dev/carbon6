@@ -64,6 +64,8 @@ pub struct HeadLink {
     outbound: Mutex<Option<WorkerTx>>,
     attached: tokio::sync::Notify,
     stopped: AtomicBool,
+    /// Retained across a transient disconnect; reset on capability negotiation.
+    pub(crate) obligations_exact: AtomicBool,
     /// Advisory from a planned head update; bounded locally even if malformed.
     restart_until_ms: AtomicU64,
     /// Deltas waiting for the next flush; `Some` while a flush is scheduled.
@@ -105,6 +107,7 @@ impl HeadLink {
     pub fn local(head: Arc<dyn LocalHead>) -> Self {
         let link = Self::default();
         let _ = link.local.set(head);
+        link.obligations_exact.store(true, Ordering::Relaxed);
         link
     }
 

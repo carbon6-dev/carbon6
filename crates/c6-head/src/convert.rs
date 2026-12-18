@@ -282,6 +282,7 @@ pub fn session(r: &SessionRow, head: Option<WorkerId>) -> api::Session {
         liveness_loss: None,
         waiting_on: String::new(),
         keep_warm_next_ms: None,
+        pending_start: None,
         effort: r.effort.clone(),
         parent_id: r.parent_id.clone(),
         parent_call_id: r.parent_call_id.clone(),

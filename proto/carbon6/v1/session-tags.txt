@@ -56,10 +56,12 @@ carbon6.v1.ChangePlace 6 WorktreeSpec worktree_spec
 carbon6.v1.ChangePlace 7 bool merge
 carbon6.v1.ChangePlace 8 uint64 previous_place_seq
 carbon6.v1.InputDelivered 1 string command_id
+carbon6.v1.InputDelivered 2 optional:uint64 started_turn
 carbon6.v1.SubagentReported 1 string command_id
 carbon6.v1.SubagentReported 2 string call_id
 carbon6.v1.SubagentReported 3 string child_session_id
 carbon6.v1.SubagentReported 4 string status
+carbon6.v1.SubagentReported 5 bool consumed
 carbon6.v1.NoticeQueued 1 string command_id
 carbon6.v1.NoticeQueued 2 string text
 carbon6.v1.NoticeQueued 3 string command
@@ -498,3 +500,6 @@ carbon6.v1.ClaudeAuthReport 6 bool bubblewrap_check
 carbon6.v1.ClaudeAuthReport 7 bool bubblewrap_cli_rejected
 carbon6.v1.UserInput 20 optional:int64 parent_grant
 carbon6.v1.UserMessage 18 optional:int64 parent_grant
+carbon6.v1.UserMessage 19 optional:uint64 started_turn
+carbon6.v1.TurnStarted 3 repeated:string command_ids
+carbon6.v1.TurnStarted 4 repeated:string pending_command_ids

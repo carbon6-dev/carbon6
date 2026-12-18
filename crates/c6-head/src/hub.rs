@@ -32,6 +32,7 @@ const LINK_CAPABILITIES: &[&str] = &[
     c6_proto::DATA_PLANE_CAPABILITY,
     c6_proto::LAZY_SPECS_CAPABILITY,
     c6_proto::LIVENESS_DELTA_CAPABILITY,
+    c6_proto::OBLIGATIONS_EXACT_CAPABILITY,
 ];
 
 fn has(capabilities: &[String], capability: &str) -> bool {
@@ -279,6 +280,17 @@ impl WorkerHub for HubSvc {
             // accept any creates. They cannot be in the earlier Hello.
             let private_before_attach = st.store.incognito.rows();
             let guard = st.registry.attach(worker_id, now_ms(), tx.clone(), hello.capabilities.clone(), &role).await;
+            if let Err(error) = crate::obligations::exact::worker_capability(
+                st.store.pool(),
+                worker_id,
+                has(&hello.capabilities, c6_proto::OBLIGATIONS_EXACT_CAPABILITY),
+                now_ms(),
+            )
+            .await
+            {
+                warn!(%error, "could not record exact obligation capability");
+                return;
+            }
             crate::incognito::reconcile_worker_from(&st, worker_id, &hello.incognito_sessions, private_before_attach).await;
             if control {
                 let offer = crate::registry::ControlOffer {

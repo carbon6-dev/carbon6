@@ -3923,6 +3923,13 @@ fn Transcript(
                     view! { <crate::decisions::SessionDecisions session=id.get_value() /> }.into_any()
                 }}
                 <RecoveryBanner recovery session_id=id.get_value() />
+                {chrome.map(|chrome| {
+                    let live = api::live();
+                    let pending = Signal::derive(move || live.session(&chrome.id.get_value())
+                        .or_else(|| chrome.detail.get().and_then(Result::ok).map(|d|d.session))
+                        .and_then(|s|s.pending_start));
+                    view! { <CommandStartEvidence pending /> }
+                })}
             </Show>
             {move || secrets.get().into_iter().map(|c| view! { <SecretCardView card=c on_dismiss=Callback::new(move |id: String| secrets.update(|s| s.retain(|x| x.call_id != id))) /> }).collect_view()}
             // Failed deliveries belong to the transcript, before the growing
@@ -4431,6 +4438,19 @@ fn waiting_notices(evs: &[Event], now: i64) -> Vec<WaitingNotice> {
             })
         })
         .collect()
+}
+
+#[component]
+fn CommandStartEvidence(pending: Signal<Option<c6_api::PendingCommandStart>>) -> impl IntoView {
+    view! {
+        {move || pending.get().map(|p| view! {
+            <div class="min-w-0 rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700" role="status" data-testid="command-start-evidence">
+                <strong>{if p.stuck { "Accepted work has not started" } else { "Accepted work awaiting execution" }}</strong>
+                <div class="break-words">{format!("{} command(s); oldest {}",p.count,p.command_id)}</div>
+                <div class="text-muted">{if p.due.is_some() { "Waiting for a command-correlated work-start marker. An actor receipt is not a start." } else { "Queued behind current work or held. No start deadline is running." }}</div>
+            </div>
+        })}
+    }
 }
 
 #[component]
@@ -10252,6 +10272,34 @@ mod tests {
             assert!(html.contains("border-zinc-200") && html.contains("bg-zinc-50"), "automatic recovery is neutral: {html}");
             assert!(!html.contains("amber"), "automatic recovery must not look like a manual stop: {html}");
             assert!(!html.contains("Retry") && !html.contains("Restart") && !html.contains("stuck") && !html.contains("stopped"), "{html}");
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn exact_command_start_ui_never_calls_an_actor_receipt_a_start() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let pending = RwSignal::new(Some(c6_api::PendingCommandStart {
+                count: 2,
+                command_id: "first".into(),
+                since: 1,
+                due: None,
+                stuck: false,
+            }));
+            let html = view! {<CommandStartEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
+            assert!(html.contains("Accepted work awaiting execution") && html.contains("No start deadline is running."), "{html}");
+            pending.update(|p| {
+                let p = p.as_mut().unwrap();
+                p.stuck = true;
+                p.due = Some(30_000);
+            });
+            let html = view! {<CommandStartEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
+            assert!(html.contains("Accepted work has not started") && html.contains("An actor receipt is not a start."), "{html}");
+            assert!(!html.contains("failed") && !html.contains("abandon"), "{html}");
+            pending.set(None);
+            let html = view! {<CommandStartEvidence pending=Signal::derive(move ||pending.get()) />}.to_html();
+            assert!(!html.contains("command-start-evidence"), "{html}");
         });
     }
 

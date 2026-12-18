@@ -176,6 +176,7 @@ impl PendingInput {
             blocked: self.blocked.clone(),
             delegated_by: self.delegated_by.clone(),
             parent_grant: self.parent_grant,
+            started_turn: None,
             wake: self.wake,
             from_session_id: self.from_session_id.clone(),
             from_title: self.from_title.clone(),

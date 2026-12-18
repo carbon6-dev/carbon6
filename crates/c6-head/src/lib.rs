@@ -498,6 +498,7 @@ async fn start_bound(
     corrections::spawn(state.clone());
     principles::scans::spawn(state.clone());
     liveness::spawn(state.clone());
+    obligations::exact::spawn(state.clone());
     tasks.spawn(incognito::run(state.clone()));
     {
         let st = state.clone();

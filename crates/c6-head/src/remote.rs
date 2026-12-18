@@ -1191,6 +1191,52 @@ pub(crate) async fn queue_process_notice(
     status: &str,
     text: String,
 ) -> anyhow::Result<WorkerId> {
+    queue_task_notice(
+        tx,
+        recipient,
+        id,
+        c6_proto::TaskNotice {
+            task_id: task.to_owned(),
+            kind: "liveness".into(),
+            title: "Background process liveness".into(),
+            status: status.to_owned(),
+            wait_command_id: wait.to_owned(),
+            markdown: text,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub(crate) async fn queue_obligation_notice(
+    tx: &mut sqlx::SqliteConnection,
+    recipient: &SessionRow,
+    id: &str,
+    obligation: &str,
+    text: String,
+) -> anyhow::Result<WorkerId> {
+    queue_task_notice(
+        tx,
+        recipient,
+        id,
+        c6_proto::TaskNotice {
+            task_id: obligation.into(),
+            kind: "obligation".into(),
+            title: "Accepted work has not started".into(),
+            status: "blocked".into(),
+            markdown: text,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn queue_task_notice(
+    tx: &mut sqlx::SqliteConnection,
+    recipient: &SessionRow,
+    id: &str,
+    notice: c6_proto::TaskNotice,
+) -> anyhow::Result<WorkerId> {
     if recipient.incognito {
         return Err(crate::forbidden("cannot queue a durable process notice for an incognito session"));
     }
@@ -1202,16 +1248,8 @@ pub(crate) async fn queue_process_notice(
         kind: Some(session_command::Kind::DelegationEnded(DelegationEnded {
             child_session_id: id.to_owned(),
             reason: TurnEndReason::Completed as i32,
-            task_notice: Some(c6_proto::TaskNotice {
-                task_id: task.to_owned(),
-                kind: "liveness".into(),
-                title: "Background process liveness".into(),
-                status: status.to_owned(),
-                wait_command_id: wait.to_owned(),
-                markdown: text.clone(),
-                ..Default::default()
-            }),
-            report: text,
+            report: notice.markdown.clone(),
+            task_notice: Some(notice),
             wake: true,
             ..Default::default()
         })),

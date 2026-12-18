@@ -617,6 +617,9 @@ pub struct Session {
     /// Next cache-warming request, in absolute Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_warm_next_ms: Option<i64>,
+    /// Capable-worker commands accepted without an exact work-start marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_start: Option<PendingCommandStart>,
     pub effort: Option<String>,
     /// Subagent sessions: the parent session and the Task call that ran it.
     #[serde(default)]
@@ -6644,6 +6647,17 @@ pub struct Attention {
     pub worth: Vec<AttentionItem>,
     /// Other realms with something waiting: a count each, nothing more.
     pub elsewhere: Vec<AttentionElsewhere>,
+}
+
+/// A bounded projection for the existing session strip, not a second work state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PendingCommandStart {
+    pub count: i64,
+    pub command_id: String,
+    pub since: UnixMs,
+    pub due: Option<UnixMs>,
+    pub stuck: bool,
 }
 
 /// One thing that needs you (or an offered task in a session's waiting list).

@@ -71,6 +71,7 @@ pub(crate) async fn progress(st: &HeadState, session: &str) {
 /// as a second source of session/task state. A previous connection or ownership
 /// epoch cannot advertise a pending warm-up for the current actor.
 pub(crate) async fn hydrate_sessions(st: &HeadState, sessions: &mut [c6_api::Session]) -> anyhow::Result<()> {
+    crate::obligations::exact::hydrate(st, sessions).await?;
     let _fence = st.registry.liveness_commit.lock().await;
     let ids = serde_json::to_string(&sessions.iter().map(|s| &s.id).collect::<Vec<_>>())?;
     let owners: HashMap<String, (String, i64)> = sqlx::query_as::<_, (String, String, i64)>(
@@ -1380,6 +1381,7 @@ mod tests {
                     child_session_id: "child".into(),
                     call_id: "reused-call".into(),
                     status: "waiting".into(),
+                    ..Default::default()
                 })
             };
             let user = |input: &str| {
