@@ -14,7 +14,7 @@ use c6_testkit::eventually;
 use c6_testkit::{MockLlm, Reply};
 use c6_worker::{ConnState, Identity, Worker, conn, enroll};
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{Connection as _, Row};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -308,6 +308,11 @@ async fn head_fixtures_upgrade_and_serve() {
     assert!(!fixtures.is_empty(), "no fixtures in {}", dir.display());
     for fixture in fixtures {
         let name = fixture.file_name().unwrap().to_string_lossy().into_owned();
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&fixture).read_only(true);
+        let mut original = sqlx::SqliteConnection::connect_with(&options).await.unwrap();
+        let held: Vec<String> = sqlx::query_scalar("SELECT id FROM sessions WHERE awaiting>0").fetch_all(&mut original).await.unwrap();
+        assert!(!held.is_empty(), "{name}: fixture must retain a held approval");
+        original.close().await.unwrap();
         // A try on a copy first, as `c6h upgrade --check` does.
         let checked = c6_head::store::check_upgrade(&fixture).await.unwrap_or_else(|e| panic!("{name}: {e:#}"));
         assert!(checked.checks.iter().all(|c| c.ok), "{name}: {}", checked.text());
@@ -437,22 +442,35 @@ async fn head_fixtures_upgrade_and_serve() {
             let h = get(&format!("collections/candidates/records/{id}/history")).await;
             assert_eq!(h.as_array().map(Vec::len), Some(2), "{name}: {h}");
         }
-        // What already waited (a held tool call, a workflow's approve
-        // step) has its decision once the head is up.
+        // What already waited has its decision once the head is up. A saved
+        // approval's historical deadline is already past: the real sweeper may
+        // expire it before this read. Require its exact identity and default
+        // evidence, not a race to observe an expired approval still open.
         let deadline = tokio::time::Instant::now() + c6_testkit::wait::deadline();
         loop {
-            let ds = get("decisions").await;
-            let kinds: Vec<String> = ds
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|d| d["waiting"] == true)
-                .map(|d| d["source"].as_str().unwrap_or("").to_owned())
-                .collect();
-            if kinds.iter().any(|k| k.starts_with("session:")) && kinds.iter().any(|k| k.starts_with("workflow:")) {
+            let mut ds = get("decisions").await.as_array().unwrap().clone();
+            ds.extend(get("decisions?state=expired").await.as_array().unwrap().iter().cloned());
+            let kinds: Vec<String> =
+                ds.iter().filter(|d| d["waiting"] == true).map(|d| d["source"].as_str().unwrap_or("").to_owned()).collect();
+            let approvals = held.iter().all(|session| {
+                ds.iter().any(|d| {
+                    if d["source"] != format!("session:{session}") || d["context"]["session"] != *session {
+                        return false;
+                    }
+                    if d["state"] == "expired" {
+                        assert!(d["deadline"].as_i64().is_some_and(|at| at <= c6_core::now_ms()), "{name}: {d}");
+                        assert_eq!(d["answer"]["option"], "Deny", "{name}: {d}");
+                        assert_eq!(d["answered_via"], "its deadline", "{name}: {d}");
+                        true
+                    } else {
+                        d["waiting"] == true
+                    }
+                })
+            });
+            if approvals && kinds.iter().any(|k| k.starts_with("workflow:")) {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "{name}: no decisions for what waits: {ds}");
+            assert!(tokio::time::Instant::now() < deadline, "{name}: no decisions for what waits: {ds:?}");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // Its upgrade history includes the fixture's own creation.

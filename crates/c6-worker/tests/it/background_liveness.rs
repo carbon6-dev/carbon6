@@ -216,7 +216,18 @@ async fn scenario(fault: Fault, history: bool, budget: bool) {
         assert!(!snapshots.seen.lock().unwrap().is_empty(), "negative control must actually be sampled");
         assert_eq!(actor(&node, &id).running_background_processes, 1);
     } else {
-        let report: ProcessLivenessIncident = found.expect("the injected fault must cross the real worker report bridge");
+        // Heartbeat receipt is not a process-monitor publication barrier.
+        // Hold the injected clock fixed while its spawn_blocking sample and
+        // checkpoint finish; more virtual time would hide an early/late budget.
+        let report: ProcessLivenessIncident = match found {
+            Some(report) => report,
+            None => {
+                eventually("the final fixed-clock process observation to publish", async || {
+                    actor(&node, &id).process_incidents.into_iter().find(|p| p.kind == expected)
+                })
+                .await
+            }
+        };
         if budget {
             assert!(
                 report.evidence.contains(if history {
