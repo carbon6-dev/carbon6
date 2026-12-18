@@ -48,7 +48,7 @@ pub struct Notifier {
     tx: mpsc::UnboundedSender<Note>,
     rx: Mutex<Option<mpsc::UnboundedReceiver<Note>>>,
     #[cfg(test)]
-    sent: std::sync::atomic::AtomicUsize,
+    sent: Mutex<Vec<(&'static str, String)>>,
 }
 
 impl Default for Notifier {
@@ -66,7 +66,7 @@ impl Default for Notifier {
 impl Notifier {
     pub fn send(&self, mut note: Note) {
         #[cfg(test)]
-        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.sent.lock().unwrap().push((note.event, note.title.clone()));
         note.title = api::citations::clean(&note.title).into_owned();
         note.message = api::citations::clean(&note.message).into_owned();
         let _ = self.tx.send(note);
@@ -74,7 +74,12 @@ impl Notifier {
 
     #[cfg(test)]
     pub(crate) fn sent_count(&self) -> usize {
-        self.sent.load(std::sync::atomic::Ordering::Relaxed)
+        self.sent.lock().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sent_title_count(&self, event: &str, title: &str) -> usize {
+        self.sent.lock().unwrap().iter().filter(|(e, t)| *e == event && t == title).count()
     }
 }
 

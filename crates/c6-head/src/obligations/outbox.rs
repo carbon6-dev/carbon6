@@ -619,6 +619,9 @@ mod tests {
         let (dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
         let st = &head.state;
         let worker = prepare(st, true).await;
+        // The full head fixture may independently notify about its startup or
+        // work state. Prove those notes cannot masquerade as report alerts.
+        st.notifier.send(crate::notify::Note { event: "work", title: "Unrelated fixture nudge".into(), ..Default::default() });
         queue(st, worker, "report", "input").await;
         assert!(dispatch(st, worker, "report", 0, true, 10).await.unwrap());
         let seq: i64 = sqlx::query_scalar("SELECT seq FROM commands WHERE id='report'").fetch_one(st.store.pool()).await.unwrap();
@@ -646,7 +649,13 @@ mod tests {
         assert!(row(st, "report").await.get::<Option<i64>, _>("next_action_at").is_none());
         assert!(!dispatch(st, worker, "report", 0, true, 60001).await.unwrap());
         assert_eq!(row(st, "report").await.get::<i64, _>("attempts"), 1);
-        assert_eq!(st.notifier.sent_count(), 0, "legacy immediate report failure push is not used");
+        assert!(st.notifier.sent_count() > 0, "unrelated notification is a negative control");
+        assert_eq!(
+            st.notifier.sent_title_count("failed", "Subagent report delivery failed"),
+            0,
+            "legacy immediate report failure push is not used"
+        );
+        assert_eq!(st.notifier.sent_title_count("failed", "Subagent report needs attention"), 0, "no report alert is due before its bound");
         assert_ne!(st.store.session("session").await.unwrap().unwrap().status, "failed");
     }
 
@@ -710,11 +719,11 @@ mod tests {
             .execute(st.store.pool())
             .await
             .unwrap();
-        let sent = st.notifier.sent_count();
+        let sent = st.notifier.sent_title_count("failed", "Subagent report needs attention");
         for t in [due, due, due + 120000, due + 120000, due + 240000, due + 240000] {
             sweep(st, t).await.unwrap();
         }
-        assert_eq!(st.notifier.sent_count(), sent + 1);
+        assert_eq!(st.notifier.sent_title_count("failed", "Subagent report needs attention"), sent + 1);
         assert_eq!(attention_count(st, "home").await.unwrap(), 1);
         assert_eq!(attention_count(st, "another-realm").await.unwrap(), 0);
         let events: i64 = sqlx::query_scalar("SELECT count(*) FROM obligation_events WHERE stage='report_stalled'")
