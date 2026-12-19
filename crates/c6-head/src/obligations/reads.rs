@@ -17,20 +17,30 @@ pub(crate) enum Scope<'a> {
 
 /// Traverse only actual delegated children, never side chats, template roots
 /// or cross-realm links. UNION also bounds corrupt ancestry cycles.
-async fn visible_ids(tx: &mut SqliteConnection, realm: &str, root: Option<&str>, tree: bool) -> Result<HashSet<String>> {
-    Ok(sqlx::query_scalar::<_, String>(
-        "WITH RECURSIVE visible(id) AS (SELECT id FROM sessions WHERE realm=?1 AND \
-         ((?2 IS NOT NULL AND id=?2) OR (?2 IS NULL AND parent_id IS NULL AND parent_call_id IS NULL AND remote_template='')) \
-         UNION SELECT s.id FROM sessions s JOIN visible p ON s.parent_id=p.id WHERE ?3 AND s.realm=?1 \
-         AND s.parent_call_id IS NOT NULL AND s.fork_seq IS NULL AND s.remote_template='') SELECT id FROM visible",
+fn visible_sql(rooted: bool) -> String {
+    // Keep the session seed a primary-key lookup even in a large realm. Walk
+    // from each parent via sessions_by_parent, not vice versa.
+    let seed = if rooted {
+        "SELECT id FROM sessions WHERE realm=?1 AND id=?2"
+    } else {
+        "SELECT id FROM sessions WHERE realm=?1 AND ?2 IS NULL AND parent_id IS NULL AND parent_call_id IS NULL AND remote_template=''"
+    };
+    format!(
+        "WITH RECURSIVE visible(id) AS ({seed} UNION SELECT s.id FROM visible p CROSS JOIN sessions s INDEXED BY sessions_by_parent \
+         WHERE s.parent_id=p.id AND ?3 AND s.realm=?1 AND s.parent_call_id IS NOT NULL AND s.fork_seq IS NULL \
+         AND s.remote_template='') SELECT id FROM visible"
     )
-    .bind(realm)
-    .bind(root)
-    .bind(tree)
-    .fetch_all(tx)
-    .await?
-    .into_iter()
-    .collect())
+}
+
+async fn visible_ids(tx: &mut SqliteConnection, realm: &str, root: Option<&str>, tree: bool) -> Result<HashSet<String>> {
+    Ok(sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(visible_sql(root.is_some())))
+        .bind(realm)
+        .bind(root)
+        .bind(tree)
+        .fetch_all(tx)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 pub(crate) async fn list(st: &HeadState, caller: &Caller, scope: Scope<'_>, q: &ListQuery, now: i64) -> Result<Page> {
@@ -47,7 +57,7 @@ pub(crate) async fn list(st: &HeadState, caller: &Caller, scope: Scope<'_>, q: &
     let mut tx = st.store.pool().begin().await?;
     let page = read(st, &mut tx, &realm, root, project, tree, q, now, false).await?;
     tx.commit().await?;
-    Ok(page)
+    Ok(page.0)
 }
 
 // All counts and page entries come from the same authorized SQLite snapshot.
@@ -77,7 +87,7 @@ async fn read(
     q: &ListQuery,
     now: i64,
     snapshot: bool,
-) -> Result<Page> {
+) -> Result<(Page, String)> {
     let cursor: Option<Key> =
         q.cursor.as_deref().map(serde_json::from_str).transpose().map_err(|_| bad_request("invalid obligations cursor"))?;
     let limit = if snapshot { usize::MAX } else { q.limit.unwrap_or(25).clamp(1, 100) as usize };
@@ -265,11 +275,11 @@ async fn read(
             }
         }
     }
-    Ok(page)
+    Ok((page, ids))
 }
 
 pub(crate) async fn snapshot(st: &HeadState, tx: &mut SqliteConnection, realm: &str, session: &str, now: i64) -> Result<(String, String)> {
-    let mut page = read(st, tx, realm, Some(session), None, true, &ListQuery::default(), now, true).await?;
+    let (mut page, scope) = read(st, tx, realm, Some(session), None, true, &ListQuery::default(), now, true).await?;
     let Counts { pending, stuck, unknown, finished, needs_user, .. } = page.counts;
     let mut text = format!(
         "Obligation snapshot at {now} (head evidence): {stuck} stuck; {pending} pending; {unknown} unknown; {finished} finished; {needs_user} need user.\n"
@@ -305,8 +315,7 @@ pub(crate) async fn snapshot(st: &HeadState, tx: &mut SqliteConnection, realm: &
     text.push_str(
         "Queued is not started; delivered is not consumed. This snapshot grants no retry, cancellation or abandonment authority.",
     );
-    let scope = visible_ids(tx, realm, Some(session), true).await?;
-    Ok((text, serde_json::to_string(&scope)?))
+    Ok((text, scope))
 }
 
 pub(crate) async fn abandon(st: &HeadState, caller: &Caller, id: &str, request: &Abandon, now: i64) -> Result<()> {
@@ -352,6 +361,12 @@ mod tests {
     async fn promise(st: &HeadState, id: &str, owner: &str, realm: &str, due: Option<i64>) {
         sqlx::query("INSERT INTO obligations(id,realm,kind,idempotency_key,owner_session_id,owner_epoch,waiter_type,waiter_id,subject_refs,created_at,state_since,deadline_at,budget_basis) VALUES(?,?,'handoff',?,?,0,'session',?,'{}',10,20,?,'work')")
             .bind(id).bind(realm).bind(id).bind(owner).bind(owner).bind(due).execute(st.store.pool()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn visible_tree_walk_uses_parent_index() {
+        crate::store::tests::assert_parent_walk_plan(&visible_sql(true), &[Some("fixture"), Some("root"), Some("1")]).await;
+        crate::store::tests::assert_parent_walk_plan(&visible_sql(false), &[Some("fixture"), None, Some("1")]).await;
     }
 
     #[tokio::test]
