@@ -152,13 +152,22 @@ pub(crate) async fn forget_connection(st: &HeadState, worker: WorkerId, connecti
 pub(crate) fn spawn(st: Arc<HeadState>) {
     tokio::spawn(async move {
         let mut workers = st.registry.subscribe();
+        let mut attached = st.registry.connected_ids();
         loop {
             let seconds = crate::sessions::subagent_limits(&st, None).await.unwrap_or_default().liveness_sweep_seconds.max(1);
             tokio::select! {
                 _ = st.shutdown.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(seconds.into())) => {},
                 _ = st.liveness.changed.notified() => {},
-                _ = workers.changed() => {},
+                // The registry changes for many reasons; only a worker
+                // coming or going changes what a sweep finds.
+                _ = workers.changed() => {
+                    let now = st.registry.connected_ids();
+                    if now == attached {
+                        continue;
+                    }
+                    attached = now;
+                },
             }
             if let Err(error) = sweep_at(&st, now_ms()).await {
                 tracing::warn!(%error, "liveness sweep failed; retrying on next sweep");
@@ -227,18 +236,26 @@ async fn sweep_since(st: &HeadState, started: i64, now: i64) -> anyhow::Result<(
         .collect();
     // Continued work resolves an earlier observation, never an unrelated
     // metadata edit or another heartbeat from the same dead incarnation.
-    let resolved = sqlx::query(
-        "UPDATE liveness_incidents SET resolved_at = ? WHERE resolved_at IS NULL AND EXISTS \
+    // Most sweeps have nothing open: don't take the write lock for them.
+    let open: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM liveness_incidents WHERE resolved_at IS NULL)").fetch_one(st.store.pool()).await?;
+    let resolved = if !open {
+        0
+    } else {
+        sqlx::query(
+            "UPDATE liveness_incidents SET resolved_at = ? WHERE resolved_at IS NULL AND EXISTS \
          (SELECT 1 FROM sessions s WHERE s.id = session_id AND (\
           (process_incident_id IS NULL AND s.last_seq > liveness_incidents.last_seq) \
           OR (process_incident_id IS NOT NULL AND (s.archived != 0 OR s.observed != 0)) \
           OR (liveness_incidents.worker_id IS NOT NULL AND (s.worker_id <> liveness_incidents.worker_id \
               OR s.ownership_epoch <> liveness_incidents.ownership_epoch))))",
-    )
-    .bind(now)
-    .execute(st.store.pool())
-    .await?;
-    if resolved.rows_affected() != 0 {
+        )
+        .bind(now)
+        .execute(st.store.pool())
+        .await?
+        .rows_affected()
+    };
+    if resolved != 0 {
         st.registry.bump();
         st.attention.changed();
     }
@@ -275,8 +292,11 @@ async fn sweep_since(st: &HeadState, started: i64, now: i64) -> anyhow::Result<(
             if let Some(e) = current {
                 checked_evidence = Some(e);
                 let r = &e.report;
-                let last: Option<i64> =
-                    sqlx::query_scalar("SELECT MAX(ts) FROM events WHERE session_id = ?").bind(&s.id).fetch_one(st.store.pool()).await?;
+                // The newest event, by key: MAX(ts) read the whole log.
+                let last: Option<i64> = sqlx::query_scalar("SELECT ts FROM events WHERE session_id = ? ORDER BY seq DESC LIMIT 1")
+                    .bind(&s.id)
+                    .fetch_optional(st.store.pool())
+                    .await?;
                 let silent = elapsed(now, last.unwrap_or(s.created_at).max(e.changed).max(progress.get(&s.id).map_or(0, |p| p.at)));
                 let actor = SessionActorState::try_from(r.actor_state).unwrap_or(SessionActorState::Unspecified);
                 let current = e.fresh_after(progress.get(&s.id).copied());
