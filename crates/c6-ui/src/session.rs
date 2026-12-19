@@ -7968,8 +7968,6 @@ fn Composer(
                     <crate::goal::GoalStrip session=id.get_value() top_level updates_busy
                         updates_off=Callback::new(move |()| set_updates(None, None)) />
                 })}
-                {(!inline && wake.is_none()).then(|| view! {
-                })}
                 {(!inline).then(|| view! { <crate::capture::UpNext session=id.get_value() running=running /> })}
                 {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
                 <Show when=move || archived.get()>
