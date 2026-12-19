@@ -314,8 +314,24 @@ async function authority(f, state) {
   await page.waitForFunction(() => document.querySelector('fieldset') && !document.querySelector('fieldset').disabled);
   await page.getByLabel('Session to inspect or grant authority').selectOption('parent');
   await page.getByText('Using grant #1', { exact: true }).waitFor();
+  f.phase = 'browser policy and additive per-session browser grants';
+  await page.getByLabel('Blocked', { exact: true }).fill('*.private.test');
+  await page.getByLabel('Read only', { exact: true }).fill('example.org');
+  await page.getByRole('checkbox', { name: 'Allow JavaScript evaluation', exact: true }).check();
+  const savedPolicy = page.waitForResponse(response => response.url().includes('/api/v1/settings/browser') && response.request().method() === 'PUT');
+  await page.getByRole('button', { name: 'Save browser policy', exact: true }).click();
+  await (await savedPolicy).finished();
+  assert.deepEqual(state.browserPolicy, { deny: ['*.private.test'], readOnly: ['example.org'], eval: true });
+  await page.getByRole('button', { name: 'Grant browser access', exact: true }).click();
+  await page.getByRole('button', { name: 'Revoke browser access', exact: true }).waitFor({ state: 'visible' });
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent === 'Revoke browser access' && !b.disabled));
+  assert.equal(state.authorityGrant, 1, 'browser grant preserves existing authority');
+  await page.getByRole('button', { name: 'Revoke browser access', exact: true }).click();
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent === 'Grant browser access' && !b.disabled));
+  assert.equal(state.authorityGrant, 1, 'browser revoke preserves existing authority');
+  assert.equal(state.browserAccess, false);
   await page.getByRole('spinbutton').fill('23');
-  await page.getByRole('button', { name: 'Revoke', exact: true }).click();
+  await page.getByRole('button', { name: 'Revoke all authority', exact: true }).click();
   await page.getByText('No effective grant', { exact: true }).waitFor();
   state.rejectAuthority = true;
   await page.getByRole('button', { name: 'Grant authority', exact: true }).click();
@@ -514,6 +530,12 @@ async function check(browser, origin, engine, theme, kind) {
               });
             }
             if (isAuthority) {
+              state.browserAccess = false;
+              state.browserPolicy = { deny: ['*.private.test'], readOnly: [], eval: false };
+              await context.route('**/api/v1/settings/browser**', async route => {
+                if (route.request().method() === 'PUT') state.browserPolicy = route.request().postDataJSON();
+                await route.fulfill({ json: state.browserPolicy });
+              });
               await context.route('**/api/v1/settings/authority**', async route => {
                 if (route.request().method() === 'PUT') state.authoritySettings = route.request().postDataJSON();
                 await route.fulfill({ json: state.authoritySettings });
@@ -525,12 +547,19 @@ async function check(browser, origin, engine, theme, kind) {
                   op: 'decisions.answer', target: '71', at: 2 }] } });
                 if (action === 'grants' && request.method() === 'GET')
                   return route.fulfill({ json: { grants: state.authorityGrants, effective_grant_id: state.authorityGrant,
+                    browser_access: state.browserAccess,
                     backfill: 'Authority backfill: granted 1, skipped 2 (unknown origin: 2)' } });
                 if (action === 'reopen') {
                   assert.deepEqual(request.postDataJSON(), { id: 71 });
                   state.reopens++;
                   Object.assign(state.authorityDecision, { state: 'open', answer: null, answered_via: '', updated_at: 3 });
                 } else {
+                  const body = request.postDataJSON();
+                  if (body.scopes) {
+                    assert.deepEqual(body, { session_id: 'parent', scopes: ['browser'] });
+                    state.browserAccess = action === 'grants';
+                    return route.fulfill({ json: {} });
+                  }
                   assert.deepEqual(request.postDataJSON(), { session_id: 'parent' });
                   if (state.rejectAuthority) {
                     state.rejectAuthority = false;

@@ -29,6 +29,11 @@ look at files and run read-only commands as needed, but do not change files unle
 
 pub const DEFAULTS: &[Prompt] = &[
     Prompt {
+        name: "session.browser_bridge",
+        description: "Running Chrome tool instructions. Substitution: {{tool}} (operation name).",
+        default: text::BROWSER_BRIDGE,
+    },
+    Prompt {
         name: crate::claude_auth::BWRAP_PROMPT,
         description: "Claude Code subprocess isolation dependency. Substitutions: {{connection}}, {{worker}}, {{os_user}}.",
         default: "Claude Code needs bubblewrap and socat on {{worker}} (OS user {{os_user}}) to use the token for {{connection}}. Install them with `sudo apt-get install -y bubblewrap socat` and check `bwrap --version` and `socat -V` as that user. If the CLI still rejects isolation, check its configuration and select Retry authentication in Settings → Connections.",
@@ -775,6 +780,7 @@ pub async fn for_worker(st: &HeadState, realm: &str) -> String {
                 || k.starts_with("session.task_lost_")
                 || k.starts_with("session.resume_after_")
                 || k == "session.task_cards"
+                || k == "session.browser_bridge"
                 || k == "session.claude_code"
                 || k == "session.keep_warm"
                 || k == "session.idle_compact"

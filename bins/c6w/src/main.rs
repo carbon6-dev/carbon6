@@ -21,6 +21,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Connect Chrome or Chromium to this worker.
+    #[command(subcommand)]
+    Browser(BrowserCommand),
+    #[command(hide = true)]
+    BrowserHost { origin: String },
     /// Enroll with a head using a token from the web UI or `c6h enroll-token`.
     Enroll {
         token: String,
@@ -60,6 +65,16 @@ enum Command {
     ClaudeRole { socket: PathBuf, session: String },
 }
 
+#[derive(Subcommand)]
+enum BrowserCommand {
+    /// Register the native messaging host for this user's Chrome and Chromium.
+    Install {
+        /// ID shown on chrome://extensions for the carbon6 extension.
+        #[arg(long)]
+        extension_id: String,
+    },
+}
+
 /// Set when the worker exits to be started again (an update, or a version
 /// rolled back): it exits with the restart code once its runtime has shut
 /// down.
@@ -94,6 +109,10 @@ async fn run() -> anyhow::Result<()> {
     // The exact version this build is (docs/updates.md).
     c6_core::set_build(option_env!("C6_BUILD_VERSION"));
     let cli = Cli::parse();
+    // Chrome owns stdout; never install a tracing subscriber on this path.
+    if let Command::BrowserHost { origin } = &cli.command {
+        return c6_worker::browser_bridge::host(&cli.state_dir.unwrap_or_else(identity::default_state_dir), origin).await;
+    }
     // Before logging starts: Claude Code reads the hook's output.
     if let Command::ClaudeGuard { allowed } = &cli.command {
         claude_guard(allowed);
@@ -138,6 +157,12 @@ async fn run() -> anyhow::Result<()> {
     let state_dir = cli.state_dir.unwrap_or_else(identity::default_state_dir);
 
     match cli.command {
+        Command::BrowserHost { .. } => unreachable!("handled above"),
+        Command::Browser(BrowserCommand::Install { extension_id }) => {
+            c6_worker::browser_bridge::install(&state_dir, &extension_id)?;
+            println!("Installed the carbon6 native host for Chrome and Chromium. Reload the extension to connect.");
+            Ok(())
+        }
         Command::Enroll { token, force, head } => {
             if Identity::exists(&state_dir) && !force {
                 bail!("already enrolled (identity in {}); pass --force to replace it", identity::identity_dir(&state_dir).display());
@@ -268,6 +293,18 @@ fn claude_capability(policy: &str) -> ! {
 #[cfg(test)]
 mod command_cli_tests {
     use super::*;
+
+    #[test]
+    fn browser_commands() {
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        assert!(matches!(
+            Cli::try_parse_from(["c6w", "browser", "install", "--extension-id", id]).unwrap().command,
+            Command::Browser(BrowserCommand::Install { extension_id }) if extension_id == id
+        ));
+        let url = format!("chrome-extension://{id}/");
+        let cli = Cli::try_parse_from(["c6w", "--state-dir", "/worker/state", "browser-host", &url]).unwrap();
+        assert!(matches!(cli.command, Command::BrowserHost { origin } if origin == url));
+    }
 
     #[test]
     fn retired_lease_command_is_not_accepted() {

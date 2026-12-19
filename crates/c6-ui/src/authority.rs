@@ -20,6 +20,8 @@ pub struct Grants {
     backfill: Option<String>,
     grants: Vec<Grant>,
     effective_grant_id: Option<i64>,
+    #[serde(default)]
+    browser_access: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -50,6 +52,9 @@ struct ActionEntry {
 
 pub enum Change {
     Save(Settings),
+    SaveBrowser(c6_api::BrowserPolicy),
+    GrantBrowser(String),
+    RevokeBrowser(String),
     Grant(String),
     Revoke(String),
     Reopen(i64),
@@ -124,6 +129,11 @@ pub fn AuthorityPage() -> impl IntoView {
         tick.track();
         api::authority_settings()
     });
+    let browser = LocalResource::new(move || {
+        realm.track();
+        tick.track();
+        api::browser_policy()
+    });
     let grants = LocalResource::new(move || {
         realm.track();
         tick.track();
@@ -171,6 +181,11 @@ pub fn AuthorityPage() -> impl IntoView {
                 Some(Err(message)) => view! { <ErrorBox message /> }.into_any(),
                 Some(Ok(initial)) => view! { <AuthoritySettings initial busy change draft /> }.into_any(),
             }}
+            {move || match browser.get() {
+                None => view! { <p>"Loading browser policy…"</p> }.into_any(),
+                Some(Err(message)) => view! { <ErrorBox message /> }.into_any(),
+                Some(Ok(initial)) => view! { <BrowserSettings initial busy change /> }.into_any(),
+            }}
             <section class="space-y-3">
                 <h2 class="font-semibold">"Session grants"</h2>
                 <select class=INPUT aria-label="Session to inspect or grant authority" disabled=move || busy.get()
@@ -186,12 +201,18 @@ pub fn AuthorityPage() -> impl IntoView {
                     Some(Err(message)) => view! { <ErrorBox message /> }.into_any(),
                     Some(Ok(list)) => {
                         let effective = list.effective_grant_id;
+                        let browser = list.browser_access;
                         view! {
                             {list.backfill.map(|summary| view! { <p>{summary}</p> })}
                             {(!session.get().is_empty()).then(|| view! {
                                 <p>{effective.map_or_else(|| "No effective grant".into(), |id| format!("Using grant #{id}"))}</p>
                                 <button class=BUTTON disabled=move || busy.get() || effective.is_some() || !matches!(settings.get(), Some(Ok(s)) if s.realm_enabled)
                                     on:click=move |_| change.run(Change::Grant(session.get_untracked()))>"Grant authority"</button>
+                                <p>"Browser access changes only this session, not its other permissions or descendants."</p>
+                                <button class=BUTTON_QUIET disabled=move || busy.get() || browser || !matches!(settings.get(), Some(Ok(s)) if s.realm_enabled)
+                                    on:click=move |_| change.run(Change::GrantBrowser(session.get_untracked()))>"Grant browser access"</button>
+                                <button class=BUTTON_QUIET disabled=move || busy.get() || !browser
+                                    on:click=move |_| change.run(Change::RevokeBrowser(session.get_untracked()))>"Revoke browser access"</button>
                             })}
                             {list.grants.is_empty().then(|| view! { <p class="text-muted">"No grants recorded."</p> })}
                             {list.grants.into_iter().map(|g| {
@@ -209,7 +230,7 @@ pub fn AuthorityPage() -> impl IntoView {
                                         <p>{format!("{} · {scope} · {}", g.scopes, g.origin)}</p>
                                         <p class="text-xs text-muted">{format!("Granted {} · {status}", quote(g.granted_at))}</p>
                                         {can_revoke.then(|| view! { <button class=BUTTON_QUIET disabled=move || busy.get()
-                                            on:click=move |_| change.run(Change::Revoke(g.session_id.clone()))>"Revoke"</button> })}
+                                            on:click=move |_| change.run(Change::Revoke(g.session_id.clone()))>"Revoke all authority"</button> })}
                                     </div>
                                 }
                             }).collect_view()}
@@ -239,6 +260,29 @@ pub fn AuthorityPage() -> impl IntoView {
                 }}
             </section>
         </div>
+    }
+}
+
+#[component]
+fn BrowserSettings(initial: c6_api::BrowserPolicy, busy: RwSignal<bool>, change: Callback<Change>) -> impl IntoView {
+    let deny = RwSignal::new(initial.deny.join("\n"));
+    let read = RwSignal::new(initial.read_only.join("\n"));
+    let eval = RwSignal::new(initial.eval);
+    let hosts = |field: RwSignal<String>| field.get_untracked().split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    view! {
+        <fieldset class="space-y-2" disabled=move || busy.get()>
+            <legend class="font-semibold">"Browser policy for this realm"</legend>
+            <p>"Enter one hostname pattern per line, such as *.example.org. Defaults cannot identify every sensitive site."</p>
+            <label class="block">"Blocked"<textarea class=INPUT rows="5" prop:value=move || deny.get()
+                on:input=move |ev| deny.set(event_target_value(&ev)) /></label>
+            <label class="block">"Read only"<textarea class=INPUT rows="3" prop:value=move || read.get()
+                on:input=move |ev| read.set(event_target_value(&ev)) /></label>
+            <label class="block"><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || eval.get()
+                on:change=move |ev| eval.set(event_target_checked(&ev)) />" Allow JavaScript evaluation"</label>
+            <button class=BUTTON on:click=move |_| change.run(Change::SaveBrowser(c6_api::BrowserPolicy {
+                deny: hosts(deny), read_only: hosts(read), eval: eval.get_untracked(),
+            }))>"Save browser policy"</button>
+        </fieldset>
     }
 }
 

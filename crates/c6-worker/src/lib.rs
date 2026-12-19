@@ -2,6 +2,8 @@
 //! runs agent sessions on this machine.
 
 mod attachments;
+pub mod browser_bridge;
+mod browser_tools;
 pub mod checkpoint;
 mod checkpoint_process;
 pub mod claude_capability;
@@ -165,6 +167,7 @@ impl Worker {
         c6_tools::kits::set_owner(&identity.meta.worker_id.to_string());
         let link = Arc::new(link::HeadLink::default());
         let mut sessions = session::SessionManager::new(journal.clone(), link.clone(), state_dir.join("worktrees"));
+        sessions.browser_bridge = Some((browser_bridge::Bridge::start(state_dir), identity.meta.worker_id.to_string()));
         let role_guard_server = role_guard_bridge::start(sessions.role_guard.clone(), &role_guard_bridge::socket_path(state_dir))
             .context("opening worker role guard socket (Unix socket path limits require a short worker state directory)")?;
         sessions.launch_pressure = Arc::new(gate);

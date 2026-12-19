@@ -1876,6 +1876,10 @@ pub async fn edit_decision(id: i64, body: serde_json::Value) -> Result<c6_api::D
     send_json(Request::patch(&format!("/api/v1/decisions/{id}")), &body).await
 }
 
+pub fn browser_policy() -> LocalBoxFuture<'static, Result<c6_api::BrowserPolicy, String>> {
+    get_json(format!("/api/v1/settings/browser{}", in_realm('?')))
+}
+
 pub fn authority_settings() -> LocalBoxFuture<'static, Result<crate::authority::Settings, String>> {
     get_json(format!("/api/v1/settings/authority{}", in_realm('?')))
 }
@@ -1905,6 +1909,11 @@ pub fn change_authority(change: crate::authority::Change) -> LocalBoxFuture<'sta
     let post = |action: &str| Request::post(&format!("/api/v1/authority/{action}{}", in_realm('?')));
     let request = match change {
         Change::Save(settings) => Request::put(&format!("/api/v1/settings/authority{}", in_realm('?'))).json(&settings),
+        Change::SaveBrowser(policy) => Request::put(&format!("/api/v1/settings/browser{}", in_realm('?'))).json(&policy),
+        Change::GrantBrowser(session) => {
+            post("grants").json(&serde_json::json!({"session_id":session,"scopes":["browser"],"includes_descendants":false}))
+        }
+        Change::RevokeBrowser(session) => post("revoke").json(&serde_json::json!({"session_id":session,"scopes":["browser"]})),
         Change::Grant(session) => post("grants").json(&serde_json::json!({"session_id": session})),
         Change::Revoke(session) => post("revoke").json(&serde_json::json!({"session_id": session})),
         Change::Reopen(id) => post("reopen").json(&serde_json::json!({"id": id})),

@@ -23,7 +23,10 @@ pub(crate) fn acting(area: &str) -> bool {
     AREA.try_with(|a| *a == area).unwrap_or(false)
 }
 
-const AREAS: &[&str] = &["push", "placement", "decisions", "projects", "work", "topologies", "tasks", "settings", "connections"];
+mod browser;
+pub(crate) use browser::browser_call;
+
+const AREAS: &[&str] = &["push", "placement", "decisions", "projects", "work", "topologies", "tasks", "settings", "connections", "browser"];
 
 pub(crate) async fn timeout_ms(pool: &SqlitePool) -> i64 {
     sqlx::query_scalar::<_, i64>("SELECT timeout_minutes FROM authority_settings WHERE realm='' ")
@@ -185,29 +188,56 @@ pub(crate) async fn backfill(st: &HeadState, auth_required: bool) -> anyhow::Res
 /// A narrower explicit grant or a revoke masks inherited authority. Do not
 /// fall through to an older, wider grant when the nearest grant expires.
 pub(crate) async fn effective(pool: &SqlitePool, session: &str, area: &str) -> anyhow::Result<Option<i64>> {
+    let mut conn = pool.acquire().await?;
+    effective_on(&mut conn, session, area).await
+}
+
+async fn effective_on(conn: &mut SqliteConnection, session: &str, area: &str) -> anyhow::Result<Option<i64>> {
     if area != "any" && !AREAS.contains(&area) {
         return Ok(None);
     }
-    let row: Option<(i64, String, bool)> = sqlx::query_as(
+    let Some(grant) = current_grant(conn, session, false).await? else { return Ok(None) };
+    let allowed = match area {
+        "browser" => grant.browser,
+        "any" => grant.browser || grant.scopes.split(',').any(|s| s != "browser"),
+        _ => grant.scopes == "all" || grant.scopes.split(',').any(|s| s == area),
+    };
+    Ok(allowed.then_some(grant.id))
+}
+
+#[derive(sqlx::FromRow)]
+struct CurrentGrant {
+    id: i64,
+    scopes: String,
+    includes_descendants: bool,
+    browser: bool,
+    active: bool,
+}
+
+// Management must see suspended grants too, so a revoke while the realm is
+// disabled sticks and a browser grant cannot shadow suspended authority.
+async fn current_grant(conn: &mut SqliteConnection, session: &str, managing: bool) -> anyhow::Result<Option<CurrentGrant>> {
+    let row: Option<CurrentGrant> = sqlx::query_as(
         "WITH RECURSIVE lineage(id,parent_id,realm,depth,path) AS (
         SELECT id,coalesce(authority_parent_id,parent_id),realm,0,json_array(id) FROM sessions WHERE id=?1
         AND NOT EXISTS(SELECT 1 FROM principle_scan_sessions WHERE session_id=?1)
         UNION ALL SELECT s.id,coalesce(s.authority_parent_id,s.parent_id),s.realm,l.depth+1,json_insert(l.path,'$[#]',s.id)
         FROM sessions s JOIN lineage l ON s.id=l.parent_id AND s.realm=l.realm
         WHERE NOT EXISTS(SELECT 1 FROM json_each(l.path) WHERE value=s.id))
-        SELECT g.id,g.scopes,g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
+        SELECT g.id,g.scopes,g.includes_descendants,g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2) AS active,
+        coalesce(b.enabled AND (b.expires_at IS NULL OR b.expires_at>?2),instr(','||g.scopes||',',',browser,')>0) AS browser
         FROM lineage l JOIN authority_grants g ON g.session_id=l.id AND g.realm=l.realm
-        WHERE (l.depth=0 OR g.includes_descendants) AND NOT EXISTS
-        (SELECT 1 FROM authority_settings WHERE realm=l.realm AND enabled=0)
+        LEFT JOIN authority_browser_areas b ON b.grant_id=g.id AND b.session_id=?1
+        WHERE (l.depth=0 OR g.includes_descendants) AND (?3 OR NOT EXISTS
+        (SELECT 1 FROM authority_settings WHERE realm=l.realm AND enabled=0))
         ORDER BY l.depth,g.id DESC LIMIT 1",
     )
     .bind(session)
     .bind(now_ms())
-    .fetch_optional(pool)
+    .bind(managing)
+    .fetch_optional(conn)
     .await?;
-    Ok(row.and_then(|(id, scopes, active)| {
-        (active && (area == "any" || scopes == "all" || scopes.split(',').any(|s| s == area))).then_some(id)
-    }))
+    Ok(row.filter(|g| g.active))
 }
 
 /// Record authorization before dispatch so an audit failure fails closed.
@@ -312,6 +342,7 @@ pub(crate) async fn http(
 async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: Option<&String>, body: Value) -> anyhow::Result<Value> {
     let pool = &st.store.pool;
     match (method, path) {
+        ("GET" | "PUT", "/api/v1/settings/browser") => browser::settings(pool, realm, method, body).await,
         ("GET", "/api/v1/settings/authority") => {
             let (enabled,realm_enabled):(bool,bool)=sqlx::query_as("SELECT NOT EXISTS(SELECT 1 FROM authority_settings WHERE realm='' AND enabled=0),NOT EXISTS(SELECT 1 FROM authority_settings WHERE realm=? AND enabled=0)").bind(realm).fetch_one(pool).await?;
             Ok(json!({"enabled":enabled,"realm_enabled":realm_enabled,"timeout_minutes":timeout_ms(pool).await/60_000}))
@@ -329,13 +360,13 @@ async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: 
             Ok(body)
         }
         ("GET", "/api/v1/authority/grants") => {
-            let effective_id = if let Some(s) = session {
+            let (effective_id, browser_access) = if let Some(s) = session {
                 if st.store.session(s).await?.is_none_or(|r| r.realm != realm) {
                     return Err(crate::not_found("no such session"));
                 }
-                effective(pool, s, "any").await?
+                (effective(pool, s, "any").await?, effective(pool, s, "browser").await?.is_some())
             } else {
-                None
+                (None, false)
             };
             let grants:Vec<Value>=sqlx::query("SELECT * FROM authority_grants WHERE realm=? AND (?2 IS NULL OR session_id=?2) ORDER BY id DESC").bind(realm).bind(session.map(String::as_str)).fetch_all(pool).await?.into_iter().map(|r|json!({
                 "id":r.get::<i64,_>("id"),"realm":realm,"session_id":r.get::<String,_>("session_id"),"scopes":r.get::<String,_>("scopes"),
@@ -344,7 +375,7 @@ async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: 
             })).collect();
             let backfill: Option<String> =
                 sqlx::query_scalar("SELECT summary FROM authority_backfill WHERE realm=?").bind(realm).fetch_optional(pool).await?;
-            Ok(json!({"grants":grants,"effective_grant_id":effective_id,"backfill":backfill}))
+            Ok(json!({"grants":grants,"effective_grant_id":effective_id,"backfill":backfill,"browser_access":browser_access}))
         }
         ("GET", "/api/v1/authority/audit") => {
             let actions:Vec<Value>=sqlx::query("SELECT a.* FROM authority_audit a JOIN authority_grants g ON a.grant_id=g.id WHERE g.realm=? ORDER BY a.id DESC LIMIT 200").bind(realm).fetch_all(pool).await?.into_iter().map(|r|json!({
@@ -375,7 +406,64 @@ async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: 
             {
                 return Err(crate::bad_request("invalid grant expiry or descendant flag"));
             }
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            if scopes.split(',').all(|s| s == "browser") {
+                if body["includes_descendants"] == true {
+                    return Err(crate::bad_request("browser changes apply to one session only"));
+                }
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND realm=?
+                    AND NOT EXISTS(SELECT 1 FROM principle_scan_sessions WHERE session_id=sessions.id))",
+                )
+                .bind(session)
+                .bind(realm)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !exists {
+                    return Err(crate::not_found("no persistent session in this realm"));
+                }
+                // Attach to the exact grant, never snapshot inherited scopes. A
+                // parent revoke, expiry or replacement invalidates this edit.
+                let id = if let Some(grant) = current_grant(&mut tx, session, true).await? {
+                    if revoke && grant.scopes == "browser" && !grant.includes_descendants {
+                        sqlx::query("UPDATE authority_grants SET revoked_at=? WHERE id=?")
+                            .bind(now)
+                            .bind(grant.id)
+                            .execute(&mut *tx)
+                            .await?;
+                    } else {
+                        sqlx::query(
+                            "INSERT INTO authority_browser_areas(grant_id,session_id,enabled,expires_at,changed_at)
+                        VALUES(?,?,?,?,?) ON CONFLICT(grant_id,session_id) DO UPDATE SET
+                        enabled=excluded.enabled,expires_at=excluded.expires_at,changed_at=excluded.changed_at",
+                        )
+                        .bind(grant.id)
+                        .bind(session)
+                        .bind(!revoke)
+                        .bind(expires)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    Some(grant.id)
+                } else if revoke {
+                    None
+                } else {
+                    let row = sqlx::query(
+                        "INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,expires_at,granted_by,granted_at,origin)
+                        VALUES(?,?,0,'browser',?,'user',?,'explicit')",
+                    )
+                    .bind(realm)
+                    .bind(session)
+                    .bind(expires)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                    Some(row.last_insert_rowid())
+                };
+                tx.commit().await?;
+                return Ok(json!({"id":id}));
+            }
             sqlx::query("UPDATE authority_grants SET revoked_at=? WHERE session_id=? AND realm=? AND revoked_at IS NULL")
                 .bind(now)
                 .bind(session)
@@ -383,10 +471,12 @@ async fn manage(st: &HeadState, realm: &str, method: &str, path: &str, session: 
                 .execute(&mut *tx)
                 .await?;
             // A revoked marker also turns off an inherited grant on this branch.
+            let descendants =
+                revoke || body["includes_descendants"].as_bool().unwrap_or_else(|| !scopes.split(',').any(|s| s == "browser"));
             let result=sqlx::query("INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,expires_at,granted_by,granted_at,revoked_at,origin)
                 SELECT realm,id,?,?,?,'user',?,?,'explicit' FROM sessions s WHERE realm=? AND id=?
                 AND NOT EXISTS(SELECT 1 FROM principle_scan_sessions WHERE session_id=s.id)")
-                .bind(revoke||body["includes_descendants"].as_bool().unwrap_or(true)).bind(scopes).bind(expires).bind(now).bind(revoke.then_some(now)).bind(realm).bind(session).execute(&mut *tx).await?;
+                .bind(descendants).bind(scopes).bind(expires).bind(now).bind(revoke.then_some(now)).bind(realm).bind(session).execute(&mut *tx).await?;
             if result.rows_affected() != 1 {
                 return Err(crate::not_found("no persistent session in this realm"));
             }
@@ -523,6 +613,51 @@ mod tests {
         }
         assert!(crate::agent_ops::ACTOR.scope("session:session".into(), call(signed.clone())).await.is_err());
         assert!(call(signed).await.is_ok());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_edits_preserve_grant_identity_and_inheritance() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        let add = "/api/v1/authority/grants";
+        let remove = "/api/v1/authority/revoke";
+        let root = json!({"session_id":"session","scopes":["browser"]});
+        let child = json!({"session_id":"child","scopes":["browser"]});
+        sqlx::query(
+            "INSERT INTO sessions(id,parent_id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm)
+            SELECT 'child',id,worker_id,title,cwd,connection_id,model,status,0,0,realm FROM sessions WHERE id='session'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        manage(st, "home", "POST", add, None, root.clone()).await.unwrap();
+        assert!(effective(pool, "session", "browser").await.unwrap().is_some());
+        assert_eq!(effective(pool, "session", "push").await.unwrap(), None);
+        assert_eq!(effective(pool, "child", "browser").await.unwrap(), None);
+        manage(st, "home", "POST", remove, None, root.clone()).await.unwrap();
+        assert_eq!(effective(pool, "session", "any").await.unwrap(), None);
+
+        for scopes in [json!("all"), json!(["projects"])] {
+            let body = json!({"session_id":"session","scopes":scopes,"expires_at":now_ms()+60000});
+            let id = manage(st, "home", "POST", add, None, body).await.unwrap()["id"].as_i64().unwrap();
+            for (target, other, edit) in [("session", "child", &root), ("child", "session", &child)] {
+                assert_eq!(effective(pool, target, "browser").await.unwrap(), None);
+                manage(st, "home", "POST", add, None, edit.clone()).await.unwrap();
+                assert_eq!(effective(pool, target, "browser").await.unwrap(), Some(id));
+                assert_eq!(effective(pool, other, "browser").await.unwrap(), None);
+                assert_eq!(effective(pool, target, "projects").await.unwrap(), Some(id));
+                assert_eq!(effective(pool, target, "push").await.unwrap().is_some(), scopes == "all");
+                manage(st, "home", "POST", remove, None, edit.clone()).await.unwrap();
+                assert_eq!(effective(pool, target, "browser").await.unwrap(), None);
+                assert_eq!(effective(pool, target, "projects").await.unwrap(), Some(id));
+                assert_eq!(effective(pool, other, "projects").await.unwrap(), Some(id));
+            }
+            manage(st, "home", "POST", add, None, child.clone()).await.unwrap();
+            sqlx::query("UPDATE authority_grants SET expires_at=1 WHERE id=?").bind(id).execute(pool).await.unwrap();
+            assert_eq!(effective(pool, "child", "any").await.unwrap(), None);
+        }
         head.shutdown().await.unwrap();
     }
 

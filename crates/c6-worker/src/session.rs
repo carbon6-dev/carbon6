@@ -28,6 +28,7 @@ use crate::link::HeadLink;
 /// Cheap to clone: a session's actor holds one to start its subagents.
 #[derive(Clone)]
 pub struct SessionManager {
+    pub(crate) browser_bridge: Option<(Arc<crate::browser_bridge::Bridge>, String)>,
     journal: Arc<Journal>,
     pub(crate) link: Arc<HeadLink>,
     pub(crate) worktrees: PathBuf,
@@ -900,6 +901,7 @@ impl SessionManager {
             link,
             worktrees,
             role_guard: crate::role_guard::Manager::open(&state_dir),
+            browser_bridge: None,
             state_dir,
             actors: Arc::default(),
             loads: Arc::default(),
@@ -5014,6 +5016,9 @@ impl Actor {
             }
             self.running_flag.store(false, std::sync::atomic::Ordering::SeqCst);
             if rx.is_closed() || !recoverable {
+                if let Some((bridge, _)) = &self.manager.browser_bridge {
+                    bridge.release(&self.writer.session_id);
+                }
                 return;
             }
             #[cfg(test)]
@@ -5375,7 +5380,7 @@ impl Actor {
                     return;
                 }
                 if !self.spec.incognito && self.claude.as_ref().is_some_and(|p| p.trim_quiet()) {
-                    *running = Some(self.start_claude_maintenance());
+                    *running = Some(self.start_claude_maintenance().await);
                     maintenance_running = true;
                     self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -5531,7 +5536,7 @@ impl Actor {
                     }
                     self.inbox.lock().unwrap().finish_switch(&command_id);
                 }
-                *running = Some(self.start_turn());
+                *running = Some(self.start_turn().await);
                 self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let held_background = background_liveness_counts(&self.session_tools.background.list()).0 > 0;
@@ -6528,7 +6533,7 @@ impl Actor {
                                     // The external CLI has already started native
                                     // work; this attaches a recorder, not a dispatch.
                                     self.launch_pressure.advise(&self.writer).await;
-                                    *running = Some(self.start_turn());
+                                    *running = Some(self.start_turn().await);
                                     self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                                 }
                                 Ok(false) => {
@@ -6536,7 +6541,7 @@ impl Actor {
                                         // Draining the last trailing result or native-task
                                         // update can make a deferred trim eligible. This
                                         // owns the supervised slot, not a model turn.
-                                        *running = Some(self.start_claude_maintenance());
+                                        *running = Some(self.start_claude_maintenance().await);
                                         maintenance_running = true;
                                         self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                                     }
@@ -8280,7 +8285,7 @@ impl Actor {
         }
         let bin = crate::claude_code::find_claude().ok_or_else(|| anyhow::anyhow!("Claude Code is not installed on this worker"))?;
         let model = self.spec.model.as_ref().cloned().unwrap_or_default();
-        let tools = self.claude_code_subagent_tools();
+        let tools = self.claude_code_subagent_tools().await;
         let core = claude_code_core(&self.spec);
         let names = tools
             .iter()
@@ -8442,7 +8447,7 @@ impl Actor {
             crate::claude_code::confirm_stopped(&self.journal, &self.writer.session_id, std::time::Duration::ZERO).await?;
             return Ok(());
         };
-        let bridge_tools = self.claude_code_subagent_tools();
+        let bridge_tools = self.claude_code_subagent_tools().await;
         let needs_bridge = !bridge_tools.is_empty();
         let registration = match token {
             Some(token) if !bridge_tools.is_empty() => self.manager.bridge().await.map(|b| {
@@ -8784,13 +8789,20 @@ impl Actor {
     /// `TaskStop` for those (none of these without a connection or template
     /// to run on), carbon6's documents (`doc`), and the session-message
     /// tools its tool list allows.
-    fn claude_code_subagent_tools(&self) -> Vec<Arc<dyn Tool>> {
+    fn claude_code_subagent_tools(&self) -> impl std::future::Future<Output = Vec<Arc<dyn Tool>>> + use<> {
         let model = self.spec.model.as_ref().map(|m| m.model.as_str()).unwrap_or_default();
         let labels =
             session_labels(&self.spec.labels, &self.started.repo, &self.started.cwd, &self.started.home, model, &self.started.ssh_target);
         let mut tools = claude_code_subagent_tools(&self.spec, &labels);
         tools.extend(self.tools.iter().cloned());
-        tools
+        let local = self.manager.browser_bridge.clone();
+        let spec = self.spec.clone();
+        let session_id = self.writer.session_id.clone();
+        let session = self.session_tools.clone();
+        async move {
+            crate::browser_tools::extend(&mut tools, local.as_ref(), &spec, &session_id, &session, true).await;
+            tools
+        }
     }
 
     /// What a Claude Code session is told about carbon6's tools it gets,
@@ -8807,7 +8819,7 @@ impl Actor {
     /// Quiet maintenance owns the same supervised slot as a turn, so cleanup
     /// can wait without blocking the mailbox or allowing adoption/rewind over
     /// its process group. It never takes input or changes the turn counter.
-    fn start_claude_maintenance(&mut self) -> (TurnTask, CancellationToken) {
+    async fn start_claude_maintenance(&mut self) -> (TurnTask, CancellationToken) {
         let conv = self.conv.take().expect("no turn is running");
         let process = self.claude.take().expect("an idle Claude Code process");
         let cancel = CancellationToken::new();
@@ -8815,7 +8827,7 @@ impl Actor {
         let writer = self.writer.clone();
         let manager = self.manager.clone();
         let session_tools = self.session_tools.clone();
-        let bridge_tools = self.claude_code_subagent_tools();
+        let bridge_tools = self.claude_code_subagent_tools().await;
         let bridge_core = claude_code_core(&self.spec);
         let mut launch = process.launch().clone();
         launch.effort = self.spec.model.as_ref().and_then(|m| (!m.effort.is_empty()).then(|| m.effort.clone()));
@@ -8897,7 +8909,7 @@ impl Actor {
         (task, cancel)
     }
 
-    fn start_turn(&mut self) -> (TurnTask, CancellationToken) {
+    async fn start_turn(&mut self) -> (TurnTask, CancellationToken) {
         self.writer.set_activity(c6_proto::SessionActivityKind::Unspecified);
         self.turns += 1;
         let turn = self.turns;
@@ -8961,7 +8973,7 @@ impl Actor {
         // Claude Code's own tools it keeps (none of its others).
         let claude_native = claude_code_native(&self.spec);
         // carbon6's subagents, offered to Claude Code over MCP.
-        let bridge_tools = if claude_code { self.claude_code_subagent_tools() } else { Vec::new() };
+        let bridge_tools = if claude_code { self.claude_code_subagent_tools().await } else { Vec::new() };
         let bridge_core = claude_code_core(&self.spec);
         let bridge_prompt = claude_code.then(|| self.claude_code_system_prompt(&bridge_tools));
         // What the process was started with: other tools, or others up
@@ -9891,7 +9903,9 @@ async fn run_session_turn(
         return Ok(());
     }
     let mut pending = || inbox.lock().unwrap().drain();
-    let visible = delegation_tools_for_turn(&sub.spec, tools);
+    let mut visible = delegation_tools_for_turn(&sub.spec, tools);
+    // Never put a browser handle bound to this session in the inherited tool set.
+    crate::browser_tools::extend(&mut visible, sub.manager.browser_bridge.as_ref(), &sub.spec, &sub.session_id, session_tools, false).await;
     session_tools.set_subagents(Some(Arc::new(crate::subagent::Runner::new(sub, tools))));
     let result = run_turn(turn, cfg, client.as_ref(), &visible, session_tools, sink, conv, &mut pending, cancel).await;
     session_tools.set_subagents(None);
@@ -10354,7 +10368,7 @@ fn builtin_tools(
     }
     // A browser, where this machine has one (it runs here, also for SSH
     // sessions).
-    if let Some(chrome) = chrome {
+    if let Some(chrome) = chrome.filter(|_| !spec.incognito) {
         tools.push(Arc::new(c6_tools::browser::BrowserTool::new(profile == ToolProfile::Claude, chrome)));
     }
     // Named agents (from the head's settings) become Task's subagent types,
@@ -10422,7 +10436,7 @@ pub const CLAUDE_CODE_CORE_TOOLS: &[&str] =
 /// The tools chosen for the session's Claude Code: `None` for every one the
 /// session has (automatic), else those named (from an older head that
 /// sends no choice: the defaults).
-fn claude_code_choice(spec: &CreateSession) -> Option<Vec<String>> {
+pub(crate) fn claude_code_choice(spec: &CreateSession) -> Option<Vec<String>> {
     match &spec.claude_code {
         Some(c) if c.automatic => None,
         Some(c) => Some(c.tools.clone()),
@@ -10542,6 +10556,9 @@ pub fn claude_code_tool_names() -> Vec<(String, String)> {
         out.push((s.name, first(&s.description)));
     }
     // The defaults first, in their order.
+    for &name in crate::browser_tools::METHODS {
+        out.push((name.to_owned(), first(&c6_api::prompts::fill(c6_api::prompts::BROWSER_BRIDGE, &[("tool", name)]))));
+    }
     out.sort_by_key(|(n, _)| CLAUDE_CODE_DEFAULT_TOOLS.iter().position(|d| d == n).unwrap_or(usize::MAX));
     out
 }
@@ -11196,6 +11213,9 @@ impl c6_tools::HeadCaller for SessionHead {
         let caller = if matches!(
             method,
             "session.batches"
+                | "session.browser.begin"
+                | "session.browser.finish"
+                | "session.browser.policy"
                 | "session.template_start"
                 | "session.decision"
                 | "session.decision_withdraw"

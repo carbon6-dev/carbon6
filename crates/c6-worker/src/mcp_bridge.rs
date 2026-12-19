@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use c6_proto::{content_block, session_event};
 use c6_tools::{SessionTools, Tool, ToolCtx};
 use serde_json::{Value, json};
@@ -231,7 +232,11 @@ async fn handle(
                             tool.call(&ctx, input).await
                         }
                     };
-                    rpc_result(id, json!({"content": [{"type": "text", "text": out.content}], "isError": out.is_error}))
+                    let mut content = vec![json!({"type": "text", "text": out.content})];
+                    for (mime, bytes) in out.images {
+                        content.push(json!({"type":"image", "mimeType":mime, "data":STANDARD.encode(bytes)}));
+                    }
+                    rpc_result(id, json!({"content":content, "isError": out.is_error}))
                 }
             }
         }
@@ -282,6 +287,81 @@ async fn call_id_for(entry: &Entry, tool: &str, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BrowserHead;
+
+    #[async_trait::async_trait]
+    impl c6_tools::HeadCaller for BrowserHead {
+        async fn call(&self, method: &str, _: Value) -> Result<Value, String> {
+            assert_eq!(method, "session.browser.policy");
+            Ok(json!({"policy":{"deny":[],"readOnly":[],"eval":false}}))
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_browser_mcp_is_local_to_the_connected_worker() {
+        use tokio::io::AsyncWriteExt;
+        c6_llm::install_crypto_provider();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let local = (crate::browser_bridge::Bridge::start(dir.path()), "desktop".to_owned());
+        let other_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let other = (crate::browser_bridge::Bridge::start(other_dir.path()), "other".to_owned());
+        let mut connected = local.0.subscribe();
+        let mut peer = tokio::net::UnixStream::connect(dir.path().join("browser-bridge/worker.sock")).await.unwrap();
+        let hello = br#"{"profile":"local","version":"136"}"#;
+        peer.write_u32_le(hello.len() as u32).await.unwrap();
+        peer.write_all(hello).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), connected.changed()).await.unwrap().unwrap();
+        let bridge = Bridge::start().await.unwrap();
+        let session = Arc::new(SessionTools::new(dir.path().to_owned()));
+        session.set_head(Some(Arc::new(BrowserHead)));
+        let client = reqwest::Client::new();
+        for (worker, incognito, expected) in [(&local, false, true), (&other, false, false), (&local, true, false)] {
+            let spec = c6_proto::CreateSession {
+                claude_code: Some(c6_proto::ClaudeCodeToolChoice { automatic: true, ..Default::default() }),
+                incognito,
+                ..Default::default()
+            };
+            let mut tools = Vec::new();
+            crate::browser_tools::extend(&mut tools, Some(worker), &spec, "s", &session, true).await;
+            let registration = bridge.register(Entry {
+                session_id: "s".into(),
+                session: session.clone(),
+                tools,
+                cancel: Default::default(),
+                journal: Arc::new(MemoryCalls(vec![])),
+                matched: Default::default(),
+                policies: None,
+                instructions: String::new(),
+                core: vec![],
+            });
+            let list: Value = client
+                .post(&registration.url)
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let offered = list["result"]["tools"].as_array().unwrap();
+            assert_eq!(offered.iter().any(|t| t["name"] == "browser_tabs"), expected);
+            assert!(!offered.iter().any(|t| t["name"] == "browser_eval"));
+            if !expected {
+                let refused: Value = client
+                    .post(&registration.url)
+                    .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"browser_tabs","arguments":{"action":"list"}}}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(refused["error"]["code"], -32602);
+            }
+        }
+    }
 
     struct MemoryHead {
         state: Arc<c6_head::HeadState>,

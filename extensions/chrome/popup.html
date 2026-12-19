@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>carbon6 Browser Bridge</title>
+<style>
+  body { width: 320px; margin: 16px; font: 14px system-ui; overflow-wrap: anywhere; }
+  select, button { width: 100%; margin: 4px 0; padding: 8px; }
+  #toggle { background: #a52319; border: none; color: white; }
+  #error { color: #a52319; }
+</style>
+<strong>carbon6 Browser Bridge</strong>
+<p id="status"></p>
+<button id="toggle">Stop all control</button>
+<p>Leased tabs</p>
+<ul id="leases"></ul>
+<label>Worker / session<select id="sessions"></select></label>
+<button id="give" disabled>Give this tab to session</button>
+<small>This allows reading and controlling the tab across navigations until released.</small>
+<p id="error" role="alert"></p>
+<script type="module" src="popup.mjs"></script>

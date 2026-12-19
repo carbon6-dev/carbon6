@@ -160,6 +160,9 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         // A side chat or subagent works for its parent's conversation.
         let target = session.parent_id.clone().unwrap_or(session_id);
         return match what {
+            "browser.begin" | "browser.policy" | "browser.finish" => {
+                crate::authority::browser_call(&st.store.pool, &session, what, &params).await
+            }
             "principles_in_scope" | "principle_receipt" => crate::principles::policy::session_call(st, &session, what, &params).await,
             "self_check" | "principle_review_baseline" => {
                 Box::pin(crate::principles::review::session_call(st, &session, what, &params)).await

@@ -180,6 +180,11 @@ async fn attach_once(
     let offers_kits = worker.runs_kit_jobs();
     let kits = offers_kits && c6_tools::kits::runtime().await.is_some();
     let mut capabilities = crate::capabilities(worker, crate::claude_code::find_claude().is_some(), kits);
+    let mut browser = worker.sessions.browser_bridge.as_ref().map(|(bridge, _)| {
+        let changes = bridge.subscribe();
+        capabilities.extend(bridge.capabilities());
+        changes
+    });
     if cfg!(target_os = "linux") {
         for (bin, arg, capability) in [("bwrap", "--version", "bubblewrap"), ("socat", "-V", "socat")] {
             if crate::claude_code::runnable(bin.as_ref(), arg).await {
@@ -327,6 +332,12 @@ async fn attach_once(
 
     loop {
         let (msg, data) = tokio::select! {
+            _ = async {
+                match &mut browser {
+                    Some(changes) => { let _ = changes.changed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => return Ended::Retry(anyhow::anyhow!("browser connection changed: refresh capabilities")),
             _ = shutdown.cancelled() => return Ended::Shutdown,
             _ = tokio::time::sleep_until(deadline) => return Ended::Retry(anyhow::anyhow!("head unresponsive")),
             _ = look_for_kits.tick(), if offers_kits && !kits => {

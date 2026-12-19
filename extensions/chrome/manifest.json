@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "carbon6 Browser Bridge",
+  "version": "1.0.0",
+  "minimum_chrome_version": "120",
+  "incognito": "not_allowed",
+  "permissions": ["nativeMessaging", "tabs", "tabGroups", "debugger", "scripting", "storage", "alarms"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {"service_worker": "background.mjs", "type": "module"},
+  "action": {"default_popup": "popup.html", "default_title": "carbon6 Browser Bridge"}
+}

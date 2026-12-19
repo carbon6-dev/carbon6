@@ -6366,6 +6366,28 @@ pub struct SuggestionSeen {
     pub accepted: bool,
 }
 
+/// Hostname globs for delegated access to the user's browser, per realm.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrowserPolicy {
+    pub deny: Vec<String>,
+    pub read_only: Vec<String>,
+    pub eval: bool,
+}
+
+impl Default for BrowserPolicy {
+    fn default() -> Self {
+        Self {
+            deny: ["*bank*", "*creditunion*", "*password*", "*bitwarden*", "*lastpass*", "*dashlane*", "*vault*", "*admin*"]
+                .map(String::from)
+                .into(),
+            read_only: vec![],
+            eval: false,
+        }
+    }
+}
+
 /// Whether sessions suggest your next message (`/api/v1/settings/suggestions`, per realm)
 /// and name themselves after their first turn, and what new sessions start
 /// with: the catch-up card and finished turns folded (each session then has
