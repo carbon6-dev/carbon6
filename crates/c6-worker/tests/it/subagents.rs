@@ -618,7 +618,9 @@ async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
     let (worker, stop) = run_worker(state.path()).await;
     env.http
         .put(format!("{}/settings/subagent-limits", env.api))
-        .json(&json!({"max_depth": 2, "max_running": 1}))
+        // Exercise all 70 admissions without paying the production notice
+        // collection window on every round. Keep real, nonzero batching.
+        .json(&json!({"max_depth": 2, "max_running": 1, "notice_quiet_seconds": 1, "notice_max_wait_seconds": 1}))
         .send()
         .await
         .unwrap()
@@ -667,7 +669,7 @@ async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
             .unwrap()
             .error_for_status()
             .unwrap();
-        let waiter = eventually("continuation issued and parent idle", async || {
+        let waiter = eventually(&format!("continuation {i} issued and parent idle"), async || {
             let events = worker.journal.events_after(&id, after, u32::MAX).await.unwrap();
             events.iter().find(|e| matches!(e.kind, Some(Kind::TurnEnded(_))))?;
             let bg = events.iter().find_map(|e| match &e.kind {
@@ -679,12 +681,20 @@ async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
         .await;
         assert_eq!(worker.sessions.subagent_slots_in_use(&id), 1);
         gate.notify_one();
-        eventually("continuation finished with its own text while the shell still runs", async || {
+        eventually(&format!("continuation {i} finished with its own text while the shell still runs"), async || {
             let events = worker.journal.events_after(&id, after, u32::MAX).await.unwrap();
             let notice = events.iter().find(
                 |e| matches!(&e.kind, Some(Kind::User(u)) if u.command_id == format!("task:{waiter}:finished") && u.text.contains(&answer)),
             )?;
             events.iter().any(|e| e.seq > notice.seq && matches!(e.kind, Some(Kind::TurnEnded(_)))).then_some(())
+        })
+        .await;
+        // The parent may consume the durable report before the detached
+        // runner drops its admission permit. Observe both hand-offs rather
+        // than racing that final scheduling step under load.
+        eventually(&format!("continuation {i} releases its slot while the shell still runs"), async || {
+            (worker.sessions.subagent_slots_in_use(&id) == 0 && worker.sessions.task_state(&child, &waiter)["status"] == "waiting")
+                .then_some(())
         })
         .await;
         assert_eq!(worker.sessions.subagent_slots_in_use(&id), 0);

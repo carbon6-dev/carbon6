@@ -71,6 +71,9 @@ async fn realm_pages_stay_in_their_realm() {
     seed(M::POST, "realms", json!({"id": "lab"})).await;
     let conn: Connection =
         serde_json::from_value(seed(M::POST, "connections", json!({"name": "m", "base_url": mock.base_url()})).await).unwrap();
+    // Seed before the session exists: a later memory change legitimately
+    // queues a non-waking notice, which would add another attention item.
+    seed(M::POST, "memories", json!({"text": format!("{MARK} note")})).await;
     mock.push(Reply::Text("Done.".into()));
     let s: Session = serde_json::from_value(
         seed(
@@ -87,7 +90,6 @@ async fn realm_pages_stay_in_their_realm() {
     })
     .await;
     let decision = seed(M::POST, "decisions", json!({"title": format!("{MARK} decision")})).await;
-    seed(M::POST, "memories", json!({"text": format!("{MARK} note")})).await;
     seed(M::POST, "series", json!({"name": MARK})).await;
     seed(M::PUT, "settings/secrets/HOMEMARK_KEY", json!({"value": "v", "description": MARK})).await;
     seed(M::PUT, "settings/skills?realm=home", json!([{"name": MARK, "description": MARK, "body": "x"}])).await;
@@ -245,11 +247,18 @@ async fn realm_pages_stay_in_their_realm() {
     let waiting = |id: &str| elsewhere.iter().find(|r| r["id"] == id).map(|r| r["waiting"].as_u64().unwrap());
     let decisions: Vec<(String, String)> =
         sqlx::query_as("SELECT realm,title FROM decisions WHERE state='open'").fetch_all(&db).await.unwrap();
-    let notices: Vec<(String,)> = sqlx::query_as("SELECT realm FROM session_notice_attention").fetch_all(&db).await.unwrap();
+    let notices: Vec<(String, String, i64, Option<i64>)> =
+        sqlx::query_as("SELECT a.realm,a.id,a.lost,s.notice_waiting_at FROM session_notice_attention a JOIN sessions s ON s.id=a.id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    let holds: Vec<(String, String, bool)> =
+        sqlx::query_as("SELECT command_id,session_id,needs_you FROM notice_holds WHERE consumed=0").fetch_all(&db).await.unwrap();
+    let losses: Vec<(String, String)> = sqlx::query_as("SELECT session_id,cause FROM active_liveness_losses").fetch_all(&db).await.unwrap();
     assert_eq!(
         (waiting("home"), waiting("lab"), waiting("root")),
         (Some(1), Some(0), Some(1)),
-        "{elsewhere:?}; decisions={decisions:?}; notices={notices:?}"
+        "{elsewhere:?}; decisions={decisions:?}; notices={notices:?}; holds={holds:?}; losses={losses:?}"
     );
     assert!(!serde_json::to_string(&elsewhere).unwrap().contains(MARK));
     let at: Value = send(M::GET, format!("locate/sessions/{}", s.id), Some("lab"), None).await.unwrap().json().await.unwrap();

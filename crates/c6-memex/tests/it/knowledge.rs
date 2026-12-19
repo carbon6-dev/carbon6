@@ -7,8 +7,8 @@
 
 use c6_api::{Connection, Decision, Fact, Session, SessionDetail, SessionStatus};
 use c6_head::HeadConfig;
-use c6_testkit::eventually;
 use c6_testkit::{MockLlm, Reply};
+use c6_testkit::{eventually, eventually_or};
 use c6_worker::{ConnState, Identity, Worker, conn, enroll};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -74,11 +74,16 @@ async fn knowledge_and_action_items() {
     };
     let idle = |id: String| {
         let (http, api) = (http.clone(), api.clone());
+        let mock = &mock;
         async move {
-            eventually("the turn's end", async || {
-                let d: SessionDetail = http.get(format!("{api}/sessions/{id}")).send().await.ok()?.json().await.ok()?;
-                (d.session.status == SessionStatus::Idle && turn_ended(&http, &api, &d.session.id).await).then_some(())
-            })
+            eventually_or(
+                "the turn's end",
+                async || {
+                    let d: SessionDetail = http.get(format!("{api}/sessions/{id}")).send().await.ok()?.json().await.ok()?;
+                    (d.session.status == SessionStatus::Idle && turn_ended(&http, &api, &d.session.id).await).then_some(())
+                },
+                || mock.log(),
+            )
             .await
         }
     };
@@ -216,14 +221,15 @@ async fn knowledge_and_action_items() {
     stop.cancel();
 }
 
-/// The session's last event ends a turn (a new session is idle for a moment
-/// before its first turn starts).
+/// The latest turn boundary is terminal (a new session is idle briefly
+/// before its first turn). Non-waking memory updates may follow TurnEnded;
+/// they do not reopen it or need another model response.
 async fn turn_ended(http: &reqwest::Client, api: &str, id: &str) -> bool {
     let ev: Vec<serde_json::Value> = match http.get(format!("{api}/sessions/{id}/events?after=0")).send().await {
         Ok(r) => r.json().await.unwrap_or_default(),
         Err(_) => return false,
     };
-    ev.last().is_some_and(|e| e["type"] == "turn_ended")
+    ev.iter().rev().find(|e| matches!(e["type"].as_str(), Some("turn_started" | "turn_ended"))).is_some_and(|e| e["type"] == "turn_ended")
 }
 
 #[tokio::test]
