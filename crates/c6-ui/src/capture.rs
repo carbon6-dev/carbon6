@@ -182,13 +182,13 @@ pub fn UpNext(session: String, running: Signal<bool>) -> impl IntoView {
 }
 
 /// Where a task card would run: what must match to start cards together.
-fn card_place(d: &Decision) -> (String, String, String, String) {
+pub(super) fn card_place(d: &Decision) -> (String, String, String, String) {
     let s = |k: &str| d.context[k].as_str().unwrap_or("").to_owned();
     (d.realm.clone(), s("worker"), s("cwd"), s("ssh"))
 }
 
 /// The folder a card runs in, briefly.
-fn card_where(d: &Decision) -> String {
+pub(super) fn card_where(d: &Decision) -> String {
     let cwd = d.context["cwd"].as_str().unwrap_or("");
     cwd.trim_end_matches('/').rsplit('/').next().unwrap_or(cwd).to_owned()
 }
@@ -215,94 +215,6 @@ fn dialog(label: &'static str, close: Callback<()>, body: impl Fn() -> AnyView +
                 </div>
             </div>
         </leptos::portal::Portal>
-    }
-}
-
-/// "Start together…" over a group of task cards (a session's Suggested
-/// tasks, or Decisions'): pick some, then one session does them, or the
-/// session that proposed them all does (docs/batch-starts.md §2).
-#[component]
-pub fn CardsTogether(#[prop(into)] cards: Signal<Vec<Decision>>, refresh: Callback<()>) -> impl IntoView {
-    let shown = RwSignal::new(false);
-    let picked = RwSignal::new(Vec::<i64>::new());
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let (ws, col) = (use_workspace(), StoredValue::new(use_column()));
-    let close = Callback::new(move |()| {
-        shown.set(false);
-        picked.set(Vec::new());
-        error.set(None);
-    });
-    let chosen = move || cards.with(|cs| cs.iter().filter(|d| picked.with(|p| p.contains(&d.id))).cloned().collect::<Vec<_>>());
-    let go = move |how: &'static str| {
-        let ids = picked.get_untracked();
-        busy.set(true);
-        spawn_local(async move {
-            match api::task_batch(ids, how).await {
-                Ok(session) => {
-                    close.run(());
-                    refresh.run(());
-                    if let Some(id) = session {
-                        match col.get_value() {
-                            Some(c) => c.open(View::session(id), How::Beside),
-                            None => ws.open(None, View::session(id), How::OwnTile),
-                        }
-                    }
-                }
-                Err(e) => error.set(Some(e)),
-            }
-            busy.set(false);
-        });
-    };
-    view! {
-        <Show when=move || cards.with(|c| c.len() >= 2)>
-            <button class="text-xs text-muted hover:underline" title="Pick several to do in one session"
-                on:click=move |_| shown.set(true)>"Start together…"</button>
-        </Show>
-        <Show when=move || shown.get()>
-            {dialog("Start together", close, move || {
-                let all = cards.get();
-                let place = chosen().first().map(card_place);
-                let one_session = {
-                    let c = chosen();
-                    c.len() >= 2 && c.iter().all(|d| d.context["session"] == c[0].context["session"])
-                };
-                let n = picked.with(Vec::len);
-                view! {
-                    <p class="shrink-0 text-sm text-muted">"Pick the tasks one session should do, in this order. Only tasks in the same folder go together."</p>
-                    <ul class="min-h-0 space-y-1 overflow-y-auto">
-                        {all.into_iter().map(|d| {
-                            let id = d.id;
-                            let fits = place.as_ref().is_none_or(|p| *p == card_place(&d));
-                            let why = (!fits).then(|| format!("In {}, not with the others", card_where(&d)));
-                            view! {
-                                <li>
-                                    <label class=if fits { "flex items-center gap-2 rounded px-2 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800" } else { "flex items-center gap-2 rounded px-2 py-1 text-sm opacity-50" } title=why>
-                                        <input type="checkbox" class=crate::components::CHECKBOX disabled=!fits
-                                            prop:checked=move || picked.with(|p| p.contains(&id))
-                                            on:change=move |_| picked.update(|p| if let Some(i) = p.iter().position(|x| *x == id) { p.remove(i); } else if p.len() < MAX_BATCH { p.push(id); }) />
-                                        <span class="min-w-0 flex-1 truncate">{d.title.clone()}</span>
-                                        <span class="shrink-0 text-xs text-muted">{card_where(&d)}</span>
-                                    </label>
-                                </li>
-                            }
-                        }).collect_view()}
-                    </ul>
-                    {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
-                    <div class="flex shrink-0 flex-wrap gap-2">
-                        <button class=format!("{BUTTON} pointer-coarse:min-h-11") disabled=move || busy.get() || n < 2
-                            on:click=move |_| go("start")>{if n >= 2 { format!("Start {n} in one session") } else { "Start in one session".into() }}</button>
-                        {one_session.then(|| view! {
-                            <button class=format!("{BUTTON_QUIET} pointer-coarse:min-h-11") disabled=move || busy.get()
-                                title="The session that proposed them does them, after what it's doing now"
-                                on:click=move |_| go("here")>"Do them here"</button>
-                        })}
-                        <button class=format!("{BUTTON_QUIET} pointer-coarse:min-h-11") on:click=move |_| close.run(())>"Cancel"</button>
-                    </div>
-                }
-                .into_any()
-            })}
-        </Show>
     }
 }
 

@@ -132,9 +132,14 @@ fn Cards(shown: Signal<DecisionResult>, refresh: Callback<()>, #[prop(optional)]
     let discussion_errors = RwSignal::new(std::collections::BTreeMap::<i64, String>::new());
     let overrides = RwSignal::new(ReviewOverrides::new());
     let review_busy = RwSignal::new(false);
+    let tasks = Memo::new(move |_| {
+        shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| !in_session && suggestion(d)).collect::<Vec<_>>()
+    });
     // In order, each group's decisions together under its name.
     let groups = Memo::new(move |_| {
-        card_groups(shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| in_session || !housekeeping(d)))
+        card_groups(
+            shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| !suggestion(d) && (in_session || !housekeeping(d))),
+        )
     });
     let review = Memo::new(move |_| {
         shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| !in_session && housekeeping(d)).collect::<Vec<_>>()
@@ -143,7 +148,7 @@ fn Cards(shown: Signal<DecisionResult>, refresh: Callback<()>, #[prop(optional)]
     let state = Memo::new(move |_| match shown.get() {
         None => 0,
         Some(Err(_)) => 1,
-        Some(Ok(v)) if v.is_empty() => 2,
+        Some(Ok(v)) if v.is_empty() || (in_session && v.iter().all(suggestion)) => 2,
         Some(Ok(_)) => 3,
     });
     // Within a session: only what waits, under its heading.
@@ -158,6 +163,9 @@ fn Cards(shown: Signal<DecisionResult>, refresh: Callback<()>, #[prop(optional)]
                         <h2 class="text-base font-semibold">"Decisions and requests"</h2>
                     </Show>
                     <CardGroups groups refresh in_session discussions discussion_errors />
+                    <Show when=move || !tasks.with(Vec::is_empty)>
+                        <Suggestions tasks refresh />
+                    </Show>
                     <Show when=move || !in_session && shown.with(|r| r.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|ds|
                         ds.iter().any(|d| housekeeping(d) || d.context["stale_reason"].is_string())))>
                         <section aria-label="Review" class="space-y-3 border-t border-zinc-200 pt-4 dark:border-zinc-800">
@@ -232,15 +240,9 @@ fn CardGroups(
                                 let ds = gs.iter().find(|(x, _)| *x == g).map(|(_, ds)| ds.as_slice()).unwrap_or_default();
                                 format!("{g} ({})", ds.len())
                             });
-                            // Task cards can start several together (docs/batch-starts.md).
-                            let g2 = group.0.clone();
-                            let tasks = Signal::derive(move || {
-                                groups.with(|gs| gs.iter().find(|(x, _)| *x == g2).map(|(_, ds)| ds.iter().filter(|d| d.kind == "task").cloned().collect()).unwrap_or_default())
-                            });
                             view! {
                                 <div class="flex items-baseline gap-3">
                                     <h2 class="min-w-0 break-words text-xs font-medium uppercase tracking-wide text-muted">{label}</h2>
-                                    <crate::capture::CardsTogether cards=tasks refresh />
                                 </div>
                             }
                         })}
@@ -556,8 +558,172 @@ pub fn DecisionPage(id: i64) -> impl IntoView {
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionDecisionList {
-    own: Signal<DecisionResult>,
+    pub(crate) own: Signal<DecisionResult>,
+    pub(crate) refresh: Callback<()>,
+}
+
+pub(crate) fn suggestion(d: &Decision) -> bool {
+    d.kind == "task" && matches!(d.state.as_str(), "open" | "snoozed")
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Selection {
+    picked: RwSignal<Vec<i64>>,
+    expanded: RwSignal<Option<i64>>,
+    busy: RwSignal<bool>,
+}
+
+#[component]
+fn SuggestionRow(d: Decision, selection: Selection, children: Children) -> impl IntoView {
+    let Selection { picked, expanded, busy } = selection;
+    let id = d.id;
+    let compact = move || !picked.with(Vec::is_empty);
+    let checked = move || picked.with(|ids| ids.contains(&id));
+    let shown = move || !compact() && expanded.get() == Some(id);
+    let toggle = move || picked.update(|ids| if ids.contains(&id) { ids.retain(|i| *i != id) } else { ids.push(id) });
+    let meta = format!("{} · proposed {}", crate::capture::card_where(&d), ago(now_ms() - d.created_at));
+    let why = crate::markdown::to_html(&d.document);
+    view! {
+        <section id=card_id(id) class=move || format!("flex gap-2 rounded-lg border px-3 py-2 text-xs [overflow-wrap:anywhere] {}", if checked() {"border-sky-300 bg-sky-50 dark:bg-sky-950"} else if shown() {"border-amber-300 bg-amber-50 dark:bg-amber-950"} else {"border-zinc-200 dark:border-zinc-700"})>
+            <input type="checkbox" class="mt-0.5 size-4 shrink-0" aria-label=format!("Tick {}",d.title) disabled=move || busy.get() prop:checked=checked on:change=move |_| toggle() />
+            <div class="min-w-0 flex-1">
+                <button class="flex w-full items-start justify-between gap-1 text-left text-[13px] font-semibold" disabled=move || busy.get() aria-expanded=move || shown().to_string()
+                    on:click=move |_| if compact() {toggle()} else {expanded.update(|e| *e=(*e!=Some(id)).then_some(id))}>
+                    {d.title}{move || (!compact()).then(|| icon(if shown() {Icon::ChevronDown} else {Icon::ChevronRight},Size::S14))}
+                </button>
+                <div hidden=compact class="mt-1 text-zinc-600 dark:text-zinc-300" on:click=crate::mentions::link_clicks() inner_html=why></div>
+                <p class="mt-1 text-muted">{meta}</p>
+                <div hidden=move || !shown()>
+                    {children()}
+                    {d.context["prompt"].as_str().map(|p| view! { <details class="mt-1 text-muted"><summary class="cursor-pointer">"What the new session is told"</summary><crate::components::CopyButton text=p.to_owned() label="Copy task prompt" /><pre class="whitespace-pre-wrap">{p.to_owned()}</pre></details> })}
+                </div>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+pub(crate) fn Suggestions(
+    tasks: Memo<Vec<Decision>>,
     refresh: Callback<()>,
+    #[prop(optional)] waiting: Option<AnyView>,
+    #[prop(optional)] notices: Option<AnyView>,
+    #[prop(optional)] close: Option<Callback<()>>,
+    #[prop(optional)] blockers: Option<Memo<usize>>,
+) -> impl IntoView {
+    use crate::capture::{card_place, card_where};
+    let picked = RwSignal::new(Vec::<i64>::new());
+    let expanded = RwSignal::new(tasks.with_untracked(|ds| ds.first().map(|d| d.id)));
+    let busy = RwSignal::new(false);
+    let selection = Selection { picked, expanded, busy };
+    let discussions = RwSignal::new(Default::default());
+    let discussion_errors = RwSignal::new(Default::default());
+    let error = RwSignal::new(None::<String>);
+    let count = move || tasks.with(Vec::len);
+    let waiting_count = move || blockers.map_or(0, |n| n.get());
+    Effect::new(move |_| {
+        tasks.with(|ds| {
+            picked.update(|ids| ids.retain(|id| ds.iter().any(|d| d.id == *id)));
+            if expanded.get_untracked().is_some_and(|id| !ds.iter().any(|d| d.id == id)) {
+                expanded.set(ds.first().map(|d| d.id));
+            }
+        })
+    });
+    let selected =
+        Memo::new(move |_| tasks.with(|ds| picked.with(|ids| ds.iter().filter(|d| ids.contains(&d.id)).cloned().collect::<Vec<_>>())));
+    let n = move || selected.with(Vec::len);
+    let conflict = Memo::new(move |_| {
+        selected.with(|ds| {
+            let first = ds.first()?;
+            let other = ds.iter().find(|d| card_place(d) != card_place(first))?;
+            Some(format!("One new session can't work in {} and {}. Untick one, or do them here.", card_where(first), card_where(other)))
+        })
+    });
+    let here =
+        move || selected.with(|ds| ds.first().and_then(decision_source).is_some_and(|s| ds.iter().all(|d| decision_source(d) == Some(s))));
+    let ws = use_workspace();
+    let col = use_column();
+    let run = move |action: TaskAction, all: bool| {
+        if busy.get_untracked() {
+            return;
+        }
+        let ds = if all { tasks.get_untracked() } else { selected.get_untracked() };
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            let result = answer_tasks(&ds, action).await;
+            match result {
+                Ok(session) => {
+                    picked.try_set(Vec::new());
+                    if let Some(id) = session {
+                        match col {
+                            Some(c) => ws.open_after(c.tile, c.col, View::session(id)),
+                            None => ws.open(None, View::session(id), How::OwnTile),
+                        }
+                    }
+                }
+                Err(e) => {
+                    error.try_set(Some(e));
+                }
+            }
+            busy.try_set(false);
+            refresh.run(());
+        });
+    };
+    view! {
+        <div class="flex min-h-0 flex-col text-xs" data-suggestions="">
+            <div class="flex shrink-0 items-center gap-2 border-b border-zinc-200 px-3 py-2 dark:border-zinc-700">
+                <b class="flex-1 text-[13px]">{move || if waiting_count()>0 {format!("Waiting for you · {}",waiting_count())} else if count()>0 {format!("Suggested tasks · {}",count())} else {"Notices".into()}}</b>
+                <Show when=move || count()>0>
+                    <button class="text-muted hover:underline pointer-coarse:min-h-11" disabled=move || busy.get() on:click=move |_| if n()>0 {picked.set(Vec::new())} else {run(TaskAction::NotNow,true)}>{move || if n()>0 {"Clear"} else {"Not now for all"}}</button>
+                </Show>
+                {close.map(|close|view!{<button aria-label="Close" class="p-1 pointer-coarse:min-h-11" on:click=move |_|close.run(())>{crate::icons::x()}</button>})}
+            </div>
+            <div class="min-h-0 space-y-2 overflow-y-auto overscroll-contain p-2">
+                {waiting}
+                <Show when=move || waiting_count()>0 && count()>0><b class="block">{move ||format!("Suggested tasks · {}",count())}</b></Show>
+                <For each=move || tasks.get() key=review_key let:d>
+                    <DecisionCard d refresh selection discussions discussion_errors />
+                </For>
+                {notices}
+            </div>
+            {move ||error.get().map(|message|view!{<ErrorBox message />})}
+            <Show when=move || n()>0>
+                <footer class="sticky bottom-0 flex shrink-0 flex-wrap items-center gap-1 border-t bg-white p-2 dark:bg-zinc-900">
+                    <span class="mr-auto text-muted">{move ||format!("{} ticked · in this order",n())}</span>
+                    <button class=BUTTON_QUIET disabled=move ||busy.get() on:click=move |_|run(TaskAction::Save,false)>"Later"</button>
+                    <Show when=here><button class=BUTTON_QUIET disabled=move ||busy.get() on:click=move |_|run(TaskAction::Here,false)>{move ||format!("Do {} here",n())}</button></Show>
+                    <button class=BUTTON disabled=move ||busy.get() || conflict.get().is_some() on:click=move |_|run(TaskAction::Start,false)>{move ||format!("Start {} in one session",n())}</button>
+                    <button class=BUTTON_QUIET aria-label="Not now" disabled=move ||busy.get() on:click=move |_|run(TaskAction::NotNow,false)>{crate::icons::x()}</button>
+                    {move ||conflict.get().map(|text|view!{<p class="basis-full text-amber-700 dark:text-amber-300">{text}</p>})}
+                </footer>
+            </Show>
+        </div>
+    }
+}
+
+async fn answer_tasks(cards: &[Decision], action: TaskAction) -> Result<Option<String>, String> {
+    // The head requires at least two distinct ids for task-batch.
+    if cards.len() > 1 && matches!(action, TaskAction::Start | TaskAction::Here) {
+        return api::task_batch(cards.iter().map(|d| d.id).collect(), if matches!(action, TaskAction::Start) { "start" } else { "here" })
+            .await;
+    }
+    let mut failures = Vec::new();
+    for d in cards {
+        let answer = c6_api::DecisionAnswer {
+            option: Some(action.option().into()),
+            values: Default::default(),
+            note: String::new(),
+            expected_updated_at: Some(d.updated_at),
+            from_review: false,
+        };
+        match api::answer_decision(d.id, answer).await {
+            Ok(d) if matches!(action, TaskAction::Start) => return Ok(d.sessions.last().cloned()),
+            Ok(_) => (),
+            Err(e) => failures.push(format!("{}: {e}", d.title)),
+        }
+    }
+    if failures.is_empty() { Ok(None) } else { Err(failures.join("; ")) }
 }
 
 /// A session's open decisions, answered where you are (Decisions lists
@@ -618,6 +784,7 @@ pub(crate) fn DecisionCard(
     discussion_errors: RwSignal<std::collections::BTreeMap<i64, String>>,
     #[prop(optional)] in_session: bool,
     #[prop(optional)] from_review: bool,
+    #[prop(optional)] selection: Option<Selection>,
 ) -> impl IntoView {
     let ws = use_workspace();
     let col = use_column();
@@ -700,7 +867,7 @@ pub(crate) fn DecisionCard(
     let things: Vec<String> =
         d.context["things"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
     let session = decision_source(&d).map(str::to_owned);
-    let task_session = StoredValue::new(session.clone());
+
     let session_event = d.context["session_event_seq"].as_u64().filter(|seq| *seq > 0);
     let session_status = d.context["source_session_status"].as_str().map(str::to_owned);
     let titled_source = d.context["source_session_title"].as_str().filter(|title| !title.trim().is_empty());
@@ -712,6 +879,33 @@ pub(crate) fn DecisionCard(
         _ if open && d.waiting => "Waiting for this answer",
         _ => "Not currently running",
     });
+    let actions = if task && open {
+        let live = api::live();
+        let task_session = StoredValue::new(session.clone());
+        let proposing =
+            Memo::new(move |_| live.sessions.with(|ss| ss.iter().find(|s| Some(&s.id) == task_session.read_value().as_ref()).cloned()));
+        let session_title = Signal::derive(move || {
+            proposing
+                .get()
+                .map(|s| s.title)
+                .filter(|t| !t.is_empty())
+                .or_else(|| task_session.get_value())
+                .unwrap_or_else(|| "the proposing session".into())
+        });
+        let work_title = Signal::derive(move || proposing.get().and_then(|s| s.work).map(|w| w.title));
+        view! { <TaskActions busy session_title work_title card_title=d.title.clone() realm=d.realm.clone() discussion=(id, expanded, toggle)
+            answer=Callback::new(move |(o, title)| submit(Some(o), title)) /> }.into_any()
+    } else {
+        ().into_any()
+    };
+    if let Some(selection) = selection {
+        return view! { <SuggestionRow d selection>
+            {actions}
+            {move || error.get().map(|message| view! { <ErrorBox message /> })}
+            <CardDiscussion id open busy refresh expanded errors=discussion_errors />
+        </SuggestionRow> }
+        .into_any();
+    }
     let tone = match (d.waiting && open, d.priority.as_str()) {
         (true, _) => "border-sky-300 dark:border-sky-900",
         (_, "high") => "border-amber-300 dark:border-amber-900",
@@ -807,13 +1001,7 @@ pub(crate) fn DecisionCard(
             {(!has_closure && !d.note.is_empty()).then(|| view! { <p class="text-sm text-zinc-600 dark:text-zinc-400">{format!("Note: {}", d.note)}</p> })}
             {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
             {open.then(|| if d.kind == "task" {
-                let live = api::live();
-                let proposing = Memo::new(move |_| live.sessions.with(|ss| ss.iter().find(|s| Some(&s.id) == task_session.read_value().as_ref()).cloned()));
-                let session_title = Signal::derive(move || proposing.get().map(|s| s.title).filter(|t| !t.is_empty())
-                    .or_else(|| task_session.get_value()).unwrap_or_else(|| "the proposing session".into()));
-                let work_title = Signal::derive(move || proposing.get().and_then(|s| s.work).map(|w| w.title));
-                view! { <TaskActions busy session_title work_title card_title=d.title.clone() realm=d.realm.clone() discussion=(id, expanded, toggle)
-                    answer=Callback::new(move |(o, title)| submit(Some(o), title)) /> }.into_any()
+                actions
             } else { view! {
                 {values.get_value().into_iter().map(|(f, v)| {
                     let label = format!("{}{}", if f.label.is_empty() { f.name.clone() } else { f.label.clone() }, if f.required { " *" } else { "" });
@@ -859,7 +1047,7 @@ pub(crate) fn DecisionCard(
             {(!open).then(|| discussion_toggle(id, expanded, toggle))}
             <CardDiscussion id open busy refresh expanded errors=discussion_errors />
         </section>
-    }
+    }.into_any()
 }
 
 fn case_markdown(text: &str) -> impl IntoView + use<> {
@@ -1385,22 +1573,25 @@ fn task_actions(
             .map(|w| format!("A to-do in “{w}”, to start later"))
             .unwrap_or_else(|| "A to-do in the session's work, to start later (new work if it belongs to none)".into())
     };
+    let menu = RwSignal::new(false);
     view! {
-        <div class="flex flex-wrap items-center gap-2">
-            <button class=format!("{BUTTON} pointer-coarse:min-h-11") disabled=move || busy.get()
-                title="A new session does it, with the prompt shown above"
-                on:click=move |_| act(TaskAction::Start)>"Start session"</button>
-            <button class=format!("{BUTTON_QUIET} {TASK_SECONDARY} pointer-coarse:min-h-11") disabled=move || busy.get()
-                title=move || format!("The session that proposed it, {}, does it after what it's doing now", session_title.get())
-                on:click=move |_| act(TaskAction::Here)>"Do it here"</button>
-            <button class=format!("{BUTTON_QUIET} {TASK_SECONDARY} pointer-coarse:min-h-11") disabled=move || busy.get()
-                title=save_title on:click=move |_| act(TaskAction::Save)>"Save for later"</button>
-            <button class=format!("{BUTTON_QUIET} text-muted pointer-coarse:min-h-11") disabled=move || busy.get()
-                title="Put this card away" on:click=move |_| act(TaskAction::NotNow)>"Not now"</button>
-            <button node_ref=trigger class="rounded-md px-1 py-1.5 text-xs text-muted hover:underline disabled:opacity-50 pointer-coarse:min-h-11"
-                disabled=move || busy.get() aria-haspopup="dialog" aria-expanded=move || chooser.get().to_string()
-                on:click=move |_| chooser.set(true)>"Save elsewhere…"</button>
-            {discussion.map(|(id, expanded, toggle)| discussion_toggle(id, expanded, toggle))}
+        <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs" on:keydown=move |ev| if ev.key()=="Escape" && menu.get_untracked() {ev.stop_propagation(); menu.set(false)}>
+            <div class="flex rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
+                <button class="px-2 py-1 pointer-coarse:min-h-11" disabled=move || busy.get() on:click=move |_| act(TaskAction::Start)>"Start"</button>
+                <button class="border-l border-zinc-500 px-2 pointer-coarse:min-h-11" disabled=move || busy.get() aria-label="Start options" aria-expanded=move || menu.get().to_string() on:click=move |_| menu.update(|m| *m=!*m)>"▾"</button>
+            </div>
+            <button class=format!("rounded-md bg-white px-2 py-1 dark:bg-zinc-900 {TASK_SECONDARY} pointer-coarse:min-h-11") disabled=move || busy.get() title=save_title on:click=move |_| act(TaskAction::Save)>"Later"</button>
+            <button node_ref=trigger class="min-w-0 max-w-full truncate text-muted hover:underline pointer-coarse:min-h-11" aria-label="Choose work" disabled=move || busy.get() aria-haspopup="dialog" aria-expanded=move || chooser.get().to_string()
+                on:click=move |_| chooser.set(true)>"→ "<u>{move || work_title.get().unwrap_or_else(|| "new work".into())}</u></button>
+            <span class="flex-1"></span>
+            {discussion.map(|(id, expanded, toggle)| discussion_button(id, expanded, toggle, "Ask"))}
+            <button class="p-1 text-muted pointer-coarse:min-h-11" disabled=move || busy.get() title="Not now" aria-label="Not now" on:click=move |_| act(TaskAction::NotNow)>{crate::icons::x()}</button>
+            <div hidden=move || !menu.get() class="basis-full">
+                <div class="w-fit rounded-lg border bg-white p-1 shadow-lg dark:bg-zinc-900">
+                    <button class=crate::session::MENU_ITEM disabled=move || busy.get() on:click=move |_| {menu.set(false);act(TaskAction::Start)}>"Start — A new session does it now"</button>
+                    <button class=crate::session::MENU_ITEM disabled=move || busy.get() title=move || session_title.get() on:click=move |_| {menu.set(false);act(TaskAction::Here)}>"Do it here — This session, after what it's doing"</button>
+                </div>
+            </div>
         </div>
     }
 }
@@ -1541,7 +1732,7 @@ mod tests {
         for expanded in [false, true] {
             let owner = Owner::new();
             let html = owner.with(|| discussion_toggle(42, Signal::stored(expanded), Callback::new(|()| ())).to_html());
-            assert!(html.contains(">Discuss</button>"));
+            assert!(html.contains(">Ask</button>"));
             assert!(html.contains("text-muted"));
             assert!(html.contains("pointer-coarse:min-h-11"));
             assert!(html.contains("aria-controls=\"decision-discussion-42\""));
@@ -1747,10 +1938,10 @@ mod tests {
                 .to_html()
             })
         });
-        for label in ["Start session", "Do it here", "Save for later", "Not now", "Save elsewhere…", "Discuss"] {
+        for label in ["Start", "Do it here", "Later", "Not now", "Choose work", "Ask"] {
             assert!(html.contains(label), "missing {label}: {html}");
         }
-        assert_eq!(html.matches(">Discuss</button>").count(), 1);
+        assert_eq!(html.matches(">Ask</button>").count(), 1);
         assert!(!html.contains("<form"), "discussion must not turn a task card into an answer form");
     }
 
@@ -1918,31 +2109,14 @@ mod tests {
     #[test]
     fn task_actions_have_one_primary_and_no_general_decision_controls() {
         let html = actions_html(false, Some("Improve C6"));
-        for label in ["Start session", "Do it here", "Save for later", "Not now", "Save elsewhere…"] {
+        for label in ["Start", "Do it here", "Later", "Not now", "Choose work"] {
             assert!(html.contains(label), "missing {label}: {html}");
         }
-        for removed in [
-            "Start it",
-            "Add to this work",
-            "Add as new work",
-            "Work on it",
-            "Tomorrow",
-            "Dismiss",
-            "<input",
-            "<textarea",
-            "▾",
-            "<svg",
-            "absolute",
-            "role=\"menu\"",
-        ] {
+        for removed in ["Start it", "Add to this work", "Add as new work", "Work on it", "Tomorrow", "Dismiss", "<input", "<textarea"] {
             assert!(!html.contains(removed), "unexpected {removed}: {html}");
         }
-        assert_eq!(html.matches(BUTTON).count(), 1);
-        assert_eq!(html.matches(TASK_SECONDARY).count(), 2);
-        assert_eq!(html.matches("<button").count(), 5);
-        assert_eq!(html.matches("pointer-coarse:min-h-11").count(), 5);
-        assert_eq!(html.matches("flex flex-wrap items-center gap-2").count(), 1);
-        assert!(html.contains("The session that proposed it, The proposing session, does it after"));
+        assert!(html.contains("Start options"));
+        assert!(html.contains("A new session does it now"));
         assert!(html.contains("A to-do in “Improve C6”, to start later"));
         assert!(html.contains("aria-haspopup=\"dialog\""));
         assert!(html.contains("aria-expanded=\"false\""));
@@ -1952,7 +2126,7 @@ mod tests {
     #[test]
     fn task_actions_are_disabled_together_while_answering_and_explain_no_work_fallback() {
         let html = actions_html(true, None);
-        assert_eq!(html.matches("<button").count(), 5);
+        assert_eq!(html.matches("<button").count(), 7);
         for button in html.split("<button").skip(1) {
             let opening = button.split('>').next().unwrap();
             assert!(opening.split_whitespace().any(|a| matches!(a, "disabled" | "disabled=\"\"" | "disabled=\"true\"")), "{opening}");

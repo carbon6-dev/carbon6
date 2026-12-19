@@ -51,6 +51,7 @@ pub enum Icon {
     CircleHelp,
     User,
     Users,
+    Lightbulb,
     Plus,
     Square,
     Quote,
@@ -164,6 +165,7 @@ impl Icon {
         Self::CircleHelp,
         Self::User,
         Self::Users,
+        Self::Lightbulb,
         Self::Plus,
         Self::Square,
         Self::Quote,
@@ -277,6 +279,7 @@ impl Icon {
             Self::CircleHelp => "circle-help",
             Self::User => "user",
             Self::Users => "users",
+            Self::Lightbulb => "lightbulb",
             Self::Plus => "plus",
             Self::Square => "square",
             Self::Quote => "quote",
@@ -413,6 +416,7 @@ impl Icon {
             Self::Users => {
                 r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><path d="M16 3.128a4 4 0 0 1 0 7.744" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><circle cx="9" cy="7" r="4" />"#
             }
+            Self::Lightbulb => r#"<path d="M15 14c.2-1 .7-1.7 1.5-2.5a6 6 0 1 0-9 0C8.3 12.3 8.8 13 9 14"/><path d="M9 18h6M10 22h4"/>"#,
             Self::Plus => r#"<path d="M5 12h14" /><path d="M12 5v14" />"#,
             Self::Square => r#"<rect width="18" height="18" x="3" y="3" rx="2" />"#,
             Self::Quote => {
