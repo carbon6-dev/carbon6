@@ -4508,7 +4508,7 @@ fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, 
                 aria-label=move || if label().is_empty() {"Suggested tasks".to_owned()} else {label()}
                 disabled=move ||label().is_empty()
                 class=move ||format!("flex h-7 max-w-full items-center gap-1 rounded-full px-1.5 text-xs font-semibold pointer-coarse:h-9 {}",if blockers.get()>0 {"bg-amber-700 text-white"} else if open.get() {"bg-amber-200 text-amber-950 ring-2 ring-amber-500"} else if n()>0 {"bg-amber-100 text-amber-800 ring-1 ring-inset ring-amber-300"} else {"text-zinc-400"})
-                on:click=move |_|open.update(|v|*v=!*v)>
+                on:click=move |_|open.update(|v|*v = !*v)>
                 {move ||icon(if blockers.get()>0 || (n()==0 && notices.get()>0) {Icon::Bell} else {Icon::Lightbulb},Size::S16)}
                 <span class="truncate">{label}</span>
             </button>

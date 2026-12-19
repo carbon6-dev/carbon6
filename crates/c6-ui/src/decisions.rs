@@ -1572,7 +1572,7 @@ fn task_actions(
         <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs" on:keydown=move |ev| if ev.key()=="Escape" && menu.get_untracked() {ev.stop_propagation(); menu.set(false)}>
             <div class="flex rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
                 <button class="px-2 py-1 pointer-coarse:min-h-11" disabled=move || busy.get() on:click=move |_| act(TaskAction::Start)>"Start"</button>
-                <button class="border-l border-zinc-500 px-2 pointer-coarse:min-h-11" disabled=move || busy.get() aria-label="Start options" aria-expanded=move || menu.get().to_string() on:click=move |_| menu.update(|m| *m=!*m)>{icon(Icon::ChevronDown,Size::S14)}</button>
+                <button class="border-l border-zinc-500 px-2 pointer-coarse:min-h-11" disabled=move || busy.get() aria-label="Start options" aria-expanded=move || menu.get().to_string() on:click=move |_| menu.update(|m| *m = !*m)>{icon(Icon::ChevronDown,Size::S14)}</button>
             </div>
             <button class=format!("rounded-md bg-white px-2 py-1 dark:bg-zinc-900 {TASK_SECONDARY} pointer-coarse:min-h-11") disabled=move || busy.get() title=save_title on:click=move |_| act(TaskAction::Save)>"Later"</button>
             <button node_ref=trigger class="min-w-0 max-w-full truncate text-muted hover:underline pointer-coarse:min-h-11" aria-label="Choose work" disabled=move || busy.get() aria-haspopup="dialog" aria-expanded=move || chooser.get().to_string()
