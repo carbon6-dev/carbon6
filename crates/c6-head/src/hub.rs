@@ -610,6 +610,7 @@ async fn ordered_work(
     let mut redeliver_at = None;
     // Delivery paused on a full outbox.
     let mut waiting_room = false;
+    let mut deferred = None;
     loop {
         // Do not cancel an in-flight mutation on disconnect: it may already
         // have committed and still need to publish its post-commit effects.
@@ -636,7 +637,7 @@ async fn ordered_work(
                 None
             },
             _ = deliver.notified() => None,
-            msg = pending.recv() => match msg {
+            msg = async { match deferred.take() { Some(m) => Some(m), None => pending.recv().await } } => match msg {
                 Some(msg) => Some(msg),
                 None => return Ok(()),
             },
@@ -644,63 +645,118 @@ async fn ordered_work(
         if stop.is_cancelled() {
             return Ok(());
         }
-        match msg {
-            None => {
-                redeliver_at = None;
-                journal_paused = !replay.ready(*journal.borrow_and_update(), tokio::time::Instant::now());
-                if journal_paused {
-                    continue;
-                }
-                let writable = || !journal.borrow().degraded;
-                let result = async {
-                    // Replay only rejected rows; later pending commands may
-                    // already be running or queued on the worker.
-                    while let Some(seq) = replay.oldest() {
-                        let mut cursor = seq - 1;
-                        if !deliver_pending_while(&st, worker_id, &mut cursor, seq, &tx, &capabilities, writable).await? {
-                            return Ok(false);
-                        }
-                        if cursor < seq {
-                            // Journal degraded mid-scan; keep the retry.
-                            return Ok(true);
-                        }
-                        replay.sent(seq);
+        let mut dispatch = async || -> bool {
+            redeliver_at = None;
+            journal_paused = !replay.ready(*journal.borrow_and_update(), tokio::time::Instant::now());
+            if journal_paused {
+                return true;
+            }
+            let writable = || !journal.borrow().degraded;
+            let result = async {
+                // Replay only rejected rows; later pending commands may
+                // already be running or queued on the worker.
+                while let Some(seq) = replay.oldest() {
+                    let mut cursor = seq - 1;
+                    if !deliver_pending_while(&st, worker_id, &mut cursor, seq, &tx, &capabilities, writable).await? {
+                        return Ok(false);
                     }
-                    deliver_pending_while(&st, worker_id, &mut delivered, i64::MAX, &tx, &capabilities, writable).await
-                }
-                .await;
-                waiting_room = tx.stats().data_queued_bytes >= DELIVERY_QUEUE;
-                match result {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(()),
-                    Err(e) => {
-                        warn!(worker = %worker_id, "delivering commands: {e:#}");
-                        if e.is::<CommandDeliveryBusy>() {
-                            // A failed read leaves the cursor on the last
-                            // completed command. No new notification is needed.
-                            redeliver_at = Some(tokio::time::Instant::now() + Duration::from_millis(250));
-                        }
+                    if cursor < seq {
+                        // Journal degraded mid-scan; keep the retry.
+                        return Ok(true);
                     }
+                    replay.sent(seq);
                 }
-                // A newer pulse may have stopped the delivery scan. Do not
-                // consume it here: a quick healthy update must also wake us.
-                if journal.has_changed().unwrap_or(false) {
-                    journal_paused = true;
+                deliver_pending_while(&st, worker_id, &mut delivered, i64::MAX, &tx, &capabilities, writable).await
+            }
+            .await;
+            waiting_room = tx.stats().data_queued_bytes >= DELIVERY_QUEUE;
+            match result {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(e) => {
+                    warn!(worker = %worker_id, "delivering commands: {e:#}");
+                    if e.is::<CommandDeliveryBusy>() {
+                        // A failed read leaves the cursor on the last
+                        // completed command. No new notification is needed.
+                        redeliver_at = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                    }
                 }
             }
-            Some(worker_msg::Msg::Events(batch)) => {
-                let session_id = batch.session_id.clone();
-                #[cfg(test)]
-                {
-                    let gate = INGEST_GATES.lock().unwrap().remove(&worker_id);
-                    if let Some((entered, release)) = gate {
-                        let _ = entered.send(());
-                        let _ = release.await;
-                    }
+            // A newer pulse may have stopped the delivery scan. Do not
+            // consume it here: a quick healthy update must also wake us.
+            if journal.has_changed().unwrap_or(false) {
+                journal_paused = true;
+            }
+            true
+        };
+        match msg {
+            None => {
+                if !dispatch().await {
+                    return Ok(());
                 }
-                // `ingest` propagates errors only before the durable commit;
-                // publication, notifications, and triggers run only afterward.
-                match retry_sqlite_busy(|| ingest_batch(&st, worker_id, &batch)).await {
+            }
+            Some(worker_msg::Msg::Events(mut batch)) => {
+                let session_id = batch.session_id.clone();
+                let ingest = async {
+                    #[cfg(test)]
+                    {
+                        let gate = INGEST_GATES.lock().unwrap().remove(&worker_id);
+                        if let Some((entered, release)) = gate {
+                            let _ = entered.send(());
+                            let _ = release.await;
+                        }
+                    }
+                    // Live uploads may be singletons. Amortize transaction and
+                    // observer costs over adjacent ready messages only. Never
+                    // cross a rejection, ownership change or another session.
+                    let mut bytes = batch.encoded_len();
+                    while batch.events.len() < 1024 && bytes < 1024 * 1024 {
+                        let Ok(next) = pending.try_recv() else { break };
+                        match next {
+                            worker_msg::Msg::Events(more)
+                                if more.session_id == batch.session_id
+                                    && more.ownership_epoch == batch.ownership_epoch
+                                    && more.events.len() + batch.events.len() <= 1024
+                                    && bytes + more.encoded_len() <= 1024 * 1024
+                                    && batch
+                                        .events
+                                        .last()
+                                        .and_then(|e| e.seq.checked_add(1))
+                                        .is_some_and(|seq| more.events.first().is_some_and(|e| e.seq == seq)) =>
+                            {
+                                bytes += more.encoded_len();
+                                batch.events.extend(more.events);
+                            }
+                            other => {
+                                deferred = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    // `ingest` propagates errors only before the durable commit;
+                    // publication, notifications, and triggers run only afterward.
+                    retry_sqlite_busy(|| ingest_batch(&st, worker_id, &batch)).await
+                };
+                // Keep a single delivery cursor and journal fence, but poll
+                // them even while a commit or post-commit hook is blocked.
+                // Never cancel an in-flight ingest on stream closure.
+                tokio::pin!(ingest);
+                let result = loop {
+                    tokio::select! {
+                        result = &mut ingest => break result,
+                        _ = deliver.notified(), if !stop.is_cancelled() => {
+                            // Either side may need a DB connection or writer
+                            // held by the other. Keep polling both to completion.
+                            let delivery = dispatch();
+                            tokio::pin!(delivery);
+                            tokio::select! {
+                                result = &mut ingest => { delivery.await; break result; }
+                                open = &mut delivery => if !open { break ingest.await; },
+                            }
+                        }
+                    }
+                };
+                match result {
                     Ok(Some(seq)) => {
                         let _ = tx.push(Ok(head(head_msg::Msg::Ack(EventAck { session_id, seq, ownership_epoch: batch.ownership_epoch }))));
                     }
@@ -1183,11 +1239,34 @@ mod tests {
         })
         .await;
         writer.rollback().await.unwrap();
+        // Turn state is stale and ingest is still gated. Ordinary input
+        // must reach the wire without waiting for the next event ack.
+        sqlx::query("UPDATE sessions SET status='running' WHERE id='session'").execute(&st.store.pool).await.unwrap();
+        st.store
+            .enqueue_command(&crate::store::NewCommand {
+                id: "while-gated",
+                session_id: "session",
+                worker_id: worker,
+                data: sessions::input_command(
+                    "while-gated",
+                    "session",
+                    c6_proto::UserInput { text: "queued".into(), ..Default::default() },
+                ),
+                text: Some("queued"),
+            })
+            .await
+            .unwrap();
+        st.registry.deliver(worker);
+        let command = c6_testkit::within("delivery before ingest resumes", inbound.message()).await.unwrap().unwrap();
+        assert!(matches!(command.msg, Some(head_msg::Msg::Command(c)) if c.command_id == "while-gated"));
         release.send(()).unwrap();
 
-        for expected in 1..=2 {
+        let mut through = 0;
+        while through < 2 {
             let ack = c6_testkit::within("ack after the writer is released", inbound.message()).await.unwrap().unwrap();
-            assert!(matches!(ack.msg, Some(head_msg::Msg::Ack(EventAck { seq, .. })) if seq == expected));
+            let Some(head_msg::Msg::Ack(ack)) = ack.msg else { panic!("expected cumulative ack") };
+            assert!(ack.seq > through && ack.seq <= 2);
+            through = ack.seq;
         }
         assert!(!INGEST_FAILURES.lock().unwrap().contains_key(&worker));
         // The live feed can also carry queue and other notifications; only
@@ -1203,6 +1282,26 @@ mod tests {
         }
         assert_eq!(published, [1, 2]);
         assert_eq!(st.store.session_positions(worker, &["session".into()]).await.unwrap(), [("session".into(), 2)]);
+        // Same pages as the worker uploader; no per-event ack exchange.
+        for (start, end) in [(3, 1026), (1027, 2002)] {
+            send(worker_msg::Msg::Events(SessionEventBatch {
+                session_id: "session".into(),
+                ownership_epoch: 0,
+                events: (start..=end)
+                    .map(|seq| SessionEvent {
+                        seq,
+                        kind: Some(session_event::Kind::InputDelivered(Default::default())),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }))
+            .await
+            .unwrap();
+        }
+        for expected in [1026, 2002] {
+            let ack = c6_testkit::within("backlog high water", inbound.message()).await.unwrap().unwrap();
+            assert!(matches!(ack.msg, Some(head_msg::Msg::Ack(EventAck {seq,..})) if seq == expected));
+        }
         drop(inbound);
         drop(outbound);
         head.shutdown().await.unwrap();

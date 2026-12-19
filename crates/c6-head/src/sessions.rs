@@ -1970,8 +1970,8 @@ pub(crate) async fn send_input_with(
     } else {
         st.store.enqueue_command(&command).await?;
     }
-    publish_queue(st, session_id).await;
     st.registry.deliver(worker_id);
+    publish_queue(st, session_id).await;
     Ok(api::QueuedInput { command_id: id, text: shown, created_at: now_ms(), rejected: None, with_agent: false })
 }
 
