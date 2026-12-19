@@ -27,6 +27,15 @@ pub const CHUNK: usize = 4 << 20;
 /// when the database's log grows past this meanwhile.
 const MAX_LOG_DURING_BASE: u64 = 1 << 30;
 
+/// Runs disk or CPU work off the async runtime's thread, where it can
+/// (a current-thread runtime, as in tests, has no other thread to move to).
+fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::current().runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 /// How long to wait after a base copy failed partway.
 const BASE_RETRY_MS: i64 = 5 * 60_000;
 
@@ -138,6 +147,9 @@ async fn base_copy(st: &HeadState, d: &BackupDestination, o: &dyn Objects, to: &
             },
         );
     });
+    // The log file keeps its size after a checkpoint that doesn't truncate
+    // it: measure what it grows during the copy, not how big it was.
+    let log_at_start = capture::log_size(st, rel);
     let r = async {
         let path = st.data_dir.join(rel);
         let dbk = db_key(key, rel);
@@ -147,28 +159,33 @@ async fn base_copy(st: &HeadState, d: &BackupDestination, o: &dyn Objects, to: &
         let mut chunks = Vec::new();
         let mut buf = vec![0u8; CHUNK];
         loop {
-            let mut n = 0;
-            while n < CHUNK {
-                let k = f.read(&mut buf[n..])?;
-                if k == 0 {
-                    break;
+            // Reading and sealing a 30 GB file must not hold a runtime
+            // thread that other requests are waiting on.
+            let n = blocking(|| -> std::io::Result<usize> {
+                let mut n = 0;
+                while n < CHUNK {
+                    let k = f.read(&mut buf[n..])?;
+                    if k == 0 {
+                        break;
+                    }
+                    n += k;
                 }
-                n += k;
-            }
+                Ok(n)
+            })?;
             if n == 0 {
                 break;
             }
-            let name = key.name("chunk", &buf[..n]);
+            let name = blocking(|| key.name("chunk", &buf[..n]));
             if !have.contains(&name) && !index.hashes.contains_key(&format!("chunks/{name}")) {
-                let sealed = crypt::seal(to, &buf[..n]);
+                let sealed = blocking(|| crypt::seal(to, &buf[..n]));
                 index.hashes.insert(format!("chunks/{name}"), sha(&sealed));
                 st.backups.sent(&d.name, sealed.len());
                 o.put(&format!("chunks/{name}"), sealed).await?;
             }
             chunks.push(name);
             anyhow::ensure!(
-                capture::log_size(st, rel) < MAX_LOG_DURING_BASE,
-                "its log grew past {} MB during the base copy; trying again later",
+                capture::log_size(st, rel).saturating_sub(log_at_start) < MAX_LOG_DURING_BASE,
+                "its log grew by over {} MB during the base copy; trying again later",
                 MAX_LOG_DURING_BASE >> 20
             );
             if n < CHUNK {

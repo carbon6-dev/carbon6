@@ -402,7 +402,13 @@ impl Store {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(std::time::Duration::from_secs(30))
-            .foreign_keys(true);
+            .foreign_keys(true)
+            // SQLite's default is a 2 MB page cache per connection, far too
+            // small for a database of tens of GB; mapped reads skip a copy.
+            // synchronous stays FULL: workers drop events once the head acks
+            // them, so a commit must survive power loss.
+            .pragma("cache_size", "-65536")
+            .pragma("mmap_size", "1073741824");
         let (pool, report) = c6_core::upgrade::open(path, opts, SqlitePoolOptions::new().max_connections(8), &MIGRATOR, &UPGRADES).await?;
         backfill_notice_holds(&pool).await?;
         reconcile_local_reports(&pool).await?;
@@ -411,6 +417,15 @@ impl Store {
         crate::claims::seed(&pool).await?;
         crate::packages::fix_legacy(&pool).await?;
         Ok((Self { pool, incognito: Default::default(), auth_cache: Default::default(), realm_cache: Default::default() }, report))
+    }
+
+    /// Gathers the statistics the query planner uses, where they are missing
+    /// or stale. Bounded per index, so it stays quick on a large database.
+    pub async fn optimize(&self) -> anyhow::Result<()> {
+        let mut c = self.pool.acquire().await?;
+        sqlx::query("PRAGMA analysis_limit = 1000").execute(&mut *c).await?;
+        sqlx::query("PRAGMA optimize = 0x10002").execute(&mut *c).await?;
+        Ok(())
     }
 
     /// Earlier upgrades of this database, newest first.

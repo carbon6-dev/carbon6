@@ -492,6 +492,33 @@ async fn start_bound(
         });
     }
 
+    // Query planner statistics: at startup, then every few hours.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = st.store.optimize().await {
+                    tracing::warn!("gathering query statistics: {e:#}");
+                }
+                if let Some(m) = st.memex.get()
+                    && let Err(e) = async {
+                        let mut c = m.store.pool.acquire().await?;
+                        sqlx::query("PRAGMA analysis_limit = 1000").execute(&mut *c).await?;
+                        sqlx::query("PRAGMA optimize = 0x10002").execute(&mut *c).await?;
+                        anyhow::Ok(())
+                    }
+                    .await
+                {
+                    tracing::warn!("gathering the memex's query statistics: {e:#}");
+                }
+                tokio::select! {
+                    _ = st.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(6 * 3600)) => {}
+                }
+            }
+        });
+    }
+
     // Build the search index in the background (first start, or new format).
     let st = state.clone();
     tokio::spawn(async move {
