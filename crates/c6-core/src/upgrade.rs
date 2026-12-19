@@ -167,13 +167,13 @@ pub async fn open(
     let from_version = applied.iter().copied().max();
     let backup = backup_path(path, from_version.unwrap_or_default(), to_version);
     std::fs::create_dir_all(backup.parent().unwrap_or(Path::new(".")))?;
-    sqlx::query("VACUUM INTO ?")
-        .bind(backup.to_string_lossy().as_ref())
-        .execute(&pool)
-        .await
-        .with_context(|| format!("backing up {} to {}", path.display(), backup.display()))?;
+    back_up(&pool, path, &backup).await.with_context(|| format!("backing up {} to {}", path.display(), backup.display()))?;
     info!(database = %database, from = ?from_version, to = to_version, backup = %backup.display(), "upgrading");
-    let before = counts(&pool).await?;
+    // Only tables the pending migrations can reach can lose rows; counting
+    // the rest (tens of millions of events) only delays startup.
+    let sql: Vec<&str> = migrator.iter().filter(|m| pending.iter().any(|(v, _)| *v == m.version)).map(|m| m.sql.as_ref()).collect();
+    let reached = reached_tables(&pool, &sql).await?;
+    let before = counts(&pool, &reached).await?;
 
     let outcome = async {
         // One version at a time, each checked right after it is applied
@@ -185,7 +185,7 @@ pub async fn open(
             migrator.run_to(*v, &pool).await.with_context(|| format!("migration {v:04} failed"))?;
             checks.extend(run_checks(&pool, &backup, plan, &[*v]).await?);
         }
-        let after = counts(&pool).await?;
+        let after = counts(&pool, &reached).await?;
         let allowed = |t: &str| plan.allow.iter().any(|a| a.table == t && pending_versions.contains(&a.version));
         let mut tables = Vec::new();
         let mut lost = Vec::new();
@@ -314,7 +314,80 @@ async fn applied_on(path: &Path) -> anyhow::Result<Vec<i64>> {
 
 /// Row counts of the database's own tables (not SQLite's, the migration
 /// log's, the upgrade reports', or full-text indexes' internal tables).
-async fn counts(pool: &SqlitePool) -> anyhow::Result<Vec<(String, i64)>> {
+/// Copies the database to `backup` as it is now. At startup nothing else
+/// writes it, so a checkpoint folds the WAL into the file and a copy of the
+/// file, made while holding the write lock, is the database. That runs at
+/// disk speed; VACUUM INTO rebuilds every table and index, which took over
+/// three minutes for a 30 GB head. If the WAL is still in use, VACUUM INTO
+/// makes the copy instead.
+async fn back_up(pool: &SqlitePool, path: &Path, backup: &Path) -> anyhow::Result<()> {
+    let mut c = pool.acquire().await?;
+    let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&mut *c).await?;
+    if busy == 0 {
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *c).await?;
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let copied = if std::fs::metadata(&wal).map_or(true, |m| m.len() == 0) {
+            // Startup waits on this either way; nothing else runs yet.
+            match std::fs::copy(path, backup) {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!(error = %e, "copying the database failed; vacuuming it into the backup instead");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        sqlx::query("ROLLBACK").execute(&mut *c).await?;
+        if copied {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(backup);
+    }
+    sqlx::query("VACUUM INTO ?").bind(backup.to_string_lossy().as_ref()).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// The tables `sql` names, and those its writes can reach from them:
+/// through triggers on a reached table and foreign keys to one.
+async fn reached_tables(pool: &SqlitePool, sql: &[&str]) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let tables: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'").fetch_all(pool).await?;
+    let triggers: Vec<(String, String)> =
+        sqlx::query_as("SELECT tbl_name, coalesce(sql, '') FROM sqlite_master WHERE type = 'trigger'").fetch_all(pool).await?;
+    let references: Vec<(String, String)> =
+        sqlx::query_as("SELECT m.name, f.\"table\" FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table'")
+            .fetch_all(pool)
+            .await?;
+    let mut reached: std::collections::BTreeSet<String> = tables.iter().filter(|t| sql.iter().any(|s| mentions(s, t))).cloned().collect();
+    loop {
+        let mut more = Vec::new();
+        for (on, body) in &triggers {
+            if reached.iter().any(|t| t.eq_ignore_ascii_case(on)) {
+                more.extend(tables.iter().filter(|t| mentions(body, t)).cloned());
+            }
+        }
+        for (child, parent) in &references {
+            if reached.iter().any(|t| t.eq_ignore_ascii_case(parent)) {
+                more.push(child.clone());
+            }
+        }
+        let before = reached.len();
+        reached.extend(more);
+        if reached.len() == before {
+            return Ok(reached);
+        }
+    }
+}
+
+/// Whether `sql` names `table` as a whole word, ignoring case.
+fn mentions(sql: &str, table: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let (sql, table) = (sql.to_ascii_lowercase(), table.to_ascii_lowercase());
+    sql.match_indices(&table)
+        .any(|(i, m)| !sql[..i].chars().next_back().is_some_and(word) && !sql[i + m.len()..].chars().next().is_some_and(word))
+}
+
+async fn counts(pool: &SqlitePool, only: &std::collections::BTreeSet<String>) -> anyhow::Result<Vec<(String, i64)>> {
     let rows = sqlx::query("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name").fetch_all(pool).await?;
     let virtuals: Vec<String> = rows
         .iter()
@@ -329,7 +402,7 @@ async fn counts(pool: &SqlitePool) -> anyhow::Result<Vec<(String, i64)>> {
             || name == "upgrades"
             || virtuals.contains(&name)
             || virtuals.iter().any(|v| name.starts_with(&format!("{v}_")));
-        if internal {
+        if internal || !only.contains(&name) {
             continue;
         }
         let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM \"{}\"", name.replace('"', "\"\""))))
@@ -670,6 +743,66 @@ mod tests {
         let (pool, report) = open_db(&path, &m, &Plan { checks: &[], allow: &ALLOW }).await.unwrap();
         assert!(report.unwrap().tables.contains(&TableCount { table: "notes".into(), before: 3, after: Some(2) }));
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn counts_follow_triggers_and_foreign_keys_from_what_a_migration_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let schema = (
+            1,
+            "init",
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+             CREATE TABLE tags (note INTEGER REFERENCES notes(id) ON DELETE CASCADE);
+             CREATE TABLE log (text TEXT);
+             CREATE TABLE notes_archive (text TEXT);
+             CREATE TABLE other (id INTEGER);
+             CREATE TRIGGER notes_gone AFTER DELETE ON notes BEGIN DELETE FROM log WHERE text = OLD.text; END;
+             INSERT INTO notes (id, text) VALUES (1, 'a'), (2, 'b');
+             INSERT INTO tags VALUES (1), (2);
+             INSERT INTO log VALUES ('a'), ('b');
+             INSERT INTO notes_archive VALUES ('a');
+             INSERT INTO other VALUES (1);",
+        );
+        let opts = opts(&path).foreign_keys(true);
+        let (pool, _) = open(
+            &path,
+            opts.clone(),
+            SqlitePoolOptions::new().max_connections(2),
+            &migrator(dir.path(), &[schema]).await,
+            &Plan::default(),
+        )
+        .await
+        .unwrap();
+        pool.close().await;
+        static ALLOW: [Allow; 1] = [Allow { version: 2, table: "notes" }];
+        let m = migrator(dir.path(), &[schema, (2, "trim", "DELETE FROM notes WHERE id = 2;")]).await;
+        let e = open(&path, opts.clone(), SqlitePoolOptions::new().max_connections(2), &m, &Plan { checks: &[], allow: &ALLOW })
+            .await
+            .unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("log (2 → 1 rows)") && msg.contains("tags (2 → 1 rows)"), "{msg}");
+
+        let m = migrator(dir.path(), &[schema, (2, "pin", "ALTER TABLE notes ADD COLUMN pinned INTEGER;")]).await;
+        let (pool, report) = open(&path, opts, SqlitePoolOptions::new().max_connections(2), &m, &Plan::default()).await.unwrap();
+        let counted: Vec<String> = report.unwrap().tables.into_iter().map(|t| t.table).collect();
+        assert_eq!(counted, ["log", "notes", "tags"], "a name that only contains another table's is not a mention");
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_backup_holds_what_was_still_in_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = at_v1(dir.path()).await;
+        let wal = opts(&path).journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new().connect_with(wal.clone()).await.unwrap();
+        sqlx::query("PRAGMA wal_autocheckpoint = 0").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO notes (text) VALUES ('d')").execute(&pool).await.unwrap();
+        pool.close().await;
+        let m = migrator(dir.path(), &[V1, (2, "tags", "CREATE TABLE tags (note INTEGER);")]).await;
+        let (pool, report) = open(&path, wal, SqlitePoolOptions::new().max_connections(2), &m, &Plan::default()).await.unwrap();
+        pool.close().await;
+        assert_eq!(notes(Path::new(&report.unwrap().backup.unwrap())).await, vec!["a", "b", "c", "d"]);
     }
 
     #[tokio::test]
