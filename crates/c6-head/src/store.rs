@@ -1867,14 +1867,16 @@ impl Store {
 
     /// The events of the turn that ends at `end_seq`, from its TurnStarted.
     pub async fn turn_events(&self, session_id: &str, end_seq: u64) -> anyhow::Result<Vec<c6_proto::SessionEvent>> {
+        use futures::TryStreamExt;
         use prost::Message;
-        let rows = sqlx::query("SELECT data FROM events WHERE session_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 5000")
+        // Stop SQLite at the boundary instead of materializing thousands
+        // of prior events for every notification/export on the ack path.
+        let mut rows = sqlx::query("SELECT data FROM events WHERE session_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 5000")
             .bind(session_id)
             .bind(end_seq as i64)
-            .fetch_all(&self.pool)
-            .await?;
+            .fetch(&self.pool);
         let mut out = Vec::new();
-        for r in rows {
+        while let Some(r) = rows.try_next().await? {
             let ev = c6_proto::SessionEvent::decode(r.get::<Vec<u8>, _>("data").as_slice())?;
             let start = matches!(ev.kind, Some(c6_proto::session_event::Kind::TurnStarted(_)));
             out.push(ev);
@@ -1889,14 +1891,14 @@ impl Store {
     /// The events since the turn before the one that ends at `end_seq`: the
     /// inputs that turn took (written before its TurnStarted) and the turn.
     pub async fn since_last_turn(&self, session_id: &str, end_seq: u64) -> anyhow::Result<Vec<c6_proto::SessionEvent>> {
+        use futures::TryStreamExt;
         use prost::Message;
-        let rows = sqlx::query("SELECT data FROM events WHERE session_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 5000")
+        let mut rows = sqlx::query("SELECT data FROM events WHERE session_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 5000")
             .bind(session_id)
             .bind(end_seq as i64)
-            .fetch_all(&self.pool)
-            .await?;
+            .fetch(&self.pool);
         let mut out = Vec::new();
-        for r in rows {
+        while let Some(r) = rows.try_next().await? {
             let ev = c6_proto::SessionEvent::decode(r.get::<Vec<u8>, _>("data").as_slice())?;
             if ev.seq < end_seq && matches!(ev.kind, Some(c6_proto::session_event::Kind::TurnEnded(_))) {
                 break;

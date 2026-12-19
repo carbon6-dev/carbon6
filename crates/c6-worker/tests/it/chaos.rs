@@ -109,6 +109,73 @@ impl Env {
 }
 
 #[tokio::test]
+async fn queued_input_follows_worker_turns_while_upload_is_frozen() {
+    use c6_proto::session_event::Kind;
+    let env = Env::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    env.enroll(state.path()).await;
+    let worker = crate::open_worker(state.path()).await;
+    let expire = Arc::new(tokio::sync::Notify::new());
+    worker.overrides.lock().unwrap().stall_upload = Some(expire.clone());
+    let (tx, mut rx) = watch::channel(ConnState::Connecting);
+    let stop = CancellationToken::new();
+    tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));
+    c6_testkit::within("attach", rx.wait_for(|s| matches!(s, ConnState::Attached { .. }))).await.unwrap();
+    env.mock.push(Reply::Text("first done".into()));
+    let gate = env.mock.push_gated(Reply::Text("second done".into()));
+    env.mock.push(Reply::Text("queue drained".into()));
+    let id = env.create(&worker, project.path(), "start").await;
+    let log = async || worker.journal.events_after(&id, 0, 500).await.unwrap();
+    let turns = async || log().await.iter().filter(|e| matches!(e.kind, Some(Kind::TurnEnded(_)))).count();
+    eventually("worker idle without uploading TurnEnded", async || (turns().await == 1).then_some(())).await;
+    let head = &env.head.as_ref().unwrap().state;
+    sqlx::query("UPDATE sessions SET status='running' WHERE id=?").bind(&id).execute(head.store.pool()).await.unwrap();
+    let send = async |text: &str| {
+        let queued: c6_api::QueuedInput = env
+            .http
+            .post(format!("{}/sessions/{id}/messages", env.api))
+            .json(&json!({"text":text}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        queued.command_id
+    };
+    let idle = send("idle input").await;
+    eventually("idle worker takes input before any ack", async || (env.mock.requests().len() == 2).then_some(())).await;
+    let a = send("first queued").await;
+    let b = send("second queued").await;
+    eventually("both inputs in the running actor's inbox", async || {
+        (worker.sessions.inbox_holds(&id, &a) && worker.sessions.inbox_holds(&id, &b)).then_some(())
+    })
+    .await;
+    assert_eq!(turns().await, 1);
+    gate.notify_one();
+    eventually("next turn drains both inputs", async || (turns().await == 3).then_some(())).await;
+    let last = log().await.last().unwrap().seq;
+    assert!(head.store.events_after(&id, 0, 1).await.unwrap().is_empty());
+    expire.notify_one();
+    env.idle_after(&id, last).await;
+    let users: Vec<_> = log()
+        .await
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            Some(Kind::User(u)) => Some(u.command_id),
+            _ => None,
+        })
+        .skip(1)
+        .collect();
+    assert_eq!(users, [idle, a, b]);
+    assert_eq!(env.mock.requests().len(), 3);
+    stop.cancel();
+}
+
+#[tokio::test]
 async fn stalled_upload_with_live_control_reconnects_and_resolves() {
     let env = Env::new().await;
     let state = tempfile::tempdir().unwrap();
