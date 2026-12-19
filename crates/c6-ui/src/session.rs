@@ -4520,7 +4520,8 @@ fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, 
                         <RecoveryBanner recovery session_id=id.get_value() />
                         {move || secrets.get().into_iter().map(|c|view!{<SecretCardView card=c on_dismiss=Callback::new(move |id:String|secrets.update(|ss|ss.retain(|s|s.call_id!=id))) />}).collect_view()}
                     }.into_any();
-                    let other = view! {<Show when=move || notices.get()>0>
+                    let any_notices = move || notices.get() > 0;
+                    let other = view! {<Show when=any_notices>
                         <div class="c6-transcript-notices space-y-2"><b>{move ||format!("Notices · {}",notices.get())}</b>
                             <WaitingNotices events now session_id=id.get_value() snapshot=feed.notices blocked=notice_blocked />
                         </div>

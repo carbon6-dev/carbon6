@@ -661,25 +661,28 @@ pub(crate) fn Suggestions(
             refresh.run(());
         });
     };
+    let has_tasks = move || count() > 0;
+    let both = move || waiting_count() > 0 && count() > 0;
+    let ticked = move || n() > 0;
     view! {
         <div class="flex min-h-0 flex-col text-xs" data-suggestions="">
             <div class="flex shrink-0 items-center gap-2 border-b border-zinc-200 px-3 py-2 dark:border-zinc-700">
                 <b class="flex-1 text-[13px]">{move || if waiting_count()>0 {format!("Waiting for you · {}",waiting_count())} else if count()>0 {format!("Suggested tasks · {}",count())} else {"Notices".into()}}</b>
-                <Show when=move || count()>0>
-                    <button class="text-muted hover:underline pointer-coarse:min-h-11" disabled=move || busy.get() on:click=move |_| if n()>0 {picked.set(Vec::new())} else {run(TaskAction::NotNow,true)}>{move || if n()>0 {"Clear"} else {"Not now for all"}}</button>
+                <Show when=has_tasks>
+                    <button class="text-muted hover:underline pointer-coarse:min-h-11" disabled=move || busy.get() on:click=move |_| { if n() > 0 { picked.set(Vec::new()) } else { run(TaskAction::NotNow, true) } }>{move || if n()>0 {"Clear"} else {"Not now for all"}}</button>
                 </Show>
                 {close.map(|close|view!{<button aria-label="Close" class="p-1 pointer-coarse:min-h-11" on:click=move |_|close.run(())>{crate::icons::x()}</button>})}
             </div>
             <div class="min-h-0 space-y-2 overflow-y-auto overscroll-contain p-2">
                 {waiting}
-                <Show when=move || waiting_count()>0 && count()>0><b class="block">{move ||format!("Suggested tasks · {}",count())}</b></Show>
+                <Show when=both><b class="block">{move ||format!("Suggested tasks · {}",count())}</b></Show>
                 <For each=move || tasks.get() key=review_key let:d>
                     <DecisionCard d refresh selection discussions discussion_errors />
                 </For>
                 {notices}
             </div>
             {move ||error.get().map(|message|view!{<ErrorBox message />})}
-            <Show when=move || n()>0>
+            <Show when=ticked>
                 <footer class="sticky bottom-0 flex shrink-0 flex-wrap items-center gap-1 border-t bg-white p-2 dark:bg-zinc-900">
                     <span class="mr-auto text-muted">{move ||format!("{} ticked · in this order",n())}</span>
                     <button class=BUTTON_QUIET disabled=move ||busy.get() on:click=move |_|run(TaskAction::Save,false)>"Later"</button>
