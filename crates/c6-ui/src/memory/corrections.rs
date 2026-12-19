@@ -59,7 +59,7 @@ pub(crate) fn CorrectionSettings() -> impl IntoView {
                     };
                     view! {
                         <label class="flex items-center gap-2">
-                            <input type="checkbox" prop:checked=enabled disabled=move || busy.get() on:change=toggle />
+                            <input type="checkbox" class=crate::components::CHECKBOX prop:checked=enabled disabled=move || busy.get() on:change=toggle />
                             {label}
                         </label>
                     }

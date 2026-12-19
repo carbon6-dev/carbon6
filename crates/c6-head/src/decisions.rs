@@ -1271,7 +1271,7 @@ async fn act(
                 )));
             }
         }
-        (Some("agentop"), Some(_), Some(_)) => crate::agent_ops::decided(st, d, option).await?,
+        (Some("agentop"), Some(_), Some(_)) => Box::pin(crate::agent_ops::decided(st, d, option)).await?,
         (Some("watch"), Some(_), Some(_)) => crate::watchers::decided(st, d, option).await?,
         (Some("memory"), Some(batch), Some(digest)) => {
             if !matches!(origin, AnswerOrigin::Human) {

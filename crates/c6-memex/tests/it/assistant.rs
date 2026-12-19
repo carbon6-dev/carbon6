@@ -107,13 +107,14 @@ async fn the_assistant_reads_within_its_scope() {
         mock.push(Reply::Text("Done.".into()));
         let s: Session = http
             .post(format!("{api}/assistant"))
-            .json(&json!({"prompt": "what's up with Ana?"}))
+            .json(&json!({"prompt": "what's up with Ana?", "realm": "home"}))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
+        assert_eq!(s.realm, "home", "knowledge belongs to the realm, not the root console");
         eventually("the conversation's calls", async || {
             let es: Vec<Event> = http.get(format!("{api}/sessions/{}/events?after=0", s.id)).send().await.ok()?.json().await.ok()?;
             let outs: Vec<(String, bool)> = es
@@ -140,13 +141,13 @@ async fn the_assistant_reads_within_its_scope() {
     let mut widened = calls.to_vec();
     widened.push(("mail.thread", json!({"account": "import:mbox", "thread_id": "t1", "scope": ["email"]})));
     let r = converse(&widened).await;
-    assert!(r[0].1 && r[0].0.contains("email is outside"), "mail.thread: {:?}", r[0]);
-    assert!(r[1].1 && r[1].0.contains("chat is outside"), "chat.messages: {:?}", r[1]);
+    assert!(r[0].1 && r[0].0.contains("knowledge scope to include email"), "mail.thread: {:?}", r[0]);
+    assert!(r[1].1 && r[1].0.contains("knowledge scope to include chat"), "chat.messages: {:?}", r[1]);
     assert!(!r[2].1 && r[2].0.contains("runs the pilot") && !r[2].0.contains("code is 4417"), "memex.search: {:?}", r[2]);
     assert!(!r[3].1 && r[3].0.contains("the deck") && !r[3].0.contains("pilot code"), "memex.commitments: {:?}", r[3]);
     assert!(!r[4].1, "memex.summarize: {:?}", r[4]);
     assert!(summarized().contains("runs the pilot") && !summarized().contains("code is 4417"), "{}", summarized());
-    assert!(r[5].1 && r[5].0.contains("email is outside"), "a scope it asks for: {:?}", r[5]);
+    assert!(r[5].1 && r[5].0.contains("knowledge scope to include email"), "a scope it asks for: {:?}", r[5]);
 
     // A scope rule lets mail and chat in.
     put("settings/memex_scopes", json!([{"name": "assistant reads mail", "applies_to": ["assistant"], "kinds": ["email", "chat"]}])).await;

@@ -81,7 +81,11 @@ async fn realm_pages_stay_in_their_realm() {
         .await,
     )
     .unwrap();
-    eventually("the session's turn", async || (!mock.requests().is_empty()).then_some(())).await;
+    eventually("the session's completed turn", async || {
+        let events = head.state.store.events_after(&s.id, 0, i64::MAX).await.ok()?;
+        events.iter().any(|e| matches!(e.kind, Some(c6_proto::session_event::Kind::TurnEnded(_)))).then_some(())
+    })
+    .await;
     let decision = seed(M::POST, "decisions", json!({"title": format!("{MARK} decision")})).await;
     seed(M::POST, "memories", json!({"text": format!("{MARK} note")})).await;
     seed(M::POST, "series", json!({"name": MARK})).await;
@@ -239,7 +243,14 @@ async fn realm_pages_stay_in_their_realm() {
     // 5. Other realms: a count each, no more; and an old link finds its realm.
     let elsewhere: Vec<Value> = send(M::GET, "elsewhere".into(), Some("lab"), None).await.unwrap().json().await.unwrap();
     let waiting = |id: &str| elsewhere.iter().find(|r| r["id"] == id).map(|r| r["waiting"].as_u64().unwrap());
-    assert_eq!((waiting("home"), waiting("lab"), waiting("root")), (Some(1), Some(0), Some(1)), "{elsewhere:?}");
+    let decisions: Vec<(String, String)> =
+        sqlx::query_as("SELECT realm,title FROM decisions WHERE state='open'").fetch_all(&db).await.unwrap();
+    let notices: Vec<(String,)> = sqlx::query_as("SELECT realm FROM session_notice_attention").fetch_all(&db).await.unwrap();
+    assert_eq!(
+        (waiting("home"), waiting("lab"), waiting("root")),
+        (Some(1), Some(0), Some(1)),
+        "{elsewhere:?}; decisions={decisions:?}; notices={notices:?}"
+    );
     assert!(!serde_json::to_string(&elsewhere).unwrap().contains(MARK));
     let at: Value = send(M::GET, format!("locate/sessions/{}", s.id), Some("lab"), None).await.unwrap().json().await.unwrap();
     assert_eq!(at["realm"], "home");

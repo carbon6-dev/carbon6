@@ -29,6 +29,9 @@ async function check(browser, origin, engine) {
           setup: async ({ context }) => context.route('**/api/v1/memories**', async route => {
             const request = route.request(), url = new URL(request.url());
             assert.equal(url.origin, origin);
+            if (url.pathname === '/api/v1/memories/proposals' && request.method() === 'GET') {
+              return route.fulfill({ json: [] });
+            }
             if (url.pathname === '/api/v1/memories' && request.method() === 'GET') {
               const archived = url.searchParams.get('archived') === 'true';
               return route.fulfill({ json: Boolean(note.archived_at) === archived ? [note] : [] });

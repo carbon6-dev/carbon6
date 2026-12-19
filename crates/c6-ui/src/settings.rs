@@ -466,13 +466,13 @@ fn BrowserPolicyForm(initial: c6_api::BrowserPolicy) -> impl IntoView {
         <fieldset class="space-y-3" disabled=move || busy.get()>
             <legend class="font-semibold">"Browser policy for this realm"</legend>
             <p>"Only trusted user-started sessions can use Chrome. Tab leases, deny rules and read-only sites still apply. Defaults cannot identify every sensitive site."</p>
-            <label class="block"><input type="checkbox" prop:checked=move || enabled.get()
+            <label class="block"><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || enabled.get()
                 on:change=move |ev| enabled.set(event_target_checked(&ev)) />" Enable browser access"</label>
             <label class="block">"Blocked"<textarea class=INPUT rows="5" prop:value=move || deny.get()
                 on:input=move |ev| deny.set(event_target_value(&ev)) /></label>
             <label class="block">"Read only"<textarea class=INPUT rows="3" prop:value=move || read.get()
                 on:input=move |ev| read.set(event_target_value(&ev)) /></label>
-            <label class="block"><input type="checkbox" prop:checked=move || eval.get()
+            <label class="block"><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || eval.get()
                 on:change=move |ev| eval.set(event_target_checked(&ev)) />" Allow JavaScript evaluation"</label>
             <button class=BUTTON on:click=move |_| {
                 busy.set(true);

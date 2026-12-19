@@ -141,6 +141,7 @@ pub fn scope(name: &str) -> Option<Scope> {
         "apps.accounts",
         "apps.operations",
         "settings.secrets.",
+        "settings.browser.",
         "settings.skills.",
         "skills.",
         "settings.commands.",
@@ -977,6 +978,8 @@ pub fn list_schema(key: &str) -> Option<Value> {
 /// Routes the assistant does not call, and why (the parity test allows
 /// these).
 pub const NOT_OPERATIONS: &[(&str, &str, &str, Scope)] = &[
+    ("GET", "/api/v1/memories/proposals", "human-only memory proposal review", Scope::Realm),
+    ("POST", "/api/v1/memories/proposals/{id}", "human-only memory proposal answer", Scope::Realm),
     ("GET", "/api/v1/live", "a live WebSocket for the UI", Scope::Realm),
     ("POST", "/api/v1/ui/error", "the web UI reporting that it broke, for the head's log", Scope::Device),
     ("GET", "/api/v1/docs/{id}/exports/{export}/file", "an export's file, to download (docs.exports gives its address)", Scope::Realm),

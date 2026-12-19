@@ -812,7 +812,7 @@ async fn run_unscoped(st: &HeadState, op: &'static Op, args: Value, realm: &str,
     }
     let actor = format!("session:{root}");
     let caller = crate::realms::Caller::in_realm(realm);
-    ACTOR.scope(actor.clone(), crate::assistant::execute_for_caller(st, op, args, &actor, caller)).await
+    Box::pin(ACTOR.scope(actor.clone(), crate::assistant::execute_for_caller(st, op, args, &actor, caller))).await
 }
 
 /// Resolve both rows instead of using the fallback root or realm of an
@@ -1331,7 +1331,9 @@ pub async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option<&str>)
     let allow = option == Some("Allow");
     let op_name = c["op"].as_str().unwrap_or_default();
     if op_name == CHANGE_PLACE {
-        return decide_placement(st, d, allow).await;
+        // Placement can dispatch the API router again. Keep that nested
+        // operation out of every decision-answer caller's stack frame.
+        return Box::pin(decide_placement(st, d, allow)).await;
     }
     let exact = catalog::find(op_name).is_some_and(|op| class(op) == Class::Exact);
     if exact || (op_name != "docs.archive_many" && c["once"] == true) {
@@ -1390,7 +1392,7 @@ pub async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option<&str>)
                 return Err(crate::forbidden("this operation cannot be authorized by a decision"));
             }
             let actor = if exact { session } else { root };
-            match run(st, op, c["input"].clone(), realm, actor).await {
+            match Box::pin(run(st, op, c["input"].clone(), realm, actor)).await {
                 Ok(v) => {
                     if op_name == "docs.archive_many" {
                         // Keep the complete skipped-id report on the card
@@ -1812,8 +1814,8 @@ mod tests {
         let op = catalog::find(CHANGE_PLACE).unwrap();
         let args =
             json!({"id": "root", "body": {"kind": "folder", "expected_place_seq": 1, "cwd": "/new"}, "reason": "Investigate the patch"});
-        assert!(call(st, op, json!({"id": "sibling", "body": args["body"]}), "home", "root", "asking-child").await.is_err());
-        assert!(call(st, op, args.clone(), "other-realm", "root", "asking-child").await.is_err());
+        assert!(Box::pin(call(st, op, json!({"id": "sibling", "body": args["body"]}), "home", "root", "asking-child")).await.is_err());
+        assert!(Box::pin(call(st, op, args.clone(), "other-realm", "root", "asking-child")).await.is_err());
         assert!(call_for(st, "foreign-child", CHANGE_PLACE, args.clone()).await.is_err());
         let mut stale = args.clone();
         stale["body"]["expected_place_seq"] = json!(99);
@@ -1822,9 +1824,14 @@ mod tests {
         let ask = |session| call_for(st, session, CHANGE_PLACE, args.clone());
         let read = |id| crate::decisions::get(st, id);
         let allow = |id| async move {
-            crate::decisions::answer(st, id, &c6_api::DecisionAnswer { option: Some("Allow".into()), ..Default::default() }, "test")
-                .await
-                .unwrap()
+            Box::pin(crate::decisions::answer(
+                st,
+                id,
+                &c6_api::DecisionAnswer { option: Some("Allow".into()), ..Default::default() },
+                "test",
+            ))
+            .await
+            .unwrap()
         };
         let self_id = ask("root").await.unwrap()["asked"].as_i64().unwrap();
         let denied_id = ask("asking-child").await.unwrap()["asked"].as_i64().unwrap();
