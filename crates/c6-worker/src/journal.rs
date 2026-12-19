@@ -3323,6 +3323,27 @@ mod ownership_tests {
     }
 
     #[tokio::test]
+    async fn ack_progress_requires_a_durable_epoch_matched_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let journal = Journal::open(&path).await.unwrap();
+        journal.create_session("s", &CreateSession::default(), &event(1)).await.unwrap();
+        journal.append_owned("s", &event(2), 0).await.unwrap();
+        assert_eq!(journal.record_positions(&[("s".into(), 2, 1)]).await.unwrap(), (1, false));
+        assert_eq!(journal.record_positions(&[("s".into(), 1, 0)]).await.unwrap(), (0, true));
+        assert_eq!(journal.record_positions(&[("s".into(), 1, 0)]).await.unwrap(), (0, false));
+        assert_eq!(journal.record_positions(&[("s".into(), 0, 0)]).await.unwrap(), (0, false));
+        assert_eq!(journal.record_positions(&[("s".into(), 100, 0)]).await.unwrap(), (0, true));
+        assert_eq!(journal.record_positions(&[("s".into(), 100, 0)]).await.unwrap(), (0, false));
+        assert!(journal.unacked().await.unwrap().is_empty());
+        journal.pool.close().await;
+        let journal = Journal::open(&path).await.unwrap();
+        let acked: i64 = sqlx::query_scalar("SELECT acked_seq FROM sessions WHERE id='s'").fetch_one(&journal.pool).await.unwrap();
+        assert_eq!(acked, 2);
+        assert!(journal.unacked().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn epoch_replacement_fences_stale_writers_cursors_and_acks() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();

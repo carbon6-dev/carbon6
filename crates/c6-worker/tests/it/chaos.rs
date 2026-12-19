@@ -149,13 +149,23 @@ async fn stalled_upload_with_live_control_reconnects_and_resolves() {
     assert_eq!(head.registry.get(wid).unwrap().conn_id, original);
     let last = worker.journal.unacked().await.unwrap().into_iter().find(|c| c.session_id == id).unwrap().last_seq;
     expire.notify_one();
-    eventually("replacement attach, ordered replay and recovered incident", async || {
-        if head.registry.get(wid)?.conn_id == original { return None; }
+    eventually("replacement attach after the stalled uploader", async || (head.registry.get(wid)?.conn_id != original).then_some(())).await;
+    eventually("ordered replay and committed acknowledgments", async || {
+        // The public events API omits internal records (e.g. SpecRefreshed),
+        // so only the durable raw journal can prove a gap-free replay.
+        let events = head.store.events_after(&id, 0, i64::MAX).await.ok()?;
+        (events.last()?.seq >= last
+            && events.windows(2).all(|w| w[1].seq == w[0].seq + 1)
+            && !worker.journal.unacked().await.unwrap().iter().any(|c| c.session_id == id && c.acked_seq < last))
+        .then_some(())
+    })
+    .await;
+    let replayed = head.store.events_after(&id, 0, last as i64).await.unwrap();
+    assert_eq!(replayed, worker.journal.events_after(&id, 0, last as u32).await.unwrap());
+    eventually("one uplink incident and its recovery", async || {
         let episodes: i64 = sqlx::query_scalar("SELECT count(*) FROM worker_journal_alerts a JOIN worker_journal_alerts b USING(worker_id,episode_ms) WHERE a.kind='uplink' AND b.kind='uplink_recovered' AND a.worker_id=?")
             .bind(wid.to_string()).fetch_one(head.store.pool()).await.unwrap();
-        let events = env.events(&id).await;
-        (episodes == 1 && events.last()?.seq >= last && events.windows(2).all(|w| w[1].seq == w[0].seq + 1)
-            && !worker.journal.unacked().await.unwrap().iter().any(|c| c.session_id == id && c.acked_seq < last)).then_some(())
+        (episodes == 1).then_some(())
     }).await;
     stop.cancel();
 }
