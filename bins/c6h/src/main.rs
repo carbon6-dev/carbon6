@@ -140,12 +140,38 @@ async fn main() -> anyhow::Result<()> {
                 token.cancel();
             });
             let state = head.state.clone();
-            head.wait().await?;
+            let stopping = head.shutdown_token();
+            let since = std::sync::Arc::new(std::sync::OnceLock::new());
+            {
+                let (since, stopping) = (since.clone(), stopping.clone());
+                tokio::spawn(async move {
+                    stopping.cancelled().await;
+                    let _ = since.set(std::time::Instant::now());
+                });
+            }
+            let grace = async {
+                stopping.cancelled().await;
+                tokio::time::sleep(STOP_GRACE).await;
+            };
+            tokio::select! {
+                r = head.wait() => r?,
+                _ = grace => eprintln!("the head's tasks had not stopped {}s after stopping; leaving them", STOP_GRACE.as_secs()),
+            }
+            // Writes still in flight roll back, as after a crash; nothing
+            // half-written remains.
+            if tokio::time::timeout(STOP_GRACE, state.store.pool().close()).await.is_err() {
+                eprintln!("closing the database took over {}s; leaving it", STOP_GRACE.as_secs());
+            }
+            if let Some(at) = since.get() {
+                eprintln!("stopped in {:.1}s", at.elapsed().as_secs_f32());
+            }
             // Updated (docs/updates.md): the service manager starts the new version.
             if state.updates.restart_requested() {
                 restart();
             }
-            Ok(())
+            // Returning would wait for every blocking task (a backup upload
+            // stuck on its NFS mount) until the service manager kills us.
+            std::process::exit(0)
         }
         Command::UpdateInstall { dir } => {
             let r = c6_core::update::install_requested(&dir, c6_core::build(), c6_core::update::RELEASE_KEYS);
@@ -220,6 +246,10 @@ async fn main() -> anyhow::Result<()> {
 
 /// Exits so the new version runs: with the restart code under a service
 /// manager (systemd, launchd), else by running it in this process's place.
+/// How long stopping may take for the head's tasks, then for its database.
+/// Both stay well inside the service manager's 30s before it kills us.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn restart() -> ! {
     let supervised = ["INVOCATION_ID", "XPC_SERVICE_NAME", "LAUNCHD_SOCKET"].iter().any(|v| std::env::var_os(v).is_some_and(|x| x != "0"));
     // As it was started (a brew symlink now points at the new version).
