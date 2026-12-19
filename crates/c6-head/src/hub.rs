@@ -589,6 +589,8 @@ async fn ordered_work(
     let mut journal_paused = false;
     deliver.notify_one();
     let mut redeliver_at = None;
+    // Delivery paused on a full outbox.
+    let mut waiting_room = false;
     loop {
         // Do not cancel an in-flight mutation on disconnect: it may already
         // have committed and still need to publish its post-commit effects.
@@ -610,6 +612,10 @@ async fn ordered_work(
                 None
             },
             _ = redeliver => None,
+            room = tx.room(DELIVERY_QUEUE), if waiting_room => {
+                if room.is_err() { return Ok(()); }
+                None
+            },
             _ = deliver.notified() => None,
             msg = pending.recv() => match msg {
                 Some(msg) => Some(msg),
@@ -644,6 +650,7 @@ async fn ordered_work(
                     deliver_pending_while(&st, worker_id, &mut delivered, i64::MAX, &tx, &capabilities, writable).await
                 }
                 .await;
+                waiting_room = tx.stats().data_queued_bytes >= DELIVERY_QUEUE;
                 match result {
                     Ok(true) => {}
                     Ok(false) => return Ok(()),
@@ -798,8 +805,9 @@ async fn deliver_pending(
     deliver_pending_while(st, worker_id, delivered, i64::MAX, tx, capabilities, || true).await
 }
 
-/// Queued command bytes after which delivery waits for the link. A restore
-/// carries a whole log; a backlog of them must not be read all at once.
+/// Queued command bytes after which delivery pauses until the link takes
+/// them. A restore carries a whole log; a backlog of them must not be read
+/// all at once.
 const DELIVERY_QUEUE: usize = 16 * 1024 * 1024;
 
 async fn deliver_pending_while(
@@ -812,8 +820,10 @@ async fn deliver_pending_while(
     writable: impl Fn() -> bool,
 ) -> anyhow::Result<bool> {
     while *delivered < through_seq && writable() {
-        if tx.room(DELIVERY_QUEUE).await.is_err() {
-            return Ok(false);
+        // This task also ingests the worker's events: never wait here for
+        // the link to drain. ordered_work resumes once there is room.
+        if tx.stats().data_queued_bytes >= DELIVERY_QUEUE {
+            return Ok(true);
         }
         let rows =
             st.store.pending_commands_through(worker_id, *delivered, through_seq, DELIVERY_QUEUE).await.map_err(command_read_error)?;
@@ -1328,6 +1338,59 @@ mod tests {
         assert!(st.registry.journal_health(worker, None).unwrap().degraded_since_ms.is_none());
         drop(inbound);
         drop(outbound);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delivery_pauses_on_a_full_outbox_instead_of_waiting_for_the_link() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ? WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        // Restores carry whole logs: two of them fill the outbox.
+        for id in ["first", "second", "third"] {
+            let cmd = c6_proto::SessionCommand {
+                command_id: id.into(),
+                session_id: "session".into(),
+                kind: Some(session_command::Kind::Restore(c6_proto::Restore {
+                    spec: Some(c6_proto::CreateSession { memories_json: "x".repeat(DELIVERY_QUEUE * 9 / 16), ..Default::default() }),
+                    events: Vec::new(),
+                })),
+                ..Default::default()
+            };
+            st.store
+                .enqueue_command(&crate::store::NewCommand {
+                    id,
+                    session_id: "session",
+                    worker_id: worker,
+                    data: cmd.encode_to_vec(),
+                    text: None,
+                })
+                .await
+                .unwrap();
+        }
+        // One session's flow has no limit of its own here, so only the
+        // outbox's total can stop delivery.
+        let (tx, rx) = HeadTx::with_flow_limit(usize::MAX);
+        let mut delivered = 0;
+        // Nothing reads the link; this must return, not wait for it.
+        let open = c6_testkit::within("delivery on a full outbox", deliver_pending(st, worker, &mut delivered, &tx, &[])).await;
+        assert!(open.unwrap());
+        let ids = |rx: &c6_link::Receiver<Result<HeadMsg, Status>>| {
+            std::iter::from_fn(|| rx.try_next())
+                .filter_map(|m| match m.ok()?.msg? {
+                    head_msg::Msg::Command(c) => Some(c.command_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&rx), ["first", "second"], "the third waits for room");
+        assert!(deliver_pending(st, worker, &mut delivered, &tx, &[]).await.unwrap());
+        assert_eq!(ids(&rx), ["third"], "and goes once there is room, from where it left off");
         head.shutdown().await.unwrap();
     }
 
