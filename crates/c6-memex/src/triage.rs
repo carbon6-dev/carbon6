@@ -89,12 +89,14 @@ pub async fn step(m: &Memex) -> anyhow::Result<Sorting> {
 }
 
 /// Recent conversations with news since they were sorted, newest first.
+/// Only the window's mail is read (by date): grouping by thread first read
+/// every message ever received.
 async fn waiting(m: &Memex) -> anyhow::Result<Vec<Target>> {
     let since = c6_core::now_ms() - WINDOW;
     let mut out: Vec<(i64, Target)> = Vec::new();
     let threads = sqlx::query(
         "SELECT x.account, x.thread_id, x.at FROM (SELECT m.account, m.thread_id, MAX(m.date) AS at, MAX(i.added_at) AS added, \
-         SUM(m.inbox) AS inbox, SUM(m.spam) AS spam FROM mail m JOIN items i ON i.id = m.item_id WHERE m.date > ? AND m.trash = 0 \
+         SUM(m.inbox) AS inbox, SUM(m.spam) AS spam FROM mail m INDEXED BY mail_date JOIN items i ON i.id = m.item_id WHERE m.date > ? AND m.trash = 0 \
          AND m.draft = 0 GROUP BY m.account, m.thread_id) x LEFT JOIN triage t ON t.target = 'thread:' || x.account || ':' || x.thread_id \
          WHERE x.inbox > 0 AND x.spam = 0 AND (t.done_at IS NULL OR t.done_at < x.added \
          OR (?2 AND t.by IN ('rule', 'signals', 'sequence') AND t.category != 'yours')) ORDER BY x.at DESC LIMIT 20",
