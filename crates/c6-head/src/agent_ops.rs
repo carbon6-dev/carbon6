@@ -976,7 +976,8 @@ async fn ask(st: &HeadState, op: &Op, args: &Value, realm: &str, root: &str, ses
     };
     let mut d = c6_api::DecisionIn {
         kind: "approve".into(),
-        title,
+        // Keep the full operation and input in the document, not the card heading.
+        title: crate::util_clip(&title, 120),
         document,
         context: json!({"session": session, "root": root, "op": op.name, "input": args, "things": things, "once": true, "realm": realm}),
         source: format!("session:{session}"),

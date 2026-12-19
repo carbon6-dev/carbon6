@@ -320,7 +320,8 @@ async fn sessions_write_documents_with_the_doc_tool() {
     send(M::POST, format!("sessions/{sid}/messages"), json!({"text": "edit the handbook"})).await;
     let ev = turns(sid.clone(), 3).await;
     let out = results(&ev);
-    assert!(out.last().unwrap().contains("the user is asked to let you edit it"), "{out:?}");
+    let asked: Value = serde_json::from_str(out.last().unwrap()).unwrap();
+    assert!(asked["asked"].is_number() && asked["text"].as_str().unwrap().contains("Nothing changed"), "{asked}");
     assert_eq!(get(format!("docs/{yid}")).await["rev"], 1);
     let ds = get("decisions".into()).await;
     let d = ds.as_array().unwrap().iter().find(|d| d["title"].as_str().unwrap_or("").contains("Team handbook")).unwrap().clone();

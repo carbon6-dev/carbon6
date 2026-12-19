@@ -268,7 +268,7 @@ async fn classified_background_outcome(remote: bool, case: &str) {
     } else {
         assert!(!text.contains("status=\"failed\""), "{text}");
         if case == "empty" {
-            assert!(text.contains("completed with no output"), "{text}");
+            assert!(text.contains("Subagent ended without a report."), "{text}");
         } else {
             assert!(text.contains(REPORT), "{text}");
             assert!(!text.contains("Last message:"), "{text}");

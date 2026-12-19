@@ -5471,8 +5471,7 @@ impl Actor {
                     adoption = None;
                     let tools = self.claude_code_subagent_tools().await;
                     refresh_tools = self.claude.as_ref().is_some_and(|p| {
-                        p.launch().tools_fingerprint
-                            != crate::mcp_bridge::fingerprint(&tools, &claude_code_core(&self.spec))
+                        p.launch().tools_fingerprint != crate::mcp_bridge::fingerprint(&tools, &claude_code_core(&self.spec))
                     });
                 }
             }
@@ -11992,13 +11991,23 @@ mod route_tool_tests {
         )
         .await
         .unwrap();
+        // Facts now live in head memory, so they no longer create a memex
+        // item implicitly. Seed an actual item to exercise both guides.
+        c6_head::memex::call_in(
+            &head.state,
+            "home",
+            "memex.ingest",
+            serde_json::to_value(c6_head::memex::memory_item("fixture-argo", "ci:argo", "Argo fixture reference")).unwrap(),
+        )
+        .await
+        .unwrap();
         let labels = vec!["ci:argo".into()];
         let brief = c6_testkit::eventually("a brief with the fact", async || {
             let brief = c6_head::memex::brief(&head.state, "home", &labels, "").await;
             brief.contains("CI runs on Argo").then_some(brief)
         })
         .await;
-        assert!(brief.contains(c6_api::prompts::BRIEF_KNOWLEDGE) && brief.contains("memex_get fetches one in full"));
+        assert!(brief.contains(c6_api::prompts::BRIEF_KNOWLEDGE) && brief.contains("memex_get fetches one in full"), "{brief}");
         let mut spec = CreateSession { memex_brief: brief.clone(), ..spec() };
         for names in [
             vec![],

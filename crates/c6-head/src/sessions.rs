@@ -320,7 +320,9 @@ pub struct Link {
 /// A session, linked to a parent's call when `link` is set: the parent's
 /// call waits on its first turn.
 pub async fn create_linked(st: &HeadState, req: api::CreateSession, instance: &str, link: Option<Link>) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, instance, link, StartOrigin::Internal).await
+    // Template/agent dispatch already carries a large caller future. Keep session
+    // construction off its stack, as for the operation-reading mention path.
+    Box::pin(create_linked_with_origin(st, req, instance, link, StartOrigin::Internal)).await
 }
 
 /// The HTTP caller's provenance for the initial prompt, never request-body

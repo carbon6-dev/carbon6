@@ -165,8 +165,8 @@ async fn projects_keep_their_plan_documents_and_where_they_are() {
     assert_eq!(send(M::POST, format!("projects/{pid}/docs"), json!({"doc": plan, "role": "boss"})).await.0, StatusCode::BAD_REQUEST);
     ok(send(M::POST, format!("projects/{pid}/links"), json!({"ref": "https://example.com/rfc", "title": "The RFC"})).await);
 
-    // 2. A session in work of the project edits its plan without asking, and
-    // what it makes lands on the project.
+    // 2. Project membership is not start provenance: this untrusted fixture
+    // asks before changing the user's plan. What it makes lands on the project.
     let edit = json!({"action": "edit", "id": plan, "ops": [{"op": "replace", "id": md["tabs"][0]["markdown"].as_str().map(|_| get(format!("docs/{plan}/read?view=search&q=First%20phase"))).unwrap().await["hits"][0]["id"], "find": "First phase", "with": "Home realm"}]});
     let create = json!({"action": "create", "title": "Realm guide", "markdown": "# Realm guide"});
     mock.push_about("You are carbon6", Reply::ToolCalls(vec![("doc".into(), edit.to_string()), ("doc".into(), create.to_string())]));
@@ -182,6 +182,14 @@ async fn projects_keep_their_plan_documents_and_where_they_are() {
     )
     .await);
     let sid = s["id"].as_str().unwrap().to_owned();
+    let approval = eventually("the plan edit's approval", async || {
+        get("decisions".into()).await.as_array()?.iter().find(|d| d["context"]["op"] == "docs.edit").cloned()
+    })
+    .await;
+    assert_eq!(get(format!("docs/{plan}/read?view=markdown")).await["tabs"][0]["markdown"], md["tabs"][0]["markdown"]);
+    mock.push_about("You are carbon6", Reply::ToolCalls(vec![("doc".into(), edit.to_string())]));
+    mock.push_about("You are carbon6", Reply::Text("Plan updated after approval.".into()));
+    ok(send(M::POST, format!("decisions/{}/answer", approval["id"]), json!({"option": "Allow"})).await);
     eventually("the plan edited and the guide made", async || {
         let p = get(format!("projects/{pid}")).await;
         let plan_md = get(format!("docs/{plan}/read?view=markdown")).await;
@@ -190,7 +198,7 @@ async fn projects_keep_their_plan_documents_and_where_they_are() {
         (edited && guide).then_some(())
     })
     .await;
-    assert!(get("decisions".into()).await.as_array().unwrap().iter().all(|d| !d["title"].as_str().unwrap_or("").contains("edit")));
+    assert!(get("decisions".into()).await.as_array().unwrap().iter().all(|d| d["context"]["op"] != "docs.edit" || d["state"] == "answered"));
 
     // 3. Where we are: written by the routed model when the project moves.
     let p = eventually("its note", async || {
