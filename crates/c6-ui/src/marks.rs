@@ -8,6 +8,13 @@
 use c6_api::Session;
 use c6_api::marks::{self as m, Marks};
 use leptos::prelude::*;
+
+pub(crate) fn card_dot(ws: crate::workspace::Workspace, id: &str) -> Option<impl IntoView + use<>> {
+    ws.card_marks.with(|marks| marks.get(id).copied()).map(|waiting| view! {
+        <span class=if waiting {"absolute -right-1 -top-1 size-2 rounded-full bg-amber-600"} else {"absolute -right-1 -top-1 size-2 rounded-full bg-amber-400"}
+            title=if waiting {"Waiting for you"} else {"Suggested tasks"}></span>
+    })
+}
 use leptos::task::spawn_local;
 
 use crate::api;

@@ -1217,6 +1217,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         // Taken already (⌘I is italic in a chat's composer).
         let command = (ev.meta_key() || ev.ctrl_key()) && !ev.alt_key() && !ev.shift_key() && !ev.default_prevented();
         match ev.key().as_str() {
+            "Escape" if decision_list.open.get_untracked() => decision_list.open.set(false),
             "Escape" if guard.confirm.get_untracked() => guard.confirm.set(false),
             "Escape" if details.get_untracked() => details.set(false),
             "Escape" if !in_field && (glance_at.get_untracked().is_some() || sheet.get_untracked()) => chrome.close_glance(),
@@ -1401,7 +1402,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
             {move || {
                 // Claude Code's own subagents take no messages.
                 if detail.get().and_then(|d| d.ok()).is_some_and(|d| d.session.observed) {
-                    return ().into_any();
+                    return view! { <div class="relative"><SuggestionChip list=decision_list feed running=Signal::derive(running) session=id_stored.get_value() /></div> }.into_any();
                 }
                 // A subagent's reply box can wake the agent that started it.
                 let subagent = detail.get().and_then(|d| d.ok()).is_some_and(|d| d.session.parent_call_id.is_some());
@@ -1414,7 +1415,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
                 });
                 match wake {
                     Some(w) => view! {
-                        <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived incognito=incognito.get() error files wake=w recovery=feed.composer />
+                        <Composer id=id_stored.get_value() suggestions=decision_list feed running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived incognito=incognito.get() error files wake=w recovery=feed.composer />
                     }.into_any(),
                     None => {
                         let row = detail.get().and_then(|d| d.ok()).map(|d| d.session);
@@ -1427,7 +1428,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
                             (SubagentChoice::follow(events, start), own_session)
                         });
                         view! {
-                            <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived error model=choice files subagents=subagents no_claude_code ask recovery=feed.composer header_model=model_disclosure
+                            <Composer id=id_stored.get_value() suggestions=decision_list feed running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived error model=choice files subagents=subagents no_claude_code ask recovery=feed.composer header_model=model_disclosure
                                 top_level=top_level.get() incognito=incognito.get() />
                         }.into_any()
                     }
@@ -1725,6 +1726,7 @@ impl SessionChrome {
         match waiting.target {
             WaitingTarget::Decision(id) => {
                 self.go_latest.run(());
+                self.decision_list.open.set(true);
                 reveal_when_rendered(self.root.get_value(), crate::decisions::card_id(id), "[]".into(), self.navigation);
             }
             WaitingTarget::Call { session, call, seq } => {
@@ -3054,7 +3056,7 @@ fn SessionPopover(
 /// or pulling its handle down.
 /// Callers portal the complete sheet, keeping its retained body mounted.
 #[component]
-fn BottomSheet(
+pub(crate) fn BottomSheet(
     open: RwSignal<bool>,
     #[prop(default = "Session details")] label: &'static str,
     #[prop(default = true)] close_icon: bool,
@@ -3339,19 +3341,8 @@ fn Transcript(
     #[prop(optional)] timeline: Option<crate::timeline::Timeline>,
     #[prop(optional)] chrome: Option<SessionChrome>,
 ) -> impl IntoView {
-    let Feed { events, usage, spawns, streaming, queued, recovery, secrets, from, to, .. } = feed;
+    let Feed { events, usage, spawns, streaming, queued, from, to, .. } = feed;
     let id = StoredValue::new(session.id.clone());
-    let live = api::live();
-    let initially_lost = session.liveness_loss.is_some();
-    let notice_blocked = Signal::derive(move || {
-        !feed.synced.get()
-            || feed.stream_failed.get()
-            || recovery.with(|s| s.as_ref().is_some_and(|s| !s.automatic))
-            || chrome.map_or_else(
-                || live.session(&id.get_value()).map_or(initially_lost, |s| s.liveness_loss.is_some()),
-                |chrome| chrome.loss.with(Option::is_some),
-            )
-    });
     let paths = {
         let session_id = session.id.clone();
         let worker = session.worker_id.to_string();
@@ -3861,15 +3852,6 @@ fn Transcript(
                     })}
                 </div>
             </Show>
-            <Show when=move || to.get().is_none()>
-                {if let Some(chrome) = chrome {
-                    view! { <crate::decisions::SessionDecisions session=id.get_value() list=chrome.decision_list /> }.into_any()
-                } else {
-                    view! { <crate::decisions::SessionDecisions session=id.get_value() /> }.into_any()
-                }}
-                <RecoveryBanner recovery session_id=id.get_value() />
-            </Show>
-            {move || secrets.get().into_iter().map(|c| view! { <SecretCardView card=c on_dismiss=Callback::new(move |id: String| secrets.update(|s| s.retain(|x| x.call_id != id))) /> }).collect_view()}
             // Keep failed deliveries recoverable.
             {move || queued.get().into_iter().filter_map(|q| q.rejected.map(|reason| view! {
                 <div class="min-w-0 space-y-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200" data-rejected-command=q.command_id>
@@ -3931,7 +3913,6 @@ fn Transcript(
                     </Show>
                 })}
             </div>
-            {move || (!running.get()).then(|| view! { <div class="c6-transcript-notices hidden md:block"><WaitingNotices events now session_id=id.get_value() snapshot=feed.notices blocked=notice_blocked /></div> })}
             <crate::capture::SelectionCapture session=id.get_value() on_quote=quote_in />
             <Show when=move || actions_present.get()>
                 <leptos::portal::Portal>
@@ -4415,6 +4396,144 @@ fn RecoveryBanner(recovery: RwSignal<Option<SessionRecovery>>, session_id: Strin
 /// While the session is idle: the notices waiting for its agent, and a way
 /// to deliver them now.
 #[component]
+fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, feed: Feed, running: Signal<bool>) -> impl IntoView {
+    use crate::decisions::{SessionDecisions, Suggestions, suggestion};
+    use wasm_bindgen::JsCast;
+    let ws = crate::workspace::use_workspace();
+    let live = api::live();
+    let id = StoredValue::new(session.clone());
+    let open = list.open;
+    let close = Callback::new(move |()| open.set(false));
+    let Feed { recovery, secrets, events, .. } = feed;
+    let now = crate::util::clock();
+    let notice_blocked = Signal::derive(move || {
+        running.get()
+            || !feed.synced.get()
+            || feed.stream_failed.get()
+            || recovery.with(|s| s.as_ref().is_some_and(|s| !s.automatic))
+            || live.session(&id.get_value()).is_some_and(|s| s.liveness_loss.is_some())
+    });
+    let notices = Memo::new(move |_| {
+        if notice_blocked.get() {
+            return 0;
+        }
+        feed.notices.with(|snapshot| match snapshot {
+            Some(rows) => waiting_notices(rows, now.get()).len(),
+            None => events.with(|rows| waiting_notices(rows, now.get()).len()),
+        })
+    });
+    let cards = Memo::new(move |_| list.own.get().and_then(Result::ok).unwrap_or_default());
+    let tasks = Memo::new(move |_| cards.with(|ds| ds.iter().filter(|d| suggestion(d)).cloned().collect::<Vec<_>>()));
+    let n = move || tasks.with(Vec::len);
+    let blocking = Memo::new(move |_| {
+        let mut rows = cards
+            .with(|ds| ds.iter().filter(|d| !suggestion(d)).map(|d| (format!("decision:{}", d.id), d.title.clone())).collect::<Vec<_>>());
+        if let Some(r) = recovery.get() {
+            rows.push((format!("recovery:{}", r.incident), r.reason));
+        }
+        secrets.with(|ss| rows.extend(ss.iter().map(|s| (format!("secret:{}", s.call_id), s.title.clone()))));
+        rows
+    });
+    let blockers = Memo::new(move |_| blocking.with(Vec::len));
+    let label = move || match (blockers.get(), n()) {
+        (0, 0) if notices.get() > 0 => format!("{} notices", notices.get()),
+        (0, 0) => String::new(),
+        (0, n) => format!("{n} suggested"),
+        (b, 0) => format!("{b} waiting"),
+        (b, n) => format!("{b} waiting · {n} suggested"),
+    };
+    let toast = RwSignal::new(None::<String>);
+    Effect::new(move |seen: Option<HashSet<String>>| {
+        let mut rows = blocking.get();
+        tasks.with(|ds| rows.extend(ds.iter().map(|d| (format!("task:{}", d.id), d.title.clone()))));
+        if let Some(seen) = seen
+            && let Some((key, title)) = rows.iter().find(|(k, _)| !seen.contains(k))
+        {
+            let prefix = if key.starts_with("task:") { "New suggestion" } else { "Waiting for you" };
+            toast.set(Some(format!("{prefix}: {title}")));
+        }
+        rows.into_iter().map(|(key, _)| key).collect::<HashSet<_>>()
+    });
+    Effect::new(move |_| {
+        let waiting = blockers.get() > 0;
+        let any = waiting || n() > 0;
+        ws.card_marks.update(|marks| {
+            if any {
+                marks.insert(id.get_value(), waiting);
+            } else {
+                marks.remove(&id.get_value());
+            }
+        });
+        if !any && notices.get() == 0 {
+            open.set(false);
+            toast.set(None);
+        }
+    });
+    on_cleanup(move || {
+        ws.card_marks.try_update(|marks| marks.remove(&session));
+    });
+    let root = NodeRef::<leptos::html::Div>::new();
+    let pointer = window_event_listener(leptos::ev::pointerdown, move |ev| {
+        toast.set(None);
+        if !open.get_untracked() {
+            return;
+        }
+        if let Some(el) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            if root.get_untracked().is_some_and(|node| node.contains(Some(&el)))
+                || el.closest("[data-task-chooser]").ok().flatten().is_some()
+            {
+                return;
+            }
+            open.set(false);
+        }
+    });
+    let keys = window_event_listener(leptos::ev::keydown, move |ev| {
+        toast.set(None);
+        if ev.key() == "Escape" {
+            open.set(false);
+        }
+    });
+    on_cleanup(move || {
+        pointer.remove();
+        keys.remove();
+    });
+    view! {
+        <div node_ref=root class="min-w-0" data-suggestion-control="">
+            <button type="button" data-suggestion-chip="" title="Waiting and suggested tasks" aria-expanded=move || open.get().to_string()
+                aria-label=move || if label().is_empty() {"Suggested tasks".to_owned()} else {label()}
+                disabled=move ||label().is_empty()
+                class=move ||format!("flex h-7 max-w-full items-center gap-1 rounded-full px-1.5 text-xs font-semibold pointer-coarse:h-9 {}",if blockers.get()>0 {"bg-amber-700 text-white"} else if open.get() {"bg-amber-200 text-amber-950 ring-2 ring-amber-500"} else if n()>0 {"bg-amber-100 text-amber-800 ring-1 ring-inset ring-amber-300"} else {"text-zinc-400"})
+                on:click=move |_|open.update(|v|*v=!*v)>
+                {move ||icon(if blockers.get()>0 || (n()==0 && notices.get()>0) {Icon::Bell} else {Icon::Lightbulb},Size::S16)}
+                <span class="truncate">{label}</span>
+            </button>
+            {move || toast.get().map(|text|view!{<div role="status" class="pointer-events-none absolute bottom-full right-1 z-30 mb-2 max-w-full rounded-lg bg-zinc-900 px-3 py-2 text-xs text-white shadow-lg">{text}</div>})}
+            <Show when=move ||open.get()>
+                {move || {
+                    let waiting = view! {
+                        <SessionDecisions session=id.get_value() list />
+                        <RecoveryBanner recovery session_id=id.get_value() />
+                        {move || secrets.get().into_iter().map(|c|view!{<SecretCardView card=c on_dismiss=Callback::new(move |id:String|secrets.update(|ss|ss.retain(|s|s.call_id!=id))) />}).collect_view()}
+                    }.into_any();
+                    let other = view! {<Show when=move || notices.get()>0>
+                        <div class="c6-transcript-notices space-y-2"><b>{move ||format!("Notices · {}",notices.get())}</b>
+                            <WaitingNotices events now session_id=id.get_value() snapshot=feed.notices blocked=notice_blocked />
+                        </div>
+                    </Show>}.into_any();
+                    let body = view!{<Suggestions tasks refresh=list.refresh waiting notices=other close blockers />};
+                    if crate::util::phone() || crate::util::touch_first() {
+                        view!{<BottomSheet open label="Waiting and suggested tasks" close_icon=false>{body}</BottomSheet>}.into_any()
+                    } else {
+                        let height = root.get_untracked().and_then(|node|node.closest("[data-tile-motion]").ok().flatten()).map(|tile|format!("max-height:{}px",tile.client_height()*3/5));
+                        view!{<div role="dialog" aria-label="Waiting and suggested tasks" class="absolute inset-x-0 bottom-full z-40 mb-2 flex max-h-[60dvh] flex-col overflow-hidden rounded-xl border border-zinc-300 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900" style=height>{body}</div>}.into_any()
+                    }
+                }}
+            </Show>
+        </div>
+    }
+}
+
+#[component]
 fn WaitingNotices(
     events: RwSignal<Vec<Event>>,
     now: RwSignal<i64>,
@@ -4733,7 +4852,7 @@ fn SideChatBody(session: Session, model_label: RwSignal<String>) -> impl IntoVie
     view! {
         <div class="space-y-3 pb-2 pt-1">
             <Transcript session feed running />
-            <Composer id running disabled=Signal::derive(|| false) error inline=true model=choice files=Signal::derive(move || Some(place.clone())) no_claude_code recovery=feed.composer />
+            <Composer id feed running disabled=Signal::derive(|| false) error inline=true model=choice files=Signal::derive(move || Some(place.clone())) no_claude_code recovery=feed.composer />
         </div>
     }
 }
@@ -6576,6 +6695,7 @@ fn SubagentLive(
                 Some(s) if s.observed => view! {
                     <div class="space-y-3 pb-2 pt-1">
                         <Transcript session=s feed running />
+                        <div class="relative"><SuggestionChip list=crate::decisions::session_decision_list(sid.get_value()) feed running session=sid.get_value() /></div>
                         <p class="text-xs text-muted">"Claude Code's own subagent: Claude Code runs and continues it."</p>
                     </div>
                 }.into_any(),
@@ -6594,7 +6714,7 @@ fn SubagentLive(
                                 <button class=format!("{BUTTON} text-xs") title="Continue it where it stopped, with the resume prompt (Settings → Prompts)" on:click=resume>{crate::icons::rotate()}" Resume"</button>
                             })}
                         </div>
-                        <Composer id=sid.get_value() running disabled=Signal::derive(|| false) error inline=true incognito=s.incognito wake recovery=feed.composer />
+                        <Composer id=sid.get_value() feed running disabled=Signal::derive(|| false) error inline=true incognito=s.incognito wake recovery=feed.composer />
                     </div>
                 }.into_any(),
                 None => view! { <p class="py-1 text-xs text-muted">"Starting…"</p> }.into_any(),
@@ -7275,6 +7395,8 @@ fn unavailable_incognito(name: &str) -> bool {
 
 #[component]
 fn Composer(
+    feed: Feed,
+    #[prop(optional)] suggestions: Option<crate::decisions::SessionDecisionList>,
     id: String,
     running: Signal<bool>,
     disabled: Signal<bool>,
@@ -7936,6 +8058,7 @@ fn Composer(
                         </button>
                         <input node_ref=picker type="file" multiple class="hidden" on:change=add_files />
                         <crate::voice::Voice text=text area=area session_id=id.get_value() disabled=disabled />
+                        <SuggestionChip list=suggestions.unwrap_or_else(|| crate::decisions::session_decision_list(id.get_value())) feed running session=id.get_value() />
                 {(model.is_some() || subagents.is_some()).then(|| view! {
                     <div node_ref=model_anchor class="relative flex min-w-0 flex-1 flex-wrap items-center gap-1 text-xs">
                         {model.map(|m| view! {

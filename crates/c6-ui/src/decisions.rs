@@ -158,7 +158,6 @@ fn Cards(shown: Signal<DecisionResult>, refresh: Callback<()>, #[prop(optional)]
             2 if !in_session => view! { <p class="text-sm text-muted">"Nothing here."</p> }.into_any(),
             3 => view! {
                 <div class=if in_session { "space-y-2" } else { "space-y-4" } data-decisions="">
-                    {waiting_heading(in_session, groups)}
                     <Show when=move || !in_session && !groups.with(Vec::is_empty) && !review.with(Vec::is_empty)>
                         <h2 class="text-base font-semibold">"Decisions and requests"</h2>
                     </Show>
@@ -189,7 +188,7 @@ fn Cards(shown: Signal<DecisionResult>, refresh: Callback<()>, #[prop(optional)]
 type Groups = Vec<(String, Vec<Decision>)>;
 
 fn housekeeping(d: &Decision) -> bool {
-    // Task offers have their own grouping and Start together workflow.
+    // Task offers have their own selection and actions.
     d.kind != "task"
         && match d.context["decision_class"].as_str() {
             Some("housekeeping") => true,
@@ -454,15 +453,6 @@ fn ReviewActions(
     }
 }
 
-/// Task offers have their own heading; they are not waiting for an answer.
-fn waiting_heading(in_session: bool, groups: Memo<Groups>) -> impl IntoView {
-    view! {
-        <Show when=move || in_session && groups.with(|gs| gs.iter().any(|(_, ds)| ds.iter().any(|d| d.kind != "task")))>
-            <p class="text-xs font-medium uppercase tracking-wide text-muted">"Waiting for you"</p>
-        </Show>
-    }
-}
-
 #[component]
 pub fn DecisionsPage() -> impl IntoView {
     let state = RwSignal::new("open".to_owned());
@@ -558,6 +548,7 @@ pub fn DecisionPage(id: i64) -> impl IntoView {
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionDecisionList {
+    pub(crate) open: RwSignal<bool>,
     pub(crate) own: Signal<DecisionResult>,
     pub(crate) refresh: Callback<()>,
 }
@@ -762,7 +753,7 @@ pub(crate) fn session_decision_list(session: String) -> SessionDecisionList {
     reload_quietly(tick);
     let refresh = Callback::new(move |()| tick.update(|t| *t += 1));
     let shown = retained_decisions(list);
-    SessionDecisionList { own: shown, refresh }
+    SessionDecisionList { own: shown, refresh, open: RwSignal::new(false) }
 }
 
 #[component]
@@ -1578,7 +1569,7 @@ fn task_actions(
         <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs" on:keydown=move |ev| if ev.key()=="Escape" && menu.get_untracked() {ev.stop_propagation(); menu.set(false)}>
             <div class="flex rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
                 <button class="px-2 py-1 pointer-coarse:min-h-11" disabled=move || busy.get() on:click=move |_| act(TaskAction::Start)>"Start"</button>
-                <button class="border-l border-zinc-500 px-2 pointer-coarse:min-h-11" disabled=move || busy.get() aria-label="Start options" aria-expanded=move || menu.get().to_string() on:click=move |_| menu.update(|m| *m=!*m)>"▾"</button>
+                <button class="border-l border-zinc-500 px-2 pointer-coarse:min-h-11" disabled=move || busy.get() aria-label="Start options" aria-expanded=move || menu.get().to_string() on:click=move |_| menu.update(|m| *m=!*m)>{icon(Icon::ChevronDown,Size::S14)}</button>
             </div>
             <button class=format!("rounded-md bg-white px-2 py-1 dark:bg-zinc-900 {TASK_SECONDARY} pointer-coarse:min-h-11") disabled=move || busy.get() title=save_title on:click=move |_| act(TaskAction::Save)>"Later"</button>
             <button node_ref=trigger class="min-w-0 max-w-full truncate text-muted hover:underline pointer-coarse:min-h-11" aria-label="Choose work" disabled=move || busy.get() aria-haspopup="dialog" aria-expanded=move || chooser.get().to_string()
@@ -1626,7 +1617,7 @@ fn TaskWorkChooser(
         Signal::derive(move || task_work_options(&works.get().and_then(Result::ok).unwrap_or_default(), &realm.get_value(), &query.get()));
     view! {
         <leptos::portal::Portal>
-            <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" on:click=move |_| close.run(())
+            <div data-task-chooser="" class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" on:click=move |_| close.run(())
                 on:keydown=move |ev| if ev.key() == "Escape" { ev.stop_propagation(); close.run(()); }>
                 <div role="dialog" aria-modal="true" aria-label="Save elsewhere"
                     class="flex max-h-[80dvh] w-full max-w-lg flex-col gap-3 overflow-hidden rounded-lg bg-white p-4 text-left shadow-xl dark:bg-zinc-900"
@@ -2061,23 +2052,11 @@ mod tests {
     }
 
     #[test]
-    fn waiting_heading_requires_a_non_task_decision_in_the_session() {
-        let html = |in_session: bool, kinds: &[&str]| {
-            let owner = Owner::new();
-            owner.with(|| {
-                untrack(|| {
-                    let decisions: Vec<Decision> = kinds.iter().map(|k| Decision { kind: (*k).into(), ..Default::default() }).collect();
-                    let groups = Memo::new(move |_| vec![("Suggested tasks".into(), decisions.clone())]);
-                    waiting_heading(in_session, groups).to_html()
-                })
-            })
-        };
-        for kinds in [vec![], vec!["task"], vec!["task", "task"]] {
-            assert!(!html(true, &kinds).contains("Waiting for you"));
-        }
-        for kinds in [vec!["question"], vec!["task", "approve"], vec!["confirm", "task"]] {
-            assert!(html(true, &kinds).contains("Waiting for you"));
-            assert!(!html(false, &kinds).contains("Waiting for you"));
+    fn only_open_task_offers_belong_in_selection() {
+        for (kind, state, expected) in
+            [("task", "open", true), ("task", "answered", false), ("question", "open", false), ("approve", "open", false)]
+        {
+            assert_eq!(suggestion(&Decision { kind: kind.into(), state: state.into(), ..Default::default() }), expected);
         }
     }
 

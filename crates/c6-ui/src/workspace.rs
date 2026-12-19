@@ -1291,6 +1291,8 @@ pub struct Workspace {
     view_actions: RwSignal<Vec<(u64, u64, ChildrenFn)>>,
     /// Sessions that finished or failed while not shown, newest first.
     pub attention: RwSignal<Vec<String>>,
+    /// Session cards known to mounted composers, including minimized tiles.
+    pub card_marks: RwSignal<HashMap<String, bool>>,
     pub pinned: RwSignal<Vec<String>>,
     /// The tile being dragged by its bar, and where it would drop.
     pub dragging: RwSignal<Option<u64>>,
@@ -1537,6 +1539,7 @@ impl Workspace {
             chrome: RwSignal::new(HashMap::new()),
             view_actions: RwSignal::new(Vec::new()),
             attention: RwSignal::new(load(ATTENTION_KEY).unwrap_or_default()),
+            card_marks: RwSignal::new(HashMap::new()),
             pinned: RwSignal::new(load(PINNED_KEY).unwrap_or_default()),
             dragging: RwSignal::new(None),
             drop_at: RwSignal::new(None),
@@ -3134,7 +3137,10 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                 {move || colour.get().filter(|_| bar_colour.get() != c6_api::SessionBarColour::DotOnly).map(|c| view! { <div class="pointer-events-none absolute inset-x-0 top-0 hidden h-1 md:block" style=crate::marks::fill(&c)></div> })}
                 <Show when=move || colour.get().is_some()>
                     <button class="hidden h-11 w-5 shrink-0 items-center justify-center md:flex" title="This session's mark: change it" aria-label="Its mark" on:click=move |ev| palette_at.set(Some(below(&ev, 380.0)))>
-                        <crate::marks::Glyph mark=Signal::derive(move || colour.get().unwrap_or_default()) shape=crate::marks::Shape::Circle size=10 />
+                        <span class="relative flex">
+                            <crate::marks::Glyph mark=Signal::derive(move || colour.get().unwrap_or_default()) shape=crate::marks::Shape::Circle size=10 />
+                            {move || shown.get().and_then(|(_,id)| crate::marks::card_dot(ws,&id))}
+                        </span>
                     </button>
                 </Show>
                 // A session of your own is renamed by double-clicking its name

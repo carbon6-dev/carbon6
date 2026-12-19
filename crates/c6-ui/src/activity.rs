@@ -287,7 +287,9 @@ fn MinimizedItem(key: u64, n: usize, views: Vec<View>) -> impl IntoView {
     };
     view! {
         <div class="group flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60">
-            <span class="h-6 w-1 shrink-0 rounded-sm" style=move || state().map(|(fill, _, _)| fill).unwrap_or_default()></span>
+            <span class="relative h-6 w-1 shrink-0 rounded-sm" style=move || state().map(|(fill, _, _)| fill).unwrap_or_default()>
+                {move || session.get().and_then(|s| crate::marks::card_dot(ws,&s.id))}
+            </span>
             <span class=move || state().map_or("h-2 w-2 shrink-0", |(_, d, _)| d)></span>
             <button class="min-w-0 flex-1 text-left" title=tile_title(n, "Bring it back") on:click=move |_| ws.show_tile(key)>
                 <div class="truncate text-sm">{label}</div>
