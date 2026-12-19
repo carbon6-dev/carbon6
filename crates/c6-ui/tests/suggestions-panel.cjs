@@ -85,6 +85,13 @@ async function check(browser, origin, phone) {
     assert.deepEqual(answers.at(-1), [10, 'Not now']);
     assert(await chip.isDisabled());
     assert.equal(await chip.textContent(), '');
+    f.stream({ type: 'recovery', status: { incident: 'fixture', reason: 'Retry the session' } });
+    const toast = page.getByText('Waiting for you: Retry the session', { exact: true });
+    await toast.waitFor();
+    assert.equal(await panel.count(), 0, 'an arrival never opens the panel');
+    await page.keyboard.press('Escape');
+    await toast.waitFor({ state: 'detached' });
+    await chip.getByText('1 waiting', { exact: true }).waitFor();
   } finally { await f.context.close(); assert.deepEqual(f.errors, []); }
 }
 

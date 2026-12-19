@@ -4443,16 +4443,21 @@ fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, 
         (b, n) => format!("{b} waiting · {n} suggested"),
     };
     let toast = RwSignal::new(None::<String>);
-    Effect::new(move |seen: Option<HashSet<String>>| {
+    // The first completed list is a baseline, not a set of arrivals. A
+    // refresh error must not cause every existing card to announce again.
+    Effect::new(move |seen: Option<Option<HashSet<String>>>| {
+        if !list.own.with(|result| matches!(result, Some(Ok(_)))) {
+            return seen.flatten();
+        }
         let mut rows = blocking.get();
         tasks.with(|ds| rows.extend(ds.iter().map(|d| (format!("task:{}", d.id), d.title.clone()))));
-        if let Some(seen) = seen
+        if let Some(seen) = seen.flatten()
             && let Some((key, title)) = rows.iter().find(|(k, _)| !seen.contains(k))
         {
             let prefix = if key.starts_with("task:") { "New suggestion" } else { "Waiting for you" };
             toast.set(Some(format!("{prefix}: {title}")));
         }
-        rows.into_iter().map(|(key, _)| key).collect::<HashSet<_>>()
+        Some(rows.into_iter().map(|(key, _)| key).collect::<HashSet<_>>())
     });
     Effect::new(move |_| {
         let waiting = blockers.get() > 0;
