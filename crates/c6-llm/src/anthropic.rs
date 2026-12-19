@@ -292,6 +292,12 @@ impl State {
                     },
                     _ => Open::Opaque { block: b.clone(), input_json: String::new() },
                 };
+                // Calls (the model's and the server's own, e.g. web search)
+                // show as they start; the finished block is what counts.
+                if matches!(b["type"].as_str(), Some("tool_use" | "server_tool_use")) {
+                    let (id, name) = (b["id"].as_str().unwrap_or("").to_owned(), b["name"].as_str().unwrap_or("").to_owned());
+                    self.pending.push_back(Ok(ModelEvent::ToolCallStart { index, id, name }));
+                }
                 self.open.insert(index, open);
             }
             "content_block_delta" => {
@@ -311,8 +317,20 @@ impl State {
                         }
                     }
                     ("signature_delta", Open::Thinking { signature, .. }) => signature.push_str(d["signature"].as_str().unwrap_or("")),
-                    ("input_json_delta", Open::ToolUse { json, .. }) => json.push_str(d["partial_json"].as_str().unwrap_or("")),
-                    ("input_json_delta", Open::Opaque { input_json, .. }) => input_json.push_str(d["partial_json"].as_str().unwrap_or("")),
+                    ("input_json_delta", Open::ToolUse { json, .. }) => {
+                        let s = d["partial_json"].as_str().unwrap_or("");
+                        json.push_str(s);
+                        if !s.is_empty() {
+                            self.pending.push_back(Ok(ModelEvent::ToolCallDelta { index, args: s.to_owned() }));
+                        }
+                    }
+                    ("input_json_delta", Open::Opaque { input_json, .. }) => {
+                        let s = d["partial_json"].as_str().unwrap_or("");
+                        input_json.push_str(s);
+                        if !s.is_empty() {
+                            self.pending.push_back(Ok(ModelEvent::ToolCallDelta { index, args: s.to_owned() }));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -482,6 +500,37 @@ mod tests {
                 Block::ToolUse { id: "toolu_1".into(), name: "Read".into(), input_json: "{\"file_path\":\"a.rs\"}".into() },
             ]
         );
+    }
+
+    #[test]
+    fn tool_calls_show_as_they_are_written_and_only_the_finished_block_counts() {
+        let evs = run(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Edit","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"a.rs\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#,
+        ]);
+        let evs: Vec<ModelEvent> = evs.into_iter().map(Result::unwrap).collect();
+        assert_eq!(evs[0], ModelEvent::ToolCallStart { index: 0, id: "toolu_1".into(), name: "Edit".into() });
+        assert_eq!(evs[1], ModelEvent::ToolCallDelta { index: 0, args: "{\"file_path\":".into() });
+        assert_eq!(evs[2], ModelEvent::ToolCallDelta { index: 0, args: "\"a.rs\"}".into() });
+        let mut acc = Accumulator::default();
+        for e in &evs {
+            acc.push(e);
+        }
+        assert_eq!(
+            acc.finish(true).blocks,
+            vec![Block::ToolUse { id: "toolu_1".into(), name: "Edit".into(), input_json: "{\"file_path\":\"a.rs\"}".into() }],
+            "one call, from its finished block"
+        );
+        // Cut off while writing it: nothing to keep.
+        let cut = run(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_2","name":"Edit","input":{}}}"#,
+        ]);
+        let mut acc = Accumulator::default();
+        acc.push(cut[0].as_ref().unwrap());
+        assert!(!acc.has_content());
     }
 
     #[test]

@@ -10894,6 +10894,9 @@ impl EventSink for Writer {
         if let ephemeral_event::Kind::Text(d) | ephemeral_event::Kind::Thinking(d) = &mut kind {
             d.seq = self.logged.load(std::sync::atomic::Ordering::SeqCst);
         }
+        if let ephemeral_event::Kind::ToolCall(c) = &mut kind {
+            c.seq = self.logged.load(std::sync::atomic::Ordering::SeqCst);
+        }
         self.link.ephemeral(EphemeralEvent {
             session_id: self.session_id.clone(),
             kind: Some(kind),

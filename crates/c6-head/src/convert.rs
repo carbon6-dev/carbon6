@@ -256,6 +256,10 @@ pub fn ephemeral(kind: &ephemeral_event::Kind) -> Option<api::StreamMsg> {
         ephemeral_event::Kind::Secret(c) => {
             api::StreamMsg::Secret { call_id: c.call_id.clone(), title: c.title.clone(), value: c.value.clone(), note: c.note.clone() }
         }
+        ephemeral_event::Kind::ToolCall(c) => {
+            api::StreamMsg::ToolCall { turn: c.turn, call_id: c.call_id.clone(), name: c.name.clone(), args: c.args.clone(), seq: c.seq }
+        }
+        ephemeral_event::Kind::Status(s) => api::StreamMsg::Status { text: s.text.clone() },
         ephemeral_event::Kind::RateLimit(_) => return None,
     })
 }

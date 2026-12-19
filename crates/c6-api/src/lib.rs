@@ -86,15 +86,25 @@ pub type UnixMs = i64;
 
 /// Display only, for this head's user across realms and devices.
 /// `GET/PUT /api/v1/settings/transcript`; never sent to models.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TranscriptSettings {
-    /// Hidden by default; when shown, thinking starts expanded.
-    #[serde(default)]
+    /// Shown (expanded) by default; false hides it.
+    #[serde(default = "shown")]
     pub show_thinking: bool,
     /// When transcript entries show their time (any entry's on hover).
     #[serde(default)]
     pub times: TranscriptTimes,
+}
+
+impl Default for TranscriptSettings {
+    fn default() -> Self {
+        Self { show_thinking: true, times: TranscriptTimes::default() }
+    }
+}
+
+fn shown() -> bool {
+    true
 }
 
 /// Which transcript entries show their time.
@@ -4034,6 +4044,23 @@ pub enum StreamMsg {
     },
     ToolOutput {
         call_id: String,
+        text: String,
+    },
+    /// A tool call as it is written: the first piece names the tool, later
+    /// ones add to `args` (JSON so far). Superseded by the reply's message.
+    ToolCall {
+        turn: u64,
+        call_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+        #[serde(default)]
+        args: String,
+        #[serde(default)]
+        seq: u64,
+    },
+    /// What the runtime says it is doing (compacting, retrying, running a
+    /// hook); empty: done. Keeps what has streamed.
+    Status {
         text: String,
     },
     Activity {

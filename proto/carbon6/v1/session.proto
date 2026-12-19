@@ -564,8 +564,30 @@ message EphemeralEvent {
     SessionActivity activity = 5;
     SecretCard secret = 6;
     RateLimit rate_limit = 7;
+    ToolCallStream tool_call = 9;
+    LiveStatus status = 10;
   }
   uint64 ownership_epoch = 8;
+}
+
+// A tool call as the model writes it, before its message is finished: its
+// first piece names the tool; later pieces add to its arguments (JSON, as
+// written so far). The finished message's call supersedes it.
+message ToolCallStream {
+  uint64 turn = 1;
+  string call_id = 2;
+  // Set on the first piece only.
+  string name = 3;
+  string args = 4;
+  // As TextDelta's.
+  uint64 seq = 5;
+}
+
+// What the session's runtime says it is doing (compacting, retrying a
+// model call, running a hook, a tool still running); empty: done. Unlike
+// SessionActivity's status, it keeps what has streamed.
+message LiveStatus {
+  string text = 1;
 }
 
 // A plan's limits as the model's runtime reported them (Claude Code's

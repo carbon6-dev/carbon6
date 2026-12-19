@@ -24,8 +24,11 @@ pub(crate) struct Streaming {
     pub(crate) text: String,
     thinking: String,
     tool_output: HashMap<String, String>,
-    /// Waiting to try a failed model call again, and why.
+    /// Waiting to try a failed model call again, and why; or what the
+    /// runtime says it is doing (compacting, running a hook or a tool).
     status: String,
+    /// Tool calls being written, in order: (id, tool, arguments so far).
+    calls: Vec<(String, String, String)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -422,9 +425,12 @@ impl Logged {
             EventKind::Assistant { .. } => {
                 s.text.clear();
                 s.thinking.clear();
+                s.calls.clear();
+                s.status.clear();
             }
             EventKind::ToolResult { call_id, .. } => {
                 s.tool_output.remove(call_id);
+                s.status.clear();
             }
             // A new turn shows only what it streams.
             EventKind::TurnEnded { .. } | EventKind::TurnStarted { .. } => *s = Streaming::default(),
@@ -448,10 +454,56 @@ impl Logged {
             StreamMsg::ToolOutput { call_id, text } if !self.results.contains(&call_id) => {
                 s.tool_output.entry(call_id).or_default().push_str(&text)
             }
+            StreamMsg::ToolCall { turn, call_id, name, args, seq } if !self.has(turn, seq) && !self.results.contains(&call_id) => {
+                match s.calls.iter_mut().find(|c| c.0 == call_id) {
+                    Some(c) => {
+                        if c.1.is_empty() {
+                            c.1 = name;
+                        }
+                        c.2.push_str(&args);
+                    }
+                    None => s.calls.push((call_id, name, args)),
+                }
+            }
             _ => return false,
         }
         true
     }
+}
+
+/// A line for a tool call still being written: the first telling argument
+/// (a path, a command, a query) as far as it is written, else how much is.
+fn call_preview(args: &str) -> String {
+    const KEYS: [&str; 10] = ["file_path", "path", "command", "cmd", "pattern", "url", "query", "description", "prompt", "content"];
+    for key in KEYS {
+        let Some(at) = args.find(&format!("\"{key}\"")) else { continue };
+        let rest = args[at + key.len() + 2..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else { continue };
+        let rest = rest.trim_start();
+        let (value, mut escaped) = (rest.strip_prefix('"').unwrap_or(rest), false);
+        let mut out = String::new();
+        for ch in value.chars() {
+            match (escaped, ch) {
+                (true, 'n') => out.push(' '),
+                (true, c) => out.push(c),
+                (false, '\\') => {
+                    escaped = true;
+                    continue;
+                }
+                (false, '"') => break,
+                (false, c) => out.push(c),
+            }
+            escaped = false;
+            if out.chars().count() >= 160 {
+                out.push('…');
+                break;
+            }
+        }
+        if !out.trim().is_empty() {
+            return out;
+        }
+    }
+    if args.is_empty() { "starting…".into() } else { format!("writing… {} characters", args.len()) }
 }
 
 fn input_is_placed(command_id: &str, replay: &[Event], events: &[Event]) -> bool {
@@ -544,9 +596,14 @@ impl Feed {
                 });
             }
             StreamMsg::Window { from: f } => from.set(f),
-            msg @ (StreamMsg::Text { .. } | StreamMsg::Thinking { .. } | StreamMsg::ToolOutput { .. }) => {
+            msg @ (StreamMsg::Text { .. } | StreamMsg::Thinking { .. } | StreamMsg::ToolOutput { .. } | StreamMsg::ToolCall { .. }) => {
                 streaming.maybe_update(|s| logged.with_value(|l| l.stream(s, msg)))
             }
+            StreamMsg::Status { text } => streaming.maybe_update(|s| {
+                let changed = s.status != text;
+                s.status = text;
+                changed
+            }),
             StreamMsg::Activity { running, status } => {
                 activity.set(Some(running));
                 // A retry starts the response over: drop what the failed call streamed.
@@ -3586,6 +3643,9 @@ fn Transcript(
     const REPLY_SPACE: &str = "min-h-11 pr-12 md:min-h-0 md:pr-0 md:pb-7";
     let stream_thinking = Memo::new(move |_| streaming.with(|s| s.thinking.clone()));
     let stream_status = Memo::new(move |_| streaming.with(|s| s.status.clone()));
+    let stream_calls = Memo::new(move |_| {
+        streaming.with(|s| s.calls.iter().map(|(id, name, args)| (id.clone(), name.clone(), call_preview(args))).collect::<Vec<_>>())
+    });
     let show_thinking = crate::settings::show_thinking();
     // When each entry's previous one was: days and long pauses are marked
     // between entries.
@@ -3852,6 +3912,18 @@ fn Transcript(
                     })}
                 </div>
             </Show>
+            // Tool calls as the model writes them, before its message is in.
+            {move || (to.get().is_none() && stream_calls.with(|c| !c.is_empty())).then(|| view! {
+                <div class="space-y-1" data-live-calls="true">
+                    {move || stream_calls.get().into_iter().map(|(_, name, preview)| view! {
+                        <div class="flex min-w-0 items-center gap-2 rounded-md border border-default px-3 py-1.5 text-sm" role="status">
+                            <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-blue-500"></span>
+                            <span class="shrink-0 font-medium">{if name.is_empty() { "Tool".to_owned() } else { name }}</span>
+                            <span class="min-w-0 flex-1 truncate font-mono text-xs text-muted">{preview}</span>
+                        </div>
+                    }).collect_view()}
+                </div>
+            })}
             // Keep failed deliveries recoverable.
             {move || queued.get().into_iter().filter_map(|q| q.rejected.map(|reason| view! {
                 <div class="min-w-0 space-y-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200" data-rejected-command=q.command_id>
@@ -9470,7 +9542,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn thinking_is_absent_by_default_and_expanded_when_enabled() {
+    fn thinking_is_expanded_by_default_and_absent_when_hidden() {
         let owner = Owner::new();
         owner.with(|| {
             let render = |show| {
@@ -9479,7 +9551,8 @@ mod tests {
                 }
                 .to_html()
             };
-            let hidden = render(c6_api::TranscriptSettings::default().show_thinking);
+            assert!(c6_api::TranscriptSettings::default().show_thinking, "shown unless hidden");
+            let hidden = render(false);
             assert!(!hidden.contains("Reasoning"), "hidden thinking must not enter the DOM: {hidden}");
             assert!(!hidden.contains("<details"), "no empty thinking box: {hidden}");
             assert!(!hidden.contains("<summary"), "no folded label: {hidden}");
@@ -9950,6 +10023,27 @@ mod tests {
         assert_eq!(s.text, "Then");
         l.stream(&mut s, StreamMsg::Text { turn: 0, text: ".".into(), seq: 0 });
         assert_eq!(s.text, "Then.", "a stream that says nothing (an older worker) is shown");
+    }
+
+    fn call(id: &str, name: &str, args: &str, seq: u64) -> StreamMsg {
+        StreamMsg::ToolCall { turn: 1, call_id: id.into(), name: name.into(), args: args.into(), seq }
+    }
+
+    /// A call shows as it is written, with what it is about once that is
+    /// written; the reply that has it takes its place.
+    #[test]
+    fn a_call_shows_as_it_is_written_until_its_reply_is_in() {
+        let (mut l, mut s) = (Logged::default(), Streaming::default());
+        assert!(l.stream(&mut s, call("c", "Edit", "", 12)));
+        assert_eq!(call_preview(&s.calls[0].2), "starting…");
+        l.stream(&mut s, call("c", "", "{\"file_path\": \"src/ma", 12));
+        assert_eq!(s.calls, vec![("c".to_owned(), "Edit".to_owned(), "{\"file_path\": \"src/ma".to_owned())]);
+        assert_eq!(call_preview(&s.calls[0].2), "src/ma");
+        l.event(&mut s, &reply(12, "Editing."));
+        assert!(s.calls.is_empty());
+        assert!(!l.stream(&mut s, call("c", "", "in.rs\"}", 12)), "late pieces for the reply drawn above");
+        assert_eq!(call_preview("{\"old_string\":\"abc"), "writing… 18 characters");
+        assert_eq!(call_preview("{\"command\":\"cargo test\\n -q\"}"), "cargo test  -q");
     }
 
     #[test]

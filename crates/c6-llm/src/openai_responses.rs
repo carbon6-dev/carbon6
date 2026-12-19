@@ -323,6 +323,21 @@ impl State {
                     self.pending.push_back(Ok(ModelEvent::ThinkingDelta(d.to_owned())));
                 }
             }
+            // A tool call starts, and its arguments as they are written:
+            // shown live; the finished item below is what counts.
+            "response.output_item.added" if v["item"]["type"] == "function_call" => {
+                let index = v["output_index"].as_u64().unwrap_or(0) as u32;
+                let item = &v["item"];
+                let id = item["call_id"].as_str().or(item["id"].as_str()).unwrap_or("").to_owned();
+                let name = item["name"].as_str().unwrap_or("").to_owned();
+                self.pending.push_back(Ok(ModelEvent::ToolCallStart { index, id, name }));
+            }
+            "response.function_call_arguments.delta" => {
+                if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
+                    let index = v["output_index"].as_u64().unwrap_or(0) as u32;
+                    self.pending.push_back(Ok(ModelEvent::ToolCallDelta { index, args: d.to_owned() }));
+                }
+            }
             "response.output_text.annotation.added" => {
                 if let Some(annotation) = v.get("annotation").filter(|a| a.is_object()) {
                     let index = v["output_index"].as_u64().unwrap_or(0) as u32;
@@ -710,6 +725,26 @@ mod tests {
             vec![
                 Block::Reasoning { id: "rs_1".into(), encrypted: "ENC".into(), summary: "Look at files.".into() },
                 Block::ToolUse { id: "call_1".into(), name: "shell".into(), input_json: "{\"command\":[\"ls\"]}".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn function_calls_show_as_they_are_written() {
+        let mut st = State::new(futures::stream::empty().boxed());
+        for e in [
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"shell","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"command\":"}"#,
+            r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"message","content":[]}}"#,
+        ] {
+            st.handle(e);
+        }
+        let evs: Vec<ModelEvent> = st.pending.into_iter().map(Result::unwrap).collect();
+        assert_eq!(
+            evs,
+            vec![
+                ModelEvent::ToolCallStart { index: 1, id: "call_1".into(), name: "shell".into() },
+                ModelEvent::ToolCallDelta { index: 1, args: "{\"command\":".into() },
             ]
         );
     }

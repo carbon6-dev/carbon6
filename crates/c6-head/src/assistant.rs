@@ -277,6 +277,9 @@ impl EventSink for Sink {
         if let ephemeral_event::Kind::Text(d) | ephemeral_event::Kind::Thinking(d) = &mut kind {
             d.seq = self.logged.load(std::sync::atomic::Ordering::SeqCst);
         }
+        if let ephemeral_event::Kind::ToolCall(c) = &mut kind {
+            c.seq = self.logged.load(std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(msg) = crate::convert::ephemeral(&kind) {
             self.st.hub.publish(&self.session_id, msg);
         }

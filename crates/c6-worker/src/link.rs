@@ -849,6 +849,18 @@ fn push_merged(pending: &mut Vec<EphemeralEvent>, ev: EphemeralEvent) {
                 a.text.push_str(&b.text);
                 return;
             }
+            (Some(Kind::ToolCall(a)), Some(Kind::ToolCall(b))) if a.call_id == b.call_id && a.turn == b.turn && a.seq == b.seq => {
+                if a.name.is_empty() {
+                    a.name.clone_from(&b.name);
+                }
+                a.args.push_str(&b.args);
+                return;
+            }
+            // Only the latest status matters.
+            (Some(Kind::Status(a)), Some(Kind::Status(b))) => {
+                a.text.clone_from(&b.text);
+                return;
+            }
             _ => {}
         }
     }
@@ -860,6 +872,31 @@ mod tests {
     use c6_proto::{SessionActivity, TextDelta};
 
     use super::*;
+
+    #[test]
+    fn a_tool_calls_pieces_merge_and_only_the_latest_status_is_kept() {
+        use c6_proto::{LiveStatus, ToolCallStream};
+        let ev = |kind| EphemeralEvent { session_id: "s".into(), kind: Some(kind), ownership_epoch: 1 };
+        let call = |name: &str, args: &str| {
+            ev(ephemeral_event::Kind::ToolCall(ToolCallStream {
+                turn: 1,
+                call_id: "c".into(),
+                name: name.into(),
+                args: args.into(),
+                seq: 3,
+            }))
+        };
+        let mut pending = vec![call("Edit", "")];
+        push_merged(&mut pending, call("", "{\"a\""));
+        push_merged(&mut pending, call("", ":1}"));
+        push_merged(&mut pending, ev(ephemeral_event::Kind::Status(LiveStatus { text: "one".into() })));
+        push_merged(&mut pending, ev(ephemeral_event::Kind::Status(LiveStatus { text: "two".into() })));
+        assert_eq!(pending.len(), 2);
+        let Some(ephemeral_event::Kind::ToolCall(c)) = &pending[0].kind else { panic!("not a call") };
+        assert_eq!((c.name.as_str(), c.args.as_str()), ("Edit", "{\"a\":1}"));
+        let Some(ephemeral_event::Kind::Status(s)) = &pending[1].kind else { panic!("not a status") };
+        assert_eq!(s.text, "two");
+    }
 
     #[tokio::test]
     async fn cancelled_head_call_removes_registration_during_send_and_reply_wait() {

@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use c6_llm::{Accumulator, Block, LlmError, Message, ModelClient, ModelEvent, ModelRequest, Role, ToolSpec, stop};
 use c6_proto::{
-    AssistantMessage, Compaction, ErrorEvent, Notice, SessionActivity, TextDelta, ToolOutputDelta, ToolResult, TurnEndReason, TurnEnded,
-    TurnStarted, Usage, ephemeral_event, session_event,
+    AssistantMessage, Compaction, ErrorEvent, Notice, SessionActivity, TextDelta, ToolCallStream, ToolOutputDelta, ToolResult,
+    TurnEndReason, TurnEnded, TurnStarted, Usage, ephemeral_event, session_event,
 };
 use c6_tools::{Concurrency, SessionTools, Tool, ToolCtx, ToolOutput};
 use futures::StreamExt;
@@ -330,6 +330,8 @@ impl Turn<'_> {
         let mut acc = Accumulator::default();
         let mut error = None;
         let mut interrupted = false;
+        // Calls being written, by their place in the response: shown live.
+        let mut calls: std::collections::HashMap<u32, String> = Default::default();
         loop {
             let ev = tokio::select! {
                 _ = self.cancel.cancelled() => { interrupted = true; break; }
@@ -354,6 +356,25 @@ impl Turn<'_> {
                                 text: t.clone(),
                                 ..Default::default()
                             })),
+                            ModelEvent::ToolCallStart { index, id, name } => {
+                                calls.insert(*index, id.clone());
+                                self.sink.ephemeral(ephemeral_event::Kind::ToolCall(ToolCallStream {
+                                    turn: self.turn,
+                                    call_id: id.clone(),
+                                    name: name.clone(),
+                                    ..Default::default()
+                                }));
+                            }
+                            ModelEvent::ToolCallDelta { index, args } => {
+                                if let Some(id) = calls.get(index) {
+                                    self.sink.ephemeral(ephemeral_event::Kind::ToolCall(ToolCallStream {
+                                        turn: self.turn,
+                                        call_id: id.clone(),
+                                        args: args.clone(),
+                                        ..Default::default()
+                                    }));
+                                }
+                            }
                             _ => {}
                         }
                     }

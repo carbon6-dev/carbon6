@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use c6_agent::{EventSink, PendingInput};
 use c6_proto::{
-    AssistantMessage, ContentBlock, CreateSession, Delegation, ErrorEvent, SessionEvent, SessionStarted, SubagentSpawned, TextDelta,
-    ToolResult, ToolUse, TurnEndReason, TurnEnded, TurnStarted, Usage, UserMessage, content_block, ephemeral_event, session_event,
+    AssistantMessage, ContentBlock, CreateSession, Delegation, ErrorEvent, LiveStatus, SessionEvent, SessionStarted, SubagentSpawned,
+    TextDelta, ToolCallStream, ToolResult, ToolUse, TurnEndReason, TurnEnded, TurnStarted, Usage, UserMessage, content_block,
+    ephemeral_event, session_event,
 };
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -2952,6 +2953,7 @@ impl Process {
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
             per_call: false,
+            writing: HashMap::new(),
         };
         Ok(Self {
             child,
@@ -3372,6 +3374,7 @@ echo "$code" > "$C6_HELD_CODE""#
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
             per_call: false,
+            writing: HashMap::new(),
         };
         if let Some(warm) = &meta.keep_warm {
             for task in &warm.native_tasks {
@@ -5283,6 +5286,9 @@ struct Mapper {
     /// The session's own calls this turn said their usage: the turn's total
     /// (`result`) is not recorded on top.
     per_call: bool,
+    /// Calls being written in the current message, by block index: shown
+    /// live before the message is finished.
+    writing: HashMap<u64, String>,
 }
 
 impl Drop for Mapper {
@@ -5657,9 +5663,38 @@ impl Mapper {
         match v["type"].as_str().unwrap_or("") {
             "stream_event" => {
                 let ev = &v["event"];
+                let index = ev["index"].as_u64().unwrap_or(0);
+                // A call shows as soon as Claude starts writing it.
+                if ev["type"] == "content_block_start"
+                    && matches!(ev["content_block"]["type"].as_str(), Some("tool_use" | "server_tool_use"))
+                    && let Some(id) = ev["content_block"]["id"].as_str()
+                {
+                    self.writing.insert(index, id.to_owned());
+                    sink.ephemeral(ephemeral_event::Kind::ToolCall(ToolCallStream {
+                        turn: self.turn,
+                        call_id: id.to_owned(),
+                        name: ev["content_block"]["name"].as_str().unwrap_or("").into(),
+                        ..Default::default()
+                    }));
+                }
+                if ev["type"] == "message_start" {
+                    self.writing.clear();
+                }
                 if ev["type"] == "content_block_delta" {
                     let d = &ev["delta"];
                     match d["type"].as_str() {
+                        Some("input_json_delta") => {
+                            if let Some(id) = self.writing.get(&index)
+                                && let Some(args) = d["partial_json"].as_str().filter(|a| !a.is_empty())
+                            {
+                                sink.ephemeral(ephemeral_event::Kind::ToolCall(ToolCallStream {
+                                    turn: self.turn,
+                                    call_id: id.clone(),
+                                    args: args.into(),
+                                    ..Default::default()
+                                }));
+                            }
+                        }
                         Some("text_delta") => sink.ephemeral(ephemeral_event::Kind::Text(TextDelta {
                             turn: self.turn,
                             text: d["text"].as_str().unwrap_or("").into(),
@@ -5719,9 +5754,95 @@ impl Mapper {
                     self.result = Some(TurnEndReason::Completed);
                 }
             }
+            // How long a tool has been running (its output comes with its
+            // result).
+            "tool_progress" => {
+                let name = v["tool_name"].as_str().unwrap_or("A tool");
+                let secs = v["elapsed_time_seconds"].as_f64().unwrap_or(0.0);
+                sink.ephemeral(ephemeral_event::Kind::Status(LiveStatus { text: format!("Running {name} · {}", elapsed(secs)) }));
+            }
+            "system" => {
+                if let Some(text) = system_status(v) {
+                    sink.ephemeral(ephemeral_event::Kind::Status(LiveStatus { text }));
+                }
+            }
             _ => {} // system/init and future message types
         }
         Ok(())
+    }
+}
+
+/// "12s", "3m 05s".
+fn elapsed(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) }
+}
+
+/// What a system message from Claude Code says it is doing, for the live
+/// status line: `Some("")` clears it; `None`: nothing to show.
+fn system_status(v: &Value) -> Option<String> {
+    let s = |k: &str| v[k].as_str().unwrap_or("");
+    Some(match s("subtype") {
+        "status" => match s("status") {
+            "compacting" => "Compacting the conversation…".into(),
+            "" => String::new(),
+            other => format!("{}…", capitalized(other)),
+        },
+        "compact_boundary" => String::new(),
+        "api_retry" => {
+            let attempt = v["attempt"].as_u64().unwrap_or(0);
+            let max = v["max_retries"].as_u64().unwrap_or(0);
+            let why = v["error_status"].as_u64().map(|c| format!(" after a {c}")).unwrap_or_default();
+            let wait = v["retry_delay_ms"].as_u64().map(|ms| format!(" in {}", elapsed(ms as f64 / 1000.0))).unwrap_or_default();
+            format!("Trying the model again{wait}{why} (attempt {attempt} of {max})")
+        }
+        "hook_started" => format!("Running the {} hook…", hook_name(v)),
+        "hook_progress" => format!("Running the {} hook…", hook_name(v)),
+        "hook_response" => String::new(),
+        _ => return None,
+    })
+}
+
+fn hook_name(v: &Value) -> String {
+    let event = v["hook_event"].as_str().or(v["hook_event_name"].as_str()).unwrap_or("");
+    match v["hook_name"].as_str().filter(|n| !n.is_empty()) {
+        Some(n) => n.to_owned(),
+        None if !event.is_empty() => event.to_owned(),
+        None => "session".to_owned(),
+    }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod live_status_tests {
+    use super::*;
+
+    #[test]
+    fn claude_codes_system_messages_become_a_status_line() {
+        let st = |v: Value| system_status(&v);
+        assert_eq!(
+            st(serde_json::json!({"type":"system","subtype":"status","status":"compacting"})).as_deref(),
+            Some("Compacting the conversation…")
+        );
+        assert_eq!(st(serde_json::json!({"type":"system","subtype":"status","status":null})).as_deref(), Some(""));
+        assert_eq!(st(serde_json::json!({"type":"system","subtype":"compact_boundary"})).as_deref(), Some(""));
+        assert_eq!(
+            st(serde_json::json!({"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":4000,"error_status":529})).as_deref(),
+            Some("Trying the model again in 4s after a 529 (attempt 2 of 10)")
+        );
+        assert_eq!(
+            st(serde_json::json!({"type":"system","subtype":"hook_started","hook_name":"lint","hook_event":"PostToolUse"})).as_deref(),
+            Some("Running the lint hook…")
+        );
+        assert_eq!(st(serde_json::json!({"type":"system","subtype":"hook_response"})).as_deref(), Some(""));
+        assert_eq!(st(serde_json::json!({"type":"system","subtype":"init"})), None, "handled elsewhere");
+        assert_eq!(st(serde_json::json!({"type":"system","subtype":"task_started"})), None);
+        assert_eq!(elapsed(12.4), "12s");
+        assert_eq!(elapsed(185.0), "3m 05s");
     }
 }
 
@@ -5981,6 +6102,7 @@ IFS= read -r _
                 call_tasks: HashMap::new(),
                 call_usage: HashMap::new(),
                 per_call: false,
+                writing: HashMap::new(),
             };
             if child {
                 mapper.children.insert(
@@ -6143,6 +6265,7 @@ IFS= read -r _
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
             per_call: false,
+            writing: HashMap::new(),
         };
         // Shapes from the official SDKTask*Message definitions. Lifecycle
         // routing precedes subagent traffic routing, including nested tasks.
@@ -6274,6 +6397,7 @@ IFS= read -r _
                 call_tasks: HashMap::new(),
                 call_usage: HashMap::new(),
                 per_call: false,
+                writing: HashMap::new(),
             };
             let call = serde_json::json!({"type":"assistant","message":{"content":[{
                 "type":"tool_use","id":"agent-call","name":"Agent",
@@ -6386,6 +6510,7 @@ IFS= read -r _
                 call_tasks: HashMap::new(),
                 call_usage: HashMap::new(),
                 per_call: false,
+                writing: HashMap::new(),
             };
             // Recorded stream shapes for a foreground Bash tool call and its
             // native local_bash lifecycle; Bash can also carry parent_tool_use_id.
@@ -11351,6 +11476,7 @@ while True:
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
             per_call: false,
+            writing: HashMap::new(),
         };
         for line in [
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_m","name":"mcp__carbon6__Task","input":{"description":"Publish demo outputs","prompt":"p"}}]},"parent_tool_use_id":null}"#,
@@ -11822,6 +11948,7 @@ done
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
             per_call: false,
+            writing: HashMap::new(),
         };
         for line in [
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a","name":"Agent","input":{"description":"review","prompt":"Review it."}},{"type":"tool_use","id":"toolu_b","name":"Bash","input":{"command":"make"}}]},"parent_tool_use_id":null}"#,

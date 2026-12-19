@@ -357,8 +357,8 @@ async fn transcript_display_preference_round_trips_across_realms_and_restart() {
         assert_eq!(r.status(), 200);
         r.json::<c6_api::TranscriptSettings>().await.unwrap()
     };
-    assert!(!get("home").await.show_thinking, "off on an existing head with no saved preference");
-    for on in [true, false, true] {
+    assert!(get("home").await.show_thinking, "shown on an existing head with no saved preference");
+    for on in [false, true, false, true] {
         let r = http.put(&url).header("X-C6-Realm", "home").json(&json!({"show_thinking": on})).send().await.unwrap();
         assert_eq!(r.status(), 204);
         assert_eq!(get("home").await.show_thinking, on);
@@ -382,10 +382,12 @@ async fn transcript_display_preference_round_trips_across_realms_and_restart() {
     let other_device = reqwest::Client::new();
     let saved = other_device.get(&url).send().await.unwrap().json::<c6_api::TranscriptSettings>().await.unwrap();
     assert!(saved.show_thinking, "a new client after restart reads the same preference");
+    let r = other_device.put(&url).json(&json!({"show_thinking": false})).send().await.unwrap();
+    assert_eq!(r.status(), 204);
     let r = other_device.put(&url).json(&json!({})).send().await.unwrap();
     assert_eq!(r.status(), 204, "omitting the additive field uses its default");
     let saved = other_device.get(&url).send().await.unwrap().json::<c6_api::TranscriptSettings>().await.unwrap();
-    assert!(!saved.show_thinking);
+    assert!(saved.show_thinking, "omitted, thinking shows");
     head.shutdown().await.unwrap();
 }
 

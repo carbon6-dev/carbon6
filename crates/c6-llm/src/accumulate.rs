@@ -55,7 +55,8 @@ impl Accumulator {
     /// Whether anything visible was produced (used to decide whether a
     /// partial response is worth keeping after an interrupt).
     pub fn has_content(&self) -> bool {
-        !self.blocks.is_empty() || !self.calls.is_empty() || !self.finished.is_empty()
+        // Not calls: a cut-off one is dropped, so alone it leaves nothing.
+        !self.blocks.is_empty() || !self.finished.is_empty()
     }
 
     /// The assistant message. With `complete == false` (interrupted or
