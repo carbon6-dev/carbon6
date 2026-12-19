@@ -56,9 +56,10 @@ pub(crate) async fn list(st: &HeadState, caller: &Caller, scope: Scope<'_>, q: &
 type Key = (bool, i64, i64, String);
 // This SQL is shared verbatim by aggregation and keyset pagination. Values
 // remain bound; no caller-controlled SQL is formatted into either statement.
-const SCOPED: &str = "WITH scoped AS (SELECT o.*,state NOT IN ('acknowledged','abandoned') AS is_open,\
-    state NOT IN ('acknowledged','abandoned') AND (escalation_level>0 OR deadline_at<=?4) IS TRUE AS stuck,\
-    state NOT IN ('acknowledged','abandoned') AND (waiter_type='user' OR escalation_level>=3) AS needs_user \
+const SCOPED: &str = "WITH scoped AS (SELECT o.*,disposition IS NULL AND state NOT IN ('acknowledged','abandoned') AS is_open,\
+    disposition IS NULL AND state NOT IN ('acknowledged','abandoned') AND (escalation_level>0 OR deadline_at<=?4) IS TRUE AS stuck,\
+    disposition IS NULL AND state NOT IN ('acknowledged','abandoned') AND (waiter_type='user' OR escalation_level>=3) AS needs_user,\
+    CASE WHEN owner_session_id IN (SELECT value FROM json_each(?3)) THEN owner_session_id WHEN waiter_type='session' THEN waiter_id END AS group_session \
     FROM obligations o WHERE realm=?1 AND \
     ((?2 IS NOT NULL AND project_id=?2 AND (owner_session_id IN (SELECT value FROM json_each(?3)) \
       OR (waiter_type='session' AND waiter_id IN (SELECT value FROM json_each(?3))))) \
@@ -85,30 +86,42 @@ async fn read(
     let ids = serde_json::to_string(&visible)?;
     // Audited composition of static SQL only. Aggregate over the full scoped
     // relation without pulling historical subject payloads into head memory.
-    let aggregate = sqlx::query(sqlx::AssertSqlSafe(format!("{SCOPED} SELECT \
-        coalesce(sum(is_open),0) AS pending,coalesce(sum(stuck),0) AS stuck,coalesce(sum(needs_user),0) AS needs_user,\
+    let group_root = root.filter(|_| tree);
+    let aggregates = sqlx::query(sqlx::AssertSqlSafe(format!("{SCOPED} SELECT CASE WHEN group_session!=?5 THEN group_session END AS child,\
+        sum(is_open AND NOT stuck) AS pending,sum(stuck) AS stuck,sum(needs_user) AS needs_user,\
+        sum(disposition IS 'unknown') AS unknown,sum(state='acknowledged' OR disposition IS 'superseded') AS finished,\
         coalesce(sum((SELECT count(*) FROM obligation_events e WHERE e.obligation_id=scoped.id AND e.stage IN ('start_stalled','report_stalled','phase_stalled'))),0) AS escalations,\
         coalesce(sum(max(delivery_attempts-1,0)),0) AS retries,coalesce(sum(state='abandoned'),0) AS abandoned,\
         count(started_at) AS started_samples,coalesce(sum(max(started_at-coalesce(start_eligible_at,created_at),0)),0) AS start_latency_ms,\
         coalesce(sum(finished_at IS NOT NULL AND acknowledged_at IS NOT NULL),0) AS receipt_samples,\
-        coalesce(sum(max(acknowledged_at-finished_at,0)),0) AS receipt_latency_ms FROM scoped")))
-        .bind(realm).bind(project).bind(&ids).bind(now).fetch_one(&mut *tx).await?;
-    let number = |name| aggregate.get::<i64, _>(name).max(0) as u64;
-    let counts = Counts {
-        pending: number("pending"),
-        stuck: number("stuck"),
-        needs_user: number("needs_user"),
-        escalations: number("escalations"),
-        retries: number("retries"),
-        abandoned: number("abandoned"),
-        started_samples: number("started_samples"),
-        start_latency_ms: number("start_latency_ms"),
-        receipt_samples: number("receipt_samples"),
-        receipt_latency_ms: number("receipt_latency_ms"),
-    };
+        coalesce(sum(max(acknowledged_at-finished_at,0)),0) AS receipt_latency_ms FROM scoped GROUP BY child")))
+        .bind(realm).bind(project).bind(&ids).bind(now).bind(group_root).fetch_all(&mut *tx).await?;
+    let mut page = Page { observed_at: now, ..Default::default() };
+    for aggregate in aggregates {
+        let number = |name| aggregate.get::<i64, _>(name).max(0) as u64;
+        let counts = Counts {
+            pending: number("pending"),
+            stuck: number("stuck"),
+            unknown: number("unknown"),
+            finished: number("finished"),
+            needs_user: number("needs_user"),
+            escalations: number("escalations"),
+            retries: number("retries"),
+            abandoned: number("abandoned"),
+            started_samples: number("started_samples"),
+            start_latency_ms: number("start_latency_ms"),
+            receipt_samples: number("receipt_samples"),
+            receipt_latency_ms: number("receipt_latency_ms"),
+        };
+        if let Some(child) = aggregate.get::<Option<String>, _>("child") {
+            page.children.insert(child, counts);
+        } else {
+            page.counts = counts;
+        }
+    }
     let (rank, due, since, id) = cursor.clone().unwrap_or_default();
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{SCOPED} SELECT * FROM scoped WHERE (?5 OR is_open) \
+        "{SCOPED} SELECT * FROM scoped WHERE (is_open OR (?5 AND disposition IS NOT 'unknown') OR (?12 AND disposition='unknown')) \
         AND (?6 OR (NOT stuck,coalesce(deadline_at,9223372036854775807),state_since,id)>(?7,?8,?9,?10)) \
         ORDER BY NOT stuck,coalesce(deadline_at,9223372036854775807),state_since,id LIMIT ?11"
     )))
@@ -123,15 +136,15 @@ async fn read(
     .bind(since)
     .bind(id)
     .bind(if snapshot { i64::MAX } else { limit as i64 + 1 })
+    .bind(q.unknown)
     .fetch_all(&mut *tx)
     .await?;
-    let mut page = Page { observed_at: now, counts, ..Default::default() };
     for row in rows {
         let owner: Option<String> = row.get("owner_session_id");
         let waiter_type: String = row.get("waiter_type");
         let waiter: String = row.get("waiter_id");
-        let state: String = row.get("state");
-        let open = !matches!(state.as_str(), "acknowledged" | "abandoned");
+        let state: String = row.get::<Option<String>, _>("disposition").unwrap_or_else(|| row.get("state"));
+        let open = row.get::<bool, _>("is_open");
         let due: Option<i64> = row.get("deadline_at");
         let stuck = row.get("stuck");
         let needs_user = row.get("needs_user");
@@ -183,9 +196,29 @@ async fn read(
             }
         }
         let since = row.get("state_since");
+        let kind: String = row.get("kind");
+        let next_step = match (kind.as_str(), state.as_str()) {
+            (_, "unknown") => "No completion receipt survived",
+            (_, "superseded") => "Continued in a newer task",
+            (_, "acknowledged") => "Complete",
+            (_, "abandoned") => "Closed by user",
+            (_, "delivered") => "Waiting for acknowledgment",
+            (_, "finished") => "Waiting for delivery",
+            ("command", "created") if subject["action"] == "create" => "Waiting for the session to start",
+            ("command", "created") => "Your message has not started yet",
+            ("command", _) => "Waiting for the reply",
+            ("subagent" | "report", _) => "Waiting for the agent’s report",
+            ("decision", _) => "Waiting for a decision",
+            ("handoff", "created") => "Waiting for someone to claim the handoff",
+            ("subscription", _) => "Waiting for the event or timeout",
+            _ => "Waiting for a result",
+        }
+        .to_owned();
         page.items.push(Item {
+            child_session: row.get::<Option<String>, _>("group_session").filter(|s| group_root.is_some_and(|r| r != s)),
+            next_step,
             id: row.get("id"),
-            kind: row.get("kind"),
+            kind,
             owner,
             owner_role: if hidden_owner { None } else { row.get("owner_role") },
             waiter_type,
@@ -237,8 +270,16 @@ async fn read(
 
 pub(crate) async fn snapshot(st: &HeadState, tx: &mut SqliteConnection, realm: &str, session: &str, now: i64) -> Result<(String, String)> {
     let mut page = read(st, tx, realm, Some(session), None, true, &ListQuery::default(), now, true).await?;
-    let Counts { pending, stuck, needs_user, .. } = page.counts;
-    let mut text = format!("Obligation snapshot at {now} (head evidence): {pending} pending; {stuck} stuck; {needs_user} need user.\n");
+    let Counts { pending, stuck, unknown, finished, needs_user, .. } = page.counts;
+    let mut text = format!(
+        "Obligation snapshot at {now} (head evidence): {stuck} stuck; {pending} pending; {unknown} unknown; {finished} finished; {needs_user} need user.\n"
+    );
+    for (child, c) in &page.children {
+        text.push_str(&format!(
+            "Child {child}: {} stuck; {} pending; {} unknown; {} finished.\n",
+            c.stuck, c.pending, c.unknown, c.finished
+        ));
+    }
     page.items.sort_by_key(|item| (!item.stuck, item.state_since, item.id.clone()));
     for item in page.items.iter().take(10) {
         text.push_str(&format!(
@@ -249,7 +290,7 @@ pub(crate) async fn snapshot(st: &HeadState, tx: &mut SqliteConnection, realm: &
             item.owner.as_deref().unwrap_or("unassigned or unavailable"),
             item.state_since,
             item.due_at.map_or_else(|| "unbounded".into(), |d| d.to_string()),
-            item.blocker.as_deref().unwrap_or("")
+            item.next_step
         ));
     }
     for item in page.items.iter().filter(|item| item.needs_user).take(5) {
@@ -282,7 +323,7 @@ pub(crate) async fn abandon(st: &HeadState, caller: &Caller, id: &str, request: 
         .await?
         .filter(|r| caller.sees(r))
         .ok_or_else(|| not_found("no such obligation"))?;
-    let changed = sqlx::query("UPDATE obligations SET state='abandoned',abandoned_at=?,state_since=?,next_action_at=NULL,deadline_at=NULL,revision=revision+1 WHERE id=? AND realm=? AND revision=? AND state NOT IN ('acknowledged','abandoned')")
+    let changed = sqlx::query("UPDATE obligations SET state='abandoned',abandoned_at=?,state_since=?,next_action_at=NULL,deadline_at=NULL,revision=revision+1 WHERE id=? AND realm=? AND revision=? AND disposition IS NULL AND state NOT IN ('acknowledged','abandoned')")
         .bind(now).bind(now).bind(id).bind(&realm).bind(request.expected_revision).execute(&mut *tx).await?.rows_affected();
     ensure!(changed == 1, conflict("obligation changed or is already closed"));
     sqlx::query("INSERT INTO obligation_events VALUES(?,?,'abandoned',?,?)")
@@ -337,19 +378,21 @@ mod tests {
         let caller = Caller::in_realm("home");
         let q = ListQuery { limit: Some(1), ..Default::default() };
         let first = list(st, &caller, Scope::Session("session"), &q, 50).await.unwrap();
-        assert_eq!(first.counts.pending, 2);
-        assert_eq!(first.counts.stuck, 2);
+        assert_eq!((first.counts.pending, first.counts.stuck), (0, 1));
+        assert_eq!(first.children["child"].stuck, 1);
+        assert_eq!(first.items[0].child_session.as_deref(), Some("child"));
         assert_eq!(first.items[0].id, "b");
         let next = list(st, &caller, Scope::Session("session"), &ListQuery { cursor: first.next_cursor, ..q }, 50).await.unwrap();
         assert_eq!(next.items[0].id, "a");
-        assert_eq!(next.counts.pending, 2, "counts do not follow the page cursor");
+        assert_eq!(next.children["child"].stuck, 1, "counts do not follow the page cursor");
         assert!(next.next_cursor.is_none());
         let text = serde_json::to_string(&next).unwrap();
         for secret in ["deleted-secret-document", "private raw text", "hidden-child", "do not serialize"] {
             assert!(!text.contains(secret));
         }
         let own = list(st, &caller, Scope::Own("session"), &ListQuery::default(), 50).await.unwrap();
-        assert_eq!(own.counts.pending, 1, "bound tool cannot traverse even delegated children");
+        assert_eq!(own.counts.stuck, 1, "bound tool cannot traverse even delegated children");
+        assert!(own.children.is_empty());
         assert!(list(st, &Caller::in_realm("other"), Scope::Session("session"), &ListQuery::default(), 50).await.is_err());
         assert!(
             list(st, &caller, Scope::Own("session"), &ListQuery { cursor: Some("bad".into()), ..Default::default() }, 50).await.is_err()
@@ -365,10 +408,18 @@ mod tests {
             .await
             .unwrap();
         let totals = list(st, &caller, Scope::Session("session"), &ListQuery::default(), 50).await.unwrap();
-        assert_eq!(totals.counts.pending, 1);
-        assert_eq!((totals.counts.escalations, totals.counts.retries), (1, 2), "scorecard retains past episodes even after closure");
-        assert_eq!((totals.counts.started_samples, totals.counts.start_latency_ms), (1, 15));
-        assert_eq!((totals.counts.receipt_samples, totals.counts.receipt_latency_ms), (1, 10));
+        assert_eq!(totals.counts.stuck, 1);
+        let child = &totals.children["child"];
+        assert_eq!((child.pending, child.stuck, child.finished), (0, 0, 1));
+        assert_eq!((child.escalations, child.retries), (1, 2), "scorecard retains past episodes even after closure");
+        assert_eq!((child.started_samples, child.start_latency_ms), (1, 15));
+        assert_eq!((child.receipt_samples, child.receipt_latency_ms), (1, 10));
+        sqlx::query("UPDATE obligations SET disposition='unknown' WHERE id='a'").execute(st.store.pool()).await.unwrap();
+        let hidden = list(st, &caller, Scope::Session("session"), &ListQuery::default(), 50).await.unwrap();
+        assert_eq!((hidden.counts.unknown, hidden.counts.stuck, hidden.counts.pending), (1, 0, 0));
+        assert!(hidden.items.is_empty());
+        let shown = list(st, &caller, Scope::Session("session"), &ListQuery { unknown: true, ..Default::default() }, 50).await.unwrap();
+        assert_eq!(shown.items[0].stage, "unknown");
     }
 
     #[tokio::test]
@@ -409,7 +460,7 @@ mod tests {
             .unwrap();
         let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
         let (text, scope) = snapshot(st, &mut tx, "home", "session", 50).await.unwrap();
-        assert!(text.contains("1 pending; 1 stuck"));
+        assert!(text.contains("Child child: 1 stuck; 0 pending"));
         assert!(text.contains("blocked handoff: created; owner child; since 20; due 30"));
         assert!(text.contains("Needs user: blocked handoff; since 20; due 30"));
         super::super::ticks::register(&mut tx, "session", "tick", 50).await.unwrap();
@@ -419,7 +470,8 @@ mod tests {
         let caller = Caller::in_realm("home");
         let page = list(st, &caller, Scope::Session("session"), &ListQuery::default(), 60).await.unwrap();
         assert_eq!(page.latest_snapshot.as_deref(), Some(text.as_str()));
-        assert_eq!(page.counts.pending, 1, "published tick is closed without model output");
+        assert_eq!(page.counts.pending, 0, "published tick is closed without model output");
+        assert_eq!(page.children["child"].stuck, 1);
         let native: (String, bool, bool) =
             sqlx::query_as("SELECT state,started_at IS NULL,acknowledged_at=50 FROM obligations WHERE idempotency_key='tick'")
                 .fetch_one(st.store.pool())
@@ -545,7 +597,8 @@ mod tests {
         let response = app.clone().oneshot(request("GET", "/api/v1/sessions/session/obligations", "", caller.clone())).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let value: Value = serde_json::from_slice(&to_bytes(response.into_body(), 100000).await.unwrap()).unwrap();
-        assert_eq!(value["counts"]["pending"], 2);
+        assert_eq!(value["counts"]["pending"], 1);
+        assert_eq!(value["children"]["child"]["pending"], 1);
         let response =
             app.clone().oneshot(request("GET", "/api/v1/sessions/session/obligations", "", Caller::in_realm("other"))).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);

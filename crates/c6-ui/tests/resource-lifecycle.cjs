@@ -456,7 +456,7 @@ async function obligations(f, state) {
   await panel.getByRole('textbox', { name: 'Abandonment reason' }).fill('Synthetic fixture is no longer needed');
   await page.screenshot({ path: path.join(output, `${f.theme}-obligations-evidence.png`), fullPage: true });
   await abandon.click();
-  await panel.getByText('Obligations: 0 pending · 0 stuck · 0 need you', { exact: true }).waitFor();
+  await panel.locator('> summary').filter({ hasText: 'Obligations: 0 stuck · 0 pending' }).waitFor();
   assert.deepEqual(state.abandons, [{ expected_revision: 7, reason: 'Synthetic fixture is no longer needed' }]);
   assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart)$/.test(r)), 'abandonment never cancels or retries work');
 }
@@ -507,14 +507,14 @@ async function check(browser, origin, engine, theme, kind) {
                   started_samples: 0, start_latency_ms: 0, receipt_samples: 0, receipt_latency_ms: 0 };
                 const json = { observed_at: 50000, counts, items: [], next_cursor: null, latest_snapshot: null };
                 if (kind === 'obligations' && !state.abandons.length) {
-                  Object.assign(counts, { pending: 1, stuck: 1, needs_user: 1, escalations: 3, retries: 2 });
+                  Object.assign(counts, { pending: 0, stuck: 1, needs_user: 1, escalations: 3, retries: 2 });
                   const item = { id: 'fixture-long-obligation-identity-for-wrap-and-readability', kind: 'handoff', owner: 'parent',
                     owner_role: 'lead', waiter_type: 'user', waiter: 'user', stage: 'delivered', outcome: 'completed',
                     state_since: 1000, age_ms: 49000, due_at: 2000, stuck: true, needs_user: true,
                     blocker: 'consumption_evidence_missing', episode: 3, revision: 7, refs: [{ kind: 'session', id: 'parent', version: null }] };
                   json.items = [{ ...item, id: url.searchParams.has('cursor') ? 'fixture-second-obligation' : item.id }];
                   json.next_cursor = url.searchParams.has('cursor') ? null : 'fixture-stable-cursor';
-                  json.latest_snapshot = 'Obligation snapshot at 50000 (head evidence): 1 pending; 1 stuck; 1 need user.\nQueued is not started; delivered is not consumed.';
+                  json.latest_snapshot = 'Obligation snapshot at 50000 (head evidence): 1 stuck; 0 pending; 0 unknown; 0 finished; 1 need user.\nQueued is not started; delivered is not consumed.';
                   if (url.searchParams.get('history') === 'true') json.items.push({ ...item, id: 'fixture-history', stage: 'acknowledged' });
                 }
                 await route.fulfill({ json });

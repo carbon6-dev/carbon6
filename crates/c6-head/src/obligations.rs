@@ -7,6 +7,7 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 pub(crate) mod cards;
 pub(crate) mod exact;
 pub(crate) mod handoffs;
+pub(crate) mod legacy;
 pub(crate) mod outbox;
 pub(crate) mod phases;
 pub(crate) mod reads;
@@ -33,7 +34,7 @@ pub async fn open_for_session(pool: &SqlitePool, realm: &str, session: &str) -> 
     Ok(sqlx::query_as(
         "SELECT id,kind,state,state_since,deadline_at,budget_basis,episode,escalation_level,revision,\
          EXISTS(SELECT 1 FROM obligation_events e WHERE e.obligation_id=o.id AND source_event='legacy:reported') AS legacy_reported \
-         FROM obligations o WHERE realm=?1 AND state NOT IN ('acknowledged','abandoned') AND \
+         FROM obligations o WHERE realm=?1 AND disposition IS NULL AND state NOT IN ('acknowledged','abandoned') AND \
          (owner_session_id=?2 OR (waiter_type='session' AND waiter_id=?2)) \
          ORDER BY escalation_level>0 DESC,deadline_at IS NULL,deadline_at,state_since,id",
     )
@@ -170,7 +171,11 @@ pub(crate) async fn command(tx: &mut SqliteConnection, id: &str, data: &[u8], im
     let Ok(cmd) = c6_proto::decode_stored_command(data) else { return Ok(()) };
     let (action, executable) = match cmd.kind {
         Some(Kind::Create(_)) => ("create", true),
-        Some(Kind::Input(input)) => ("input", !input.text.trim_start().starts_with('/')),
+        // A delegated input already owes its caller a report. Notices are
+        // not user requests and may never have an execution receipt.
+        Some(Kind::Input(input)) if input.delegated_by.is_empty() && input.from_session_id.is_empty() => {
+            ("input", !input.text.trim_start().starts_with('/'))
+        }
         _ => return Ok(()),
     };
     sqlx::query(

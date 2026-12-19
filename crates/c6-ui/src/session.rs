@@ -4473,10 +4473,26 @@ fn ObserverEvidence(pending: Signal<Option<c6_api::PendingObserver>>) -> impl In
     }
 }
 
+fn obligation_description(item: &c6_api::obligations::Item) -> String {
+    let owner = item.owner_role.as_deref().filter(|s| !s.is_empty()).or(item.owner.as_deref()).unwrap_or("Unassigned agent");
+    let waiter =
+        if item.kind == "command" || item.waiter_type == "user" { "you" } else { item.waiter.as_deref().unwrap_or("the requester") };
+    let what = match item.kind.as_str() {
+        "command" => "Response",
+        "subagent" | "report" => "Task report",
+        "subscription" => "Notification",
+        "status_tick" => "Status update",
+        "principle_recall" => "Policy acknowledgment",
+        other => other,
+    };
+    format!("{what} from {owner} to {waiter} · {} {} ago", item.stage, duration(item.age_ms))
+}
+
 #[component]
 fn ObligationEvidence(session: String) -> impl IntoView {
     let live = api::live();
     let history = RwSignal::new(false);
+    let unknown = RwSignal::new(false);
     let cursor = RwSignal::new(None::<String>);
     let open = RwSignal::new(false);
     let refresh = RwSignal::new(0_u32);
@@ -4485,24 +4501,36 @@ fn ObligationEvidence(session: String) -> impl IntoView {
         live.attention.track();
         live.connected.track();
         refresh.track();
-        api::session_obligations(session.clone(), history.get(), cursor.get())
+        api::session_obligations(session.clone(), history.get(), unknown.get(), cursor.get())
     });
     view! {
         {move || page.get().map(|result| match result {
             Err(_) => view! { <div class="text-sm text-muted" role="status">"Obligation evidence unavailable; no completion inferred."</div> }.into_any(),
-            Ok(page) => view! {
+            Ok(page) => {
+                let mut groups = std::collections::BTreeMap::new();
+                for item in page.items {
+                    groups.entry(item.child_session.clone()).or_insert_with(Vec::new).push(item);
+                }
+                let mut sections=vec![(None, page.counts.clone())];
+                sections.extend(page.children.into_iter().filter(|(_,c)| c.stuck+c.pending>0 || (unknown.get() && c.unknown>0) || (history.get() && c.finished+c.abandoned>0)).map(|(id,c)|(Some(id),c)));
+                view! {
                 <details class="min-w-0 rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700" data-testid="obligation-evidence"
                     prop:open=move || open.get() on:toggle=move |ev| open.set(event_target::<web_sys::HtmlDetailsElement>(&ev).open())>
-                    <summary class="cursor-pointer">{format!("Obligations: {} pending · {} stuck · {} need you", page.counts.pending, page.counts.stuck, page.counts.needs_user)}</summary>
+                    <summary class="cursor-pointer">"Obligations: "<strong class=if page.counts.stuck != 0 {"text-red-600 dark:text-red-400"} else {""}>{format!("{} stuck", page.counts.stuck)}</strong>{format!(" · {} pending",page.counts.pending)}</summary>
                     <div class="space-y-2 pt-2">
-                        <label><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || history.get() on:change=move |ev| { cursor.set(None); history.set(event_target_checked(&ev)); } />" Include history"</label>
+                        <label><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || history.get() on:change=move |ev| { cursor.set(None); history.set(event_target_checked(&ev)); } />{format!(" Include history ({} finished)",page.counts.finished)}</label>
+                        <label class="ml-3"><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || unknown.get() on:change=move |ev| {cursor.set(None); unknown.set(event_target_checked(&ev));}/>{format!(" Show unknown ({})",page.counts.unknown)}</label>
                         <p class="text-muted">"Queued is not started; delivered is not consumed. This view does not retry or cancel work."</p>
                         {page.latest_snapshot.map(|text| view! { <pre class="whitespace-pre-wrap break-words" data-testid="obligation-snapshot">{text}</pre> })}
-                        <ul class="space-y-2">{page.items.into_iter().map(|item| view! {
+                        {sections.into_iter().map(|(child,c)| {
+                        let items=groups.remove(&child).unwrap_or_default();
+                        view! { <section>
+                        {child.map(|id| view! {<h4 class="font-semibold"><a class="underline" href=format!("/sessions/{}",api::enc(&id))>{format!("Child {id}")}</a>{format!(" · {} stuck · {} pending",c.stuck,c.pending)}{unknown.get().then(||format!(" · {} unknown",c.unknown))}{history.get().then(||format!(" · {} finished",c.finished))}</h4>})}
+                        <ul class="space-y-2">{items.into_iter().map(|item| view! {
                             <li class="min-w-0 break-words" data-obligation=item.id.clone()>
-                                <strong>{format!("{} · {} · {}",item.kind,item.stage,item.id)}</strong>
-                                <div>{format!("Owner: {}; waiter: {}; since {}; due {}; episode {} · revision {}",item.owner.as_deref().unwrap_or("unassigned or unavailable"),item.waiter.as_deref().unwrap_or("unavailable"),item.state_since,item.due_at.map_or_else(|| "unbounded".into(), |d|d.to_string()),item.episode,item.revision)}</div>
-                                <div class="text-muted">{item.blocker.unwrap_or_default()}</div>
+                                {item.stuck.then(||view!{<strong class="text-red-600 dark:text-red-400">"Stuck · "</strong>})}
+                                <strong>{item.next_step.clone()}</strong>
+                                <div class="text-muted">{obligation_description(&item)}</div>
                                 <div class="flex flex-wrap gap-2">{item.refs.into_iter().filter_map(|reference| {
                                     let href = match reference.kind.as_str() {
                                         "session" => format!("/sessions/{}",api::enc(&reference.id)),
@@ -4513,11 +4541,13 @@ fn ObligationEvidence(session: String) -> impl IntoView {
                                     let version = reference.version.map_or_else(String::new, |v|format!(" · version {v}"));
                                     Some(view! { <a class="underline" href=href>{format!("{} {}{}",reference.kind,reference.id,version)}</a> })
                                 }).collect_view()}</div>
-                                {(!matches!(item.stage.as_str(), "acknowledged" | "abandoned")).then(|| view! {
+                                {item.blocker.is_some().then(|| view! {
                                     <ObligationAbandon id=item.id.clone() revision=item.revision on_done=Callback::new(move |()| {cursor.set(None); refresh.update(|n|*n+=1);}) />
                                 })}
                             </li>
                         }).collect_view()}</ul>
+                        </section> }
+                        }).collect_view()}
                         <div class="flex flex-wrap gap-2">
                             <Show when=move || cursor.get().is_some()><button class=UBTN on:click=move |_| cursor.set(None)>"First page"</button></Show>
                             {page.next_cursor.map(|next| view! {<button class=UBTN on:click=move |_| cursor.set(Some(next.clone()))>"Next obligations"</button>})}
@@ -4525,7 +4555,7 @@ fn ObligationEvidence(session: String) -> impl IntoView {
                         <p class="text-muted">{format!("Scorecard: {} escalations · {} retries · {} abandoned; start latency total {} ms / {} samples; receipt latency total {} ms / {} samples",page.counts.escalations,page.counts.retries,page.counts.abandoned,page.counts.start_latency_ms,page.counts.started_samples,page.counts.receipt_latency_ms,page.counts.receipt_samples)}</p>
                     </div>
                 </details>
-            }.into_any(),
+            }.into_any() },
         })}
     }
 }

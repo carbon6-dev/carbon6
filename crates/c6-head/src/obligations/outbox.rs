@@ -16,7 +16,7 @@ const DUE_REPORTS: &str = "SELECT b.*,o.realm,o.owner_session_id,o.owner_epoch,c
     JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch \
     JOIN commands c ON c.id=b.command_id JOIN sessions p ON p.id=b.audience AND p.realm=o.realm \
     LEFT JOIN obligation_workers w ON w.worker_id=p.worker_id \
-    WHERE b.intent='report' AND b.state!='acknowledged' AND o.state!='abandoned' \
+    WHERE b.intent='report' AND b.state!='acknowledged' AND o.state!='abandoned' AND o.disposition IS NULL \
     AND b.id IN (\
       SELECT id FROM obligation_outbox WHERE intent='report' AND state!='acknowledged' AND next_action_at<=? \
       UNION ALL SELECT id FROM obligation_outbox WHERE intent='report' AND state!='acknowledged' AND deadline_at<=? \
@@ -58,7 +58,7 @@ pub(crate) async fn register(tx: &mut SqliteConnection, report: &str, inputs: &[
     let existing: Option<String> = sqlx::query_scalar(
         "SELECT o.id FROM obligation_report_links l JOIN obligations o ON o.realm=? AND o.kind='subagent' \
          AND o.owner_session_id=l.child_id AND o.idempotency_key=l.source_id \
-         WHERE l.report_id=? AND l.parent_id=? AND o.state!='abandoned' ORDER BY o.created_at,o.id LIMIT 1",
+         WHERE l.report_id=? AND l.parent_id=? AND o.state!='abandoned' AND o.disposition IS NULL ORDER BY o.created_at,o.id LIMIT 1",
     )
     .bind(&realm)
     .bind(report)
@@ -123,11 +123,14 @@ pub(crate) async fn receipt(tx: &mut SqliteConnection, session: &str, report: &s
         "SELECT b.id,b.obligation_id,b.receipt_ref,b.grace_ms,o.realm FROM obligation_outbox b JOIN obligations o ON o.id=b.obligation_id \
          JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch \
          JOIN sessions p ON p.id=b.audience AND p.realm=o.realm WHERE b.intent='report' AND b.audience=? \
-         AND (b.command_id=? OR 'subagent:'||b.command_id=?) AND b.state!='acknowledged' AND o.state!='abandoned'",
+         AND (b.command_id=? OR 'subagent:'||b.command_id=?) AND o.state!='abandoned' AND (b.state!='acknowledged' OR
+            (? AND EXISTS(SELECT 1 FROM obligation_events e WHERE e.obligation_id=o.id AND e.source_event='legacy:acknowledged')
+            AND NOT EXISTS(SELECT 1 FROM obligation_events e WHERE e.obligation_id=o.id AND e.source_event='exact:acknowledged')))",
     )
     .bind(session)
     .bind(report)
     .bind(report)
+    .bind(consumed)
     .fetch_all(&mut *tx)
     .await?;
     for row in rows {
@@ -451,7 +454,7 @@ pub(crate) async fn hydrate(st: &HeadState, sessions: &mut [c6_api::Session]) ->
          count(*) OVER(PARTITION BY j.value) AS n FROM obligation_outbox b JOIN obligations o ON o.id=b.obligation_id \
          JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch \
          JOIN sessions p ON p.id=b.audience AND p.realm=o.realm JOIN json_each(?) j ON j.value=s.id OR j.value=p.id \
-         WHERE b.intent='report' AND b.state!='acknowledged' AND o.state!='abandoned') SELECT * FROM visible WHERE rank=1",
+         WHERE b.intent='report' AND b.state!='acknowledged' AND o.state!='abandoned' AND o.disposition IS NULL) SELECT * FROM visible WHERE rank=1",
     ).bind(ids).fetch_all(st.store.pool()).await?;
     for session in sessions {
         session.pending_report =
@@ -473,7 +476,7 @@ pub(crate) async fn attention_count(st: &HeadState, realm: &str) -> Result<i64> 
         "SELECT count(*) FROM obligation_outbox b JOIN obligations o ON o.id=b.obligation_id \
          JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch \
          JOIN sessions p ON p.id=b.audience AND p.realm=o.realm \
-         WHERE b.intent='report' AND b.state!='acknowledged' AND b.rung=3 AND o.state!='abandoned' AND o.realm=?",
+         WHERE b.intent='report' AND b.state!='acknowledged' AND b.rung=3 AND o.state!='abandoned' AND o.disposition IS NULL AND o.realm=?",
     )
     .bind(realm)
     .fetch_one(st.store.pool())
@@ -485,7 +488,7 @@ pub(crate) async fn attention(st: &HeadState, realm: Option<&str>) -> Result<Vec
         "SELECT b.id,b.command_id,b.audience,o.realm,o.state_since FROM obligation_outbox b JOIN obligations o ON o.id=b.obligation_id \
          JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch \
          JOIN sessions p ON p.id=b.audience AND p.realm=o.realm \
-         WHERE b.intent='report' AND b.state!='acknowledged' AND b.rung=3 AND o.state!='abandoned' AND (? IS NULL OR o.realm=?) \
+         WHERE b.intent='report' AND b.state!='acknowledged' AND b.rung=3 AND o.state!='abandoned' AND o.disposition IS NULL AND (? IS NULL OR o.realm=?) \
          ORDER BY o.state_since,b.id LIMIT 500",
     )
     .bind(realm)

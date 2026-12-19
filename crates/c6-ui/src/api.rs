@@ -1799,10 +1799,11 @@ pub fn session_waiting(id: String) -> LocalBoxFuture<'static, Result<Vec<c6_api:
 pub fn session_obligations(
     id: String,
     history: bool,
+    unknown: bool,
     cursor: Option<String>,
 ) -> LocalBoxFuture<'static, Result<c6_api::obligations::Page, String>> {
     let cursor = cursor.map_or_else(String::new, |c| format!("&cursor={}", enc(&c)));
-    get_json(format!("/api/v1/sessions/{id}/obligations?history={history}&limit=25{cursor}"))
+    get_json(format!("/api/v1/sessions/{id}/obligations?history={history}&unknown={unknown}&limit=25{cursor}"))
 }
 
 pub async fn abandon_obligation(id: &str, expected_revision: i64, reason: String) -> Result<serde_json::Value, String> {

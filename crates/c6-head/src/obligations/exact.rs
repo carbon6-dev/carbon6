@@ -45,7 +45,7 @@ pub(crate) async fn eligible(tx: &mut SqliteConnection, now: i64) -> Result<()> 
          FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm \
          JOIN commands c ON c.id=o.idempotency_key LEFT JOIN obligation_workers w ON w.worker_id=s.worker_id \
          LEFT JOIN obligation_turns t ON t.session_id=s.id \
-         WHERE o.kind='command' AND o.state='created' AND (o.exact_capable=1 OR o.deadline_at IS NOT NULL)",
+         WHERE o.kind='command' AND o.disposition IS NULL AND o.state='created' AND (o.exact_capable=1 OR o.deadline_at IS NOT NULL)",
     )
     .bind(now)
     .fetch_all(&mut *tx)
@@ -138,10 +138,11 @@ pub(super) async fn advance(tx: &mut SqliteConnection, id: &str, stage: &str, at
     }
     // A late start or duplicate report cannot roll a later receipt backward.
     sqlx::query(
-        "UPDATE obligations SET started_at=CASE WHEN ?2='started' THEN coalesce(started_at,?3) ELSE started_at END,\
-         finished_at=CASE WHEN ?2='finished' THEN coalesce(finished_at,?3) ELSE finished_at END,\
-         delivered_at=CASE WHEN ?2='delivered' THEN coalesce(delivered_at,?3) ELSE delivered_at END,\
-         acknowledged_at=CASE WHEN ?2='acknowledged' THEN coalesce(acknowledged_at,?3) ELSE acknowledged_at END,\
+        "UPDATE obligations SET started_at=CASE WHEN ?2='started' THEN ?3 ELSE started_at END,\
+         finished_at=CASE WHEN ?2='finished' THEN ?3 ELSE finished_at END,\
+         delivered_at=CASE WHEN ?2='delivered' THEN ?3 ELSE delivered_at END,\
+         acknowledged_at=CASE WHEN ?2='acknowledged' THEN ?3 ELSE acknowledged_at END,\
+         disposition=CASE WHEN ?2='acknowledged' THEN NULL ELSE disposition END,\
          outcome=CASE WHEN ?5!='' THEN ?5 ELSE outcome END,\
          state=CASE WHEN CASE state WHEN 'created' THEN 0 WHEN 'started' THEN 1 WHEN 'finished' THEN 2 WHEN 'delivered' THEN 3 WHEN 'acknowledged' THEN 4 ELSE 5 END \
           < CASE ?2 WHEN 'started' THEN 1 WHEN 'finished' THEN 2 WHEN 'delivered' THEN 3 ELSE 4 END THEN ?2 ELSE state END,\
@@ -279,6 +280,9 @@ pub(crate) async fn record(tx: &mut SqliteConnection, session: &str, raw: &Sessi
             }
         }
         Some(Kind::TurnEnded(t)) => {
+            if t.reason != c6_proto::TurnEndReason::WorkerRestarted as i32 {
+                super::legacy::turn_end(tx, session, ev.ts_ms, ev.seq).await?;
+            }
             if t.reason != c6_proto::TurnEndReason::Completed as i32 {
                 let pending:Vec<String>=sqlx::query_scalar("SELECT j.value FROM obligation_turns t,json_each(t.pending_inputs) j WHERE t.session_id=? AND t.turn=? AND t.active=1 AND NOT EXISTS(SELECT 1 FROM obligation_work_inputs w WHERE w.session_id=t.session_id AND w.command_id=j.value)")
                     .bind(session).bind(t.turn as i64).fetch_all(&mut *tx).await?;
@@ -430,7 +434,7 @@ pub(crate) async fn local_receipt(tx: &mut SqliteConnection, child: &str, source
 
 pub(crate) async fn hydrate(st: &HeadState, sessions: &mut [c6_api::Session]) -> Result<()> {
     let ids = serde_json::to_string(&sessions.iter().map(|s| &s.id).collect::<Vec<_>>())?;
-    let rows=sqlx::query("SELECT o.owner_session_id,count(*) AS n,min(o.created_at) AS since,min(o.deadline_at) AS due,max(CASE WHEN o.deadline_at IS NOT NULL THEN o.escalation_level ELSE 0 END) AS rung,(SELECT x.idempotency_key FROM obligations x WHERE x.owner_session_id=o.owner_session_id AND x.owner_epoch=s.ownership_epoch AND x.kind='command' AND x.state='created' AND x.exact_capable=1 ORDER BY x.created_at,x.id LIMIT 1) AS command_id FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch WHERE o.kind='command' AND o.state='created' AND o.exact_capable=1 AND s.id IN (SELECT value FROM json_each(?)) GROUP BY o.owner_session_id")
+    let rows=sqlx::query("SELECT o.owner_session_id,count(*) AS n,min(o.created_at) AS since,min(o.deadline_at) AS due,max(CASE WHEN o.deadline_at IS NOT NULL THEN o.escalation_level ELSE 0 END) AS rung,(SELECT x.idempotency_key FROM obligations x WHERE x.owner_session_id=o.owner_session_id AND x.owner_epoch=s.ownership_epoch AND x.kind='command' AND x.state='created' AND x.disposition IS NULL AND x.exact_capable=1 ORDER BY x.created_at,x.id LIMIT 1) AS command_id FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch WHERE o.kind='command' AND o.state='created' AND o.disposition IS NULL AND o.exact_capable=1 AND s.id IN (SELECT value FROM json_each(?)) GROUP BY o.owner_session_id")
         .bind(ids).fetch_all(st.store.pool()).await?;
     for session in sessions.iter_mut() {
         session.pending_start = None;
@@ -495,6 +499,7 @@ pub(crate) fn spawn(st: Arc<HeadState>) {
 
 pub(crate) async fn sweep(st: &HeadState, now: i64) -> Result<()> {
     let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    super::legacy::settle(&mut tx, None, now).await?;
     eligible(&mut tx, now).await?;
     let rows=sqlx::query("SELECT o.id,o.realm,o.owner_session_id,o.owner_epoch,o.idempotency_key,o.escalation_level,o.start_grace_ms,s.parent_id,
         o.waiter_type='session' AND o.waiter_id=o.owner_session_id AS self_owned

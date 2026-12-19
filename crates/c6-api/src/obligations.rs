@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct ListQuery {
     #[serde(default)]
     pub history: bool,
+    #[serde(default)]
+    pub unknown: bool,
     pub cursor: Option<String>,
     pub limit: Option<u32>,
 }
@@ -24,6 +26,10 @@ pub struct Abandon {
 pub struct Counts {
     pub pending: u64,
     pub stuck: u64,
+    #[serde(default)]
+    pub unknown: u64,
+    #[serde(default)]
+    pub finished: u64,
     pub needs_user: u64,
     pub escalations: u64,
     pub retries: u64,
@@ -45,6 +51,9 @@ pub struct Reference {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Item {
+    pub child_session: Option<String>,
+    #[serde(default)]
+    pub next_step: String,
     pub id: String,
     pub kind: String,
     pub owner: Option<String>,
@@ -70,6 +79,8 @@ pub struct Item {
 pub struct Page {
     pub observed_at: i64,
     pub counts: Counts,
+    #[serde(default)]
+    pub children: std::collections::BTreeMap<String, Counts>,
     pub items: Vec<Item>,
     pub next_cursor: Option<String>,
     pub latest_snapshot: Option<String>,

@@ -1,6 +1,46 @@
 # Obligations — Implementation design
 
-Status: proposed. Implements [§2.1](obligations-principles-decisions.md#21-obligations-nothing-gets-lost).
+Status: implemented with the compatibility and display rules below. Implements [§2.1](obligations-principles-decisions.md#21-obligations-nothing-gets-lost).
+
+## Reading the session strip
+
+**Stuck** means an open promise has reached its deadline or escalated.
+**Pending** means all other open promises. Neither includes **unknown**
+(terminal source without proof) or finished history. A result whose delivery
+or acknowledgment is still owed is open, even in the `finished` phase.
+The session summary shows stuck first, then pending. Expand for the next
+expected step, age, parties and authorized links. Unknown and history have
+separate opt-ins (`unknown=true`, `history=true`). An unknown is not a
+failure, an abandonment or permission to retry.
+
+`counts` describes the requested session; `children` maps visible descendant
+session IDs to independent counts. A row belongs to the visible owner, or
+the visible session waiter when the owner is unavailable. `child_session`
+identifies that group on the paginated items. Counts cover all pages, and
+periodic snapshots use the same split. Project counts remain project-wide.
+
+## Compatibility settlement
+
+For inexact rows the head reconciles on ingest and sweep under the writer
+lock, matching session, realm, owner epoch and source identity. User receipts
+are durable in `notice_holds`; command completion requires a later turn end
+or a done command outside a running session. A queued notice alone is not
+consumption. For linked reports the head checks destination consumption or
+the matching injected input and a turn boundary. A legacy reported wait
+without a separate transport link uses its original settlement, including
+local callbacks. Independent reports on the same child stay independent;
+when a continuation shares the same report, the older promise is superseded.
+Delegated inputs and inter-session notices do not also owe user replies.
+
+`obligation_events.evidence_source` distinguishes legacy transitions from
+exact and head evidence. Exact events have separate replay identities and
+replace inferred timestamps without reopening completed work. No worker
+receipt is manufactured. Migration 113 installs a once-only startup cleanup
+after backfill. It recovers journal boundaries, settles provable rows, and
+logs counts. Missing delegations without report links, archived sources and
+failed/ended sources inactive for a day can become unknown. The display
+disposition preserves the last evidenced phase. Age or idle status alone
+never closes a promise; later exact acknowledgment resolves an unknown.
 
 The head records what is owed, by whom, and what happened to it. The worker
 journal still records actual execution. An obligation is not another command
