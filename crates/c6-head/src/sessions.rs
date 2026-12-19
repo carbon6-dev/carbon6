@@ -3565,7 +3565,16 @@ pub async fn publish_queue(st: &HeadState, session_id: &str) {
 
 /// Stores a batch from a worker and returns the cumulative ack, if any.
 pub async fn ingest(st: &HeadState, worker_id: WorkerId, batch: SessionEventBatch) -> anyhow::Result<Option<u64>> {
-    ingest_batch(st, worker_id, batch, IngestSource::Worker).await
+    ingest_worker(st, worker_id, batch, |_| {}).await
+}
+
+pub(crate) async fn ingest_worker(
+    st: &HeadState,
+    worker_id: WorkerId,
+    batch: SessionEventBatch,
+    committed: impl FnOnce(u64),
+) -> anyhow::Result<Option<u64>> {
+    ingest_batch(st, worker_id, batch, IngestSource::Worker, committed).await
 }
 
 /// Stores events generated in-process by Ask or a watcher. Their provider
@@ -3573,7 +3582,7 @@ pub async fn ingest(st: &HeadState, worker_id: WorkerId, batch: SessionEventBatc
 pub(crate) async fn ingest_from_head(st: &HeadState, session_id: &str, events: Vec<SessionEvent>) -> anyhow::Result<Option<u64>> {
     let head = st.assistant.head_id().ok_or_else(|| anyhow::anyhow!("the head is starting"))?;
     let batch = SessionEventBatch { session_id: session_id.to_owned(), events, ownership_epoch: 0 };
-    ingest_batch(st, head, batch, IngestSource::Head).await
+    ingest_batch(st, head, batch, IngestSource::Head, |_| {}).await
 }
 
 async fn ingest_batch(
@@ -3581,6 +3590,7 @@ async fn ingest_batch(
     worker_id: WorkerId,
     mut batch: SessionEventBatch,
     source: IngestSource,
+    committed: impl FnOnce(u64),
 ) -> anyhow::Result<Option<u64>> {
     // At most one lookup per batch, and none for batches without command input.
     let command_ids: Vec<&str> = batch
@@ -3616,6 +3626,9 @@ async fn ingest_batch(
             st.hub.publish(&batch.session_id, api::StreamMsg::Event { event });
         }
     }
+    // The ack covers the committed prefix, not the completion of observers.
+    // Still run those inline and in order before accepting the next batch.
+    committed(ing.last_seq);
     if ing.incognito {
         crate::remote::private_events(st, &batch.session_id, &ing.events);
         crate::decisions::on_events(st, &batch.session_id, &ing.events).await;

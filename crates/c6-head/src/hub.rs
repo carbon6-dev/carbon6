@@ -735,7 +735,7 @@ async fn ordered_work(
                     }
                     // `ingest` propagates errors only before the durable commit;
                     // publication, notifications, and triggers run only afterward.
-                    retry_sqlite_busy(|| ingest_batch(&st, worker_id, &batch)).await
+                    retry_sqlite_busy(|| ingest_batch(&st, worker_id, &batch, &tx)).await
                 };
                 // Keep a single delivery cursor and journal fence, but poll
                 // them even while a commit or post-commit hook is blocked.
@@ -757,10 +757,7 @@ async fn ordered_work(
                     }
                 };
                 match result {
-                    Ok(Some(seq)) => {
-                        let _ = tx.push(Ok(head(head_msg::Msg::Ack(EventAck { session_id, seq, ownership_epoch: batch.ownership_epoch }))));
-                    }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(e) => {
                         warn!(worker = %worker_id, session = %session_id, "storing events: {e:#}");
                         // The worker sends each batch once per connection. If
@@ -797,12 +794,21 @@ async fn ordered_work(
     }
 }
 
-async fn ingest_batch(st: &HeadState, worker_id: WorkerId, batch: &c6_proto::SessionEventBatch) -> anyhow::Result<Option<u64>> {
+async fn ingest_batch(
+    st: &HeadState,
+    worker_id: WorkerId,
+    batch: &c6_proto::SessionEventBatch,
+    tx: &HeadTx,
+) -> anyhow::Result<Option<u64>> {
     #[cfg(test)]
     if let Some(error) = INGEST_FAILURES.lock().unwrap().remove(&worker_id) {
         return Err(error.into());
     }
-    sessions::ingest(st, worker_id, batch.clone()).await
+    sessions::ingest_worker(st, worker_id, batch.clone(), |seq| {
+        let ack = EventAck { session_id: batch.session_id.clone(), seq, ownership_epoch: batch.ownership_epoch };
+        let _ = tx.push(Ok(head(head_msg::Msg::Ack(ack))));
+    })
+    .await
 }
 
 #[cfg(test)]
