@@ -239,10 +239,10 @@ function unitTests() {
     assert(appearance.includes('Custom::new("c6-motion-choice")'));
     assert(appearance.includes('on_cleanup(move || motion_choice.remove())'));
   });
-  test('native Settings radio names are instance-local, including Docs and Claude Code', () => {
+  test('native Settings radio names are instance-local, including Claude Code', () => {
     const rust = fs.readFileSync(path.join(UI, 'src/settings.rs'), 'utf8');
     assert(!/type="radio" name="/.test(rust), 'static native radio names collide across retained Settings views');
-    for (const group of ['theme', 'motion', 'docs-write', 'cc-native', 'cc-tools']) {
+    for (const group of ['theme', 'motion', 'cc-native', 'cc-tools']) {
       assert(rust.includes(`radio_name("${group}")`), `${group} needs its own instance-local radio group`);
     }
   });

@@ -78,15 +78,6 @@ async fn make_head_fixture() {
     ]))
     .await;
     put(
-        "settings/workflows",
-        json!([{"name": "check-then-fix", "description": "Check, ask me, then fix", "steps": [
-            {"id": "check", "kind": "run", "template": "check"},
-            {"id": "ok", "kind": "approve", "title": "Fix it?", "message": "{{steps.check.output}}"},
-            {"id": "fix", "kind": "run", "template": "triage", "input": "{{steps.check.output}}"}
-        ]}]),
-    )
-    .await;
-    put(
         "settings/policies",
         json!([
             {"name": "Ask before push", "tools": "Bash", "pattern": "git\\s+push", "action": "ask"},
@@ -208,16 +199,6 @@ async fn make_head_fixture() {
     eventually("an approval request", async || {
         let evs: Vec<Event> = http.get(format!("{api}/sessions/{}/events", waiting.id)).send().await.ok()?.json().await.ok()?;
         evs.iter().any(|e| matches!(&e.kind, EventKind::Approval { state, .. } if state == "requested")).then_some(())
-    })
-    .await;
-
-    // A workflow run waiting at its approve step.
-    mock.push(Reply::Text("RESULT: disk at 91%".into()));
-    let run = post("workflows/check-then-fix/run", json!({"input": "web1"})).await;
-    let run_id = run["id"].as_str().map(str::to_owned).unwrap_or_default();
-    eventually("the workflow waiting for approval", async || {
-        let r: Value = http.get(format!("{api}/workflows/runs/{run_id}")).send().await.ok()?.json().await.ok()?;
-        r["steps"].as_array()?.iter().any(|s| s["id"] == "ok" && s["status"] == "waiting").then_some(())
     })
     .await;
 
@@ -349,7 +330,6 @@ async fn head_fixtures_upgrade_and_serve() {
             "hooks",
             "mcp-servers",
             "templates",
-            "workflows",
             "policies",
             "routes",
             "channels",
@@ -366,7 +346,6 @@ async fn head_fixtures_upgrade_and_serve() {
         assert!(get("decisions?state=open").await.as_array().is_some_and(|t| t.len() >= 2), "{name}");
         assert!(get("automations").await.as_array().is_some_and(|a| a.len() >= 2), "{name}");
         assert!(get("memories").await.as_array().is_some_and(|m| m.len() >= 2), "{name}");
-        assert!(get("workflows/runs").await.to_string().contains("check-then-fix"), "{name}");
         // Realms: root and home; the assistant's conversations in root,
         // everything else in home.
         let realms = get("realms").await;
@@ -450,8 +429,6 @@ async fn head_fixtures_upgrade_and_serve() {
         loop {
             let mut ds = get("decisions").await.as_array().unwrap().clone();
             ds.extend(get("decisions?state=expired").await.as_array().unwrap().iter().cloned());
-            let kinds: Vec<String> =
-                ds.iter().filter(|d| d["waiting"] == true).map(|d| d["source"].as_str().unwrap_or("").to_owned()).collect();
             let approvals = held.iter().all(|session| {
                 ds.iter().any(|d| {
                     if d["source"] != format!("session:{session}") || d["context"]["session"] != *session {
@@ -467,7 +444,7 @@ async fn head_fixtures_upgrade_and_serve() {
                     }
                 })
             });
-            if approvals && kinds.iter().any(|k| k.starts_with("workflow:")) {
+            if approvals {
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "{name}: no decisions for what waits: {ds:?}");

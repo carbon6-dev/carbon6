@@ -25,8 +25,8 @@ pub(crate) fn idle_minutes(raw: Option<String>) -> u32 {
 pub(crate) struct Live(Arc<Mutex<HashMap<String, Entry>>>);
 
 struct Entry {
+    trusted: bool,
     row: SessionRow,
-    topology_role: Option<String>,
     events: VecDeque<SessionEvent>,
     bytes: usize,
     missing_since: Option<i64>,
@@ -34,13 +34,25 @@ struct Entry {
 
 impl Entry {
     fn new(row: SessionRow) -> Self {
-        Self { row, topology_role: None, events: VecDeque::new(), bytes: 0, missing_since: None }
+        Self { trusted: false, row, events: VecDeque::new(), bytes: 0, missing_since: None }
     }
 }
 
 impl Live {
+    #[cfg(test)]
     pub(crate) fn insert(&self, row: SessionRow) {
-        self.0.lock().unwrap().insert(row.id.clone(), Entry::new(row));
+        self.insert_with_trust(row, false);
+    }
+
+    pub(crate) fn insert_with_trust(&self, row: SessionRow, trusted: bool) {
+        self.0.lock().unwrap().insert(row.id.clone(), Entry { trusted, ..Entry::new(row) });
+    }
+
+    pub(crate) fn trusted(&self, id: &str) -> Option<bool> {
+        let rows = self.0.lock().unwrap();
+        let row = &rows.get(id)?.row;
+        let root = row.root_id.as_deref().unwrap_or(id);
+        Some(rows.get(root).is_some_and(|e| e.row.realm == row.realm && e.row.parent_id.is_none() && e.trusted))
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<SessionRow> {
@@ -49,12 +61,6 @@ impl Live {
 
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
-    }
-
-    /// Assigned role outlives the bounded transcript, but never this private
-    /// entry. Policy reads must not silently fall back to a different role.
-    pub(crate) fn topology_role(&self, id: &str) -> Option<String> {
-        self.0.lock().unwrap().get(id)?.topology_role.clone()
     }
 
     pub(crate) fn rows(&self) -> Vec<SessionRow> {
@@ -131,7 +137,6 @@ impl Live {
             }
             match &ev.kind {
                 Some(Kind::Started(s)) => {
-                    entry.topology_role = (!s.topology_role.is_empty()).then(|| s.topology_role.clone());
                     row.status = "idle".into();
                     row.repo.clone_from(&s.repo);
                     row.folder.clone_from(&s.cwd);

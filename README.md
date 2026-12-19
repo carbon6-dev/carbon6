@@ -9,11 +9,11 @@ An AI coding-agent harness for running agents on many machines from one place.
 
 See [docs/requirements.md](docs/requirements.md) and [docs/architecture.md](docs/architecture.md).
 
-Proposed designs: [engineering processes](docs/processes.md) for event-started
-project topologies, and [hierarchical heads](docs/hierarchy.md) for scoped sharing
-and policy improvement between personal and team heads, and
-[obligations, principles and decisions](docs/obligations-principles-decisions.md)
-for durable hand-offs, corrections that propagate, and reviewed agent choices.
+Proposed designs: [hierarchical heads](docs/hierarchy.md) for scoped sharing
+and policy improvement between personal and team heads.
+
+See [obligations](docs/obligations.md) for durable hand-offs, [memory](docs/memory.md)
+for rule notes and pending proposals, and [decisions](docs/decisions.md) for reviewed agent choices.
 
 ## What it does
 
@@ -200,7 +200,6 @@ Collections are typed tables of records in a realm, for anything apps and agents
 - **Environment knowledge:** agents record what they learn about the systems around the code (CI, clusters, networks, hosts) as facts in the memex. Each fact says how it is known (reviewed, verified, observed, inferred), where it applies, and how to re-check it. Every session starts with the relevant facts, and contradictions become decisions.
 - **Decisions:** everything that needs you is in one list under **Decisions**:
   - tool calls waiting for approval;
-  - workflow steps waiting for a go-ahead;
   - the assistant's questions;
   - questions agents asked without stopping (`decision_request`: the answer comes back to the session as a message);
   - facts to confirm, and disputes.
@@ -208,6 +207,7 @@ Collections are typed tables of records in a realm, for anything apps and agents
   Answer with an option, a form or a note, or start a session that helps you settle one. Answering one answers what waits on it, and answering in the session settles the decision. With options, a notification carries a link that answers it from your phone. With a deadline, an unanswered decision takes its default answer.
 - **Task cards:** while working, an agent proposes things worth doing that don't belong in the current change (dead code, a stale doc, a missing test, a bug noticed in passing) as cards: a title, why, and the prompt a new session would get. **Start it** runs that session where the first one worked (in a fresh worktree if it used one), and **Not now** dismisses it. Cards show in their session and in Decisions under "Suggested tasks", without notifications. When to propose is an editable prompt (`session.task_cards`). Design: [docs/task-cards.md](docs/task-cards.md).
 - **In the session, too:** a session shows its own open decisions under its transcript, as **Waiting for you**, to answer right there. These are the questions its agent asked without stopping, the grants it asked for, and what it was started to work on. Its tool approvals and questions show in the transcript itself, as before.
+- **Agent decisions:** only a root session's `decision_request` creates a card. A subagent asks its parent by message, and the parent sends the answer back. [Agent actions](docs/agent-actions.md) explains which realm writes need approval.
 - **Waiting on you:** the session header's list includes its open decisions and task cards, its tool approvals and questions, and approvals/questions in its subagents at any depth. Each opens the answerable card. Subagent approvals/questions also stay visible just above the message box in the same amber style as held notices; **Show** opens the card in its thread, or its own session if the thread isn't drawn. Subagent approvals count in **What needs you** and use the same approval notifications and signed Allow/Deny links as a top-level session. Offered task cards still don't count in What needs you or send notifications.
 - **The design:** see [docs/os.md](docs/os.md) §4.2 and [docs/follow-through.md](docs/follow-through.md) §6.
 
@@ -284,7 +284,7 @@ Sessions carry labels, which group them and decide which settings apply.
   - `model:<model>`.
 - **Your own labels:** anything else, like `client:acme`, `spike` or `rust`. Add them when starting a session (they're remembered per folder), from **Labels** in a session's glance with **+ label**, or with `c6 run -l`. A side chat keeps its parent's labels, and `/clear` keeps them for the fresh session.
 - **Finding sessions.** The session list, search, the inbox, mission control and the activity dock share one label filter, kept in your browser. Type labels into it (suggestions come from your sessions; `repo:github.com/acme` covers the whole org), or click any label on a session. The inbox and the dock note how many sessions the filter hides (the dock shows the filter, with a clear button), the Inbox badge counts only what the filter shows (its tooltip gives the rest), browser notifications come only for sessions the filter shows (the toggle reads "🔔 filtered"), and mission control falls back to the most recent matching sessions. The session list's search also matches labels. On the command line, `c6 sessions -l <label>` and `c6 search -l <label> …` filter the same way.
-- **Grouping the session list.** **Group by** nests the list as many levels as you like: for example `repo`, then `client`, so each repository holds its clients' sessions. You can group by session properties (`work`, `project`, `topology`, `template`, `connection`, `model`, `realm`), automatic labels such as `repo`, `host`, `worker`, and `folder`, or your own labels (`client` from `client:acme`). Grouping by a property doesn't add a label. For label keys, the first matching label wins. Sessions without a value come last, under a heading such as "no client". The most recently active group comes first. Click a group to fold it (remembered in your browser). Use **New session here** beside a group name in the list or sidebar to open a new-session form with settings from that group and its parents; for example, a worker group inside a project preselects both. A template group fills in an editable draft for one session; explicit connection and model groups override the template's defaults. The levels are kept in the head (`session_grouping`), so every browser shows the same grouping.
+- **Grouping the session list.** **Group by** nests the list as many levels as you like: for example `repo`, then `client`, so each repository holds its clients' sessions. You can group by session properties (`work`, `project`, `template`, `connection`, `model`, `realm`), automatic labels such as `repo`, `host`, `worker`, and `folder`, or your own labels (`client` from `client:acme`). Grouping by a property doesn't add a label. For label keys, the first matching label wins. Sessions without a value come last, under a heading such as "no client". The most recently active group comes first. Click a group to fold it (remembered in your browser). Use **New session here** beside a group name in the list or sidebar to open a new-session form with settings from that group and its parents; for example, a worker group inside a project preselects both. A template group fills in an editable draft for one session; explicit connection and model groups override the template's defaults. The levels are kept in the head (`session_grouping`), so every browser shows the same grouping.
 - **"Applies to".** Commands, agents, skills and hooks each have an **Applies to** field in Settings:
   - empty means everywhere;
   - otherwise, labels a session must *all* have, e.g. `repo:github.com/acme/app` or `client:acme, rust`;
@@ -370,7 +370,7 @@ carbon6 is a client for your Gmail and Google Workspace accounts (☰ → **Mail
   - `calendar_events` (with free/busy), `calendar_create` and `calendar_rsvp`.
 
   A built-in policy holds `mail_send`, `calendar_create` and `calendar_rsvp` for your approval (switch it off in **Settings → Memex**).
-- **Automations on mail:** the trigger **When mail arrives** starts a template or workflow for matching mail (`mail.received from:@acme.com subject:invoice`), with the message as its input.
+- **Automations on mail:** the trigger **When mail arrives** starts a template for matching mail (`mail.received from:@acme.com subject:invoice`), with the message as its input.
 
 ### Slack
 
@@ -504,21 +504,6 @@ An automation (**Settings → Automations**) starts a template:
 - Each automation shows dots for its last ten runs. **History** lists runs with their trigger (schedule, webhook or manual), duration, model calls and cost, and their sessions.
 - A failed run sends an `automation` notification.
 - **Switch off after** N failed runs in a row (the form suggests 3; never, if unset) turns the automation off and tells you.
-
-### Workflows
-
-A workflow (**Settings → Workflows**) is a list of steps, run in order:
-
-- **run:** start a template (fanning out to its hosts or workers as usual). The step's output is its sessions' last replies.
-- **approve:** wait for your go-ahead. Answer in the panel under the editor, or from the approval notification's link; "Stop" ends the run.
-- **notify:** send a notification.
-
-Inputs, titles and messages can use `{{input}}` (the workflow's input) and `{{steps.<id>.output}}`. A step with `when` runs only if an earlier step's output `contains` or does `not_contains` some text, or `changed` since the last run. `changed` compares the output's last `RESULT:` line, so a check that answers in different words each time only counts as changed when its result does.
-
-- **Failures:** a failed run step ends the run (unless `continue_on_failure`) and sends an `automation` notification.
-- **Starting one:** run it from the panel, or from an automation by choosing the workflow as its template. The automation's history then follows the workflow's outcome.
-- **Durability:** runs are stored on the head and pick up again after a restart.
-- **Presets:** tell me only when a check's result changes; check, ask me, then fix; research, then write it up.
 
 ### Connectors (MCP servers)
 

@@ -35,11 +35,7 @@ fn eligible(s: &SessionRow) -> bool {
 pub async fn get(st: &HeadState, id: &str) -> anyhow::Result<api::SessionIdle> {
     let s = st.store.session(id).await?.ok_or_else(|| not_found("no such session"))?;
     let r = row(st, id).await?.unwrap_or_default();
-    let enabled = eligible(&s)
-        && match r.enabled {
-            Some(enabled) => enabled,
-            None => crate::sessions::topology_for_role_models(st, &s).await?.is_some_and(|t| t.autonomous),
-        };
+    let enabled = eligible(&s) && r.enabled.unwrap_or_default();
     let state = if !enabled {
         "off"
     } else if s.status == "running" {
@@ -282,8 +278,7 @@ async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let topology = crate::sessions::topology_for_role_models(st, &s).await?;
-    if !old.as_ref().and_then(|r| r.enabled).unwrap_or_else(|| topology.as_ref().is_some_and(|t| t.autonomous)) {
+    if !old.as_ref().and_then(|r| r.enabled).unwrap_or_default() {
         if let Some(old) = &old {
             close_snapshot_interval(st, &s, old, now).await?;
         }
@@ -377,10 +372,7 @@ async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
         let check = tokio::time::timeout(std::time::Duration::from_secs(seconds.into()), async {
             let objective = match attached_objective(&arc, &s.id).await? {
                 Some(done) => done,
-                None => match topology {
-                    Some(t) if first.is_none() => crate::topologies::render_lead(&arc, &s.realm, &t).await,
-                    _ => first.unwrap_or_default(),
-                },
+                None => first.unwrap_or_default(),
             };
             let template = crate::prompts::get(&arc, "session.idle_check", &s.realm).await;
             let prompt = api::prompts::fill(&template, &[("objective", &objective), ("turn", &digest), ("previous", &r.left_to_do)]);
@@ -498,11 +490,7 @@ async fn finish(
     // A harmless journal suffix (usage or a quiet notice) does not invalidate
     // a verdict. A new turn, rewind, updated subscription, or owner does.
     let Some(current) = st.store.session(id).await? else { return Ok(()) };
-    let enabled = eligible(&current)
-        && match old.enabled {
-            Some(enabled) => enabled,
-            None => crate::sessions::topology_for_role_models(st, &current).await?.is_some_and(|t| t.autonomous),
-        };
+    let enabled = eligible(&current) && old.enabled.unwrap_or_default();
     let (same_end, events) = if current.last_seq == s.last_seq {
         (true, Vec::new())
     } else {

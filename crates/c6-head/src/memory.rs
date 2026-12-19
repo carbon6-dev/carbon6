@@ -12,7 +12,15 @@ use sqlx::Row;
 use crate::lists::MEMORY;
 use crate::realms::Caller;
 use crate::{HeadState, bad_request, not_found};
+pub(crate) mod corrections;
 mod curate;
+pub(crate) mod facts;
+pub(crate) mod legacy;
+pub(crate) mod push;
+pub(crate) mod rules;
+pub(crate) use rules::import_note;
+pub use rules::import_rule;
+use rules::propose;
 pub(crate) mod review;
 mod select;
 pub(crate) use select::{Settings, index, query, session_call};
@@ -41,7 +49,7 @@ fn metadata(m: &mut api::Memory) {
 }
 
 fn active(m: &api::Memory) -> bool {
-    m.details.archived_at.is_none() && m.details.merged_into.is_none() && m.details.principle_id.is_none()
+    m.details.archived_at.is_none() && m.details.merged_into.is_none()
 }
 
 fn row(r: &sqlx::sqlite::SqliteRow) -> api::Memory {
@@ -61,14 +69,12 @@ fn row(r: &sqlx::sqlite::SqliteRow) -> api::Memory {
         enforced_by: fields["enforced_by"].as_str().unwrap_or("").to_owned(),
         updated_at: r.get("updated_at"),
     };
-    if m.details.principle_id.is_some() {
-        // Never expose the old correction on a redirect, including on legacy rows.
-        m.text.clear();
-        m.details.description.clear();
-        m.details.links = None;
-    } else {
-        metadata(&mut m);
+    if let Some(f) = &mut m.details.fact {
+        f.claim.clone_from(&m.text);
+        f.last_verified = m.details.last_verified_at;
+        facts::refresh(f);
     }
+    metadata(&mut m);
     m
 }
 
@@ -80,7 +86,7 @@ pub async fn list(st: &HeadState, caller: &Caller) -> anyhow::Result<Vec<api::Me
 pub(crate) async fn view(st: &HeadState, caller: &Caller, archived: bool) -> anyhow::Result<Vec<api::Memory>> {
     let rows = sqlx::query(
         "SELECT * FROM records WHERE collection = ? AND (? IS NULL OR realm = ?) \
-         ORDER BY json_extract(fields, '$.scope'), updated_at DESC",
+         ORDER BY coalesce(json_extract(fields, '$.rule'),0) DESC, json_extract(fields, '$.scope'), updated_at DESC",
     )
     .bind(MEMORY)
     .bind(&caller.realm)
@@ -102,7 +108,7 @@ async fn package(st: &HeadState, realm: &str, instance: &str) -> anyhow::Result<
                 continue;
             }
             let mut note = api::Memory {
-                details: api::MemoryDetails { version: 1, ..serde_json::from_value::<api::MemoryDetails>(m.clone())? },
+                details: api::MemoryDetails { version: 1, rule: false, ..serde_json::from_value::<api::MemoryDetails>(m.clone())? },
                 id: format!("app:{instance}:{n}:{}", c6_core::sha256_hex(m.to_string().as_bytes())),
                 scope: m["scope"].as_str().unwrap_or("").to_owned(),
                 text: m["text"].as_str().unwrap_or("").to_owned(),
@@ -120,7 +126,11 @@ async fn package(st: &HeadState, realm: &str, instance: &str) -> anyhow::Result<
 }
 
 fn check(m: &api::Memory) -> anyhow::Result<()> {
-    if m.text.trim().is_empty() || m.text.chars().count() > MAX_TEXT {
+    validate(m, MAX_TEXT)
+}
+
+fn validate(m: &api::Memory, limit: usize) -> anyhow::Result<()> {
+    if m.text.trim().is_empty() || m.text.chars().count() > limit {
         return Err(bad_request(format!("a note has 1 to {MAX_TEXT} characters")));
     }
     if m.scope.contains(char::is_whitespace) || m.scope.contains(',') {
@@ -134,6 +144,9 @@ fn check(m: &api::Memory) -> anyhow::Result<()> {
     }
     if !matches!(d.kind.as_str(), "user" | "feedback" | "project" | "reference") {
         return Err(bad_request("unknown memory type"));
+    }
+    if d.rule && d.kind != "feedback" {
+        return Err(bad_request("only feedback can be a rule"));
     }
     if d.kind == "feedback" {
         let has = |prefix: &str| m.text.lines().any(|line| line.trim().strip_prefix(prefix).is_some_and(|s| !s.trim().is_empty()));
@@ -172,6 +185,10 @@ pub async fn put_as(st: &HeadState, mut m: api::Memory, realm: &str, by: &str) -
         crate::memex::enqueue(st, "memex.ingest", crate::memex::in_realm(item, &realm)).await;
     }
     Ok(saved)
+}
+
+pub(crate) async fn is_rule(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<bool> {
+    Ok(get(&mut *st.store.pool.acquire().await?, id, realm).await?.is_some_and(|m| m.details.rule))
 }
 
 pub(crate) async fn realm_of(st: &HeadState, id: &str) -> anyhow::Result<Option<String>> {
@@ -236,16 +253,22 @@ async fn upsert(tx: &mut sqlx::SqliteConnection, input: &api::Memory, realm: &st
         Some((old, _, _)) => serde_json::from_str::<Value>(old)?,
         None => json!({"session_id":session}),
     };
-    if !fields.is_object() || ["archived_at", "merged_into", "principle_id"].iter().any(|key| !fields[*key].is_null()) {
+    if !fields.is_object() || ["archived_at", "merged_into"].iter().any(|key| !fields[*key].is_null()) {
         return Err(not_found("no such note"));
     }
     let d = &input.details;
+    if fields["fact"].is_object()
+        && (fields["text"] != *text || fields["scope"] != *scope || !d.kind.is_empty() && d.kind != "reference" || d.rule)
+    {
+        return Err(bad_request("use knowledge_set to correct or rescope an evidence-backed reference note"));
+    }
     if fields["text"] != *text || fields["scope"] != *scope || !d.kind.is_empty() && fields["type"] != d.kind {
         fields["last_verified_at"] = Value::Null;
         fields["evidence"] = Value::Null;
     }
     fields["scope"] = json!(scope);
     fields["text"] = json!(text);
+    fields["rule"] = json!(d.rule);
     for (key, value) in [("name", &d.name), ("description", &d.description), ("type", &d.kind), ("enforced_by", &input.enforced_by)] {
         if !value.is_empty() {
             fields[key] = json!(value.trim());
@@ -270,13 +293,14 @@ async fn upsert(tx: &mut sqlx::SqliteConnection, input: &api::Memory, realm: &st
     }
     let mut m: api::Memory = serde_json::from_value(fields.clone())?;
     metadata(&mut m);
-    check(&m)?;
+    // Imported rules predate the ordinary note limit. Preserve their full text.
+    validate(&m, if by == "import" && m.details.rule { usize::MAX } else { MAX_TEXT })?;
     if current.is_none() {
         fields["name"] = json!(m.details.name);
         fields["description"] = json!(m.details.description);
         fields["type"] = json!(m.details.kind);
     }
-    crate::throughput::settings_guard::check(tx, realm, MEMORY).await?;
+    crate::settings_guard::check(tx, realm, MEMORY).await?;
     let (fields, version) = match current {
         Some((_, version, _)) => {
             sqlx::query("UPDATE records SET fields = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?")
@@ -308,7 +332,22 @@ async fn upsert(tx: &mut sqlx::SqliteConnection, input: &api::Memory, realm: &st
         }
     };
     history(tx, id, version, if version == 1 { "create" } else { "update" }, &fields, by, now).await?;
-    crate::throughput::settings_guard::attributed(tx, realm, MEMORY).await
+    crate::settings_guard::attributed(tx, realm, MEMORY).await
+}
+
+async fn own(tx: &mut sqlx::SqliteConnection, session: &str, note: &api::Memory) -> anyhow::Result<bool> {
+    let maker = crate::agent_ops::made_by(&note.details.created_by);
+    if maker.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN sessions m ON m.realm=s.realm AND coalesce(m.root_id,m.id)=coalesce(s.root_id,s.id)
+         WHERE s.id=? AND m.id=?)",
+    )
+    .bind(session)
+    .bind(maker)
+    .fetch_one(tx)
+    .await?)
 }
 
 async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select::Context, op: &str, p: &Value) -> anyhow::Result<Value> {
@@ -316,6 +355,7 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
     let request = p["request_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad_request("request_id required"))?;
     let digest = c6_core::sha256_hex(&serde_json::to_vec(&(op, p))?);
     let settings = Settings::load(st, realm).await?;
+    let trusted = crate::sessions::trusted(st, &session.id).await?;
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
     let current: Option<crate::store::SessionRow> =
         sqlx::query_as("SELECT * FROM sessions WHERE id=? AND worker_id=? AND realm=? AND ownership_epoch=?")
@@ -343,7 +383,7 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
     let by = format!("session:{}", session.id);
     let replacement = p[if op == "forget" { "id" } else { "replaces" }].as_str().filter(|id| !id.is_empty());
     let mut m = if let Some(id) = replacement {
-        let old = get(&mut tx, id, realm).await?.filter(|m| active(m) && ctx.allowed(&m.scope)).ok_or_else(|| not_found("no such note"))?;
+        let old = get(&mut tx, id, realm).await?.filter(|m| active(m) && ctx.allows_note(m)).ok_or_else(|| not_found("no such note"))?;
         if Some(old.details.version) != p["version"].as_i64() {
             return Err(crate::conflict("read the note and retry with its current version"));
         }
@@ -359,8 +399,14 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
     };
     let version = m.details.version + 1;
     let mut warning = None;
+    let review = !trusted && (m.details.rule || p["rule"] == true || (replacement.is_some() && !own(&mut tx, &session.id, &m).await?));
+    let mut pending = None;
     if op == "forget" {
-        remove(&mut tx, &m.id, &by).await?;
+        if review {
+            pending = Some(rules::enqueue(&mut tx, realm, &m, &format!("Delete requested by {by}")).await?);
+        } else {
+            remove(&mut tx, &m.id, &by).await?;
+        }
     } else {
         m.text = p["text"].as_str().unwrap_or_default().trim().into();
         if let Some(scope) = p["scope"].as_str() {
@@ -376,9 +422,10 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
             }
         }
         d.pinned = p["pinned"].as_bool();
+        d.rule = p["rule"].as_bool().unwrap_or(d.rule);
         d.links = serde_json::from_value(p["links"].clone())?;
         for id in d.links.iter().flatten() {
-            if !get(&mut tx, id, realm).await?.is_some_and(|m| active(&m) && ctx.allowed(&m.scope)) {
+            if !get(&mut tx, id, realm).await?.is_some_and(|m| active(&m) && ctx.allows_note(&m)) {
                 return Err(not_found("no such linked note"));
             }
         }
@@ -387,9 +434,18 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
         }
         check(&m)?;
         warning = curate::check_write(&mut tx, realm, &m, p, &settings).await?;
-        upsert(&mut tx, &m, realm, &by, Some(&session.id)).await?;
+        if review {
+            m.session_id = Some(session.id.clone());
+            pending = Some(rules::enqueue(&mut tx, realm, &m, &by).await?);
+        } else {
+            upsert(&mut tx, &m, realm, &by, Some(&session.id)).await?;
+        }
     }
-    let result = json!({"id":m.id,"version":version,"operation":op,"warning":warning});
+    let result = if let Some(id) = &pending {
+        json!({"proposal":id,"status":"pending_user_confirmation","warning":warning})
+    } else {
+        json!({"id":m.id,"version":version,"operation":op,"warning":warning})
+    };
     sqlx::query("INSERT INTO memory_requests(session_id,request_id,digest,result) VALUES(?,?,?,?)")
         .bind(&session.id)
         .bind(request)
@@ -398,7 +454,9 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    project(st, realm, &m, op == "forget").await;
+    if pending.is_none() {
+        project(st, realm, &m, op == "forget").await;
+    }
     Ok(result)
 }
 
@@ -421,13 +479,11 @@ async fn remove(tx: &mut sqlx::SqliteConnection, id: &str, by: &str) -> anyhow::
             .fetch_optional(&mut *tx)
             .await?;
     if let Some((fields, version, realm)) = current {
-        crate::throughput::settings_guard::check(tx, &realm, MEMORY).await?;
+        crate::settings_guard::check(tx, &realm, MEMORY).await?;
         sqlx::query("DELETE FROM records WHERE id = ?").bind(id).execute(&mut *tx).await?;
         let fields: Value = serde_json::from_str(&fields).unwrap_or(Value::Null);
         history(tx, id, version + 1, "delete", &fields, by, now_ms()).await?;
-        crate::throughput::settings_guard::attributed(tx, &realm, MEMORY).await?;
-    } else if crate::throughput::settings_guard::TRIAL.try_with(|_| ()).is_ok() {
-        return Err(crate::conflict("the proposed memory note no longer exists"));
+        crate::settings_guard::attributed(tx, &realm, MEMORY).await?;
     }
     Ok(())
 }
@@ -457,19 +513,30 @@ async fn history(
 pub async fn apply(tx: &mut sqlx::SqliteConnection, session_id: &str, u: &c6_proto::MemoryUpdate) -> anyhow::Result<()> {
     // Only an existing durable session can change stored memory. Incognito
     // sessions have no row, even if an event reaches this path by mistake.
-    let Some((realm, labels)) = sqlx::query_as::<_, (String, String)>("SELECT realm, labels FROM sessions WHERE id = ?")
-        .bind(session_id)
-        .fetch_optional(&mut *tx)
-        .await?
+    let Some((realm, labels, trusted)) = sqlx::query_as::<_, (String, String, bool)>(
+        "SELECT s.realm, s.labels, r.trusted FROM sessions s JOIN sessions r ON r.id=coalesce(s.root_id,s.id)
+             WHERE s.id=? AND r.realm=s.realm AND r.parent_id IS NULL",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await?
     else {
         return Ok(());
     };
     let by = format!("session:{session_id}");
     let labels: Vec<String> = serde_json::from_str(&labels)?;
-    let allowed =
-        |s: &str| s.is_empty() || (!s.starts_with("project:") && !s.starts_with("topology:") && api::labels::label_matches(s, &labels));
+    let allowed = |s: &str| s.is_empty() || (!s.starts_with("project:") && api::labels::label_matches(s, &labels));
     let old = get(tx, &u.id, &realm).await?;
-    if !allowed(u.scope.trim()) || old.as_ref().is_some_and(|m| !active(m) || !allowed(&m.scope)) {
+    if !allowed(u.scope.trim())
+        || old.as_ref().is_some_and(|m| m.details.rule || !m.enforced_by.is_empty() || !active(m) || !allowed(&m.scope))
+    {
+        return Ok(());
+    }
+    // Legacy events cannot ask for review; never treat them as approval.
+    if !trusted
+        && let Some(note) = &old
+        && !own(tx, session_id, note).await?
+    {
         return Ok(());
     }
     match u.op.as_str() {
@@ -759,23 +826,10 @@ mod trial_tests {
     }
 
     #[tokio::test]
-    async fn missing_note_is_a_noop_for_editors_but_conflicts_for_trials() {
+    async fn missing_note_is_a_noop_for_editors() {
         let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
         let mut tx = head.state.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         remove(&mut tx, "missing-synthetic-note", "you").await.unwrap();
-        let trial = crate::throughput::settings_guard::Trial {
-            realm: crate::realms::HOME.into(),
-            collection: MEMORY.into(),
-            expected: Value::Null,
-            decision: 1,
-            applied_at: 42,
-        };
-        crate::throughput::settings_guard::TRIAL
-            .scope(trial, async {
-                let error = remove(&mut tx, "missing-synthetic-note", "you").await.unwrap_err();
-                assert!(error.to_string().contains("no longer exists"));
-            })
-            .await;
         tx.rollback().await.unwrap();
         head.shutdown().await.unwrap();
     }

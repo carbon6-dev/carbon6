@@ -44,64 +44,6 @@ mod guard_tests {
     use super::*;
 
     #[tokio::test]
-    async fn settings_discussion_redacts_snapshots_and_preserves_the_reviewed_diff() {
-        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
-        let d = crate::decisions::open(
-            &head.state,
-            &api::DecisionIn {
-                title: "Review a scoped skill".into(),
-                document: "Exact scoped diff".into(),
-                source: "topology-throughput-setting".into(),
-                context: json!({"topology_proposal": {"setting": {
-                    "before": [{"name": "unrelated-synthetic-setting"}],
-                    "after": [{"name": "unrelated-synthetic-setting"}, {"name": "scoped"}]
-                }}}),
-                ..Default::default()
-            },
-            crate::realms::HOME,
-            "settings-proposal:synthetic",
-        )
-        .await
-        .unwrap();
-        assert!(snapshot(&d).to_string().contains("unrelated-synthetic-setting"));
-        for visible in [model_card(&d), model_snapshot(&d)] {
-            assert!(!visible.to_string().contains("unrelated-synthetic-setting"));
-            assert_eq!(visible["document"], d.document);
-        }
-        assert!(revised(&d, &json!({"context": {}})).is_err());
-        assert!(revised(&d, &json!({"document": "Different diff"})).is_err());
-        let renamed = revised(&d, &json!({"title": "Discuss the scoped skill"})).unwrap();
-        assert_eq!(renamed.context, d.context);
-        assert_eq!(renamed.document, d.document);
-        head.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn topology_discussion_cannot_replace_the_diff_or_accepted_edit() {
-        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
-        let d = crate::decisions::open(
-            &head.state,
-            &api::DecisionIn {
-                title: "Review the widget playbook".into(),
-                document: "Measured evidence and exact diff".into(),
-                source: "topology-throughput".into(),
-                context: json!({"topology_proposal": {"after": {"playbook": "Review waiting work first."}}}),
-                ..Default::default()
-            },
-            crate::realms::HOME,
-            "topology:widget:proposal",
-        )
-        .await
-        .unwrap();
-        assert!(revised(&d, &json!({"context": {}})).is_err());
-        assert!(revised(&d, &json!({"document": "A different edit"})).is_err());
-        let next = revised(&d, &json!({"title": "Discuss the widget review queue"})).unwrap();
-        assert_eq!(next.context, d.context);
-        assert_eq!(next.document, d.document);
-        head.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn card_actions_wait_for_the_guard_and_read_state_after_acquiring_it() {
         let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
         let state = head.state.clone();
@@ -474,7 +416,7 @@ esac
             crate::decisions::open(st, &api::DecisionIn { title: "Protected card".into(), ..Default::default() }, crate::realms::HOME, "")
                 .await
                 .unwrap();
-        let unavailable = normalize_reply(&reply(r#"{"tool":"decision_answer","input":{}}"#), true).unwrap();
+        let unavailable = normalize_reply(&reply(r#"{"tool":"nonexistent_tool","input":{}}"#), true).unwrap();
         let CardReply::Tools(calls) = unavailable else { panic!("expected a normalized call") };
         for (_, name, input) in calls {
             assert!(tool(st, d.id, &name, &input).await.is_err());
@@ -515,7 +457,7 @@ async fn turn(st: &HeadState, d: &api::Decision, text: &str, connection: &str, m
         None
     };
     let json_protocol = st.store.connections().await?.iter().any(|c| c.id == connection && c.kind == "claude_code");
-    let mut seed = json!({"card": model_card(d), "source":source_context, "source_digest": digest});
+    let mut seed = json!({"card": d, "source":source_context, "source_digest": digest});
     if json_protocol {
         seed["tool_protocol"] = json!("json");
         seed["tools"] = serde_json::to_value(tools())?;
@@ -612,34 +554,8 @@ fn snapshot(d: &api::Decision) -> Value {
     json!({"title":d.title,"document":d.document,"context":d.context})
 }
 
-/// Full settings snapshots are retained for CAS and exact restoration, not
-/// sent to a discussion model. The card's scoped diff is its review surface.
-fn model_card(d: &api::Decision) -> Value {
-    let mut card = json!(d);
-    if d.source == "topology-throughput-setting"
-        && let Some(setting) = card.pointer_mut("/context/topology_proposal/setting").and_then(Value::as_object_mut)
-    {
-        for field in ["before", "after"] {
-            setting.insert(field.into(), json!("Server-held snapshot; see the scoped diff in the document."));
-        }
-    }
-    card
-}
-
-fn model_snapshot(d: &api::Decision) -> Value {
-    let card = model_card(d);
-    json!({"title":card["title"],"document":card["document"],"context":card["context"]})
-}
-
 fn revised(d: &api::Decision, input: &Value) -> anyhow::Result<api::Decision> {
     let obj = input.as_object().ok_or_else(|| bad_request("a revision must be an object"))?;
-    if (d.source == "topology-throughput" || d.source == "topology-throughput-setting" || d.source.starts_with("topology-throughput:"))
-        && (obj.contains_key("context") || obj.contains_key("document"))
-    {
-        return Err(bad_request(
-            "the topology diff and batch evidence are head-owned; discuss the proposal or change its title, not its edit",
-        ));
-    }
     if d.source == "line" && obj.contains_key("context") {
         return Err(bad_request("stage approval evidence is head-owned; only its wording may be revised"));
     }
@@ -705,7 +621,7 @@ async fn revise(st: &HeadState, d: &api::Decision, input: &Value) -> anyhow::Res
     let before = snapshot(d);
     let after = snapshot(&next);
     if before == after {
-        return Ok(model_snapshot(&next));
+        return Ok(after);
     }
     let now = now_ms().max(d.updated_at.saturating_add(1));
     // Reserve the writer before reading: a deferred WAL snapshot cannot be
@@ -751,7 +667,7 @@ async fn revise(st: &HeadState, d: &api::Decision, input: &Value) -> anyhow::Res
         .await?;
     tx.commit().await?;
     st.registry.bump();
-    Ok(model_snapshot(&next))
+    Ok(after)
 }
 
 pub async fn ask_session(
@@ -774,7 +690,7 @@ pub async fn ask_session(
         &s.id,
         api::CreateSideChat {
             anchor_seq: anchor,
-            prompt: format!("{}\n\n{}", json!({"card": model_card(&d)}), text),
+            prompt: format!("{}\n\n{}", json!({"card": d}), text),
             connection_id: s.connection_id,
             model: s.model,
             effort: s.effort,

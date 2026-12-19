@@ -345,19 +345,7 @@ async fn routes_validate_tool_names_from_every_profile() {
         .flat_map(c6_worker::session::builtin_tool_names)
         .collect();
     // The services need not exist when a rule is saved.
-    for name in [
-        "MemexSearch",
-        "MailThreads",
-        "CalendarEvents",
-        "ChatMessages",
-        "Skill",
-        "WebSearch",
-        "Browser",
-        "shell",
-        "apply_patch",
-        "principles_in_scope",
-        "principle_receipt",
-    ] {
+    for name in ["MemexSearch", "MailThreads", "CalendarEvents", "ChatMessages", "Skill", "WebSearch", "Browser", "shell", "apply_patch"] {
         assert!(names.contains(&name.to_owned()), "{name} missing from the catalog");
     }
     names.push("mcp__unconfigured__tool".into());

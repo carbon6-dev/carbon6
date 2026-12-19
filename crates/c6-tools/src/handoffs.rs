@@ -12,11 +12,11 @@ impl Tool for Handoff {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: if self.0 { "Handoff" } else { "handoff" }.into(),
-            description: "Hands an exact artifact version to a session or a role in your original topology instance. Create names the intended action and recipient; it does not start work. The receiver explicitly claims, declines or completes it; only the issuer acknowledges its outcome. Mutations after create require the current expected_revision. Get reads one hand-off. Reassignment is explicit, never inferred from a message. Artifacts are versioned carbon6 documents or one of your published Outputs (session_id and journal seq). A hand-off grants no build, push or document-write permission.".into(),
+            description: "Hands an exact artifact version to a session. Create names the intended action and recipient; it does not start work. The receiver explicitly claims, declines or completes it; only the issuer acknowledges its outcome. Mutations after create require the current expected_revision. Get reads one hand-off. Reassignment is explicit, never inferred from a message. Artifacts are versioned carbon6 documents or one of your published Outputs (session_id and journal seq). A hand-off grants no build, push or document-write permission.".into(),
             parameters: json!({"type":"object","properties":{
                 "action":{"type":"string","enum":["create","get","claim","decline","reassign","complete","acknowledge"]},
                 "id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},
-                "to_session":{"type":"string"},"to_role":{"type":"string"},
+                "to_session":{"type":"string"},
                 "artifact":{"type":"object","properties":{
                     "kind":{"type":"string","enum":["document","output"]},"id":{"type":"string"},
                     "revision":{"type":"integer","minimum":1},"session_id":{"type":"string"},"seq":{"type":"integer","minimum":1}

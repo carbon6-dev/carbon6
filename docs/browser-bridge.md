@@ -19,10 +19,11 @@ share. No debugging port, profile copy or cloud browser is involved.
    `${XDG_CONFIG_HOME:-~/.config}/{google-chrome,chromium}` on Linux. It pins
    one origin and a private launcher in `STATE/browser-bridge`.
 4. Start a non-incognito managed-loop or Claude Code session on that worker.
-   Under **Delegated authority**, use its session ID and **Grant browser access**.
-   This adds browser access for this session only, preserving other grants.
-   **Revoke browser access** removes only that area. The ordinary `all` grant
-   never includes `browser`. Start a new turn after granting access. For Claude
+   In the realm's **Settings → Browser**, turn on **Enable browser access** and
+   save the policy from your signed-in browser. Access defaults to disabled,
+   including saved policies from the grant-based prototype. Only trusted
+   user-started conversation trees qualify; mail, chat, trigger, watcher and
+   realm-token starts never qualify. Start a new turn after enabling. For Claude
    Code, use automatic tool selection or include the desired `browser_*` names
    in the manually selected tool list.
 5. Ask for `browser_tabs` list, then open `https://example.org`, attach, read,
@@ -32,9 +33,9 @@ share. No debugging port, profile copy or cloud browser is involved.
    tab ID without handing it over: access must fail.
 6. **Stop all control** in the popup revokes leases and pauses new requests
    until resumed. It does not undo actions already dispatched or close tabs.
-   Revoke the grant after testing. Remove the extension and both host manifests
+   Disable realm browser access after testing. Remove the extension and both host manifests
    to uninstall. The head's `browser_audit` table should show action, session,
-   grant, realm, time, origin when applicable and outcome, not page contents.
+   realm, time, origin when applicable and outcome, not page contents.
 
 ## Routing and trust
 
@@ -50,7 +51,7 @@ extension. Do not put untrusted agents with shell access on this machine.
 
 The worker uses existing session RPCs and capability strings; there are no
 protobuf fields or tag changes. `session.browser.policy` checks eligibility;
-`begin` rechecks the actual session, worker, archive state and grant and inserts
+`begin` rechecks the actual session, worker, archive state, trusted root and enabled realm policy and inserts
 an audit row **before** dispatch. `finish` updates only its pending row. A null
 outcome means unknown, not safe to retry. Audit metadata is minimal, but tool
 responses (including screenshots and URLs) can enter model context and logs.
@@ -65,7 +66,7 @@ itself with `{profile,version}`. One request at a time carries `id`, `method`,
 `error`, `origin`. Large replies use ordered `{id,index,chunk,last}` frames;
 each frame is at most 1 MiB, reassembly at most 32 MiB. Disconnect clears leases.
 Actor exit releases the session; while idle the worker rechecks authorization
-every ten seconds for archive, expiry or revocation. A request already in flight
+every ten seconds for archive or policy disablement. A request already in flight
 can finish. The popup is the immediate local stop.
 
 ## Tools and boundaries
@@ -82,8 +83,9 @@ can finish. The popup is the immediate local stop.
   selector, completed navigation or observed network idle, with a timeout.
   `browser_eval` is absent unless explicitly enabled; it runs page JavaScript.
 
-Realm settings (`GET/PUT /api/v1/settings/browser`) are `deny`, `readOnly`
-and `eval`. Case-insensitive whole-host globs use `*`; include both apex and
+Realm settings (`GET/PUT /api/v1/settings/browser`) are `enabled` (default false),
+`deny`, `readOnly` and `eval`. Changes require your signed-in browser, never an
+agent or token. Case-insensitive whole-host globs use `*`; include both apex and
 subdomains. Deny wins. Defaults heuristically exclude banking, vault/password
 and admin hostnames; they cannot identify every sensitive site. Read-only
 prevents active commands, not side effects from loading a page. Checks apply
@@ -98,7 +100,7 @@ a direct extension-to-head WebSocket would need separate credentials, exposure
 and routing. A debug profile would lose existing tabs and logins. OS automation
 depends on focus and screen layout rather than Chrome tab identity.
 
-1. Prototype: unpacked extension, native host, local tools, grants, audit,
+1. Prototype: unpacked extension, native host, local tools, trusted-start checks, audit,
    basic handover and policy controls. Rust tests live alongside the bridge,
    tools and head authority; JS fakes: `node --test extensions/chrome/bridge.test.mjs`.
 2. Refine consent, handover and rule editing, including clearer per-origin state.

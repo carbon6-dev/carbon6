@@ -10,10 +10,9 @@ mod assets;
 pub mod assistant;
 pub mod attention;
 pub mod auth;
-pub(crate) mod authority;
 pub mod backups;
-pub mod batches;
 mod brief_cache;
+mod browser;
 pub mod cache_lifetime;
 pub mod card_chat;
 pub mod catalog;
@@ -24,10 +23,7 @@ pub mod collections;
 pub mod commons;
 pub mod config;
 mod convert;
-mod corrections;
 mod cron;
-mod decision_backfill;
-mod decision_clarity;
 pub mod decisions;
 pub mod decks;
 pub mod docs;
@@ -50,7 +46,7 @@ pub mod instances;
 mod journal_watchdog;
 pub mod kitjobs;
 pub mod knowledge;
-pub mod lines;
+mod legacy_skills;
 mod listener;
 pub mod lists;
 pub mod liveness;
@@ -64,13 +60,10 @@ pub mod notify;
 pub mod oauth;
 pub mod obligations;
 pub mod operations;
+mod orchestration_upgrade;
 pub mod packages;
 pub mod pki;
 pub mod pools;
-mod principles;
-pub mod project_contract;
-#[cfg(test)]
-mod project_contract_tests;
 pub mod projects;
 pub mod prompts;
 pub mod providers;
@@ -79,8 +72,6 @@ pub mod quotas;
 pub mod realms;
 pub mod recent;
 pub mod status_updates;
-pub mod throughput;
-pub mod topologies;
 /// Largest message either way on a worker link (a `Restore` carries a whole session log).
 pub(crate) const MAX_WORKER_MESSAGE: usize = 64 * 1024 * 1024;
 pub mod registry;
@@ -92,11 +83,12 @@ pub mod series;
 pub mod session_history;
 mod session_moves;
 pub mod sessions;
+mod settings_guard;
+pub mod skills;
 pub mod slack;
 pub mod starts;
 pub mod store;
 pub mod suggestions;
-mod task_shift;
 pub mod telemetry;
 pub mod templates;
 pub mod terminals;
@@ -111,7 +103,6 @@ mod voice;
 pub mod watchers;
 mod webauthn;
 pub mod work;
-pub mod workflows;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -203,8 +194,6 @@ pub struct HeadState {
     pub public_ui: Option<String>,
     /// Notifications to your channels.
     pub notifier: notify::Notifier,
-    /// Workflow runs to drive.
-    pub workflows: workflows::Runner,
     /// Wakes what sends the memex its updates.
     pub memex_feed: memex::Feed,
     /// The assistant: its conversations run in the head.
@@ -233,7 +222,6 @@ pub struct HeadState {
     /// When each session sent other sessions messages in the last hour,
     /// rebuilt from durable commands at startup (docs/background.md §6).
     pub(crate) messages_sent: std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<i64>>>,
-    pub(crate) capability_starts: [tokio::sync::Mutex<()>; 32],
     /// Catch-ups' paragraphs and timelines' turns and lines, made when
     /// looked at.
     pub(crate) catchup: catchup::Cache,
@@ -401,7 +389,6 @@ async fn start_bound(
         ui_urls: Default::default(),
         public_ui: public_ui.as_ref().map(|p| p.url.clone()),
         notifier: Default::default(),
-        workflows: Default::default(),
         memex_feed: Default::default(),
         assistant: Default::default(),
         shutdown: shutdown.clone(),
@@ -417,7 +404,6 @@ async fn start_bound(
         docs: Default::default(),
         attention: Default::default(),
         messages_sent,
-        capability_starts: Default::default(),
         catchup: Default::default(),
         backups: Default::default(),
         watchers: Default::default(),
@@ -429,6 +415,8 @@ async fn start_bound(
         me: Default::default(),
     });
     let _ = state.me.set(Arc::downgrade(&state));
+    memory::legacy::migrate(&state.store, &state.notifier).await?;
+    orchestration_upgrade::run(&state.store.pool).await?;
     updates::after_open(&state).await;
     // Sessions it stopped starting.
     sessions::release_held(&state).await;
@@ -463,27 +451,23 @@ async fn start_bound(
     // Reports whose child events committed before the previous head
     // stopped, but whose delivery hook did not finish.
     remote::recover(&state).await?;
-    lines::recover(&state).await?;
+    legacy_skills::migrate(&state.store, &state.notifier).await?;
 
-    // Freeze existing open cards before accepting sessions created after the
-    // upgrade; migration itself is bounded and runs in the background.
-    authority::backfill(&state, state.auth.required).await?;
-    decision_backfill::prepare(&state).await?;
+    sessions::backfill_start_origins(&state).await?;
 
     // Scheduled automations.
     triggers::spawn_scheduler(state.clone());
     // Series thresholds and retention.
     series::spawn_sweeper(state.clone());
     notify::spawn(state.clone());
+    orchestration_upgrade::notify(&state).await?;
     machines::spawn(&state);
     usage::spawn_backfill(state.clone());
     cache_lifetime::spawn_backfill(state.clone());
     analytics::spawn_backfill(state.clone());
     hosts::spawn_checks(state.clone());
-    workflows::spawn(state.clone());
     memex::spawn(state.clone());
     decisions::spawn_sweeper(state.clone());
-    decision_backfill::spawn(state.clone(), &mut tasks).await?;
     tasks.spawn(session_moves::run_sweeper(state.clone()));
     attention::spawn(state.clone());
     // Nudges about work left open (docs/work.md §7).
@@ -496,11 +480,11 @@ async fn start_bound(
     assistant::start(state.clone(), api::router(state.clone())).await?;
     // Watchers take up where they were (docs/watchers.md).
     watchers::spawn(state.clone());
-    corrections::spawn(state.clone());
-    principles::scans::spawn(state.clone());
+    memory::corrections::spawn(state.clone());
     liveness::spawn(state.clone());
     obligations::exact::spawn(state.clone());
     tasks.spawn(incognito::run(state.clone()));
+    tasks.spawn(memory::push::run(state.clone()));
     {
         let st = state.clone();
         tokio::spawn(async move {

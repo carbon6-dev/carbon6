@@ -264,7 +264,7 @@ async fn templates_from_a_session_run_on_its_worker() {
     assert_eq!(worker_of(st, &started[0]).await, "a");
     // Naming b: refused, until you grant it.
     let e = start("on-b").await.unwrap_err().to_string();
-    assert!(e.contains("grant_request"), "{e}");
+    assert!(e.contains("workers/start grant"), "{e}");
     let g = c6_api::GrantIn {
         from_realm: "home".into(),
         to_realm: "home".into(),

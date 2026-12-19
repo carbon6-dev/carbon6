@@ -55,20 +55,17 @@ Some sessions run for days. Learning from them (retrospectives), reviewing them,
    - Proposes lessons while the session runs, each as a change to something carbon6 already uses: a memory note (scoped by label), a prompt line, a skill, a policy, a routing rule, a template default, or a task card for the repo.
    - A weekly roll-up over everything does three things: it finds repeats, checks whether applied lessons helped (did the signal recur?), and proposes pruning notes and rules that never fire.
 2. **Review as things progress.** Wakes when files change or a commit lands, and reviews only the new diff against the work's "done when" and the plan document. Findings go to the working agent as a note it sees at its next step. You get a mark only for serious ones.
-3. **Consistency across sessions.**
-   - Scoped to a project or repo, it keeps a **decisions ledger** document of names, APIs, conventions and choices as sessions make them.
-   - It checks each session's new turns against the ledger, and tells both sessions and you when they diverge. Examples: one session renames a field another uses, or two sessions edit the same files on different workers.
-4. **Stuck detection.** An agent looping on the same error, retrying in circles, waiting forever on a background job, or idle waiting for you. It nudges the agent, or tells you.
-5. **Drift from the goal.** The session wandered into an unrelated refactor, or is polishing past "done when".
-6. **Guard.** Risky actions: pushing to main, deleting outside the worktree, secrets in output, a destructive migration. This has to act before the tool runs, so it hooks into policies: hold the call, a cheap model judges, you decide.
-7. **Cost.** Quota burn, a poor prompt-cache hit rate, a large model on a small task, a context near full. It suggests a switch or a compaction.
-8. **CI and tests after a push.** Watches the run and feeds failures back into the session that pushed.
-9. **Progress reporting.** Keeps work and project notes and status documents current, and writes a standup digest. Today's work note becomes this watcher.
-10. **Capturing knowledge.** Turns decisions made in sessions into ADR-style entries or knowledge facts as they happen.
-11. **Handoffs.** Session B waits on something session A produces. It tells B when it lands.
-12. **Keeping docs true.** Updates "As built" sections, or flags where code and design doc disagree.
-13. **Improving carbon6 itself** (§6).
-14. **Standing quality directives** (§7).
+3. **Stuck detection.** An agent looping on the same error, retrying in circles, waiting forever on a background job, or idle waiting for you. It nudges the agent, or tells you.
+4. **Drift from the goal.** The session wandered into an unrelated refactor, or is polishing past "done when".
+5. **Guard.** Risky actions: pushing to main, deleting outside the worktree, secrets in output, a destructive migration. This has to act before the tool runs, so it hooks into policies: hold the call, a cheap model judges, you decide.
+6. **Cost.** Quota burn, a poor prompt-cache hit rate, a large model on a small task, a context near full. It suggests a switch or a compaction.
+7. **CI and tests after a push.** Watches the run and feeds failures back into the session that pushed.
+8. **Progress reporting.** Keeps work and project notes and status documents current, and writes a standup digest. Today's work note becomes this watcher.
+9. **Capturing knowledge.** Turns decisions made in sessions into ADR-style entries or knowledge facts as they happen.
+10. **Handoffs.** Session B waits on something session A produces. It tells B when it lands.
+11. **Keeping docs true.** Updates "As built" sections, or flags where code and design doc disagree.
+12. **Improving carbon6 itself** (§6).
+13. **Standing quality directives** (§7).
 
 ## 6. A watcher that improves carbon6
 
@@ -134,7 +131,7 @@ proposals, not automatic changes inferred from Review answers.
   - Findings have a severity, there's a rate limit per session, and repeats are dropped.
   - The watched agent can reply ("acknowledged", or "disagree, because…") so a watcher doesn't repeat itself.
   - You can mute a watcher per session.
-- **You stay in charge of changes.** Watchers propose lessons, standards, ledger entries and policies; you approve them. Only notes to the watched agent go straight in, and you choose that per watcher.
+- **You stay in charge of changes.** Watchers propose lessons, standards, and policies; you approve them. Only notes to the watched agent go straight in, and you choose that per watcher.
 - **Realms stay separate.** A watcher in a realm acts in that realm. Only root's watchers see across realms.
 - **One mechanism.** Over time, suggestions, naming, catch-ups and the work and project notes move onto watchers: one Settings page, one budget view, one way to see why something was said.
 
@@ -161,7 +158,7 @@ proposals, not automatic changes inferred from Review answers.
    - watcher sessions shown like side chats.
 2. **Pre-installed:** continuous retrospective, incremental review and stuck detection, off by default and enabled per label.
 3. **Standards and directives:** the "enforced by" field on memory notes, the "here / audit / from now on" question, and review reading the notes it enforces.
-4. **The decisions ledger and consistency watcher, and the guard's hook into policies.**
+4. **The guard's hook into policies.**
 5. **The carbon6 improvement watcher.**
 6. **Moving the existing ad-hoc watchers over:** the work and project notes, suggestions, naming, catch-ups.
 
@@ -170,16 +167,16 @@ proposals, not automatic changes inferred from Review answers.
 Steps 1–5 are built. Step 6 (moving the work and project notes, suggestions, naming and catch-ups onto watchers) is not: those keep their own code for now.
 
 - **Where it lives.**
-  - `crates/c6-head/src/watchers.rs`: the runtime, outputs, ledger, guard, signals and schedule.
+  - `crates/c6-head/src/watchers.rs`: the runtime, outputs, guard, signals and schedule.
   - `crates/c6-api/src/watchers.rs`: definitions and the shipped ones (`preinstalled()`).
   - Migration `0063_watchers.sql`: `watcher_state` (position, notes, counts per watcher and key), `watcher_spend` (tokens a day), `watcher_findings`, `watch_signals`.
-  - The agendas are the editable prompts `watch.stuck`, `watch.retro`, `watch.retro-weekly`, `watch.review`, `watch.consistency`, `watch.guard`, `watch.improve`, plus `watch.answer` (the answer's shape, added after every agenda).
+  - The agendas are the editable prompts `watch.stuck`, `watch.retro`, `watch.retro-weekly`, `watch.review`, `watch.guard`, `watch.improve`, plus `watch.answer` (the answer's shape, added after every agenda).
   - The UI is in `crates/c6-ui/src/watchers.rs`: Settings → Watchers (console), and a Watchers line in the session's Glance.
 - **Definitions.** The setting `watchers` holds only the definitions you saved. A shipped watcher you never saved follows carbon6's version; one you saved keeps yours (`newer_default` says when carbon6's differs). Reset takes yours back.
 - **`watchers` in the head's config.** A head run from its config file runs the shipped watchers as they ship (`watchers = false` turns them all off). A head built in code, such as a test's, starts them off. Definitions you saved apply either way.
 - **Pre-installed, as decided (§9):**
   - **on:** `stuck` (wakes on `tool_failures`, `loop`), `retro` (wakes on `correction`, `session_end`), `review` (sessions with a `repo:` label, wakes on `commit`, `edits`) and `retro-weekly`;
-  - **off:** `consistency`, `guard` and `improve`.
+  - **off:** `guard` and `improve`.
 - **Waking.** Every batch of a session's events with a boundary in it pokes each watcher that applies to it: a user message, a tool result, a turn's end, an approval, a rewind.
   - A wake (one at a time per watcher and session, coalescing what comes meanwhile) reads up to 400 events from its position and works out what happened, with no model.
   - The digest uses plain display text, stripping provider citation markers without changing the recorded text or annotations. Queued notices are left out of the digest and wake reasons. When taken, their `task-notification` events appear as agent notices, not user messages or corrections. Task-card buttons send ordinary user messages marked `card-answer`: they appear as user messages in the digest, but their quoted titles do not count as corrections.
@@ -205,7 +202,6 @@ Steps 1–5 are built. Step 6 (moving the work and project notes, suggestions, n
   - **Documents** (the weekly retrospective) go to home when the watcher's realm is root.
 - **Standards.** Memory notes gained `enforced_by` (kept when an edit doesn't say). The review watcher's prompt gets the notes in the session's realm whose `enforced_by` names it and whose scope matches the session.
 - **Review** reads the session's uncommitted changes from its worker (`git.diff`) along with the digest. After a commit the diff is empty, so the digest's tool calls carry what was changed.
-- **The decisions ledger** is one document per project (else per realm), made on first use and put on the project as notes. The consistency watcher appends a line per new decision, and tells sessions that go against an entry.
 - **The guard** is a policy action, `judge`. While the guard watcher is on, the head adds a built-in policy with its pattern.
   - A worker's matching call asks the head (`session.guard`), which asks the guard's model. A risky call waits for your approval with the guard's reason; one judged safe runs.
   - If the head can't judge, the call waits for you.

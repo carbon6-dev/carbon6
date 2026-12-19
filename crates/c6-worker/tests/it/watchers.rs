@@ -5,7 +5,7 @@
 //! retrospective turns a correction into memory notes, a standard (the
 //! review watcher then checks changes against it) or a question for you; the
 //! guard holds a risky call for you; the improvement watcher turns repeated
-//! failures into task cards; the consistency watcher keeps a ledger.
+//! failures into task cards.
 
 use c6_api::watchers::{Finding, SessionWatch, Watcher, WatcherDef};
 use c6_api::{Event, EventKind, Session};
@@ -26,7 +26,6 @@ const REVIEW: &str = "You review an AI agent's changes";
 const GUARD: &str = "is about to run";
 const IMPROVE: &str = "You find improvements to carbon6";
 const WEEKLY: &str = "Write this week's retrospective";
-const LEDGER: &str = "You keep sessions consistent";
 
 struct Env {
     head: c6_head::Head,
@@ -399,7 +398,7 @@ async fn the_guard_holds_a_risky_call_for_you() {
 }
 
 #[tokio::test]
-async fn repeated_failures_become_cards_and_sessions_keep_a_ledger() {
+async fn repeated_failures_become_cards() {
     let env = Env::new().await;
     // carbon6's own failures: counted without a model; three make a group.
     env.set("improve", |d| d.enabled = true).await;
@@ -425,18 +424,6 @@ async fn repeated_failures_become_cards_and_sessions_keep_a_ledger() {
     env.send(M::POST, "watchers/improve/run", json!({})).await;
     assert_eq!(env.mock.requests().iter().filter(|r| r["messages"].to_string().contains(IMPROVE)).count(), 1);
 
-    // The consistency watcher: a decision made in a session goes in the ledger.
-    env.set("consistency", |d| d.enabled = true).await;
-    env.mock.push_about_all(&[SESSION, "name the table"], Reply::Text("Called it user_events.".into()));
-    env.mock.push_about(
-        LEDGER,
-        answer(json!([{"severity": "info", "kind": "ledger", "text": "Table name", "entry": "The events table is user_events."}])),
-    );
-    let s = env.start("name the table").await;
-    let entry = env.found("consistency", |f| f.kind == "ledger" && f.watched == s.id).await;
-    let doc = entry.reference.strip_prefix("doc:").unwrap().to_owned();
-    let read: Value = env.get(&format!("docs/{doc}/read?view=markdown")).await;
-    assert!(read.to_string().contains("user_events"), "{read}");
     env.stop.cancel();
 }
 
@@ -545,7 +532,7 @@ async fn shipped_watchers_start_as_shipped_from_a_config_file() {
         let all: Vec<Watcher> = reqwest::get(format!("{api}/watchers")).await.unwrap().json().await.unwrap();
         let enabled = |n: &str| all.iter().find(|w| w.def.name == n).unwrap().def.enabled;
         assert_eq!((enabled("stuck"), enabled("retro"), enabled("review"), enabled("retro-weekly")), (on, on, on, on));
-        assert!(!enabled("guard") && !enabled("improve") && !enabled("consistency"), "these ship off");
+        assert!(!enabled("guard") && !enabled("improve"), "these ship off");
         head.shutdown().await.unwrap();
     }
     let dir = tempfile::tempdir().unwrap();

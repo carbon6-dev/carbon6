@@ -54,7 +54,6 @@ async fn wait_for_records_its_tool_result_and_ends_without_an_extra_model_call()
 struct VecSink {
     events: Mutex<Vec<SessionEvent>>,
     ephemeral: Mutex<Vec<ephemeral_event::Kind>>,
-    tool_failures: Mutex<Vec<(String, String, String)>>,
 }
 
 #[async_trait]
@@ -67,13 +66,6 @@ impl EventSink for VecSink {
     }
     fn ephemeral(&self, kind: ephemeral_event::Kind) {
         self.ephemeral.lock().unwrap().push(kind);
-    }
-
-    fn tool_failed(&self, name: &str, input: &str, output: &str) {
-        assert!(
-            matches!(&self.events.lock().unwrap().last().unwrap().kind, Some(session_event::Kind::ToolResult(r)) if r.is_error && r.tool == name)
-        );
-        self.tool_failures.lock().unwrap().push((name.into(), input.into(), output.into()));
     }
 }
 
@@ -348,39 +340,6 @@ async fn mid_turn_input(input: PendingInput, expected: &str) {
     let mut rebuilt = vec![Message::user_text("make hello.txt")];
     rebuilt.extend(history_from_events(&events));
     assert_eq!(rebuilt, conv.history);
-}
-
-#[tokio::test]
-async fn failure_observer_only_receives_errors_from_invoked_tools() {
-    let mock = MockLlm::start().await;
-    let failed = r#"{"fail":true}"#;
-    mock.push(Reply::ToolCalls(vec![
-        ("unavailable".into(), failed.into()),
-        ("side_effect".into(), "{}".into()),
-        ("side_effect".into(), failed.into()),
-    ]));
-    mock.push(Reply::Text("Finished.".into()));
-    let client = OpenAiChat::new(&mock.base_url(), "test-key", HashMap::new()).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let session = Arc::new(SessionTools::new(dir.path().to_owned()));
-    let events = Arc::new(VecSink::default());
-    let sink: Arc<dyn EventSink> = events.clone();
-    let mut conv = Conversation { history: vec![Message::user_text("Inspect the sample.")], context_tokens: 0 };
-    let reason = run_turn(
-        1,
-        &cfg(),
-        &client,
-        &[Arc::new(SideEffect(Default::default()))],
-        &session,
-        &sink,
-        &mut conv,
-        &mut Vec::new,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(reason, TurnEndReason::Completed);
-    assert_eq!(*events.tool_failures.lock().unwrap(), [("side_effect".to_owned(), failed.to_owned(), "sample failure".to_owned())]);
 }
 
 #[derive(Default)]

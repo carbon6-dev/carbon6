@@ -64,6 +64,11 @@ impl Default for Notifier {
 }
 
 impl Notifier {
+    #[cfg(test)]
+    pub(crate) fn next_message(&self) -> String {
+        self.rx.lock().unwrap().as_mut().unwrap().try_recv().unwrap().message
+    }
+
     pub fn send(&self, mut note: Note) {
         #[cfg(test)]
         self.sent.lock().unwrap().push((note.event, note.title.clone()));
@@ -228,13 +233,9 @@ async fn links(st: &HeadState, note: &Note) -> anyhow::Result<Links> {
     if base.is_empty() {
         return Ok(Links::default());
     }
-    // Workflow approvals ("wf:<run>") have no session page; decisions
-    // ("dc:") have the decisions page.
+    // Decisions ("dc:") have the decisions page.
     let session_url = note.path.as_ref().map(|p| format!("{base}{p}")).or_else(|| {
-        note.session_id
-            .as_ref()
-            .filter(|id| !id.starts_with("wf:"))
-            .map(|id| if id.starts_with("dc:") { format!("{base}/decisions") } else { format!("{base}/sessions/{id}") })
+        note.session_id.as_ref().map(|id| if id.starts_with("dc:") { format!("{base}/decisions") } else { format!("{base}/sessions/{id}") })
     });
     let approve_url = match (&note.session_id, &note.call_id) {
         (Some(s), Some(c)) => Some(format!("{base}/approve/{}", sign(st, s, c, c6_core::now_ms() + LINK_TTL_MS).await?)),
@@ -462,22 +463,6 @@ pub async fn approve_page(State(st): State<Arc<HeadState>>, Path(token): Path<St
             .collect();
         return page(&d.title, &format!("<pre>{}</pre><form method=post>{buttons}</form>", esc(&d.document)));
     }
-    if let Some(run) = session_id.strip_prefix("wf:") {
-        let Some((workflow, title, message)) = crate::workflows::waiting(&st, run, &call_id).await else {
-            return page("Approval", "<p>This step was already answered (or the run ended).</p>");
-        };
-        return page(
-            &format!("Go ahead with {workflow}?"),
-            &format!(
-                "<p class=muted>Workflow: {}<br>Step: {}</p><p>{}</p><pre>{}</pre>\
-                 <form method=post><button class=allow name=allow value=1>Go ahead</button><button class=deny name=allow value=0>Stop</button></form>",
-                esc(&workflow),
-                esc(&call_id),
-                esc(&title),
-                esc(&message)
-            ),
-        );
-    }
     let title = st.store.session(&session_id).await.ok().flatten().map(|s| s.title).unwrap_or_default();
     let Some((tool, input, policy, message)) = describe(&st, &session_id, &call_id).await else {
         return page("Approval", INVALID);
@@ -518,14 +503,6 @@ pub async fn approve_answer(State(st): State<Arc<HeadState>>, Path(token): Path<
         let answer = api::DecisionAnswer { option: Some(a.option.clone()), ..Default::default() };
         return match crate::decisions::answer(&st, id, &answer, "a notification link").await {
             Ok(_) => page(&format!("Answered: {}", a.option), "<p>Sent.</p>"),
-            Err(e) => page("Not sent", &format!("<p>{}</p>", esc(&format!("{e:#}")))),
-        };
-    }
-    if let Some(run) = session_id.strip_prefix("wf:") {
-        let allow = a.allow == "1";
-        return match crate::workflows::decide(&st, run, &call_id, allow).await {
-            Ok(true) => page(if allow { "Going ahead" } else { "Stopped" }, "<p>Sent.</p>"),
-            Ok(false) => page("Approval", "<p>This step was already answered (or the run ended).</p>"),
             Err(e) => page("Not sent", &format!("<p>{}</p>", esc(&format!("{e:#}")))),
         };
     }

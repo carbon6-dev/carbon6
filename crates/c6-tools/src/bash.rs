@@ -73,10 +73,6 @@ impl Tool for Bash {
             Ok(i) => i,
             Err(e) => return e,
         };
-        let guard = ctx.session.background.command_guard();
-        if let Some(reason) = guard.as_ref().and_then(|guard| guard.refusal(&input.command, &ctx.session.cwd())) {
-            return ToolOutput::err(reason);
-        }
         if ctx.session.polling.lock().unwrap().check(&input.command) {
             return ToolOutput::err(ctx.session.polling_note());
         }
@@ -570,23 +566,6 @@ mod tests {
         Bash.call(&ctx, json!({"command": "cd sub"})).await;
         let r = Bash.call(&ctx, json!({"command": "pwd -P"})).await;
         assert!(r.content.trim().ends_with("/sub"), "{r:?}");
-    }
-
-    #[tokio::test]
-    async fn role_guard_refusal_blocks_builtin_shell_before_launch() {
-        use crate::background::CommandGuard;
-
-        struct Restricted;
-        impl CommandGuard for Restricted {
-            fn refusal(&self, command: &str, _: &std::path::Path) -> Option<String> {
-                (command == "compile-widget").then(|| "Topology role writer may not run classified build commands.".into())
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ctx(dir.path(), Arc::new(Mutex::new(String::new())));
-        ctx.session.background.set_command_guard(Arc::new(Restricted));
-        let result = Bash.call(&ctx, json!({"command": "compile-widget"})).await;
-        assert!(result.is_error && result.content.contains("role writer"), "{result:?}");
     }
 
     #[tokio::test]

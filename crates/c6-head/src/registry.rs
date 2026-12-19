@@ -231,12 +231,6 @@ impl Registry {
         {
             return Err("Worker: update the destination worker before moving to a selected folder or worktree".into());
         }
-        if method.starts_with("move.")
-            && params["requires_topology"] == true
-            && !live.capabilities.iter().any(|c| c == c6_proto::TOPOLOGY_CAPABILITY)
-        {
-            return Err("Worker: update this worker before moving a topology session".into());
-        }
         let (tx, waiters) = (live.tx, live.rpc_waiters);
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let (done, wait) = oneshot::channel();
@@ -281,25 +275,6 @@ impl Registry {
             return false;
         };
         commands.into_iter().all(|cmd| live.tx.push(Ok(HeadMsg { msg: Some(head_msg::Msg::Command(cmd)) })).is_ok())
-    }
-
-    /// Live observations must not disappear merely because the control stream
-    /// is busy. Recovered waits explicitly report an unavailable observer.
-    pub async fn send_capability_observation(&self, worker_id: WorkerId, cmd: SessionCommand) -> bool {
-        // Gate and send on the same captured connection: a replacement may
-        // have downgraded while the bounded control stream was busy.
-        let tx = self
-            .conns
-            .lock()
-            .unwrap()
-            .get(&worker_id)
-            .filter(|live| live.capabilities.iter().any(|c| c == c6_proto::BACKGROUND_SUBSCRIPTIONS_CAPABILITY))
-            .filter(|live| cmd.ownership_epoch == 0 || live.capabilities.iter().any(|c| c == c6_proto::SESSION_MOVE_CAPABILITY))
-            .map(|live| live.tx.clone());
-        match tx {
-            Some(tx) => tx.send(Ok(HeadMsg { msg: Some(head_msg::Msg::Command(cmd)) })).await.is_ok(),
-            None => false,
-        }
     }
 
     /// Settings changes are retried on the next attach after disconnection.

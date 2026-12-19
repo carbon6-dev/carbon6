@@ -48,7 +48,7 @@ pub async fn propose_fact(st: &HeadState, from: &str, by: &str, fact_id: &str) -
     let grant = crate::grants::may_publish(st, from, None)
         .await
         .ok_or_else(|| forbidden(format!("realm {from} may not publish knowledge to commons (it needs an append grant)")))?;
-    let found = crate::memex::call_in(st, from, "memex.knowledge.get", json!({"ids": [fact_id]})).await?;
+    let found = crate::memory::facts::call(st, from, "get", &json!({"ids": [fact_id]})).await?;
     let fact = found.get(0).cloned().unwrap_or(Value::Null);
     let claim =
         fact["claim"].as_str().filter(|c| !c.is_empty()).ok_or_else(|| bad_request(format!("no fact {fact_id} in realm {from}")))?;
@@ -67,7 +67,7 @@ pub async fn propose_fact(st: &HeadState, from: &str, by: &str, fact_id: &str) -
             }
         ),
         context: json!({"publish": "fact", "from": from, "by": by, "grant": grant, "claim": claim, "about": about,
-                        "volatility": fact["volatility"], "conditions": fact["conditions"], "evidence": evidence}),
+                        "volatility": fact["volatility"], "conditions": fact["conditions"], "negative":fact["negative"], "evidence": evidence}),
         source: by.to_owned(),
         options: options(),
         ..Default::default()
@@ -98,14 +98,14 @@ pub async fn answer(st: &HeadState, d: &api::Decision, publish: bool) -> anyhow:
             crate::collections::put(st, COMMONS, c["collection"].as_str().unwrap_or_default(), None, &rec, &by).await?;
         }
         Some("fact") => {
-            let mut params = json!({"claim": c["claim"], "about": c["about"], "status": "inferred", "made_by": by,
+            let mut params = json!({"claim": c["claim"], "about": c["about"], "status": "inferred", "made_by": by, "negative":c["negative"],
                                     "volatility": c["volatility"].as_str().unwrap_or("stable"), "evidence": c["evidence"]});
             if let Some(cond) = c["conditions"].as_str() {
                 params["conditions"] = json!(cond);
             }
-            let made = crate::memex::call_in(st, COMMONS, "memex.knowledge.record", params).await?;
+            let made = crate::memory::facts::call(st, COMMONS, "record", &params).await?;
             let id = made["id"].as_str().unwrap_or_default();
-            crate::memex::call_in(st, COMMONS, "memex.knowledge.set", json!({"id": id, "status": "reviewed", "made_by": "you"})).await?;
+            crate::memory::facts::call(st, COMMONS, "set", &json!({"id": id, "status": "reviewed", "made_by": "you"})).await?;
         }
         _ => return Err(bad_request("not a proposal for commons")),
     }

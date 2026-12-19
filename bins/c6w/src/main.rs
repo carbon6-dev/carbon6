@@ -57,12 +57,6 @@ enum Command {
     /// End the native loop after a successful wait subscription.
     #[command(hide = true)]
     ClaudeWait,
-    /// Deterministic native project-capability reminder (command hook).
-    #[command(hide = true)]
-    ClaudeCapability { policy: String },
-    /// Refuse native Claude Code Bash calls that are outside the topology role.
-    #[command(hide = true)]
-    ClaudeRole { socket: PathBuf, session: String },
 }
 
 #[derive(Subcommand)]
@@ -116,25 +110,6 @@ async fn run() -> anyhow::Result<()> {
     // Before logging starts: Claude Code reads the hook's output.
     if let Command::ClaudeGuard { allowed } = &cli.command {
         claude_guard(allowed);
-    }
-    if let Command::ClaudeCapability { policy } = &cli.command {
-        claude_capability(policy);
-    }
-    if let Command::ClaudeRole { socket, session } = &cli.command {
-        use std::io::Read;
-        let result = async {
-            let mut input = String::new();
-            std::io::stdin().take(1024 * 1024).read_to_string(&mut input)?;
-            c6_worker::role_guard_bridge::hook(socket, session, &input).await
-        }
-        .await;
-        match result {
-            Ok(()) => std::process::exit(0),
-            Err(error) => {
-                eprintln!("Topology role check blocked this command: {error:#}");
-                std::process::exit(2);
-            }
-        }
     }
     if let Command::ClaudePolling { root } = &cli.command {
         use std::io::Read;
@@ -226,8 +201,6 @@ async fn run() -> anyhow::Result<()> {
             }
         }
         Command::ClaudeGuard { .. } => unreachable!("handled above"),
-        Command::ClaudeCapability { .. } => unreachable!("handled above"),
-        Command::ClaudeRole { .. } => unreachable!("handled above"),
         Command::ClaudePolling { .. } | Command::ClaudeWait => unreachable!("handled above"),
         Command::Status => {
             let id = Identity::load(&state_dir)?;
@@ -267,26 +240,6 @@ fn claude_guard(allowed: &[String]) -> ! {
             eprintln!("{reason}");
             std::process::exit(2)
         }
-    }
-}
-
-fn claude_capability(policy: &str) -> ! {
-    use std::io::Read;
-    let result = (|| -> anyhow::Result<Option<String>> {
-        let path = std::env::var_os(c6_worker::claude_capability::STATE_ENV)
-            .ok_or_else(|| anyhow::anyhow!("missing private capability hook state"))?;
-        let mut input = String::new();
-        std::io::stdin().read_to_string(&mut input)?;
-        c6_worker::claude_capability::command(policy, &PathBuf::from(path), &input)
-    })();
-    match result {
-        Ok(Some(output)) => {
-            println!("{output}");
-            std::process::exit(0);
-        }
-        // Capability advice must never block a tool or a submitted prompt,
-        // including when a previously generated settings file calls this hook.
-        Ok(None) | Err(_) => std::process::exit(0),
     }
 }
 

@@ -1,6 +1,6 @@
 //! Knowledge in the head (docs/knowledge.md): the knowledge graph is part of
 //! the head, not a service beside it. The memex's store (items, things,
-//! claims, facts, search and vectors, one database per realm) lives under
+//! claims, search and vectors, one database per realm) lives under
 //! the head's data folder, and its link calls the head in this process
 //! instead of over the fabric.
 
@@ -192,6 +192,20 @@ pub async fn open(st: &Arc<HeadState>, memex_dirs: &[std::path::PathBuf]) -> any
     let _ = st.local_link.set(link.clone());
     let m = c6_memex::Memex::open(&dir(st), link).await?;
     m.set_extractor(Arc::new(crate::extract::KitExtractor { st: Arc::downgrade(st) }));
+    crate::memory::facts::migrate(st, &m).await?;
+    let realms = dir(st).join("realms");
+    if realms.is_dir() {
+        for entry in std::fs::read_dir(realms)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && entry.path().join("memex.db").is_file() {
+                // Don't start sync and understanding jobs for every idle realm.
+                let realm = entry.file_name().to_string_lossy().into_owned();
+                let store = c6_memex::store::Store::open(&entry.path().join("memex.db")).await?;
+                crate::memory::facts::import(st, &realm, &store).await?;
+                store.pool.close().await;
+            }
+        }
+    }
     m.spawn_jobs();
     let _ = st.memex.set(m);
     Ok(())

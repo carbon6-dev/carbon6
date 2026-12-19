@@ -46,8 +46,7 @@ impl Config {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
                     Err(error) => return Err(error.into()),
                 };
-                // Preserve guardian thresholds only. The role guard may still
-                // read the old patterns, so do not rewrite the legacy file.
+                // Import only guardian thresholds without rewriting the legacy file.
                 let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&legacy)?;
                 for key in ["patterns", "cores_per_slot", "memory_per_slot", "disk_per_slot", "disk_reserve"] {
                     fields.remove(key);

@@ -1,6 +1,6 @@
 //! carbon6's own configuration lists as system collections (docs/os.md
 //! §12.2): skills, agents, commands, hooks, MCP servers, templates,
-//! workflows, policies, model routes, prices, budgets, notification
+//! policies, model routes, prices, budgets, notification
 //! channels, hosts, memex folders and scopes, and memory notes. Each list
 //! lives in a realm (restrictions in root, the rest in home); a realm uses
 //! root's entries plus its own (`effective`). The head's settings store
@@ -37,13 +37,6 @@ pub struct List {
 
 pub const LISTS: &[List] = &[
     List {
-        key: "topologies",
-        description: "Editable topology playbooks and role permissions.",
-        realm: HOME,
-        key_fields: &["id"],
-        merge: Merge::Override,
-    },
-    List {
         key: "skills",
         description: "Skills: instructions agents load by name when they apply.",
         realm: HOME,
@@ -73,7 +66,6 @@ pub const LISTS: &[List] = &[
         key_fields: &["name"],
         merge: Merge::Override,
     },
-    List { key: "workflows", description: "Workflows: steps run in order.", realm: HOME, key_fields: &["name"], merge: Merge::Override },
     List {
         key: "policies",
         description: "Policies: ask or deny agents' tool calls.",
@@ -186,13 +178,26 @@ pub async fn effective_tagged(
     realm: &str,
     instance: Option<&str>,
 ) -> anyhow::Result<Vec<(Value, Layer)>> {
+    effective_inner(pool, key, realm, instance, false).await
+}
+
+pub(crate) async fn effective_inner(
+    pool: &sqlx::SqlitePool,
+    key: &str,
+    realm: &str,
+    instance: Option<&str>,
+    runtime: bool,
+) -> anyhow::Result<Vec<(Value, Layer)>> {
     let Some(l) = list(key) else { return Ok(Vec::new()) };
+    let entries = async |scope: &str| {
+        if runtime && key == crate::sessions::SKILLS { crate::skills::runtime(pool, scope).await } else { read(pool, key, scope).await }
+    };
     let tag = |v: Vec<Value>, t: Layer| v.into_iter().map(move |e| (e, t.clone())).collect::<Vec<_>>();
-    let root = tag(read(pool, key, ROOT).await?, Layer::Root);
+    let root = tag(entries(ROOT).await?, Layer::Root);
     if realm == ROOT {
         return Ok(root);
     }
-    let own = tag(read(pool, key, realm).await?, Layer::Realm);
+    let own = tag(entries(realm).await?, Layer::Realm);
     let instances = crate::instances::list(pool, Some(realm)).await?;
     let layers: Vec<Vec<(Value, Layer)>> = match instance {
         None => {
@@ -228,7 +233,7 @@ pub async fn write(pool: &sqlx::SqlitePool, key: &str, realm: &str, entries: &[V
     let Some(l) = list(key) else { anyhow::bail!("{key} is not a system list") };
     let now = c6_core::now_ms();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    crate::throughput::settings_guard::check(&mut tx, realm, key).await?;
+    crate::settings_guard::check(&mut tx, realm, key).await?;
     let rows = sqlx::query("SELECT id, fields, version, position FROM records WHERE realm = ? AND collection = ?")
         .bind(realm)
         .bind(key)
@@ -287,12 +292,12 @@ pub async fn write(pool: &sqlx::SqlitePool, key: &str, realm: &str, entries: &[V
         sqlx::query("DELETE FROM records WHERE id = ?").bind(&rid).execute(&mut *tx).await?;
         history(&mut tx, &rid, version + 1, "delete", &fields, by, now).await?;
     }
-    crate::throughput::settings_guard::attributed(&mut tx, realm, key).await?;
+    crate::settings_guard::attributed(&mut tx, realm, key).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn history(
+pub(crate) async fn history(
     tx: &mut sqlx::SqliteConnection,
     id: &str,
     version: i64,

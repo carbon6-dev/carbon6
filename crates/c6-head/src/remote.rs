@@ -17,19 +17,10 @@ use uuid::Uuid;
 use crate::store::{NewCommand, SessionRow};
 use crate::{HeadState, bad_request};
 
-/// A conservative snapshot for model attribution only. Never infer a grant
-/// from a task's text, or fail a delegation when the lookup is unavailable.
-pub(crate) async fn parent_grant(st: &HeadState, parent: &str, op: &str, child: &str) -> i64 {
-    let pool = st.store.pool();
-    let Ok(Some(grant)) = crate::authority::effective(pool, parent, "any").await else { return 0 };
-    if crate::authority::audit(pool, grant, parent, op, child).await.is_err() { 0 } else { grant }
-}
-
 /// `session.subagent_<what>` from the worker of `parent`, its parent.
 pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params: &Value) -> anyhow::Result<Value> {
     let s = |k: &str| params[k].as_str().unwrap_or_default().trim().to_owned();
     match what {
-        "authority" => Ok(json!({"parent_grant": parent_grant(st, &parent.id, "task.label", &s("to")).await})),
         "start" => {
             let (template, on, prompt, description, call_id) = (s("template"), s("on"), s("prompt"), s("description"), s("call_id"));
             if call_id.is_empty() || prompt.is_empty() {
@@ -42,7 +33,6 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
                 description: if description.is_empty() { &template } else { &description },
                 call_id: &call_id,
                 depth: params["depth"].as_u64().unwrap_or(0) as u32,
-                capability: None,
             };
             let (session, remote) = crate::templates::start_subagent(st, parent, &req).await?;
             Ok(json!({"child_session_id": session.id, "remote": remote, "connection_id": session.connection_id, "model": session.model,
@@ -64,8 +54,7 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
                 return Ok(json!({"unarchived": false, "note": null}));
             }
             let unarchived = crate::sessions::unarchive_to_continue(st, parent, &child).await?;
-            Ok(json!({"unarchived": unarchived, "note": unarchived.then_some(crate::sessions::UNARCHIVED_CONTINUE_NOTE),
-                "parent_grant": parent_grant(st, &parent.id, "send_message.label", &child.id).await}))
+            Ok(json!({"unarchived": unarchived, "note": unarchived.then_some(crate::sessions::UNARCHIVED_CONTINUE_NOTE)}))
         }
         "message" => {
             let child = own_child(st, parent, &s("to")).await?;
@@ -97,11 +86,7 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
             }
             let unarchived = crate::sessions::unarchive_to_continue(st, parent, &child).await?;
             st.store.add_remote_delegation(&id, &child.id, &parent.id, report_call).await?;
-            let input = c6_proto::UserInput {
-                delegated_by: call_id.clone(),
-                parent_grant: Some(parent_grant(st, &parent.id, "send_message.label", &child.id).await),
-                ..Default::default()
-            };
+            let input = c6_proto::UserInput { delegated_by: call_id.clone(), ..Default::default() };
             if let Err(e) = crate::sessions::send_input_with(st, &child.id, &req, id.clone(), input, false).await {
                 st.store.delegation_reported(&id).await?;
                 return Err(e);
@@ -273,6 +258,7 @@ pub(crate) fn private_register_and_send(
     input_id: &str,
     worker: WorkerId,
     commands: Vec<SessionCommand>,
+    trusted: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(child.incognito, "only incognito sessions can use live private dispatch");
     let mut live = st.private_delegations.0.lock().unwrap();
@@ -292,7 +278,7 @@ pub(crate) fn private_register_and_send(
             },
         );
     }
-    st.store.incognito.insert(child.clone());
+    st.store.incognito.insert_with_trust(child.clone(), trusted);
     if !st.registry.send_incognito(worker, commands) {
         live.remove(&child.id);
         st.store.incognito.erase_tree(&child.id);
@@ -327,12 +313,7 @@ fn private_message(
         command_id: id.into(),
         session_id: child.id.clone(),
         ownership_epoch: child.ownership_epoch as u64,
-        kind: Some(session_command::Kind::Input(c6_proto::UserInput {
-            text,
-            delegated_by: delegated_by.into(),
-            parent_grant: Some(0),
-            ..Default::default()
-        })),
+        kind: Some(session_command::Kind::Input(c6_proto::UserInput { text, delegated_by: delegated_by.into(), ..Default::default() })),
     };
     if !st.registry.send_incognito(child.worker_id.parse()?, vec![command]) {
         return Err(crate::conflict("the incognito subagent's worker is not available"));
@@ -480,9 +461,6 @@ pub async fn turn_ended(st: &HeadState, session_id: &str, end_seq: u64, reason: 
     if st.store.is_incognito(session_id) {
         return;
     }
-    if let Err(e) = crate::project_contract::observe(st, session_id).await {
-        warn!(session = %session_id, "recording a capability result: {e:#}");
-    }
     if let Err(e) = relay(st, session_id, end_seq, reason).await {
         warn!(session = %session_id, "relaying a remote subagent's turn to its parent: {e:#}");
         delivery_failed(st, session_id, &end_seq.to_string(), &e).await;
@@ -556,9 +534,6 @@ fn turn_report_seq(child: &str, id: &str) -> Option<u64> {
 pub(crate) async fn background_ended(st: &HeadState, session_id: &str) {
     if st.store.is_incognito(session_id) {
         return;
-    }
-    if let Err(e) = crate::project_contract::observe(st, session_id).await {
-        warn!(session = %session_id, "recording a capability's background completion: {e:#}");
     }
     revisit_pending_turn(st, session_id).await;
 }
@@ -893,12 +868,6 @@ async fn send_turn_reports(
         .await?
         .ok_or_else(|| anyhow::anyhow!("parent session {parent_id} is missing"))?;
     let worker_id: WorkerId = worker.parse()?;
-    // A capability is a single run, not an ongoing conversation. Automatic
-    // retries or later child turns must not flood the caller with outcomes.
-    // Keep this identity check in the same transaction as settling obligations
-    // and inserting the command, so concurrent ends and replay are idempotent.
-    let capability_run: Option<String> =
-        sqlx::query_scalar("SELECT id FROM project_capability_runs WHERE child_id = ?").bind(&child.id).fetch_optional(&mut *tx).await?;
     for (report_index, (id, ended)) in reports.into_iter().enumerate() {
         let mut covered = Vec::new();
         for input in inputs {
@@ -911,13 +880,6 @@ async fn send_turn_reports(
                 covered.push(input.clone());
             }
         }
-        // Keep explicit SendMessage waiters independent. Only the initial run
-        // call and its automatic follow-up notices share the run outcome ID.
-        let id = capability_run
-            .as_ref()
-            .filter(|run| ended.call_id.is_empty() || ended.call_id == run.as_str())
-            .map(|run| format!("capability:{run}:report"))
-            .unwrap_or(id);
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?)").bind(&id).fetch_one(&mut *tx).await?;
         if !exists {
             let cmd = SessionCommand {
@@ -1294,32 +1256,6 @@ async fn send(st: &HeadState, parent_id: &str, id: &str, inputs: &[String], ende
     Ok(())
 }
 
-/// A gate return is feedback, not an agent's completion report.
-pub(crate) async fn line_notice(st: &HeadState, session: &str, run: &str, text: &str) -> anyhow::Result<()> {
-    let id = format!("line:{run}:notice");
-    send(
-        st,
-        session,
-        &id,
-        &[],
-        DelegationEnded {
-            child_session_id: id.clone(),
-            reason: TurnEndReason::Completed as i32,
-            task_notice: Some(c6_proto::TaskNotice {
-                kind: "line".into(),
-                title: "Stage gate returned".into(),
-                status: "returned".into(),
-                markdown: text.into(),
-                ..Default::default()
-            }),
-            report: text.into(),
-            wake: true,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1391,10 +1327,10 @@ mod tests {
         let args = json!({"session_id": parent.id, "to": child.id});
         assert_eq!(for_session(st, &parent, "continue", &args).await.unwrap()["unarchived"], false);
         assert_eq!(crate::fabric::handle(st, worker, "session.subagent_continue", args.clone()).await.unwrap()["unarchived"], false);
-        for method in ["session.app_call", "session.batches", "session.capability"] {
+        for method in ["session.app_call"] {
             assert!(crate::fabric::handle(st, worker, method, args.clone()).await.unwrap_err().to_string().contains("incognito"));
         }
-        let op = json!({"session_id": parent.id, "op": "workflows.run"});
+        let op = json!({"session_id": parent.id, "op": "templates.run"});
         assert!(crate::fabric::handle(st, worker, "session.op", op).await.unwrap_err().to_string().contains("incognito"));
         assert_eq!(crate::realms::of_session(st, &parent.id).await.unwrap().as_deref(), Some("private-realm"));
         assert!(st.store.pending_commands(worker, 0).await.unwrap().is_empty());
@@ -1416,7 +1352,7 @@ mod tests {
         child.remote_template = "fixture".into();
         child.worker_id = remote_worker.to_string();
         let create = SessionCommand { session_id: child.id.clone(), command_id: "private-create".into(), ..Default::default() };
-        private_register_and_send(st, &child, "private-create", "first", remote_worker, vec![create]).unwrap();
+        private_register_and_send(st, &child, "private-create", "first", remote_worker, vec![create], true).unwrap();
         assert!(child_rx.recv().await.is_some());
         let events = [
             SessionEvent {

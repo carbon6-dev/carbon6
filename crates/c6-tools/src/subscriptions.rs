@@ -12,11 +12,11 @@ use tokio::time::Instant;
 
 use crate::{Concurrency, TaskEvent, TaskSink, TaskState, Tool, ToolCtx, ToolOutput};
 
-pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task or capability_run id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. For CI watches and long builds, declare expected_seconds on the background shell launch or wait_for to raise the wait budget; timeout is separate. Use until=progress to opt in to the next substantive subagent update. Continue independent work before waiting. Do not use wait_for to schedule periodic updates for the user.";
+pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. For CI watches and long builds, declare expected_seconds on the background shell launch or wait_for to raise the wait budget; timeout is separate. Use until=progress to opt in to the next substantive subagent update. Continue independent work before waiting. Do not use wait_for to schedule periodic updates for the user.";
 pub const POLLING_NOTE: &str = "This looks like repeated status polling. Don't spend turns or run a sleep loop waiting: start the observer in the background, then use wait_for. If no observer exists, report observer unavailable instead of silently polling.";
 pub const WAIT_ACCEPTED: &str = "Subscribed. End this turn now;";
 pub const WAIT_ALREADY: &str = "already waiting for this task and condition";
-pub(crate) const OBSERVER_UNAVAILABLE: &str = "Observer unavailable: no such task or capability run is being observed in this session. Reattach to the task or capability observer, then register wait_for with its observed ID. Until then, do not retry or poll.";
+pub(crate) const OBSERVER_UNAVAILABLE: &str = "Observer unavailable: no such task is being observed in this session. Reattach to the task observer, then register wait_for with its observed ID. Until then, do not retry or poll.";
 
 /// Literal, case-insensitive output patterns. Projects supply their own rules;
 /// these defaults describe output, not a particular command or provider.
@@ -317,14 +317,6 @@ impl Subscriptions {
         self.expire(&mut state);
         let id = event.id.clone();
         let is_new = !state.tasks.contains_key(&id);
-        if event.kind == crate::TaskKind::Capability
-            && state.tasks.get(&id).is_some_and(|task| {
-                terminal(task.event.state)
-                    || (task.event.state == event.state && task.phase.as_deref() == phase && task.event.output == event.output)
-            })
-        {
-            return;
-        }
         let subscribed = state.wait.as_ref().is_some_and(|w| w.target == id);
         let observation = state.tasks.entry(id.clone()).or_insert_with(|| Observation {
             event: event.clone(),
@@ -451,23 +443,6 @@ impl Subscriptions {
             }
             self.resolve(&mut state, id);
         }
-    }
-
-    pub(crate) fn capabilities(&self) -> Vec<crate::TaskInfo> {
-        self.state
-            .lock()
-            .unwrap()
-            .tasks
-            .iter()
-            .filter(|(_, t)| t.event.kind == crate::TaskKind::Capability)
-            .map(|(id, t)| crate::TaskInfo {
-                id: id.clone(),
-                kind: t.event.kind,
-                description: t.event.description.clone(),
-                running: !terminal(t.event.state),
-                notify: t.event.notify,
-            })
-            .collect()
     }
 
     fn check_stall(&self, id: &str, now: Instant) {
@@ -607,11 +582,10 @@ impl Tool for WaitFor {
             description: self.0.clone(),
             parameters: json!({"type":"object", "properties": {
                 "task":{"type":"string", "description":"Observed task ID (for a subagent, use its background task ID)"},
-                "capability_run":{"type":"string"},
                 "until":{"type":"string", "description":"finished, failure, progress (opt in to the next substantive subagent update), or phase:<name>"},
                 "expected_seconds":{"type":"integer", "minimum":1, "description":"Expected local shell wait in seconds for CI watches or long builds. Raises the liveness budget, not the timeout."},
                 "timeout":{"type":"integer", "minimum":1, "maximum":86400, "description":"Seconds before one timeout notice (does not stop the task)"}
-            }, "required":["until","timeout"], "additionalProperties":false}),
+            }, "required":["task","until","timeout"], "additionalProperties":false}),
         }
     }
 
@@ -620,10 +594,8 @@ impl Tool for WaitFor {
     }
 
     async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
-        let target = match (input["task"].as_str(), input["capability_run"].as_str()) {
-            (Some(t), None) => t.to_owned(),
-            (None, Some(t)) => format!("capability:{t}"),
-            _ => return ToolOutput::err("Supply exactly one of task or capability_run."),
+        let Some(target) = input["task"].as_str().map(str::to_owned) else {
+            return ToolOutput::err("Supply a task ID.");
         };
         let Some(timeout) = input["timeout"].as_u64().filter(|t| (1..=86400).contains(t)) else {
             return ToolOutput::err("timeout must be 1–86400 seconds");
@@ -699,7 +671,7 @@ impl PollingDetector {
 }
 
 fn event_kind_observed(event: &TaskEvent) -> bool {
-    matches!(event.kind, crate::TaskKind::Shell | crate::TaskKind::ClaudeCode | crate::TaskKind::Capability)
+    matches!(event.kind, crate::TaskKind::Shell | crate::TaskKind::ClaudeCode)
 }
 
 #[cfg(test)]
@@ -989,46 +961,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn late_subscription_and_structured_capability_phases_cannot_lose_a_condition() {
+    async fn late_subscription_cannot_lose_a_condition() {
         let (observer, mut rx) = observer();
         observer.send(event("bg1", TaskState::Finished));
         drain(&mut rx);
         observer.subscribe("bg1", "finished", Duration::from_secs(10)).unwrap();
         assert_eq!(drain(&mut rx).iter().filter(|e| e.state == TaskState::Subscription).count(), 1);
-        let mut capability = event("capability:run-a", TaskState::Started);
-        capability.kind = TaskKind::Capability;
-        observer.send(capability.clone());
-        observer.subscribe("capability:run-a", "phase:validate", Duration::from_secs(20)).unwrap();
-        observer.send_observed(capability.clone(), Some("validate"));
-        observer.send_observed(capability, Some("validate"));
-        let events = drain(&mut rx);
-        assert_eq!(events.iter().filter(|e| e.state == TaskState::Subscription).count(), 1);
         assert!(observer.subscribe("missing", "finished", Duration::from_secs(1)).unwrap_err().contains("Observer unavailable"));
     }
 
     #[tokio::test(start_paused = true)]
     async fn tool_reports_duplicates_replacements_and_how_to_reattach() {
         let session = Arc::new(crate::SessionTools::new(".".into()));
-        for run in ["run-a", "run-b"] {
-            session.background.observe_capability_result(run, "Check a widget", "running", "Still checking.");
+        for run in ["bg1", "bg2"] {
+            assert_eq!(session.background.start_agent("Check a widget", false).0, run);
         }
         let mut ctx =
             ToolCtx { session, cancel: tokio_util::sync::CancellationToken::new(), output: Arc::new(|_| {}), call_id: String::new() };
         let tool = WaitFor::default();
         for (call_id, run, expected) in [
-            ("initial", "run-a", "the outcome will arrive"),
-            ("duplicate", "run-a", WAIT_ALREADY),
-            ("replacement", "run-b", "replaced the previous wait"),
+            ("initial", "bg1", "the outcome will arrive"),
+            ("duplicate", "bg1", WAIT_ALREADY),
+            ("replacement", "bg2", "replaced the previous wait"),
         ] {
             ctx.call_id = call_id.into();
-            let result = tool.call(&ctx, json!({"capability_run":run,"until":"finished","timeout":60})).await;
+            let result = tool.call(&ctx, json!({"task":run,"until":"finished","timeout":60})).await;
             assert!(!result.is_error);
             assert!(result.content.starts_with(WAIT_ACCEPTED));
             assert!(result.content.contains(expected));
         }
-        let missing = tool.call(&ctx, json!({"capability_run":"missing","until":"finished","timeout":60})).await;
+        let missing = tool.call(&ctx, json!({"task":"missing","until":"finished","timeout":60})).await;
         assert!(missing.is_error);
-        assert!(missing.content.contains("Reattach to the task or capability observer, then register wait_for"));
+        assert!(missing.content.contains("Reattach to the task observer, then register wait_for"));
         assert!(missing.content.contains("do not retry or poll"));
         assert_eq!(ctx.session.background.subscriptions().wake_for_message().unwrap().id, "subscription:replacement");
     }

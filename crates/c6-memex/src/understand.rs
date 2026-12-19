@@ -510,9 +510,6 @@ async fn run(m: std::sync::Arc<Memex>, lane: u32) {
                     }) || step(&m).await.unwrap_or_else(|e| {
                         warn!("understanding: {e:#}");
                         false
-                    }) || crate::knowledge::page_step(&m).await.unwrap_or_else(|e| {
-                        warn!("system pages: {e:#}");
-                        false
                     })))
             }
         };

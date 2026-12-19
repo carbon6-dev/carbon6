@@ -5,11 +5,11 @@ Status: built (2026-10-31), steps 1–4; §9 lists what each leaves to later. S3
 The main agent stays free to talk while its work runs in the background. A background task that ends always reaches its session, whether the session is mid-turn, idle or reloaded after a restart. Sessions can also message each other within a realm, across workers, fire and forget.
 
 Background output also supports configurable phase and silence observations.
-Use `wait_for` to end the current turn until a task or structured capability
+Use `wait_for` to end the current turn until a task
 condition holds, instead of tailing logs or running a shell sleep loop. Its
 one-shot outcome uses the same notice scheduler; keep-warm treats the
 subscription as a background wait. See [Subscriptions](subscriptions.md) for
-settings, native hooks, observer recovery and the generic capability adapter.
+settings, native hooks and observer recovery.
 
 ### Shell completion and final output
 

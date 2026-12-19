@@ -15,10 +15,9 @@ use crate::realms::{COMMONS, ROOT};
 use crate::{HeadState, bad_request, not_found};
 
 /// Settings lists the inventory shows, with their labels.
-const LISTS: [(&str, &str); 13] = [
+const LISTS: [(&str, &str); 12] = [
     ("views", "Views"),
     ("templates", "Templates"),
-    ("workflows", "Workflows"),
     ("skills", "Skills"),
     ("agents", "Agents"),
     ("commands", "Commands"),
@@ -103,7 +102,7 @@ pub async fn summary(st: &HeadState, realm: &str) -> anyhow::Result<api::RealmSu
     // Knowledge.
     let inventory = if holds { knowledge(st, realm, "memex.explore.inventory", json!({})).await } else { None };
     if let Some(inv) = &inventory {
-        for (what, label) in [("things", "things"), ("items", "items"), ("facts", "facts")] {
+        for (what, label) in [("things", "things"), ("items", "items")] {
             for g in inv[what].as_array().into_iter().flatten() {
                 let k = g["kind"].as_str().unwrap_or("");
                 let mut e = entry(
@@ -385,14 +384,13 @@ pub async fn list(st: &HeadState, realm: &str, section: &str, q: &str) -> anyhow
                 r("series", &s.name, &s.name, sub, s.last.as_ref().map(|p| p.ts))
             })
             .collect(),
-        "things" | "items" | "facts" => {
+        "things" | "items" => {
             let v = knowledge(st, realm, "memex.explore.list", json!({"what": what, "kind": arg, "q": q, "limit": 300}))
                 .await
                 .ok_or_else(|| bad_request("this realm's knowledge cannot be read now (is a memex connected?)"))?;
             let kind = match what {
                 "things" => "thing",
-                "items" => "item",
-                _ => "fact",
+                _ => "item",
             };
             v.as_array()
                 .into_iter()
@@ -869,23 +867,6 @@ pub async fn object(st: &HeadState, realm: &str, kind: &str, id: &str) -> anyhow
                     .collect(),
             ));
             groups.push(group(
-                "Facts about it",
-                v["facts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|f| {
-                        r(
-                            "fact",
-                            f["id"].as_str().unwrap_or(""),
-                            f["claim"].as_str().unwrap_or(""),
-                            f["status"].as_str().unwrap_or(""),
-                            None,
-                        )
-                    })
-                    .collect(),
-            ));
-            groups.push(group(
                 "Items about it",
                 v["items"]
                     .as_array()
@@ -973,42 +954,6 @@ pub async fn object(st: &HeadState, realm: &str, kind: &str, id: &str) -> anyhow
             {
                 groups.push(group("The session", vec![r("session", &s.id, &s.title, &s.status, Some(s.updated_at))]));
             }
-        }
-        "fact" => {
-            let v = knowledge(st, realm, "memex.knowledge.get", json!({"ids": [id]})).await.ok_or_else(|| not_found("no such fact"))?;
-            let f = v.get(0).cloned().ok_or_else(|| not_found("no such fact"))?;
-            o.title = f["claim"].as_str().unwrap_or("").to_owned();
-            o.sub = format!("{} · {}", f["status"].as_str().unwrap_or(""), f["volatility"].as_str().unwrap_or(""));
-            o.body = f["evidence"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|e| {
-                    format!(
-                        "- {} {}{}",
-                        pretty(&e["by"]),
-                        pretty(&e["command"]),
-                        e["excerpt"].as_str().map(|x| format!(": {}", clip(x, 200))).unwrap_or_default()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !o.body.is_empty() {
-                o.body = format!("**Evidence**\n\n{}", o.body);
-            }
-            o.fields = vec![("conditions".into(), pretty(&f["conditions"])), ("made by".into(), pretty(&f["made_by"]))];
-            o.open = Some("/memex".into());
-            o.data = f.clone();
-            groups.push(group(
-                "About",
-                f["about"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|k| r("thing", k, k, "", None)).collect(),
-            ));
-            if let Some(s) = f["made_by"].as_str().and_then(|m| m.strip_prefix("session:"))
-                && let Ok(Some(s)) = st.store.session(s).await
-            {
-                groups.push(group("Recorded by", vec![r("session", &s.id, &s.title, &s.status, Some(s.updated_at))]));
-            }
-            groups.push(group("Decisions about it", decisions_mentioning(st, realm, id).await?));
         }
         "session" => {
             let s = st.store.session(id).await?.filter(|s| s.realm == realm).ok_or_else(|| not_found("no such session in this realm"))?;
@@ -1263,7 +1208,6 @@ pub async fn object(st: &HeadState, realm: &str, kind: &str, id: &str) -> anyhow
             o.open = Some(match key {
                 "views" => "/settings/views".into(),
                 "templates" => "/settings/automation".into(),
-                "workflows" => "/settings/workflows".into(),
                 "policies" => "/settings/rules".into(),
                 "budgets" => "/settings/budgets".into(),
                 "prices" => "/settings/spending".into(),
@@ -1397,24 +1341,6 @@ pub async fn search(st: &HeadState, realm: &str, q: &str) -> anyhow::Result<Vec<
                             h["title"].as_str().unwrap_or(""),
                             format!("{} · {}", h["kind"].as_str().unwrap_or(""), clip(h["snippet"].as_str().unwrap_or(""), 120)),
                             h["created_at"].as_i64(),
-                        )
-                    })
-                    .collect(),
-            ));
-        }
-        if let Some(v) = knowledge(st, realm, "memex.explore.list", json!({"what": "facts", "q": q, "limit": 20})).await {
-            groups.push(group(
-                "Facts",
-                v.as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|x| {
-                        r(
-                            "fact",
-                            x["id"].as_str().unwrap_or(""),
-                            x["title"].as_str().unwrap_or(""),
-                            x["kind"].as_str().unwrap_or(""),
-                            x["at"].as_i64(),
                         )
                     })
                     .collect(),

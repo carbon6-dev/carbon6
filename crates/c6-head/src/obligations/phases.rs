@@ -63,13 +63,12 @@ pub(crate) async fn sweep(st: &HeadState, now: i64) -> Result<()> {
         let owner: Option<String> = row.get("owner_session_id");
         let refs: serde_json::Value = serde_json::from_str(row.get("subject_refs"))?;
         let issuer = refs["issuer"].as_str().map(str::to_owned);
-        let lead = refs["topology"].as_str().map(str::to_owned).or(issuer.clone());
         let first = if kind == "handoff" && matches!(state.as_str(), "finished" | "delivered") {
             issuer.clone()
         } else {
-            owner.clone().or(lead.clone())
+            owner.clone().or(issuer.clone())
         };
-        let second = if kind == "handoff" { lead.or(issuer) } else { row.get("parent_id") };
+        let second = if kind == "handoff" { issuer } else { row.get("parent_id") };
         let rung = row.get::<i64, _>("escalation_level") + 1;
         if rung > 3 {
             continue;

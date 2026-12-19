@@ -104,7 +104,7 @@ Each kit has a **state**:
 
 ### 6.1 What is kept
 
-All of it lives in the memex.
+The graph and trails live in the memex. Environment facts live in Memory as reference notes. `knowledge_record`, `knowledge_list`, `knowledge_verify` and `knowledge_set` operate on those notes by id. Search and read them with the memory tools. The structured `fact` field keeps the evidence, check, status, validity, system keys, applicable labels and conditions. Retired notes are archived, not erased.
 
 - **Systems** are things:
   - `ci:argo@internal`, `cluster:build`, `network:wireguard`, `worker:build-1`, `repo:github.com/you/app`;
@@ -116,7 +116,6 @@ All of it lives in the memex.
   - `ci` *reports to* `github`.
 - **Facts** are claims about a system, with their evidence, status, scope and volatility (below). For example: "workflows carry the commit as label `git-sha`".
 - **Procedures** are short how-tos linked to a system ("get a failed step's logs", "re-run CI"), kept as notes or trails.
-- **System pages** are a living summary per system, written by the memex's understanding model from its facts, and editable by you.
 
 Never values of secrets: only the name of the carbon6 secret that holds one.
 
@@ -162,12 +161,11 @@ Any fact with a **check** (the command that proves it) is re-checked by the next
 
 - **New facts replace old ones.** A new observation about the same thing ends the old fact's validity (`valid_to`, which links already have) instead of standing beside it.
 - **Contradictions become `disputed`,** with an action item; nothing is overwritten silently.
-- **System pages** are rewritten from current facts when they change.
 - **Duplicates** (the same claim found by two sessions) are merged, keeping both pieces of evidence.
 
 ### 6.6 Use
 
-- **Session briefs** include the repo's environment knowledge: the systems around `repo:…` in the graph, their pages, key procedures, and facts with their status and age.
+- **Session briefs** include relevant reference notes with their status and age.
 - **The setup playbook and self-repair** start from it.
 - **Any session can search or ask** about it ("how do I get CI logs for app?"), as can the assistant.
 
@@ -207,8 +205,8 @@ Agents never wait on action items. They work with what they know, with its statu
    - the project view in Settings.
 2. **Knowledge and action items:**
    - facts with status, scope, volatility and evidence;
-   - a memex tool to record facts;
-   - curation (replacing, disputes, system pages, re-checks when used);
+   - a memory tool to record facts;
+   - curation (replacing, disputes, re-checks when used);
    - knowledge in briefs;
    - the action items list, with sessions started from items.
 3. **Self-configuration:**

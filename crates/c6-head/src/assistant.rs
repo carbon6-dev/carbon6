@@ -41,8 +41,8 @@ const WAIT: Duration = Duration::from_secs(3600);
 const MODEL_LIMITS: c6_llm::limit::Limits = c6_llm::limit::Limits { total: Duration::from_secs(600), idle: Duration::from_secs(300) };
 
 /// Marks a request the head dispatches to itself. Catalog calls retain
-/// their authenticated caller; agent calls retain their approved authority
-/// and realm, without pretending the input was typed by a human.
+/// their authenticated caller; agent calls retain their identity and realm,
+/// without pretending the input was typed by a human.
 #[derive(Clone, Default)]
 pub struct InternalCall {
     pub caller: crate::realms::Caller,
@@ -341,7 +341,6 @@ impl Actor {
             session_id: session_id.clone(),
             sink: sink.clone(),
             waiters: Waiters::default(),
-            vault: Mutex::default(),
             labels: row.all_labels(),
             realm: row.realm.clone(),
         });
@@ -719,9 +718,6 @@ struct Env {
     session_id: String,
     sink: Arc<Sink>,
     waiters: Waiters,
-    /// Secret answers, by placeholder: the model sees the placeholder,
-    /// operations get the value.
-    vault: Mutex<HashMap<String, String>>,
     labels: Vec<String>,
     /// The realm the conversation works in.
     realm: String,
@@ -766,29 +762,6 @@ impl Env {
         };
         self.waiters.lock().unwrap().remove(call_id);
         r
-    }
-
-    /// Puts secret answers back where the model wrote their placeholders.
-    fn unseal(&self, v: &mut Value) {
-        let vault = self.vault.lock().unwrap();
-        if vault.is_empty() {
-            return;
-        }
-        fn walk(v: &mut Value, vault: &HashMap<String, String>) {
-            match v {
-                Value::String(s) => {
-                    for (k, secret) in vault {
-                        if s.contains(k.as_str()) {
-                            *s = s.replace(k.as_str(), secret);
-                        }
-                    }
-                }
-                Value::Array(a) => a.iter_mut().for_each(|x| walk(x, vault)),
-                Value::Object(o) => o.values_mut().for_each(|x| walk(x, vault)),
-                _ => {}
-            }
-        }
-        walk(v, &vault);
     }
 }
 
@@ -875,12 +848,10 @@ impl Tool for Call {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "c6_call".into(),
-            description: "Runs a carbon6 operation, as the user. `input` follows the operation's schema (c6_describe). Destructive \
-                          operations (deleting, revoking, sending, replacing a list with fewer entries) wait for the user's approval. \
+            description: "Runs a carbon6 operation as this session. `input` follows the operation's schema (c6_describe). \
+                          Administration and secrets are for the user alone. Check the result for pending approvals. \
                           Knowledge (mail, chat, calendars, contacts, photos) is within this conversation's memex scope, as for \
-                          memex_search. \
-                          Secrets an operation returns (tokens, codes) are shown to the user directly; you get a note that they were \
-                          shown, never the value."
+                          memex_search."
                 .into(),
             parameters: json!({"type": "object", "properties": {
                 "op": {"type": "string"},
@@ -896,21 +867,18 @@ impl Tool for Call {
     async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
         let name = input["op"].as_str().unwrap_or("").to_owned();
         let Some(op) = catalog::find(&name) else { return ToolOutput::err(format!("no operation {name:?}; use c6_discover")) };
-        if op.effect != Effect::Read && (name.starts_with("authority.") || name.starts_with("grants.")) {
-            return ToolOutput::err("Only the user can change grants or delegated authority. Ask them to do it in the UI.");
+        let class = crate::agent_ops::class(op);
+        if class == crate::agent_ops::Class::Never || !op.secret.is_empty() {
+            return ToolOutput::err("Only the user can do that. Ask them to do it in the UI.");
         }
         let mut args = if input["input"].is_object() { input["input"].clone() } else { json!({}) };
         let shown = serde_json::to_string(&args).unwrap_or_default();
-        self.env.unseal(&mut args);
-        let unsealed = serde_json::to_string(&args).unwrap_or_default() != shown;
         // Should you be asked first?
         let st = &self.env.st;
-        // What it reads of the memex (mail, chat, calendars, contacts…) is
-        // this conversation's scope, as for its memex tools.
-        // As they are now: the conversation's switch for your mail, chat and
-        // calendar can change between calls.
+        if op.effect != Effect::Read && st.store.is_incognito(&self.env.session_id) {
+            return ToolOutput::err("Incognito writes are unavailable.");
+        }
         let labels = self.env.labels_now().await;
-        let scope = crate::memex::scope_for(st, &self.env.realm, &labels).await;
         let mut ask: Option<(String, String)> = None;
         // What the approval shows (else the operation and its input).
         let mut asked: Option<String> = None;
@@ -921,8 +889,8 @@ impl Tool for Call {
         if let Some(why) = yours_to_approve(st, &name, &args).await {
             return ToolOutput::err(why);
         }
-        if self.env.realm == crate::realms::ROOT {
-            match into_realm(st, op, &mut args, unsealed).await {
+        if self.env.realm == crate::realms::ROOT && !matches!(class, crate::agent_ops::Class::Stop | crate::agent_ops::Class::Exact) {
+            match into_realm(st, op, &mut args, false).await {
                 Ok(Some(i)) => {
                     ask = Some((INTO_REALM.into(), i.said.clone()));
                     asked = Some(i.shown.clone());
@@ -930,19 +898,6 @@ impl Tool for Call {
                 }
                 Ok(None) => {}
                 Err(e) => return ToolOutput::err(e),
-            }
-        }
-        if elsewhere.is_some() {
-            // Asked for above.
-        } else if op.effect == Effect::Destructive {
-            ask = Some(("assistant: destructive operations".into(), format!("{}: {}", op.name, op.summary)));
-        } else if op.replaces.is_some() {
-            match crate::memex::SCOPE.scope(scope.clone(), removed_entries(st, op, &args, &self.env.realm)).await {
-                Ok(gone) if !gone.is_empty() => {
-                    ask = Some(("assistant: removes entries".into(), format!("{} removes {}", op.name, gone.join(", "))));
-                }
-                Ok(_) => {}
-                Err(e) => return ToolOutput::err(format!("could not read the current list: {e:#}")),
             }
         }
         match policy_for(st, &labels, &shown).await {
@@ -985,25 +940,11 @@ impl Tool for Call {
                 return ToolOutput::err(format!("the user did not approve {name} ({state}); do not try another way to do it"));
             }
         }
-        // Revalidate immediately before dispatch, never across an approval
-        // wait. Console handoffs and secrets never carry delegated authority.
-        let area = if elsewhere.is_none() && !unsealed && op.secret.is_empty() && op.effect == Effect::Write {
-            match crate::authority::authorize(st, &self.env.session_id, &self.env.realm, op, &args).await {
-                Ok(area) => area,
-                Err(e) => return ToolOutput::err(format!("could not check delegated authority: {e:#}")),
-            }
-        } else {
-            None
-        };
-        let result = match (&elsewhere, area) {
-            (Some(i), _) => i.run(st, op, args, &self.env.session_id).await,
-            (None, Some(area)) => {
-                let actor = format!("session:{}", self.env.session_id);
-                let call = execute_for_caller(st, op, args, &actor, crate::realms::Caller::in_realm(&self.env.realm));
-                let call = crate::agent_ops::ACTOR.scope(actor.clone(), call);
-                crate::memex::SCOPE.scope(scope, crate::authority::AREA.scope(area, call)).await
-            }
-            (None, None) => crate::memex::SCOPE.scope(scope, execute(st, op, args, "assistant", Some(&self.env.realm))).await,
+        // Only an explicitly approved console handoff can leave this realm.
+        // Use the worker-session checks for trust, ownership, scope and stops.
+        let result = match elsewhere {
+            Some(i) => i.run(st, op, args, &self.env.session_id).await,
+            None => crate::agent_ops::call_for(st, &self.env.session_id, op.name, args).await,
         };
         match result {
             Ok(mut v) => {
@@ -1058,7 +999,7 @@ fn secret_note(op: &Op) -> &'static str {
 /// The label of a session the assistant started from root (the console).
 pub const STARTED_FROM_CONSOLE: &str = "started-by:console";
 /// Who wrote what the assistant in root put in a realm (documents,
-/// records, knowledge), and what started a workflow run there.
+/// records, knowledge).
 pub const BY_CONSOLE: &str = "console";
 /// Whom a message the assistant in root sent a realm's session is from, as
 /// the session reads it.
@@ -1140,8 +1081,7 @@ fn reach(op: &str) -> Option<Reach> {
         "memories.update" => record(crate::lists::MEMORY, "memory note"),
         "work.edit" | "work.attach" | "work.todos.add" | "work.todos.edit" => record(crate::work::WORK, "work item"),
         "projects.edit" | "projects.work" | "projects.links" | "projects.phases" => record(crate::projects::PROJECTS, "project"),
-        "workflows.run"
-        | "triggers.create"
+        "triggers.create"
         | "decisions.add"
         | "memories.create"
         | "work.add"
@@ -1178,13 +1118,13 @@ fn reach(op: &str) -> Option<Reach> {
 /// itself). What it carries is shown in full, so nothing that could hide
 /// more goes: no files or attachments, no secret you gave it, nothing over
 /// PROMPT_SHOWN characters. `unsealed`: a secret was put in its input.
-/// Allowing or denying what waits on your approval (a tool call, a
-/// workflow step, an approve decision) is yours: Ask never answers it, in
+/// Allowing or denying what waits on your approval (a tool call or
+/// an approve decision) is yours: Ask never answers it, in
 /// any realm, so a policy that holds a call for you can't be passed by an
 /// agent. It points you to the card instead.
 async fn yours_to_approve(st: &HeadState, name: &str, args: &Value) -> Option<String> {
     let approval = match name {
-        "sessions.approvals.decide" | "workflows.steps.decide" => true,
+        "sessions.approvals.decide" => true,
         "decisions.answer" => match args["id"].as_i64().or_else(|| args["id"].as_str().and_then(|i| i.parse().ok())) {
             Some(id) => crate::decisions::get(st, id).await.ok().flatten().is_some_and(|d| d.kind == "approve"),
             None => false,
@@ -1286,14 +1226,6 @@ async fn into_realm(st: &HeadState, op: &Op, args: &mut Value, unsealed: bool) -
             args["body"]["realm"] = json!(realm);
             let said = format!(
                 "Start {what} in {place}: its sessions run under {place}'s own rules, labelled {STARTED_FROM_CONSOLE}. {}",
-                if input.is_empty() { "It has no input." } else { "Its input:" }
-            );
-            (said, or_none(input, "(no input)"), None)
-        }
-        "workflows.run" => {
-            let input = text("input");
-            let said = format!(
-                "Run the workflow “{name}” in {place}, under {place}'s own rules, started by the console. {}",
                 if input.is_empty() { "It has no input." } else { "Its input:" }
             );
             (said, or_none(input, "(no input)"), None)
@@ -1425,6 +1357,7 @@ async fn policy_for(st: &HeadState, labels: &[String], input: &str) -> Option<ap
 }
 
 /// Entries a list replacement would remove (by name or id).
+#[cfg(test)]
 async fn removed_entries(st: &HeadState, op: &Op, args: &Value, realm: &str) -> anyhow::Result<Vec<String>> {
     let Some(get) = op.replaces.and_then(catalog::find) else { return Ok(Vec::new()) };
     // Only forward a query target when the replacement accepts one too.
@@ -1461,7 +1394,7 @@ async fn execute_as(st: &HeadState, op: &Op, args: Value, made_by: &str, realm: 
 }
 
 /// Catalog calls retain the authenticated caller, including browser/API
-/// provenance. Agent calls above have authority, not a human input origin.
+/// provenance. Agent calls above do not have a human input origin.
 pub async fn execute_for_caller(
     st: &HeadState,
     op: &Op,
@@ -1569,16 +1502,15 @@ impl Tool for Ask {
             name: "c6_ask".into(),
             description: "Asks the user for inputs with a form, and waits for the answers. Use it whenever an operation needs a value \
                           you do not have or that is ambiguous; never guess. Each field: name, label, type (text, longtext, number, \
-                          boolean, secret, choice), required, default, description, and for a choice either `choices` \
-                          ([{value, label}]) or `choices_from` (an operation that lists them, with its input). A secret's answer \
-                          comes back as a placeholder: pass it as is to c6_call, which puts the value in."
+                          boolean, choice), required, default, description, and for a choice either `choices` \
+                          ([{value, label}]) or `choices_from` (an operation that lists them, with its input). Never ask for secrets."
                 .into(),
             parameters: json!({"type": "object", "properties": {
                 "title": {"type": "string", "description": "what you are asking for, e.g. New worker"},
                 "fields": {"type": "array", "items": {"type": "object", "properties": {
                     "name": {"type": "string"},
                     "label": {"type": "string"},
-                    "type": {"type": "string", "enum": ["text", "longtext", "number", "boolean", "secret", "choice"]},
+                    "type": {"type": "string", "enum": ["text", "longtext", "number", "boolean", "choice"]},
                     "required": {"type": "boolean"},
                     "default": {},
                     "description": {"type": "string"},
@@ -1601,11 +1533,14 @@ impl Tool for Ask {
                 Ok(x) => x,
                 Err(e) => return ToolOutput::err(format!("a field is not valid: {e}")),
             };
+            if field.r#type == "secret" {
+                return ToolOutput::err("Secrets must be entered directly by the user in the UI.");
+            }
             if field.label.is_empty() {
                 field.label = field.name.replace('_', " ");
             }
             if let Some(from) = f["choices_from"]["op"].as_str() {
-                match choices(&self.env.st, from, f["choices_from"]["input"].clone(), &self.env.realm).await {
+                match choices(&self.env.st, from, f["choices_from"]["input"].clone(), &self.env.session_id).await {
                     Ok(c) => {
                         field.choices = c;
                         field.r#type = "choice".into();
@@ -1634,23 +1569,14 @@ impl Tool for Ask {
         }
         match self.env.wait(&ctx.call_id, rx, &ctx.cancel).await {
             Some(Reply::Answer { values, cancelled: false }) => {
-                let mut for_model = serde_json::Map::new();
-                let mut for_log = serde_json::Map::new();
+                let mut answers = serde_json::Map::new();
                 for f in &fields {
                     let v = values.get(&f.name).cloned().unwrap_or(Value::Null);
-                    if f.r#type == "secret" && v.as_str().is_some_and(|s| !s.is_empty()) {
-                        let mut vault = self.env.vault.lock().unwrap();
-                        let placeholder = format!("{{{{secret:{}:{}}}}}", f.name, vault.len() + 1);
-                        vault.insert(placeholder.clone(), v.as_str().unwrap_or_default().to_owned());
-                        for_model.insert(f.name.clone(), json!(placeholder));
-                        for_log.insert(f.name.clone(), json!("[secret]"));
-                    } else {
-                        for_model.insert(f.name.clone(), v.clone());
-                        for_log.insert(f.name.clone(), v);
-                    }
+                    answers.insert(f.name.clone(), v);
                 }
-                let _ = self.env.sink.append(question("answered", &Value::Object(for_log))).await;
-                ToolOutput::ok(serde_json::to_string_pretty(&Value::Object(for_model)).unwrap_or_default())
+                let answers = Value::Object(answers);
+                let _ = self.env.sink.append(question("answered", &answers)).await;
+                ToolOutput::ok(serde_json::to_string_pretty(&answers).unwrap_or_default())
             }
             _ => {
                 let _ = self.env.sink.append(question("cancelled", &Value::Null)).await;
@@ -1733,7 +1659,6 @@ impl Tool for Delegate {
             description: &description,
             call_id: &ctx.call_id,
             depth: 0,
-            capability: None,
         };
         let (child, remote) = match crate::templates::start_subagent(st, &row, &req).await {
             Ok(x) => x,
@@ -2003,10 +1928,10 @@ pub async fn mentionables_in(st: &HeadState, realm: &str, q: &str, scope: Option
     Ok(out)
 }
 
-async fn choices(st: &HeadState, op: &str, input: Value, realm: &str) -> anyhow::Result<Vec<api::Choice>> {
+async fn choices(st: &HeadState, op: &str, input: Value, session: &str) -> anyhow::Result<Vec<api::Choice>> {
     let op = catalog::find(op).ok_or_else(|| anyhow::anyhow!("no operation {op}"))?;
-    anyhow::ensure!(op.effect == Effect::Read, "{} is not a read operation", op.name);
-    let v = execute(st, op, input, "assistant", Some(realm)).await?;
+    anyhow::ensure!(op.effect == Effect::Read && op.secret.is_empty(), "{} is not an available read operation", op.name);
+    let v = crate::agent_ops::call_for(st, session, op.name, input).await?;
     let items: Vec<Value> = match v {
         Value::Array(a) => a,
         Value::Object(o) => o.into_iter().find_map(|(_, x)| x.as_array().cloned()).unwrap_or_default(),
@@ -2037,16 +1962,12 @@ How to work:
 user's setup by reading the relevant settings or lists, not from memory; quote what you found.
 - When an operation needs a value you do not have, or there is a real choice to make, ask with c6_ask (use choices_from to offer \
 real options: workers, connections, sessions…). Never guess names, ids or settings. Do not ask for what you can look up.
-- To change a list setting (policies, routes, channels…), read it, change it, and send the whole list back.
-- Destructive operations wait for the user's approval in the UI; say what you are about to do and why before calling one.
-- Secrets (tokens, codes) returned by operations are shown to the user directly; you never see them. For a secret the user must \
-give (an API key, a password), ask with a secret field.
+- Administration and secrets are the user's alone. Direct them to the UI; never ask for passwords, tokens or codes.
+- Check whether an operation needs approval before reporting success. Stop work only in your own strict descendants.
 - Which model does what is in settings: sessions by settings.routes (by label), the memex's tasks (embeddings, understanding, \
 drafting, vision, transcription) in settings.memex, yourself in settings.assistant. A connection's available models: connections.models.
 - Be brief. After acting, say what you did and anything the user should do next (e.g. run a command on another machine).
-- You work in one realm: {{realm}}. In root you administer carbon6 (workers, connections, realms, grants, settings) and reach \
-every realm. In any other realm your ordinary API operations address that realm's sessions, collections, decisions, triggers, \
-views, series and knowledge, and administration is refused: for that, the user opens the console's assistant. Never act in another \
+- You work in one realm: {{realm}}. Except for approved handoffs from root, never act in another \
 realm; when this realm needs another's data, suggest a grant. Realms organise; they don't isolate: shared-worker files and \
 delegation to agents with wider access are not contained by these API scopes.
 - You cannot run commands yourself. For work on a machine (running tests, builds, commands, reading a repository in depth), \
@@ -2055,9 +1976,9 @@ With no template for the place, tell the user to add one (Settings → Templates
 worker (sessions.create) and tell the user. Sessions never run in root: from root, start it in the realm the work belongs to \
 (body.realm; ask if that is unclear), never send the user to another realm for it. Then follow the session (sessions.get, \
 sessions.events) and report. For a quick look at a file or the git state on a worker, the workers' file and git operations do. \
-For something recurring, create a trigger or workflow.
+For something recurring, create a trigger.
 - From root, whatever you put in a realm waits for the user's approval each time, showing the realm and exactly what goes there: \
-starting a session, a message to a session, a side chat, a template, a workflow, triggers, decisions and answers, work, projects, \
+starting a session, a message to a session, a side chat, a template, triggers, decisions and answers, work, projects, \
 documents, records, memory notes and knowledge. For something new, name its realm with realm in the input (or body.realm), else it \
 goes to home; what exists already is in its own. \
 Write only what that realm should know; files cannot go. If the user does not approve, do not try another way.
@@ -2204,7 +2125,6 @@ mod tests {
             "sessions.side_chat",
             "sessions.queue.edit",
             "templates.run",
-            "workflows.run",
             "triggers.create",
             "triggers.update",
             "triggers.run",

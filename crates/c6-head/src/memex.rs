@@ -68,6 +68,9 @@ pub async fn call_in(st: &HeadState, realm: &str, method: &str, params: Value) -
     if !has_memex(realm) {
         return Err(bad_request(format!("realm {realm} keeps no knowledge in the memex")));
     }
+    if let Some(op) = method.strip_prefix("memex.knowledge.") {
+        return crate::memory::facts::call(st, realm, op, &params).await.map_err(|e| bad_request(format!("reference note: {e:#}")));
+    }
     call(st, method, in_realm(params, realm)).await
 }
 
@@ -492,13 +495,25 @@ pub async fn brief(st: &HeadState, realm: &str, labels: &[String], text: &str) -
     let scope = scope_for(st, realm, labels).await;
     let one = async |realm: &str| {
         let params = json!({"labels": labels, "text": text, "chars": chars, "scope": scope, "realm": realm});
-        match call_within(st, "memex.brief", params, BRIEF_TIMEOUT).await {
+        let body = match call_within(st, "memex.brief", params, BRIEF_TIMEOUT).await {
             Ok(v) => serde_json::from_value::<api::MemexBrief>(v).map(|b| b.text).unwrap_or_default(),
             Err(e) => {
                 debug!("memex brief: {e}");
                 String::new()
             }
+        };
+        // Existing brief consumers can still request the structured rendering,
+        // but read the same reference notes as memory_read, not a memex copy.
+        if scope.iter().any(|k| k == "fact")
+            && let Ok(Value::String(lines)) = crate::memory::facts::call(st, realm, "brief", &json!({"labels":labels})).await
+            && !lines.is_empty()
+            && let Some(m) = crate::knowledge::get(st)
+            && let Ok(m) = m.of_realm(realm).await
+        {
+            let guidance = m.prompt("memex.brief.knowledge", api::prompts::BRIEF_KNOWLEDGE);
+            return c6_memex::store::clip(&format!("## Environment knowledge\n{guidance}\n{lines}\n{body}"), chars as usize);
         }
+        body
     };
     // What commons knows about the same things (docs/os.md §3.3), asked
     // alongside.

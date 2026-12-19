@@ -4,6 +4,8 @@ Status: being built (2026-10-16); §13 records what is built and where it differ
 
 ## 1. The idea
 
+Environment facts are **reference memory notes**, not memex items or graph claims. The head imports each existing realm's `facts` rows after the memex database upgrades, retaining ids, ownership, evidence and validity. It commits the notes and their history before removing the old search projections and table. A restart can finish an interrupted import. New observations, checks and disputes use the same notes (follow-through.md §6); memex graph claims are separate.
+
 The memex is a database: a knowledge graph with search. Like Postgres, it should store, index and enforce, and leave deciding what the data says to the programs that write it. Two things follow:
 
 - **The head keeps the knowledge graph.** It's not optional and not a separate daemon: carbon6 always has it, beside the records, decisions and triggers it already keeps. `c6m` goes away.
@@ -25,7 +27,7 @@ With the graph in the head:
 
 ## 3. What the head keeps
 
-- **Per realm, a knowledge database of its own:** `<data_dir>/realms/<realm>/knowledge.db` (SQLite, WAL), holding items, parts, things, claims, facts, notes, trails and vectors. home is `realms/home/`. Deleting a realm deletes its folder; a large realm doesn't slow the others.
+- **Per realm, a knowledge database of its own:** `<data_dir>/realms/<realm>/knowledge.db` (SQLite, WAL), holding items, parts, things, claims, notes, trails and vectors. home is `realms/home/`. Deleting a realm deletes its folder; a large realm doesn't slow the others.
 - **Collections and records** move into the same file, so records and the graph share transactions, and records are graph citizens rather than a mirror (os.md §4.1's "where they live" changes).
 - **The head's own database** (`c6h.db`) keeps what isn't a realm's knowledge: sessions and their events, workers, connections, settings, decisions, installs.
 - **Search:** full text (FTS5) in each realm's file, as today; vectors in the same file with an approximate index (HNSW) built in memory when a realm is first searched, and dropped when it's idle, within a size you set.

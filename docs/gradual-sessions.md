@@ -8,7 +8,7 @@ its first working directory. Deliver this in four independently verified steps:
 1. Minimal creation and visible place chips.
 2. Same-worker placement changes, including entering and leaving worktrees.
 3. Between-worker transfers, preserving the conversation and work.
-4. Agent-requested changes with one-time user consent.
+4. Agent-requested changes under the realm write rules.
 
 This document describes the implementation and its limits, not release
 qualification. A release must report its verified subset.
@@ -18,9 +18,7 @@ qualification. A release must report its verified subset.
 Minimal creation uses scratch by default. Same-worker placement supports an
 idle, unarchived, top-level local session running carbon6's own loop. The
 Change session place dialog and `sessions.place.list` / `sessions.place.change`
-catalog operations share the same checked command path. Agent changes always
-require a fresh approval for the exact request, even when the agent already
-owns the session or holds a general write grant.
+catalog operations share the same checked command path. Agent changes follow the [realm write rules](agent-actions.md#1-the-rule).
 
 The location chips open one **Change session place** dialog: choose the worker,
 then a folder on that worker, and optionally create a worktree with a branch.
@@ -34,8 +32,7 @@ not a worker-only move followed by a second folder command.
 `copy_scratch`. A null/omitted `worktree` uses the selected folder as-is; choose
 an existing linked checkout by its folder. `sessions.place.candidates` takes a
 `worker` query and reports matching folders for that session. Legacy folder,
-worktree, worker, leave-worktree, and Back requests remain accepted. Agent
-consent retains the complete target, including the folder and branch options.
+worktree, worker, leave-worktree, and Back requests remain accepted.
 
 For any place change, including a move to another worker, set `stop_children: true`
 to ask the source worker to stop remote subagents before checking that it is safe
@@ -254,14 +251,12 @@ Rewind changes conversation history, not placement or files, and reports that
 files stayed in place. Supporting SSH at creation does not support adding,
 removing, or migrating an existing SSH placement.
 
-## Agent consent
+## Agent requests
 
-The realm-checked `sessions.place.change` catalog operation requires one-time
-consent for the exact request. The agent supplies the destination, the current
-placement sequence, and optionally a reason. Allow submits the approved request
-once through the same checked path as a direct user move; it does not override
-idle or placement checks. Not now or expiry changes nothing, and a changed
-proposal requires a new approval.
+For `sessions.place.change` the agent supplies the destination, the current
+placement sequence, and optionally a reason. The same idle and placement
+checks apply as for a direct user move. If approval is needed, it applies
+only to that proposal.
 
 When the agent asks to move **its own session** during a turn, Allow saves the
 exact request and source sequence on the decision until the next idle boundary.
@@ -288,7 +283,7 @@ Use `crates/c6-worker/tests/it`'s Env/mock LLM and the two-worker patterns in
 Cover minimal scratch creation; scratch-to-folder with/without copy; tracked and
 untracked worktree changes and leaving; both runtimes across workers (isolated
 stand-in Claude and config dir); missing-repo refusal; active-background refusal;
-agent consent; rewind; and exactly one event and editable notice per success.
+agent requests; rewind; and exactly one event and editable notice per success.
 Test failure atomicity and realm refusal as well as the happy paths. UI tests
 cover reduced-form disclosure and place labels.
 

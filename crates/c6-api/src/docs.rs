@@ -428,27 +428,6 @@ pub struct DocChange {
     pub what: String,
 }
 
-/// How documents behave in a realm (`/api/v1/settings/docs`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct DocsSettings {
-    /// Which documents a session may write without asking: `work` (those
-    /// it made and its work's; others once you allow each), `realm` (any in
-    /// the realm) or `own` (only those it made; never others).
-    #[serde(default = "work")]
-    pub write: String,
-}
-
-fn work() -> String {
-    "work".into()
-}
-
-impl Default for DocsSettings {
-    fn default() -> Self {
-        Self { write: work() }
-    }
-}
-
 /// An export of a document, kept as a file with the version it was made
 /// from (docs/docs.md §10).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

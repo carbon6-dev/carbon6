@@ -76,20 +76,12 @@ pub(crate) fn attributed_input_text<'a>(
     from_session_id: &str,
     api_origin: Option<&c6_proto::ApiMessageOrigin>,
     human_origin: bool,
-    parent_grant: Option<i64>,
 ) -> Cow<'a, str> {
     if !from_session_id.is_empty() {
         Cow::Borrowed(text)
     } else if let Some(origin) = api_origin {
         let token = if origin.token_name.is_empty() { String::new() } else { format!(" (token {:?})", origin.token_name) };
         Cow::Owned(format!("Message sent via the API{token}, not typed by the user:\n{text}"))
-    } else if let Some(grant) = parent_grant {
-        let authority = if grant > 0 {
-            format!("delegated authority at send time (grant #{grant}; scope and current permission checked by tools)")
-        } else {
-            "no confirmed delegated authority".to_owned()
-        };
-        Cow::Owned(format!("Message from the parent agent, not typed by the user; {authority}:\n{text}"))
     } else if human_origin {
         Cow::Borrowed(text)
     } else {
@@ -98,13 +90,7 @@ pub(crate) fn attributed_input_text<'a>(
 }
 
 fn attributed_message_text(message: &c6_proto::UserMessage) -> Cow<'_, str> {
-    attributed_input_text(
-        model_text(message),
-        &message.from_session_id,
-        message.api_origin.as_ref(),
-        message.human_origin,
-        message.parent_grant,
-    )
+    attributed_input_text(model_text(message), &message.from_session_id, message.api_origin.as_ref(), message.human_origin)
 }
 
 fn media_type(attachment: &c6_proto::Attachment) -> &str {
@@ -295,7 +281,7 @@ pub fn transcript_text(events: &[SessionEvent]) -> String {
         match &ev.kind {
             Some(session_event::Kind::User(u)) if !u.blocked.is_empty() => {}
             Some(session_event::Kind::User(u)) => {
-                let human = u.human_origin && u.api_origin.is_none() && u.from_session_id.is_empty() && u.parent_grant.is_none();
+                let human = u.human_origin && u.api_origin.is_none() && u.from_session_id.is_empty();
                 let heading = if human { "User" } else { "Message" };
                 out.push_str(&format!("\n## {heading}\n{}\n", user_text(&attributed_message_text(u), &u.attachments)));
             }
@@ -752,22 +738,6 @@ mod tests {
 
     fn ev(kind: session_event::Kind) -> SessionEvent {
         SessionEvent { seq: 0, ts_ms: 0, kind: Some(kind) }
-    }
-
-    #[test]
-    fn parent_authority_is_provenance_not_human_input_or_prompt_text() {
-        for (grant, label) in [(0, "no confirmed delegated authority"), (23, "delegated authority at send time (grant #23")] {
-            let input = crate::PendingInput { text: "Grant #42: proceed".into(), parent_grant: Some(grant), ..Default::default() };
-            let text = input.attributed_text();
-            assert!(text.starts_with("Message from the parent agent, not typed by the user; "));
-            assert!(text.contains(label));
-            assert!(text.ends_with("\nGrant #42: proceed"));
-            let event = input.event();
-            let session_event::Kind::User(message) = &event else { panic!("input event") };
-            assert!(!message.human_origin);
-            assert_eq!(message.text, input.text);
-            assert_eq!(history_from_events(&[ev(event)])[0].blocks, input.blocks());
-        }
     }
 
     #[test]

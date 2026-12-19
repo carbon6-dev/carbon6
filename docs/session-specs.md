@@ -68,38 +68,7 @@ and saved routing constraints. **Mixed** has explicit provenance.
 | 51 | `claude_code_trim_enabled` | Derived: native context maintenance. |
 | 52 | `claude_code_trim_at` | Derived: native context maintenance threshold. |
 | 53 | `subagent_target_explicit` | State: provenance of an explicit session choice; old choice events reconstruct it. Clearing the choice follows current defaults. |
-| 61 | `topology_json` | Derived: the eligible definition and revision of the session's chosen topology, accounting for pins. The topology choice and per-session pin are state. |
-| 62 | `topology_role_json` | Derived: instructions and permissions for the assigned role. A refresh cannot change the assigned role or remove its restrictions by omitting it. |
-| 63 | `topology_prompt` | Derived: rendered lead or role instructions and playbook for either runtime. |
-| 64 | `running_capabilities` | Derived from durable capability-run ancestry: names excluded from this session's effective capabilities, tools and guards. Not caller-supplied labels. |
 | 67 | `incognito` | State: the session is memory-only. A refresh cannot switch it into or out of private mode. |
-| 68 | `principles_policy_json` | Derived, gated by `principles_policy_v1`: authorized deterministic policy selection, revision/digest and pending recall identities for this session and ownership epoch. Never inherited as a parent's policy. |
-
-Accepted principles refresh at a quiet boundary without changing the assigned
-role. The worker journals the applied snapshot before queuing one recall notice
-per obligation/ownership epoch. A replacement snapshot cancels obsolete queued
-recalls; replay preserves that cancellation. Snapshot ingestion proves delivery,
-not acknowledgment. Only an authenticated typed `principle_receipt`, with the
-exact rule version, session, epoch, explanation and evidence, acknowledges recall.
-Private sessions receive read-only policy, never durable recall receipts.
-`principles_in_scope` pages the complete authorized set; its opaque cursor binds
-both policy revision and effective membership, rejecting a changed set rather
-than mixing pages. Prompt selection is bounded to 32 rules / 8,000 serialized
-bytes; pinned/changed-rule overflow explicitly requires full paged retrieval.
-
-Sessions automatically follow newer revisions of the same topology at their
-own quiet boundaries. Only the user can edit a topology, but no user acceptance
-is needed for a saved revision to propagate. **Pin topology revision** lets a
-session stay on its last acknowledged revision. Descendants inherit the owner's
-pin unless they explicitly pin their own revision or choose to follow latest.
-The worker journals `SpecRefreshed` with the applied
-revision before installing the new permissions. Native Claude Code restarts
-its idle process to apply the new prompt and tool guards.
-If an assigned role is removed, that session keeps its last applied policy
-and does not acknowledge the newer topology revision. Edits to `own_worktree`
-apply to new Tasks; they do not relocate existing sessions.
-Lost-journal recovery uses the last recorded acknowledgement, then the
-initial assignment from `Started` or the head's durable Create command.
 
 Worker command environment and compile-cache configuration are not
 `CreateSession` fields. Existing command-environment and launch checks continue
@@ -144,8 +113,7 @@ The head also refreshes before durable input, delegation completion and notice
 release, and refreshes pending create/restore specs inline. Successful relevant
 HTTP mutations broadcast new snapshots: settings, prompts, secrets, connection
 availability, memories, app lifecycle, realms/grants, labels and backing
-configuration/memory collections, as well as topology creates and edits. An
-actual starter seed insert or upgrade also triggers refresh after commit. The
+configuration/memory collections. The
 builder runs in each session's own realm, not the mutation request's realm. A
 failed delivery does not undo a committed settings mutation; subsequent
 attach/input recomputes it.
@@ -176,16 +144,6 @@ cached spec equals the head's snapshot, since historical `Started` may have an
 older prompt. Equivalent snapshots produce neither another event nor a notice.
 Changed snapshots add one quiet “Session configuration refreshed” notice; the
 snapshot event itself is not a transcript message.
-
-Topology refreshes resolve the selected ID, never the project's current
-default. Local Tasks refresh their own assigned role in that same definition.
-If the role disappears, its worker keeps the last applied assignment instead
-of becoming unrestricted. Permissions and playbook text change together at
-the quiet boundary. Delegations can regain tools that read-only previously
-hid, but only from the delegation's original authorized tool inventory. An
-edit to `own_worktree` does not move an existing session. Restore carries the
-last worker-acknowledged assignment (or the initial one if none was applied),
-not an edit that was merely saved on the head.
 
 ## Claude Code
 
@@ -219,8 +177,7 @@ native process merely because it attached.
   offline settings edits; queued mid-turn refresh and tool-continuation boundary;
   skill/agent revocation; named Task choices exactly match the realm catalog,
   including aliases and local Claude Code eligibility; legacy peer compatibility
-  over mTLS; a topology edit waits for active lead and reviewer turns, then
-  both acknowledge the new revision and use the revised shell and tool policy.
+  over mTLS.
 - Worker unit tests: pre-catalog Claude Code journals gain current delegation
   guidance without changing native conversation identity; authoritative empty
   connection catalogs revoke legacy fallbacks; import boundaries and rewind

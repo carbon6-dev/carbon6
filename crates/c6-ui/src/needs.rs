@@ -91,8 +91,6 @@ fn target(i: &AttentionItem) -> View {
                 .as_ref()
                 .map(|call| crate::workspace::Target { anchor: Some(crate::session::waiting_card_id(s, call)), ..Default::default() }),
         },
-        // The head resolves a delegated decision's session and detail to
-        // its root. Its card there retains the link back to the source.
         ("decision", Some(s), _) if i.decision_id.is_some() => View::Session {
             id: s.clone(),
             target: i.decision_id.map(|id| crate::workspace::Target { anchor: Some(crate::decisions::card_id(id)), ..Default::default() }),

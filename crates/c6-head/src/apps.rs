@@ -16,7 +16,7 @@ use crate::realms::{COMMONS, ROOT};
 use crate::{HeadState, bad_request};
 
 /// The settings lists an app may bring, and their API paths.
-pub const LISTS: [(&str, &str); 12] = [
+pub const LISTS: [(&str, &str); 11] = [
     ("views", "views"),
     ("skills", "skills"),
     ("agents", "agents"),
@@ -24,7 +24,6 @@ pub const LISTS: [(&str, &str); 12] = [
     ("hooks", "hooks"),
     ("mcp_servers", "mcp-servers"),
     ("templates", "templates"),
-    ("workflows", "workflows"),
     ("policies", "policies"),
     ("routes", "routes"),
     ("prices", "prices"),
@@ -653,7 +652,6 @@ fn normalize(p: &api::AppPackage) -> api::AppPackage {
                 "commands" => roundtrip::<api::CommandDef>(e),
                 "hooks" => roundtrip::<api::Hook>(e),
                 "templates" => roundtrip::<api::Template>(e),
-                "workflows" => roundtrip::<api::Workflow>(e),
                 "policies" => roundtrip::<api::Policy>(e),
                 "routes" => roundtrip::<api::Route>(e),
                 "prices" => roundtrip::<api::Price>(e),

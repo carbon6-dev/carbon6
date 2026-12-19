@@ -1,6 +1,6 @@
 //! Explicit, revision-fenced artifact hand-offs. Journal receipts deliver a
 //! result; only the issuer's explicit acknowledgment settles it. No phrase in
-//! an agent message, role label supplied by a caller, or elapsed time is a claim.
+//! an agent message or elapsed time is a claim.
 
 use anyhow::{Result, ensure};
 use c6_core::now_ms;
@@ -25,7 +25,6 @@ struct Request {
     id: Option<String>,
     expected_revision: Option<i64>,
     to_session: Option<String>,
-    to_role: Option<String>,
     artifact: Option<Artifact>,
     intended_action: Option<String>,
     deadline_at: Option<i64>,
@@ -39,8 +38,6 @@ struct Refs {
     issuer: String,
     admission: Value,
     recipient: Option<String>,
-    role: Option<String>,
-    topology: Option<String>,
     artifact: Artifact,
     intended_action: String,
     declined_by: Option<String>,
@@ -52,7 +49,6 @@ struct Refs {
 struct Handoff {
     id: String,
     owner_session_id: Option<String>,
-    owner_role: Option<String>,
     owner_epoch: Option<i64>,
     state: String,
     outcome: Option<String>,
@@ -71,7 +67,7 @@ struct Handoff {
 impl Handoff {
     fn response(&self, refs: &Refs) -> Value {
         json!({"id":self.id,"revision":self.revision,"state":self.state,"outcome":self.outcome,
-            "owner":self.owner_session_id,"role":self.owner_role,"issuer":refs.issuer,"artifact":refs.artifact,
+            "owner":self.owner_session_id,"issuer":refs.issuer,"artifact":refs.artifact,
             "intended_action":refs.intended_action,"deadline_at":self.deadline_at,"summary":refs.summary})
     }
 }
@@ -106,31 +102,17 @@ async fn artifact(st: &HeadState, realm: &str, issuer: &str, artifact: &Artifact
     Ok(())
 }
 
-async fn recipient(st: &HeadState, issuer: &SessionRow, request: &Request) -> Result<(Option<SessionRow>, Option<String>, Option<String>)> {
-    match (&request.to_session, &request.to_role) {
-        (Some(id), None) => {
-            let to = st
-                .store
-                .session(id)
-                .await?
-                .filter(|s| s.realm == issuer.realm && !s.incognito && s.archived == 0 && !s.observed && s.status != "failed")
-                .ok_or_else(|| not_found("no such available hand-off recipient"))?;
-            ensure!(
-                !to.parent_id.as_deref().is_some_and(|id| st.store.is_incognito(id)),
-                not_found("no such available hand-off recipient")
-            );
-            ensure!(to.id != issuer.id, bad_request("a hand-off must name another receiver"));
-            Ok((Some(to), None, None))
-        }
-        (None, Some(role)) => {
-            let Some((root, _, topology)) = crate::sessions::handoff_topology(st, issuer).await? else {
-                return Err(bad_request("role hand-offs require an original topology instance"));
-            };
-            ensure!(topology.role(role).is_some(), bad_request("that role is not in this topology instance"));
-            Ok((None, Some(role.clone()), Some(root)))
-        }
-        _ => Err(bad_request("supply exactly one of to_session or to_role")),
-    }
+async fn recipient(st: &HeadState, issuer: &SessionRow, request: &Request) -> Result<SessionRow> {
+    let id = request.to_session.as_deref().ok_or_else(|| bad_request("to_session is required"))?;
+    let to = st
+        .store
+        .session(id)
+        .await?
+        .filter(|s| s.realm == issuer.realm && !s.incognito && s.archived == 0 && !s.observed && s.status != "failed")
+        .ok_or_else(|| not_found("no such available hand-off recipient"))?;
+    ensure!(!to.parent_id.as_deref().is_some_and(|id| st.store.is_incognito(id)), not_found("no such available hand-off recipient"));
+    ensure!(to.id != issuer.id, bad_request("a hand-off must name another receiver"));
+    Ok(to)
 }
 
 async fn row(tx: &mut SqliteConnection, realm: &str, id: &str) -> Result<Handoff> {
@@ -142,12 +124,10 @@ async fn row(tx: &mut SqliteConnection, realm: &str, id: &str) -> Result<Handoff
         .ok_or_else(|| not_found("no such hand-off"))
 }
 
-async fn receiver_current(tx: &mut SqliteConnection, session: Option<&SessionRow>) -> Result<()> {
-    if let Some(session) = session {
-        let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND realm=? AND worker_id=? AND ownership_epoch=? AND archived=0 AND observed=0 AND status!='failed')")
-            .bind(&session.id).bind(&session.realm).bind(&session.worker_id).bind(session.ownership_epoch).fetch_one(tx).await?;
-        ensure!(current, conflict("the receiver changed; resolve it again"));
-    }
+async fn receiver_current(tx: &mut SqliteConnection, session: &SessionRow) -> Result<()> {
+    let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND realm=? AND worker_id=? AND ownership_epoch=? AND archived=0 AND observed=0 AND status!='failed')")
+        .bind(&session.id).bind(&session.realm).bind(&session.worker_id).bind(session.ownership_epoch).fetch_one(tx).await?;
+    ensure!(current, conflict("the receiver changed; resolve it again"));
     Ok(())
 }
 
@@ -169,12 +149,11 @@ async fn notice(
     };
     let command = format!("handoff:{}:{}:{action}", handoff.id, handoff.revision);
     let text = format!(
-        "Hand-off {} revision {}: {action}. Issuer {}; owner {:?}; role {:?}. Artifact {}. Intended action: {}. Outcome: {:?}. {}\nUse handoff get for the current revision. Claim before work; the issuer explicitly acknowledges the outcome. This grants no additional permissions.",
+        "Hand-off {} revision {}: {action}. Issuer {}; owner {:?}. Artifact {}. Intended action: {}. Outcome: {:?}. {}\nUse handoff get for the current revision. Claim before work; the issuer explicitly acknowledges the outcome. This grants no additional permissions.",
         handoff.id,
         handoff.revision,
         refs.issuer,
         handoff.owner_session_id,
-        refs.role,
         serde_json::to_string(&refs.artifact)?,
         refs.intended_action,
         handoff.outcome,
@@ -215,13 +194,10 @@ pub(crate) async fn for_session(st: &HeadState, actor: &SessionRow, params: &Val
         return create(st, actor, &request, now).await;
     }
     let reassignment = if request.action == "reassign" { Some(recipient(st, actor, &request).await?) } else { None };
-    let membership = crate::sessions::handoff_topology(st, actor).await?;
     let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
     let mut handoff = row(&mut tx, &actor.realm, request.id.as_deref().ok_or_else(|| bad_request("id is required"))?).await?;
     let mut refs: Refs = serde_json::from_str(&handoff.subject_refs)?;
-    let eligible_role =
-        membership.as_ref().is_some_and(|(root, role, _)| refs.topology.as_ref() == Some(root) && refs.role.as_ref() == Some(role));
-    let receiver = refs.recipient.as_deref() == Some(actor.id.as_str()) || eligible_role;
+    let receiver = refs.recipient.as_deref() == Some(actor.id.as_str());
     let issuer = refs.issuer == actor.id;
     let owner = handoff.owner_session_id.as_deref() == Some(actor.id.as_str());
     ensure!(issuer || owner || receiver, not_found("no such hand-off"));
@@ -265,7 +241,7 @@ pub(crate) async fn for_session(st: &HeadState, actor: &SessionRow, params: &Val
             handoff.started_at = None;
             refs.declined_by = Some(actor.id.clone());
             refs.summary = request.summary.clone();
-            target = Some(refs.topology.clone().unwrap_or_else(|| refs.issuer.clone()));
+            target = Some(refs.issuer.clone());
         }
         "reassign" => {
             ensure!(
@@ -273,20 +249,17 @@ pub(crate) async fn for_session(st: &HeadState, actor: &SessionRow, params: &Val
                 crate::forbidden("only the issuer may reassign unfinished work")
             );
             ensure!(request.summary.as_ref().is_some_and(|s| !s.trim().is_empty()), bad_request("give a reassignment reason"));
-            let (to, role, topology) = reassignment.expect("resolved before taking the writer");
-            receiver_current(&mut tx, to.as_ref()).await?;
+            let to = reassignment.expect("resolved before taking the writer");
+            receiver_current(&mut tx, &to).await?;
             withdrawn = handoff.owner_session_id.clone();
-            refs.recipient = to.as_ref().map(|s| s.id.clone());
-            refs.role = role.clone();
-            refs.topology = topology;
+            refs.recipient = Some(to.id);
             refs.declined_by = None;
             refs.summary = request.summary.clone();
             handoff.owner_session_id = refs.recipient.clone();
-            handoff.owner_epoch = to.map(|s| s.ownership_epoch);
-            handoff.owner_role = role;
+            handoff.owner_epoch = Some(to.ownership_epoch);
             handoff.state = "created".into();
             handoff.started_at = None;
-            target = refs.recipient.clone().or(refs.topology.clone());
+            target = refs.recipient.clone();
         }
         "complete" => {
             ensure!(
@@ -327,8 +300,8 @@ pub(crate) async fn for_session(st: &HeadState, actor: &SessionRow, params: &Val
     } else if handoff.budget_basis != "explicit_handoff" {
         handoff.deadline_at = Some(now + handoff.budget_ms.unwrap_or(1800000));
     }
-    let changed = sqlx::query("UPDATE obligations SET owner_session_id=?,owner_role=?,owner_epoch=?,state=?,outcome=?,started_at=?,finished_at=?,delivered_at=?,acknowledged_at=?,deadline_at=?,next_action_at=?,budget_ms=?,budget_basis=?,episode=?,escalation_level=0,revision=?,state_since=?,subject_refs=?,last_error=NULL WHERE id=? AND revision=?")
-        .bind(&handoff.owner_session_id).bind(&handoff.owner_role).bind(handoff.owner_epoch).bind(&handoff.state).bind(&handoff.outcome)
+    let changed = sqlx::query("UPDATE obligations SET owner_session_id=?,owner_role=NULL,owner_epoch=?,state=?,outcome=?,started_at=?,finished_at=?,delivered_at=?,acknowledged_at=?,deadline_at=?,next_action_at=?,budget_ms=?,budget_basis=?,episode=?,escalation_level=0,revision=?,state_since=?,subject_refs=?,last_error=NULL WHERE id=? AND revision=?")
+        .bind(&handoff.owner_session_id).bind(handoff.owner_epoch).bind(&handoff.state).bind(&handoff.outcome)
         .bind(handoff.started_at).bind(handoff.finished_at).bind(handoff.delivered_at).bind(handoff.acknowledged_at).bind(handoff.deadline_at).bind(handoff.deadline_at)
         .bind(handoff.budget_ms).bind(&handoff.budget_basis).bind(handoff.episode).bind(handoff.revision).bind(now).bind(serde_json::to_string(&refs)?)
         .bind(&handoff.id).bind(handoff.revision-1).execute(&mut *tx).await?.rows_affected();
@@ -370,13 +343,11 @@ async fn create(st: &HeadState, actor: &SessionRow, request: &Request, now: i64)
         .ok_or_else(|| bad_request("give a bounded intended action"))?;
     let art = request.artifact.as_ref().ok_or_else(|| bad_request("an exact artifact version is required"))?;
     artifact(st, &actor.realm, &actor.id, art).await?;
-    let (to, role, topology) = recipient(st, actor, request).await?;
+    let to = recipient(st, actor, request).await?;
     let refs = Refs {
         issuer: actor.id.clone(),
-        admission: json!({"to_session":request.to_session,"to_role":request.to_role,"deadline_at":request.deadline_at}),
-        recipient: to.as_ref().map(|s| s.id.clone()),
-        role: role.clone(),
-        topology,
+        admission: json!({"to_session":request.to_session,"deadline_at":request.deadline_at}),
+        recipient: Some(to.id.clone()),
         artifact: art.clone(),
         intended_action: action.into(),
         declined_by: None,
@@ -385,7 +356,7 @@ async fn create(st: &HeadState, actor: &SessionRow, request: &Request, now: i64)
     };
     let key = json!([actor.id, source]).to_string();
     let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    receiver_current(&mut tx, to.as_ref()).await?;
+    receiver_current(&mut tx, &to).await?;
     let current: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND realm=? AND worker_id=? AND ownership_epoch=?)")
             .bind(&actor.id)
@@ -401,7 +372,11 @@ async fn create(st: &HeadState, actor: &SessionRow, request: &Request, now: i64)
         .fetch_optional(&mut *tx)
         .await?
     {
-        let saved: Refs = serde_json::from_str(&existing.subject_refs)?;
+        let mut saved: Refs = serde_json::from_str(&existing.subject_refs)?;
+        // Older direct admissions also recorded an unused null destination field.
+        if let Some(fields) = saved.admission.as_object_mut() {
+            fields.retain(|key, value| key == "deadline_at" || !value.is_null());
+        }
         ensure!(
             saved.artifact == refs.artifact && saved.intended_action == refs.intended_action && saved.admission == refs.admission,
             conflict("this source already admitted a different hand-off")
@@ -417,17 +392,15 @@ async fn create(st: &HeadState, actor: &SessionRow, request: &Request, now: i64)
         .bind(serde_json::to_string(&refs)?).bind(now).bind(now).bind(due).bind(due).bind(budget)
         .bind(if request.deadline_at.is_some(){"explicit_handoff"}else{"default_work"}).fetch_one(&mut *tx).await?;
     let grace = super::exact::setting(&mut tx, &actor.realm, "receipt_ms", 120000, 1000, 3600000).await?;
-    sqlx::query("UPDATE obligations SET owner_session_id=?,owner_role=?,owner_epoch=?,start_grace_ms=? WHERE id=?")
-        .bind(to.as_ref().map(|s| &s.id))
-        .bind(role)
-        .bind(to.as_ref().map(|s| s.ownership_epoch))
+    sqlx::query("UPDATE obligations SET owner_session_id=?,owner_role=NULL,owner_epoch=?,start_grace_ms=? WHERE id=?")
+        .bind(&to.id)
+        .bind(to.ownership_epoch)
         .bind(grace)
         .bind(&id)
         .execute(&mut *tx)
         .await?;
     let handoff = row(&mut tx, &actor.realm, &id).await?;
-    let target = refs.recipient.as_ref().or(refs.topology.as_ref()).unwrap_or(&refs.issuer);
-    let wake = notice(&mut tx, &actor.realm, target, &handoff, "create", &refs).await?;
+    let wake = notice(&mut tx, &actor.realm, &to.id, &handoff, "create", &refs).await?;
     tx.commit().await?;
     if let Some(worker) = wake {
         st.registry.deliver(worker);
@@ -535,72 +508,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handoff_role_claim_is_scoped_to_original_instance_not_sidechat_or_template() {
+    async fn handoff_requires_a_named_session() {
         let (_dir, head, _mock, issuer, _) = fixture().await;
         let st = &head.state;
-        let topology = json!({"id":"review","revision":1,"name":"Review","kind":"development","playbook":"Review",
-            "roles":[{"name":"lead","count":1,"prompt":"Lead","capabilities":{}},
-                     {"name":"reviewer","count":1,"prompt":"Review","capabilities":{}}]});
-        for root in ["session", "replacement"] {
-            let command = c6_proto::SessionCommand {
-                command_id: format!("topology:{root}"),
-                session_id: root.into(),
-                kind: Some(c6_proto::session_command::Kind::Create(c6_proto::CreateSession {
-                    topology_json: Some(topology.to_string()),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            st.store
-                .enqueue_command(&crate::store::NewCommand {
-                    id: &command.command_id,
-                    session_id: root,
-                    worker_id: issuer.worker_id.parse().unwrap(),
-                    data: command.encode_to_vec(),
-                    text: None,
-                })
-                .await
-                .unwrap();
-        }
-        for (id, parent, call, template) in [
-            ("role", "session", Some("call"), ""),
-            ("other-instance", "replacement", Some("call"), ""),
-            ("sidechat", "session", None, ""),
-            ("template", "session", Some("call"), "standalone"),
-        ] {
-            let mut child = issuer.clone();
-            child.id = id.into();
-            child.parent_id = Some(parent.into());
-            child.parent_call_id = call.map(str::to_owned);
-            child.remote_template = template.into();
-            st.store.create_session(&child, &[], false).await.unwrap();
-            st.store
-                .ingest(
-                    issuer.worker_id.parse().unwrap(),
-                    id,
-                    &[SessionEvent {
-                        seq: 1,
-                        ts_ms: 1,
-                        kind: Some(Kind::Started(c6_proto::SessionStarted { topology_role: "reviewer".into(), ..Default::default() })),
-                    }],
-                )
-                .await
-                .unwrap();
-        }
         let mut request = admission();
         request.as_object_mut().unwrap().remove("to_session");
-        request["to_role"] = json!("reviewer");
-        let created = for_session(st, &issuer, &request).await.unwrap();
-        assert!(created["owner"].is_null(), "a role label is not a durable claim");
-        let claim = json!({"action":"claim","id":created["id"],"expected_revision":1});
-        for id in ["other-instance", "sidechat", "template"] {
-            let session = st.store.session(id).await.unwrap().unwrap();
-            assert!(for_session(st, &session, &claim).await.is_err(), "{id} must not claim another instance's hand-off");
-        }
-        let role = st.store.session("role").await.unwrap().unwrap();
-        let claimed = for_session(st, &role, &claim).await.unwrap();
-        assert_eq!(claimed["owner"], "role");
-        assert_eq!(claimed["state"], "started");
+        assert!(for_session(st, &issuer, &request).await.is_err());
     }
 
     #[tokio::test]

@@ -21,11 +21,6 @@ pub async fn inventory(m: &Memex, allowed: &[String]) -> anyhow::Result<Value> {
     let things = sqlx::query("SELECT kind, count(*) AS n, max(created_at) AS last FROM things GROUP BY kind ORDER BY n DESC")
         .fetch_all(pool)
         .await?;
-    let facts = sqlx::query(
-        "SELECT status, count(*) AS n, max(updated_at) AS last FROM facts WHERE valid_to IS NULL GROUP BY status ORDER BY n DESC",
-    )
-    .fetch_all(pool)
-    .await?;
     let trails: i64 = sqlx::query_scalar("SELECT count(*) FROM trails").fetch_one(pool).await?;
     let recent = sqlx::query(
         "SELECT id, kind, title, created_at, added_at FROM items WHERE kind IN (SELECT value FROM json_each(?)) ORDER BY added_at DESC LIMIT 30",
@@ -41,7 +36,6 @@ pub async fn inventory(m: &Memex, allowed: &[String]) -> anyhow::Result<Value> {
     Ok(json!({
         "items": group(&items, "kind"),
         "things": group(&things, "kind"),
-        "facts": group(&facts, "status"),
         "trails": trails,
         "recent": recent.iter().map(|r| json!({
             "id": r.get::<String, _>("id"), "kind": r.get::<String, _>("kind"), "title": r.get::<String, _>("title"),
@@ -76,23 +70,6 @@ pub async fn list(m: &Memex, params: &Value, allowed: &[String]) -> anyhow::Resu
                    "at": r.get::<i64, _>("created_at")})
         })
         .collect(),
-        "facts" => sqlx::query(
-            "SELECT id, claim, status, about, updated_at FROM facts WHERE valid_to IS NULL AND (?1 = '' OR status = ?1) AND claim LIKE ?2 \
-             ORDER BY updated_at DESC LIMIT ?3 OFFSET ?4",
-        )
-        .bind(kind)
-        .bind(&q)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?
-        .iter()
-        .map(|r| {
-            let about: Vec<String> = serde_json::from_str(&r.get::<String, _>("about")).unwrap_or_default();
-            json!({"id": r.get::<String, _>("id"), "kind": r.get::<String, _>("status"), "title": r.get::<String, _>("claim"),
-                   "sub": about.join(", "), "at": r.get::<i64, _>("updated_at")})
-        })
-        .collect(),
         _ => sqlx::query(
             "SELECT id, kind, title, source, created_at FROM items WHERE kind IN (SELECT value FROM json_each(?1)) AND (?2 = '' OR kind = ?2) \
              AND title LIKE ?3 ORDER BY created_at DESC LIMIT ?4 OFFSET ?5",
@@ -118,18 +95,10 @@ pub async fn list(m: &Memex, params: &Value, allowed: &[String]) -> anyhow::Resu
 pub async fn about_thing(m: &Memex, id: &str, allowed: &[String]) -> anyhow::Result<Value> {
     let Some(t) = m.store.thing(id).await? else { anyhow::bail!("no thing {id:?}") };
     let items = m.store.about(Some(&t.id), allowed, 50).await?;
-    let pool = &m.store.pool;
-    let facts = sqlx::query(
-        "SELECT id, claim, status FROM facts WHERE valid_to IS NULL AND EXISTS (SELECT 1 FROM json_each(about) WHERE value = ?) ORDER BY updated_at DESC LIMIT 50",
-    )
-    .bind(&t.label)
-    .fetch_all(pool)
-    .await?;
     let related = m.store.related(&t.id, allowed, 20).await?;
     Ok(json!({
         "thing": t,
         "items": items,
-        "facts": facts.iter().map(|r| json!({"id": r.get::<String, _>("id"), "claim": r.get::<String, _>("claim"), "status": r.get::<String, _>("status")})).collect::<Vec<_>>(),
         "related": related.into_iter().map(|(t, n)| json!({"thing": t, "shared": n})).collect::<Vec<_>>(),
     }))
 }

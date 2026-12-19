@@ -370,18 +370,12 @@ message SessionStarted {
   // The provider's own web search isn't offered: a tool list leaves out
   // web_search. False for older records, which keep hosted search.
   bool hosted_search_off = 19;
-  // Assigned by the worker from the session spec, never from task prose.
-  string topology_role = 20;
-  // Durable initial policy for a locally created Task, which has no head Create command.
-  TopologyAssignment topology_assignment = 21;
-  // Original delegation allowlist before the topology role filters it.
-  repeated string topology_role_tools = 22;
+  reserved 20, 21, 22;
 }
 
+// Retired wire message. Preserve its tag history for old journals.
 message TopologyAssignment {
-  string topology_json = 1;
-  optional string role_json = 2;
-  optional string prompt = 3;
+  reserved 1, 2, 3;
 }
 
 // Display metadata supplied by a task's producer, never parsed from its prose.
@@ -439,9 +433,7 @@ message UserMessage {
   // Worker-generated attachment notes occupy this many trailing entries.
   // Never accepted from UserInput or inferred from user-controlled file data.
   uint32 generated_attachment_count = 17;
-  // Task/SendMessage provenance at dispatch, never permission to act.
-  // Absent on other/legacy inputs; zero means no confirmed grant.
-  optional int64 parent_grant = 18;
+  reserved 18;
   // Negotiated obligations_exact_v1: this input joined this already-open
   // turn at its execution boundary. A receipt without this is not a start.
   optional uint64 started_turn = 19;
@@ -670,6 +662,7 @@ message EventAck {
 // ---------------------------------------------------------------------------
 
 message SessionCommand {
+  reserved 26;
   string command_id = 1;
   string session_id = 2;
   // Zero is the initial owner incarnation and the legacy wire default.
@@ -693,7 +686,6 @@ message SessionCommand {
     CreateSession refresh_spec = 24;
     // Worker-wide attach barrier, no session or ownership epoch.
     SessionSpecsReady specs_ready = 25;
-    CapabilityObservation capability_observation = 26;
     // Requires the incognito capability. Drops the private actor and its state.
     CloseIncognito close_incognito = 27;
     // Transcript only; never starts a turn. Requires quiet_notice_v1.
@@ -704,12 +696,8 @@ message SessionCommand {
 message SessionSpecsReady {}
 message CloseIncognito {}
 
-// Structured project-run changes, never inferred from assistant prose.
 message CapabilityObservation {
-  string run_id = 1;
-  string description = 2;
-  string status = 3;
-  string summary = 4;
+  reserved 1, 2, 3, 4;
 }
 
 message ChangePlace {
@@ -817,6 +805,7 @@ message Restore {
 }
 
 message CreateSession {
+  reserved 54, 55, 64;
   ModelSpec model = 1;
   string cwd = 2;
   // Base prompt from the head; the worker appends environment details and
@@ -942,25 +931,13 @@ message CreateSession {
   optional string keep_warm_snapshot_json = 50;
   // Session state, not derived configuration. SetSubagentModel owns this.
   bool subagent_target_explicit = 53;
-  // The session's effective project contract (JSON c6_api::ProjectContract).
-  optional string project_contract_json = 54;
-  // Rendered section, applied separately so named-agent overrides preserve it.
-  optional string project_contract_prompt = 55;
   optional string background_progress_json = 60;
-  // Derived definition for the selected topology identity (JSON c6_api::topology::Topology).
-  optional string topology_json = 61;
-  // Derived instructions and capabilities for the assigned role identity (JSON c6_api::topology::Role).
-  optional string topology_role_json = 62;
-  // Derived lead or role instructions, appended to system prompts.
-  optional string topology_prompt = 63;
-  // Capability runs in this session's ancestry, resolved by the head from run records.
-  repeated string running_capabilities = 64;
+  reserved 61, 62, 63;
   optional uint32 liveness_process_sample_seconds = 65;
   optional uint32 liveness_process_stall_seconds = 66;
   // Immutable session state. Requires the worker's incognito capability.
   bool incognito = 67;
-  // Derived head policy; requires principles_policy_v1. Injection is not receipt.
-  optional string principles_policy_json = 68;
+  reserved 68;
 }
 
 // How a new git worktree is made: the branch ({{id}} is the session's
@@ -1082,10 +1059,8 @@ message UserInput {
   // Head-authored task-card provenance. The head restores this onto the
   // event from its saved command even when an old worker ignores this field.
   TaskCardOrigin task_card_origin = 17;
-  // A new task: ask the worker to trim old tool output before its next safe call.
-  bool trim_context = 19;
-  // Same snapshot as UserMessage.parent_grant for remote subagents.
-  optional int64 parent_grant = 20;
+  reserved 19;
+  reserved 20;
 }
 
 message Interrupt {

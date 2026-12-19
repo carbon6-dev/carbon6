@@ -13,10 +13,6 @@ unarchives it to continue (see [subagents.md](subagents.md)).
 
 The new-session form also has a **Subagents** row for connection, model and
 effort, independent of the lead session's model. Empty means **Default**.
-Choosing a topology adds a row per subagent role, initially **Same as
-Subagents**; the lead keeps the main form's model. The running session's model
-menu can change both defaults and role choices for subsequently started
-subagents. See [topologies.md](topologies.md) for precedence and scope.
 
 Desktop, left to right: the session's identity dot, title (double-click to rename), optional aspect shapes, then **combined ring, Changes, Terminal, Pin, Actions, Focus, Close**. The identity dot is independent of agent state. Back/Forward, detach and minimize are in Actions, retaining their icons and keyboard shortcuts. Desktop dragging still reorders tiles. Tiles share the available workspace width without a minimum tile width or horizontal canvas scrolling; their contents must adapt to the tile rather than the window.
 

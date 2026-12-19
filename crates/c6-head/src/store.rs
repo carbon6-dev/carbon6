@@ -230,6 +230,19 @@ pub const UPGRADES: c6_core::upgrade::Plan = c6_core::upgrade::Plan {
         },
     ],
     allow: &[
+        // Explicitly retired or renamed by the simplification migrations.
+        // Runtime guidance conversions retain their own source-keyed import records.
+        c6_core::upgrade::Allow { version: 117, table: "principle_turns" },
+        c6_core::upgrade::Allow { version: 117, table: "principle_candidates" },
+        c6_core::upgrade::Allow { version: 118, table: "task_shifts" },
+        c6_core::upgrade::Allow { version: 118, table: "records" },
+        c6_core::upgrade::Allow { version: 118, table: "settings" },
+        c6_core::upgrade::Allow { version: 122, table: "agent_writers" },
+        c6_core::upgrade::Allow { version: 122, table: "authority_audit" },
+        c6_core::upgrade::Allow { version: 122, table: "authority_grants" },
+        c6_core::upgrade::Allow { version: 122, table: "authority_settings" },
+        c6_core::upgrade::Allow { version: 122, table: "authority_backfill" },
+        c6_core::upgrade::Allow { version: 122, table: "settings" },
         // The lists moved into records (kept in legacy_settings).
         c6_core::upgrade::Allow { version: 30, table: "settings" },
         // Memory notes moved into records (kept as legacy_memories).
@@ -260,8 +273,7 @@ pub async fn check_upgrade(path: &Path) -> anyhow::Result<c6_core::upgrade::Repo
 pub const PER_REALM: &[&str] = &[
     "memory",
     crate::incognito::IDLE_ERASE_SETTING,
-    crate::project_contract::CAPABILITY_DEDUPE_SECONDS,
-    "principles",
+    "corrections",
     "session_suggestions",
     "web_search",
     "assistant",
@@ -269,12 +281,7 @@ pub const PER_REALM: &[&str] = &[
     "claude_code_tools",
     "brief",
     "work",
-    "docs",
     "attention_seen",
-    crate::decision_clarity::SETTING,
-    "decision_backfill_enabled",
-    "decision_backfill_batch_size",
-    "decision_backfill_model_call_cap",
     "decision_stale_days",
 ];
 
@@ -689,7 +696,6 @@ pub struct SessionRow {
     /// session's) and their effort.
     pub subagent_connection_id: String,
     pub subagent_effort: String,
-    pub topology_models: String,
     /// Tools from the routing rule, as a JSON array; `[]`: all tools.
     pub tools: String,
     /// The realm it runs in (docs/os.md §3).
@@ -810,23 +816,17 @@ impl Store {
     /// wait for `release_held`. Returns its colour (picked here when `s`
     /// has none).
     pub async fn create_session(&self, s: &SessionRow, commands: &[NewCommand<'_>], held: bool) -> anyhow::Result<String> {
-        self.create_session_with_capability(s, commands, held, None, None, crate::sessions::StartAuthority::None).await
+        self.create_session_with_origin(s, commands, held, false).await
     }
 
-    pub(crate) async fn create_session_with_capability(
+    pub(crate) async fn create_session_with_origin(
         &self,
         s: &SessionRow,
         commands: &[NewCommand<'_>],
         held: bool,
-        capability: Option<&crate::project_contract::RunStart>,
-        scan: Option<&str>,
-        authority: crate::sessions::StartAuthority<'_>,
+        trusted: bool,
     ) -> anyhow::Result<String> {
         anyhow::ensure!(!s.incognito, "incognito sessions must not enter the durable store");
-        anyhow::ensure!(
-            scan.is_none() || (authority == crate::sessions::StartAuthority::None && s.parent_id.is_none()),
-            "scan sessions cannot receive authority or parent ancestry"
-        );
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let colour = match (s.colour.is_empty(), &s.parent_id) {
             (true, None) => least_used_colour(&mut tx, &s.realm).await?,
@@ -835,8 +835,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, effort, parent_id, fork_seq, \
              labels, worker_name, ssh_target, subagent_model, realm, root_id, instance, colour, subagent_connection_id, subagent_effort, tools, \
-             parent_call_id, agent, remote_template, topology_models) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             parent_call_id, agent, remote_template) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&s.id)
         .bind(&s.worker_id)
@@ -864,32 +864,10 @@ impl Store {
         .bind(&s.parent_call_id)
         .bind(&s.agent)
         .bind(&s.remote_template)
-        .bind(&s.topology_models)
         .execute(&mut *tx)
         .await?;
-        // Authority and ancestry must be visible before even an unheld Ask
-        // command can be observed by a worker (including after restart).
-        if s.parent_id.is_none() {
-            match authority {
-                crate::sessions::StartAuthority::User => crate::authority::default_grant(&mut tx, &s.id).await?,
-                crate::sessions::StartAuthority::Template(parent) => {
-                    sqlx::query("UPDATE sessions SET authority_parent_id = ? WHERE id = ?")
-                        .bind(parent)
-                        .bind(&s.id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                crate::sessions::StartAuthority::None => {}
-            }
-        }
-        if let Some(run) = capability {
-            sqlx::query("INSERT INTO project_capability_runs (id, parent_id, child_id, project_id, capability, contract, created_at, caller_context, input_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                .bind(&run.id).bind(&s.parent_id).bind(&s.id).bind(&run.project)
-                .bind(&run.name).bind(&run.contract).bind(run.created_at)
-                .bind(&run.caller_context).bind(&run.input_key).execute(&mut *tx).await?;
-        }
-        if let Some(run) = scan {
-            crate::principles::scans::admit(&mut tx, run, s).await?;
+        if trusted && s.parent_id.is_none() {
+            sqlx::query("UPDATE sessions SET trusted=1 WHERE id=?").bind(&s.id).execute(&mut *tx).await?;
         }
         for c in commands {
             insert_command(&mut tx, c, held).await?;
@@ -1315,7 +1293,7 @@ impl Store {
         if crate::lists::list(key).is_some() {
             let inst = Some(instance).filter(|i| !i.is_empty());
             let v: Vec<serde_json::Value> =
-                crate::lists::effective_tagged(&self.pool, key, realm, inst).await?.into_iter().map(|(v, _)| v).collect();
+                crate::lists::effective_inner(&self.pool, key, realm, inst, true).await?.into_iter().map(|(v, _)| v).collect();
             return Ok(Some(serde_json::to_string(&v)?));
         }
         self.setting(key).await
@@ -1573,11 +1551,6 @@ impl Store {
             crate::search::index_event(&mut tx, session_id, &ev).await?;
             crate::analytics::mark(&mut tx, session_id, &ev).await?;
             crate::obligations::exact::record(&mut tx, session_id, &ev).await?;
-            if matches!(&ev.kind, Some(Kind::SpecRefreshed(_))) {
-                let realm: String =
-                    sqlx::query_scalar("SELECT realm FROM sessions WHERE id=?").bind(session_id).fetch_one(&mut *tx).await?;
-                crate::principles::policy::delivered(&mut tx, &realm, session_id, epoch, &ev).await?;
-            }
             notice_holds_changed |= apply_notice_hold(&mut tx, session_id, &ev).await?;
             last = ev.seq;
             match &ev.kind {
@@ -1686,6 +1659,7 @@ impl Store {
                     local_reports.insert(r.child_session_id.clone());
                 }
                 Some(Kind::ToolResult(r)) => {
+                    crate::skills::record(&mut tx, session_id, ev.seq, ev.ts_ms, r).await?;
                     settle_foreground_local_waits(&mut tx, session_id, Some(&r.call_id)).await?;
                 }
                 Some(Kind::SubagentReported(r)) => {
@@ -1720,6 +1694,11 @@ impl Store {
                         Ok(c6_proto::TurnEndReason::WorkerRestarted) => "worker_restarted",
                         _ => "error",
                     };
+                    sqlx::query("UPDATE skill_loads SET outcome=? WHERE session_id=? AND outcome IS NULL")
+                        .bind(reason)
+                        .bind(session_id)
+                        .execute(&mut *tx)
+                        .await?;
                     // Nothing waits past its turn; when it ended, for
                     // whether you've seen it (docs/work.md §3).
                     sqlx::query("UPDATE sessions SET awaiting = 0, end_reason = ?, turn_ended_at = ? WHERE id = ?")
@@ -2217,9 +2196,7 @@ async fn create_subagent_session(
     .bind(parent.get::<String, _>("realm"))
     .bind(&s.agent)
     .bind(parent.get::<String, _>("root"))
-    // Native children are mirrored. A topology assignment explicitly marks
-    // worker-managed Tasks, even when the topology has no named lead role.
-    .bind(s.tool_profile == "claude_code" && s.topology_role.is_empty() && s.topology_assignment.is_none())
+    .bind(s.tool_profile == "claude_code")
     // And acts as the instance its parent acts as.
     .bind(parent.get::<String, _>("instance"))
     // And has its colour.
@@ -2332,36 +2309,6 @@ impl Store {
         anyhow::ensure!(!self.is_incognito(c.session_id), "incognito commands must be sent live");
         let mut conn = self.pool.acquire().await?;
         insert_command(&mut conn, c, false).await
-    }
-
-    /// A handover needs an unmixed turn in the source session. Retry an
-    /// existing deterministic command without writing a second input.
-    pub(crate) async fn enqueue_task_handover(&self, c: &NewCommand<'_>, offered_for: &str) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let existing: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM commands WHERE id = ? AND session_id = ?)")
-            .bind(c.id)
-            .bind(c.session_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if existing {
-            return Ok(true);
-        }
-        let ready: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND worker_id = ?2 AND status = 'idle' AND archived = 0) \
-            AND EXISTS(SELECT 1 FROM task_shifts WHERE session_id = ?1 AND command_id = ?3 AND offered = 1) \
-            AND NOT EXISTS(SELECT 1 FROM commands WHERE session_id = ?1 AND state IN ('pending', 'held')) \
-            AND NOT EXISTS(SELECT 1 FROM session_moves WHERE session_id = ?1 AND state NOT IN ('done', 'failed'))",
-        )
-        .bind(c.session_id)
-        .bind(c.worker_id.to_string())
-        .bind(offered_for)
-        .fetch_one(&mut *tx)
-        .await?;
-        if ready {
-            insert_command(&mut tx, c, false).await?;
-        }
-        tx.commit().await?;
-        Ok(ready)
     }
 
     pub(crate) async fn enqueue_placement_command(&self, c: &NewCommand<'_>) -> anyhow::Result<bool> {
@@ -2681,20 +2628,6 @@ impl Store {
         Ok(origins)
     }
 
-    /// A head-created session's first durable command is its Create spec.
-    /// Imported and locally delegated sessions need not have such a command.
-    pub(crate) async fn created_spec(&self, session_id: &str) -> anyhow::Result<Option<c6_proto::CreateSession>> {
-        let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM commands WHERE session_id = ? ORDER BY seq LIMIT 1")
-            .bind(session_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        let Some(data) = data else { return Ok(None) };
-        match c6_proto::decode_stored_command(&data)?.kind {
-            Some(c6_proto::session_command::Kind::Create(spec)) => Ok(Some(spec)),
-            _ => Ok(None),
-        }
-    }
-
     /// A pending input's text, creation time and encoded command.
     pub async fn pending_input(&self, command_id: &str) -> anyhow::Result<Option<(String, i64, Vec<u8>)>> {
         Ok(sqlx::query("SELECT text, created_at, data FROM commands WHERE id = ? AND state = 'pending'")
@@ -2935,38 +2868,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn topology_assignment_marks_a_roleless_native_task_as_worker_managed() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        store.create_session(&session("parent", worker), &[], false).await.unwrap();
-        let mut tx = store.pool.begin().await.unwrap();
-        for (id, assignment, observed) in [
-            ("native-child", None, true),
-            (
-                "topology-task",
-                Some(c6_proto::TopologyAssignment { topology_json: "{\"id\":\"widget\",\"revision\":1}".into(), ..Default::default() }),
-                false,
-            ),
-        ] {
-            let event = c6_proto::SessionEvent {
-                seq: 1,
-                kind: Some(c6_proto::session_event::Kind::Started(c6_proto::SessionStarted {
-                    parent_session_id: "parent".into(),
-                    parent_call_id: id.into(),
-                    tool_profile: "claude_code".into(),
-                    topology_assignment: assignment,
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            assert!(create_subagent_session(&mut tx, worker, id, &[event]).await.unwrap());
-            let actual: bool = sqlx::query_scalar("SELECT observed FROM sessions WHERE id = ?").bind(id).fetch_one(&mut *tx).await.unwrap();
-            assert_eq!(actual, observed, "{id}");
-        }
-    }
-
-    #[tokio::test]
     async fn build_folder_archive_clock_is_durable_and_only_rearms_after_unarchive() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("head.db");
@@ -3139,7 +3040,6 @@ pub(crate) mod tests {
             subagent_model: String::new(),
             subagent_connection_id: String::new(),
             subagent_effort: String::new(),
-            topology_models: "{}".into(),
             tools: "[]".into(),
             realm: "home".into(),
             agent: String::new(),
@@ -3180,7 +3080,7 @@ pub(crate) mod tests {
         let wait = SubscriptionWait {
             registration_id: "registration-a".into(),
             command_id: "subscription:call".into(),
-            target: "capability:run".into(),
+            target: "task:run".into(),
             condition: "progress".into(),
             expires_at_ms: 900000,
             ..Default::default()
@@ -3222,7 +3122,7 @@ pub(crate) mod tests {
             })
         };
         let mut forged = wait.clone();
-        forged.target = "capability:unrelated".into();
+        forged.target = "task:unrelated".into();
         forged.outcome = "matched".into();
         store.ingest(worker, "s", &[event(2, result(forged))]).await.unwrap();
         let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subscription' AND owner_session_id='s'")
@@ -3363,6 +3263,57 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(row, ("acknowledged".into(), "withdrawn".into()), "withdrawal is a disposition, not an answer");
+    }
+
+    #[tokio::test]
+    async fn skill_edits_restore_and_replayed_loads_keep_the_original_revision() {
+        use crate::{realms::HOME, skills};
+        use c6_proto::{SessionEvent, ToolResult, TurnEndReason, TurnEnded, session_event::Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
+        let pool = store.pool();
+        let worker = WorkerId::new();
+        store.create_session(&session("s", worker), &[], false).await.unwrap();
+        let mut p: c6_api::SkillProposal = serde_json::from_value(serde_json::json!({
+            "skill":{"name":"fixture","body":"one"},"reason":"first","expected_version":0
+        }))
+        .unwrap();
+        let first = skills::apply(pool, HOME, "session:s", &p).await.unwrap();
+        assert_eq!(skills::runtime(pool, HOME).await.unwrap()[0]["version"], first);
+        p.expected_version = first;
+        p.skill.body = "two".into();
+        p.skill.applies_to = vec!["template:example".into()];
+        let second = skills::apply(pool, HOME, "you", &p).await.unwrap();
+        assert!(skills::apply(pool, HOME, "you", &p).await.is_err());
+        let restored = skills::restore(
+            pool,
+            HOME,
+            "you",
+            &c6_api::SkillRestore { version: first, expected_version: second, reason: "rollback".into() },
+        )
+        .await
+        .unwrap();
+        let now = c6_core::now_ms();
+        let event = |seq, kind| SessionEvent { seq, ts_ms: now, kind: Some(kind) };
+        let load = ToolResult {
+            tool: "mcp__carbon6__load_skill".into(),
+            output: format!("# Skill: fixture (version {first})\n\none"),
+            ..Default::default()
+        };
+        let events =
+            [event(1, Kind::ToolResult(load)), event(2, Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 }))];
+        for _ in 0..2 {
+            store.ingest(worker, "s", &events).await.unwrap();
+        }
+        let row: (i64, String) =
+            sqlx::query_as("SELECT version,outcome FROM skill_loads WHERE session_id='s'").fetch_one(pool).await.unwrap();
+        assert_eq!(row, (first, "completed".into()));
+        let info = &skills::list(pool, HOME).await.unwrap()[0];
+        assert_eq!(info["uses_30d"], 1);
+        assert_eq!(info["last_used"], now);
+        assert_eq!(info["version"], restored);
+        assert_eq!(info["skill"]["body"], "one");
+        assert_eq!(info["history"][2]["session"], "s");
     }
 
     #[tokio::test]
@@ -4056,37 +4007,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn recall_receipts_are_transactional_fenced_and_replay_stable() {
-        use crate::obligations::{create_principle_recall, principle_recall, record_principle_recall};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("head.db");
-        let store = Store::open(&path).await.unwrap();
-        store.create_session(&session("s", WorkerId::new()), &[], false).await.unwrap();
-        let mut tx = store.pool().begin().await.unwrap();
-        create_principle_recall(&mut tx, "home", "rule:1", "s", "run", 1).await.unwrap();
-        tx.rollback().await.unwrap();
-        let mut tx = store.pool().begin().await.unwrap();
-        assert!(principle_recall(&mut tx, "home", "rule:1", "s").await.unwrap().is_none());
-        let row = create_principle_recall(&mut tx, "home", "rule:1", "s", "run", 2).await.unwrap();
-        assert!(record_principle_recall(&mut tx, "home", &row.id, "s", 1, "invalid", false, 3).await.is_err());
-        record_principle_recall(&mut tx, "home", &row.id, "s", 0, "journal:4", false, 4).await.unwrap();
-        tx.commit().await.unwrap();
-        store.pool().close().await;
-        let store = Store::open(&path).await.unwrap();
-        let mut tx = store.pool().begin().await.unwrap();
-        for now in [5, 6] {
-            record_principle_recall(&mut tx, "home", &row.id, "s", 0, "receipt", true, now).await.unwrap();
-        }
-        let again = create_principle_recall(&mut tx, "home", "rule:1", "s", "rerun", 7).await.unwrap();
-        assert_eq!(again.id, row.id);
-        assert_eq!(again.waiter_id, "run");
-        assert_eq!((again.delivered_at, again.acknowledged_at), (Some(4), Some(5)));
-        assert_eq!(again.delivery_ref.as_deref(), Some("journal:4"));
-        assert_eq!(again.receipt_ref.as_deref(), Some("receipt"));
-        tx.commit().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn incognito_ingest_streams_without_writing_and_erases_its_tree() {
         use c6_proto::{SessionEvent, SessionEventBatch, SessionStarted, Usage, session_event::Kind};
 
@@ -4156,10 +4076,6 @@ pub(crate) mod tests {
                     "SELECT count(*) FROM obligation_report_links WHERE child_id IN ('private-root', 'private-child') OR parent_id IN ('private-root', 'private-child')",
                 ),
                 ("decisions", "SELECT count(*) FROM decisions WHERE source IN ('session:private-root', 'session:private-child')"),
-                (
-                    "project_capability_runs",
-                    "SELECT count(*) FROM project_capability_runs WHERE parent_id IN ('private-root', 'private-child') OR child_id IN ('private-root', 'private-child')",
-                ),
             ] {
                 let count: i64 = sqlx::query_scalar(query).fetch_one(pool).await.unwrap();
                 assert_eq!(count, 0, "private records in {table}");

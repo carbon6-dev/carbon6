@@ -1,10 +1,7 @@
 //! Agents act like you (docs/agent-actions.md): a session's agent runs the
 //! catalog's operations in its realm, as `session:<id>`. Reading and making
-//! things is free; changing what it (or its family: root, side chats,
-//! subagents) made is free; changing anything else needs your OK once per
-//! thing; deleting what isn't its own needs your OK each time; and
-//! changing the session's place always needs your OK for that exact move;
-//! and administration is yours.
+//! things is free. Untrusted sessions need one-shot approval for changes
+//! outside their family, skill writes and placement. Administration is yours.
 
 use c6_core::now_ms;
 use serde_json::{Value, json};
@@ -25,6 +22,7 @@ tokio::task_local! {
     /// The exact approval currently submitting a placement command. The
     /// store links it to the command in the same transaction as enqueue.
     static PLACEMENT_APPROVAL: i64;
+    static TRUSTED_PLACEMENT: (String, String);
 }
 
 /// Who the current call writes as: the agent making it, else `default`.
@@ -49,13 +47,15 @@ pub enum Class {
     Read,
     /// Makes something new (inside anything): free.
     Make,
-    /// Changes something that exists: free on its own, else your OK once.
+    /// Changes something that exists.
     Change,
     /// Deletes or otherwise can't be undone: free on its own, else your OK each time.
     Delete,
     /// Acts outside carbon6 in your name (sends mail, posts in Slack, answers
     /// an invitation, changes your calendar or mailbox): your OK each time.
     Outside,
+    /// Only the exact input shown, once; ownership never suffices.
+    Exact,
     /// Stops work only in a strict descendant of the calling session.
     Stop,
     /// Yours alone (administration, your attention, approvals, secrets).
@@ -106,9 +106,6 @@ const READ_OK: &[&str] = &[
 /// Yours alone, wherever they are.
 const NEVER: &[&str] = &[
     "obligations.abandon",
-    "projects.contract.set",
-    "topologies.create",
-    "topologies.edit",
     "voice.transcribe",
     "voice.tidy",
     // Watchers are yours to set and run (docs/watchers.md).
@@ -119,13 +116,11 @@ const NEVER: &[&str] = &[
     "workers.codex_limits.put",
     // Approvals and answers to your decisions.
     "sessions.approvals.decide",
-    "workflows.steps.decide",
     "decisions.answer",
     "decisions.review_recommended",
     "decisions.close_stale",
     "decisions.session",
     // Backfill spends model calls and is started by the user alone.
-    "decisions.backfill.start",
     // Card discussions are the user's conversation: they may revise a
     // proposal or ask its source session, not an arbitrary agent write tool.
     "decisions.discuss",
@@ -141,7 +136,6 @@ const NEVER: &[&str] = &[
     "attention.seen",
     // How things behave, and how your screens look.
     "work.settings.put",
-    "docs.settings.put",
     "decks.themes.put",
     "settings.memex.put",
     "imports.settings.put",
@@ -196,9 +190,7 @@ const NEVER: &[&str] = &[
 
 /// Makes something new, even inside something that isn't its own.
 const MAKE: &[&str] = &[
-    "projects.contract.propose",
     // Creates a proposal card, never accepts or changes an active rule.
-    "principles.propose",
     "work.add",
     "work.todos.add",
     "projects.add",
@@ -218,7 +210,6 @@ const MAKE: &[&str] = &[
     "series.record",
     "triggers.create",
     "templates.run",
-    "workflows.run",
     "decisions.add",
     "memories.create",
     "memex.notes.create",
@@ -265,8 +256,10 @@ fn class_of(op: &Op, args: &Value) -> Class {
 
 /// An operation's class for agents.
 pub fn class(op: &Op) -> Class {
-    if op.name.starts_with("authority.") || op.name.starts_with("settings.authority.") || op.name == "decisions.escalate" {
-        return Class::Never;
+    match op.name {
+        "skills.list" => return Class::Read,
+        "skills.propose" | "skills.restore" => return Class::Exact,
+        _ => {}
     }
     if op.name.starts_with("memories.") && (op.effect != Effect::Read || op.name == "memories.reviews") {
         return Class::Never;
@@ -428,27 +421,8 @@ async fn own(st: &HeadState, realm: &str, root: &str, thing: &str) -> bool {
     false
 }
 
-/// Whether you let the session family change `thing` (an earlier Allow).
-async fn allowed(st: &HeadState, realm: &str, root: &str, thing: &str) -> bool {
-    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_writers WHERE realm = ? AND thing = ? AND writer = ?")
-        .bind(realm)
-        .bind(thing)
-        .bind(format!("session:{root}"))
-        .fetch_one(&st.store.pool)
-        .await
-        .is_ok_and(|n| n > 0)
-}
-
-/// Lets the session family change `thing` from now on.
-pub async fn grant(st: &HeadState, realm: &str, thing: &str, root: &str) -> anyhow::Result<()> {
-    sqlx::query("INSERT OR IGNORE INTO agent_writers (realm, thing, writer, granted_at) VALUES (?, ?, ?, ?)")
-        .bind(realm)
-        .bind(thing)
-        .bind(format!("session:{root}"))
-        .bind(now_ms())
-        .execute(&st.store.pool)
-        .await?;
-    Ok(())
+pub(crate) async fn may_edit_doc(st: &HeadState, realm: &str, session: &str, id: &str) -> anyhow::Result<bool> {
+    Ok(crate::sessions::trusted(st, session).await? || own(st, realm, &root_of(st, session).await, &format!("doc:{id}")).await)
 }
 
 /// A thing as you'd recognize it: its title where it has one.
@@ -501,22 +475,7 @@ pub async fn for_session(st: &HeadState, session: &str, p: &Value) -> anyhow::Re
     let name = p["op"].as_str().unwrap_or("").trim();
     if name.is_empty() {
         let query = p["find"].as_str().unwrap_or("");
-        let mut areas = std::collections::HashSet::new();
-        for op in catalog::ranked(query, None) {
-            if let Some(area) = crate::authority::area_for(op, &Value::Null) {
-                areas.insert(area);
-            }
-        }
-        let mut granted = Vec::new();
-        for area in areas {
-            if crate::authority::effective(&st.store.pool, session, area).await?.is_some() {
-                granted.push(area);
-            }
-        }
-        return Ok(json!({"text": find_scoped(query,&granted)}));
-    }
-    if name == "decisions.escalate" {
-        return Box::pin(crate::decisions::delegated(st, session, name, &p["input"])).await;
+        return Ok(json!({"text": find_text(query)}));
     }
     let op = catalog::find(name).ok_or_else(|| crate::bad_request(format!("no operation {name:?}; find it with find")))?;
     let args = if p["input"].is_object() { p["input"].clone() } else { json!({}) };
@@ -649,25 +608,19 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
         return crate::memory::session_call(st, &row, action, p).await;
     }
     // Mutations can retain session input directly, via a decision, or in a
-    // non-incognito template/workflow. The generic catalog cannot inherit
+    // non-incognito template. The generic catalog cannot inherit
     // session lifetime into all of those downstream operations.
     if op.effect != Effect::Read && (st.store.is_incognito(session) || st.store.is_incognito(root)) {
         return Err(crate::forbidden("writing through carbon6 operations is unavailable in incognito sessions"));
     }
-    if matches!(op.name, "decisions.answer" | "decisions.escalate") {
-        return crate::decisions::delegated(st, session, op.name, &args).await;
-    }
-    if let Some(area) = crate::authority::authorize(st, session, realm, op, &args).await? {
-        // Unlike an unrestricted console caller, even a root-realm grant
-        // stays in its own realm. Preserve the actual child as actor.
-        let actor = format!("session:{session}");
-        let caller = crate::realms::Caller::in_realm(realm);
-        let dispatch = crate::assistant::execute_for_caller(st, op, args, &actor, caller);
-        return crate::authority::AREA.scope(area, ACTOR.scope(actor.clone(), dispatch)).await;
-    }
     let mut class = class_of(op, &args);
     if class == Class::Never {
         return Err(crate::forbidden(format!("{} is the user's alone; tell them what you'd like done", op.name)));
+    }
+    for r in [&args["realm"], &args["body"]["realm"], &args["query"]["realm"]].into_iter().filter_map(Value::as_str) {
+        if !r.is_empty() && r != realm {
+            return Err(crate::forbidden(format!("this session works in realm {realm}, not {r}")));
+        }
     }
     if knowledge_op(op) || kind_needed(op).is_some() {
         if !crate::memex::ready(st) {
@@ -688,7 +641,7 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
     }
     if class == Class::Outside {
         let account = format!("account:{}", kind_needed(op).unwrap_or("email"));
-        let d = ask(st, op, &args, realm, root, session, &[account], true).await?;
+        let d = ask(st, op, &args, realm, root, session, &[account]).await?;
         return Ok(json!({
             "asked": d,
             "text": format!(
@@ -698,18 +651,8 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
             ),
         }));
     }
-    // Placement always needs a fresh, exact approval, even for the root and
-    // even if an unrelated session edit previously granted writing rights.
-    if op.name == CHANGE_PLACE {
-        return ask_placement(st, &args, realm, root, session).await;
-    }
-    // An operation that names another realm stays in this one.
-    if let Some(r) = [&args["realm"], &args["body"]["realm"]].into_iter().find_map(|v| v.as_str()).filter(|r| !r.is_empty() && *r != realm)
-    {
-        return Err(crate::forbidden(format!("this session works in realm {realm}, not {r}")));
-    }
     if class == Class::Stop {
-        // Check the exact path id, not a body fallback, task name, family root or writer grant.
+        // Check the exact path id, not a body fallback, task name or family root.
         let target = args["id"].as_str().unwrap_or_default();
         // UNION bounds malformed cycles. Stop at the caller and reject a loop back into the chain.
         let descendant = sqlx::query_scalar::<_, bool>(
@@ -731,6 +674,23 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
             return Err(crate::forbidden("agents can only stop work in a strict descendant session in the same realm"));
         }
         return run(st, op, args, realm, root).await;
+    }
+    let trusted = op.effect != Effect::Read && crate::sessions::trusted(st, session).await?;
+    if class == Class::Exact {
+        if trusted {
+            return run(st, op, args, realm, session).await;
+        }
+        let id = ask(st, op, &args, realm, root, session, &["skills".into()]).await?;
+        return Ok(json!({"asked": id, "text": format!("{} awaits approval (decision {id}). Nothing changed.", op.name)}));
+    }
+    if op.name == CHANGE_PLACE {
+        if trusted {
+            let input = placement_input(&args)?;
+            let target = input["id"].as_str().unwrap_or_default();
+            placement_family(st, realm, root, session, target).await?;
+            return TRUSTED_PLACEMENT.scope((format!("session:{session}"), target.to_owned()), run(st, op, input, realm, session)).await;
+        }
+        return ask_placement(st, &args, realm, root, session).await;
     }
     let pure_archive = op.name == "docs.rename"
         && args["body"]["archived"].is_boolean()
@@ -763,12 +723,12 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
         // A stale entry must not become an unapproved change in that race.
         for id in &input.ids {
             let thing = format!("doc:{id}");
-            if !own(st, realm, root, &thing).await {
+            if !trusted && !own(st, realm, root, &thing).await {
                 others.push(thing);
             }
         }
         if !others.is_empty() {
-            let d = ask(st, op, &args, realm, root, session, &others, true).await?;
+            let d = ask(st, op, &args, realm, root, session, &others).await?;
             return Ok(json!({"asked": d, "text": format!(
                 "Not yet: the user is asked to archive this exact document selection (decision {d}). Nothing changed. \
                  Allow archives it once; Not now does nothing. No future permission is granted. You'll hear the result when they answer."
@@ -776,10 +736,6 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
         }
         return run(st, op, args, realm, root).await;
     }
-    // Archive/unarchive changes another person's document even when it
-    // belongs to this session's work/project. Only ownership or explicit
-    // per-document consent exempts it, not may_write's work/realm policy.
-    let archiving = op.name == "docs.rename" && args["body"]["archived"].is_boolean();
     let mut needs: Vec<String> = Vec::new();
     if matches!(class, Class::Change | Class::Delete) && op.name != "projects.work" {
         match thing(op, &args) {
@@ -800,40 +756,18 @@ async fn call(st: &HeadState, op: &'static Op, mut args: Value, realm: &str, roo
     needs.extend(moved(op, &args));
     let mut not_own = Vec::new();
     for t in needs {
-        if t == format!("session:{root}") || own(st, realm, root, &t).await {
-            continue;
-        }
-        if let Some(doc) = t.strip_prefix("doc:")
-            && class != Class::Delete
-            && !archiving
-            && crate::docs::session::may_write(st, realm, doc, root).await?.is_ok()
-        {
-            continue;
-        }
-        if archiving && let Some(doc) = t.strip_prefix("doc:") {
-            let pool = crate::docs::pool(st, realm).await?;
-            let granted: i64 = sqlx::query_scalar("SELECT count(*) FROM doc_writers WHERE doc_id = ? AND writer = ?")
-                .bind(doc)
-                .bind(format!("session:{root}"))
-                .fetch_one(&pool)
-                .await?;
-            if granted > 0 {
-                continue;
-            }
-        }
-        if class != Class::Delete && allowed(st, realm, root, &t).await {
+        if trusted || own(st, realm, root, &t).await {
             continue;
         }
         not_own.push(t);
     }
     if !not_own.is_empty() {
-        let d = ask(st, op, &args, realm, root, session, &not_own, class == Class::Delete).await?;
+        let d = ask(st, op, &args, realm, root, session, &not_own).await?;
         return Ok(json!({
             "asked": d,
             "text": format!(
-                "Not yet: {} isn't this session's, so the user is asked first (decision {d}). Nothing changed. You'll get a message when they answer{}.",
-                label(st, realm, &not_own[0]).await,
-                if class == Class::Delete { "; if they allow it, it's done for you" } else { "; then call again" }
+                "Not yet: {} isn't this session's, so the user is asked first (decision {d}). Nothing changed. Allow runs this request once.",
+                label(st, realm, &not_own[0]).await
             ),
         }));
     }
@@ -876,7 +810,9 @@ async fn run_unscoped(st: &HeadState, op: &'static Op, args: Value, realm: &str,
         )
         .await;
     }
-    ACTOR.scope(format!("session:{root}"), crate::assistant::execute(st, op, args, &format!("session:{root}"), Some(realm))).await
+    let actor = format!("session:{root}");
+    let caller = crate::realms::Caller::in_realm(realm);
+    ACTOR.scope(actor.clone(), crate::assistant::execute_for_caller(st, op, args, &actor, caller)).await
 }
 
 /// Resolve both rows instead of using the fallback root or realm of an
@@ -965,19 +901,8 @@ async fn ask_placement(st: &HeadState, args: &Value, realm: &str, root: &str, se
     )}))
 }
 
-/// Opens an approval card for what isn't the session's. A change, allowed,
-/// lets it change those things from then on; a delete is done on Allow.
-#[allow(clippy::too_many_arguments)]
-async fn ask(
-    st: &HeadState,
-    op: &Op,
-    args: &Value,
-    realm: &str,
-    root: &str,
-    session: &str,
-    things: &[String],
-    once: bool,
-) -> anyhow::Result<i64> {
+/// Allow runs exactly the request shown, once.
+async fn ask(st: &HeadState, op: &Op, args: &Value, realm: &str, root: &str, session: &str, things: &[String]) -> anyhow::Result<i64> {
     let who = st.store.session(root).await?.map(|s| s.title).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "A session".into());
     let what = label(st, realm, &things[0]).await;
     let archive_docs = if op.name == "docs.archive_many" {
@@ -1022,6 +947,12 @@ async fn ask(
                            Not now changes nothing. No ongoing permission is granted; no other document is included.",
         );
         (format!("Let {who} archive {} documents?", archive_docs.len()), document)
+    } else if class(op) == Class::Exact {
+        let shown = serde_json::to_string_pretty(args)?.replace('`', "\\u0060");
+        (
+            format!("Let {who} run {}?", op.name),
+            format!("{}\n\n```json\n{shown}\n```\n\nAllow runs only this request, once. Deny changes nothing.", op.summary),
+        )
     } else if things[0].starts_with("account:") {
         (
             format!("Let {who} {}?", lower_first(op.summary.trim_end_matches('.'))),
@@ -1032,7 +963,7 @@ async fn ask(
                 serde_json::to_string_pretty(args).unwrap_or_default()
             ),
         )
-    } else if once {
+    } else {
         (
             format!("Let {who} do this to {what}: {}?", lower_first(op.summary.trim_end_matches('.'))),
             format!(
@@ -1042,29 +973,12 @@ async fn ask(
                 serde_json::to_string_pretty(args).unwrap_or_default()
             ),
         )
-    } else {
-        let mut all = Vec::new();
-        for t in things {
-            all.push(label(st, realm, t).await);
-        }
-        (
-            format!("Let {who} change {what}?"),
-            format!(
-                "The session wants to run **{}** ({}) on {}, which isn't its own. Allow lets this session (with its side chats and \
-                 subagents) change {} from now on; other sessions still ask.\n\n```json\n{}\n```",
-                op.name,
-                op.summary,
-                all.join(", "),
-                if all.len() > 1 { "them" } else { "it" },
-                serde_json::to_string_pretty(args).unwrap_or_default()
-            ),
-        )
     };
     let mut d = c6_api::DecisionIn {
         kind: "approve".into(),
         title,
         document,
-        context: json!({"session": session, "root": root, "op": op.name, "input": args, "things": things, "once": once, "realm": realm}),
+        context: json!({"session": session, "root": root, "op": op.name, "input": args, "things": things, "once": true, "realm": realm}),
         source: format!("session:{session}"),
         options: vec![
             c6_api::DecisionOption { label: "Allow".into(), ..Default::default() },
@@ -1077,8 +991,7 @@ async fn ask(
         d.context["reason"] = args["body"]["reason"].clone();
         d.options[1].label = "Not now".into();
     }
-    let reference =
-        if once { format!("agentop:{realm}:{}", uuid::Uuid::now_v7()) } else { format!("agentop:{realm}:{root}/{}", things.join(",")) };
+    let reference = format!("agentop:{realm}:{}", uuid::Uuid::now_v7());
     Ok(crate::decisions::open(st, &d, realm, &reference).await?.id)
 }
 
@@ -1092,7 +1005,7 @@ fn lower_first(s: &str) -> String {
 pub(crate) async fn link_placement_command(tx: &mut sqlx::SqliteConnection, target: &str, command_id: &str) -> anyhow::Result<()> {
     let Ok(id) = PLACEMENT_APPROVAL.try_with(|id| *id) else {
         anyhow::ensure!(
-            actor().is_none() || crate::authority::acting("placement"),
+            actor().is_none_or(|a| TRUSTED_PLACEMENT.try_with(|(by, id)| by == &a && id == target).unwrap_or(false)),
             "an agent placement needs an exact approval before enqueue"
         );
         return Ok(());
@@ -1419,6 +1332,31 @@ pub async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option<&str>)
     if op_name == CHANGE_PLACE {
         return decide_placement(st, d, allow).await;
     }
+    let exact = catalog::find(op_name).is_some_and(|op| class(op) == Class::Exact);
+    if exact || (op_name != "docs.archive_many" && c["once"] == true) {
+        // Claim before dispatch, including on denial and failed writes. A stale
+        // snapshot of the card must not authorize a second attempt.
+        let consumed = if exact { "$.skill_consumed" } else { "$.op_consumed" };
+        let claimed = sqlx::query(
+            "UPDATE decisions SET context=json_set(context,?,json('true')) \
+             WHERE id=? AND realm=? AND ref LIKE 'agentop:%' AND state IN ('open','snoozed') \
+             AND json_extract(context,?) IS NULL AND json_extract(context,'$.once')=1 \
+             AND json_extract(context,'$.op')=? AND json_extract(context,'$.session')=? \
+             AND json_extract(context,'$.input')=json(?)",
+        )
+        .bind(consumed)
+        .bind(d.id)
+        .bind(realm)
+        .bind(consumed)
+        .bind(op_name)
+        .bind(session)
+        .bind(c["input"].to_string())
+        .execute(&st.store.pool)
+        .await?;
+        if claimed.rows_affected() != 1 {
+            return Err(crate::bad_request("approval already used or no longer matches the request"));
+        }
+    }
     if op_name == "docs.archive_many" {
         if allow {
             let ids: Vec<String> = serde_json::from_value(c["input"]["body"]["ids"].clone())?;
@@ -1447,10 +1385,11 @@ pub async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option<&str>)
     if allow {
         if c["once"].as_bool() == Some(true) {
             let op = catalog::find(op_name).ok_or_else(|| crate::bad_request("that operation is gone"))?;
-            if class(op) == Class::Stop {
-                return Err(crate::forbidden("stop operations cannot be authorized by a decision"));
+            if matches!(class(op), Class::Never | Class::Stop) {
+                return Err(crate::forbidden("this operation cannot be authorized by a decision"));
             }
-            match run(st, op, c["input"].clone(), realm, root).await {
+            let actor = if exact { session } else { root };
+            match run(st, op, c["input"].clone(), realm, actor).await {
                 Ok(v) => {
                     if op_name == "docs.archive_many" {
                         // Keep the complete skipped-id report on the card
@@ -1480,10 +1419,7 @@ pub async fn decided(st: &HeadState, d: &c6_api::Decision, option: Option<&str>)
                 }
             }
         } else {
-            for t in c["things"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                grant(st, realm, t, root).await?;
-            }
-            text.push_str(&format!(" You may now run {op_name} on it; call it again."));
+            text.push_str(" This old request has expired. Nothing changed; submit a new request.");
         }
     }
     tell_session(st, session, d.id, text).await;
@@ -1499,12 +1435,7 @@ async fn tell_session(st: &HeadState, session: &str, decision: i64, text: String
 }
 
 /// Operations matching words, with how an agent may use each.
-#[cfg(test)]
 fn find_text(query: &str) -> String {
-    find_scoped(query, &[])
-}
-
-fn find_scoped(query: &str, granted: &[&str]) -> String {
     let v = catalog::discover(query, None);
     let mut out = String::new();
     if let Some(areas) = v["areas"].as_array() {
@@ -1516,21 +1447,19 @@ fn find_scoped(query: &str, granted: &[&str]) -> String {
     }
     // Only what an agent may use: the user's own operations would crowd out
     // the ones it can call.
-    let covered = |op: &Op| crate::authority::area_for(op, &Value::Null).is_some_and(|area| granted.contains(&area));
-    let found: Vec<&Op> = catalog::ranked(query, None).into_iter().filter(|o| class(o) != Class::Never || covered(o)).take(10).collect();
+    let found: Vec<&Op> = catalog::ranked(query, None).into_iter().filter(|o| class(o) != Class::Never).take(10).collect();
     if found.is_empty() {
         return format!("No operations match {query:?}; try other words.");
     }
     for (i, op) in found.iter().enumerate() {
         let how = match (op.name, class(op)) {
-            _ if covered(op) => "delegated authority; checked on each call",
-            (CHANGE_PLACE, _) => "changes place: asks the user each time for the exact request, even for this session",
+            (CHANGE_PLACE, _) => "changes place: untrusted sessions ask each time for the exact request",
             (_, Class::Read) => "reads",
             (_, Class::Stop) => "stops work only in a strict descendant session in the same realm",
             (_, Class::Make) => "makes something: free",
-            (_, Class::Change) => "changes: free on what this session made, else the user is asked once",
-            (_, Class::Delete) => "deletes: free on what this session made, else the user is asked each time",
+            (_, Class::Change | Class::Delete) => "untrusted sessions ask each time unless changing their own things",
             (_, Class::Outside) => "acts in the user's name outside carbon6: they're asked each time",
+            (_, Class::Exact) => "untrusted sessions ask each time for the exact request",
             (_, Class::Never) => "the user's alone",
         };
         if i == 0 {
@@ -1585,7 +1514,7 @@ mod tests {
             .await
             .unwrap();
         }
-        grant(st, "home", "session:peer", "top").await.unwrap();
+        sqlx::query("UPDATE sessions SET trusted=1 WHERE id='top'").execute(&st.store.pool).await.unwrap();
         for op in ["sessions.tasks.stop", "sessions.interrupt"] {
             for id in ["child", "grandchild"] {
                 // A deliberately disconnected worker proves dispatch reached the real control handler.
@@ -1638,11 +1567,10 @@ mod tests {
     fn classes() {
         let c = |n: &str| class(catalog::find(n).unwrap());
         assert_eq!(c("work.add"), Class::Make);
+        assert_eq!(c("skills.list"), Class::Read);
+        assert_eq!(c("skills.propose"), Class::Exact);
+        assert_eq!(c("skills.restore"), Class::Exact);
         assert_eq!(c("projects.add"), Class::Make);
-        assert_eq!(c("principles.propose"), Class::Make);
-        assert_eq!(c("principles.get"), Class::Read);
-        assert_eq!(c("projects.principles.list"), Class::Read);
-        assert_eq!(c("projects.contract.set"), Class::Never);
         assert_eq!(c("obligations.abandon"), Class::Never);
         assert_eq!(c("sessions.obligations.list"), Class::Read);
         assert_eq!(c("projects.obligations.list"), Class::Read);
@@ -1653,14 +1581,6 @@ mod tests {
         assert_eq!(c("work.todos.remove"), Class::Delete);
         assert_eq!(c("work.list"), Class::Read);
         assert_eq!(c("decisions.answer"), Class::Never);
-        assert_eq!(c("decisions.backfill.status"), Class::Read);
-        assert_eq!(c("decisions.backfill.start"), Class::Never);
-        assert_eq!(c("settings.decision_backfill.get"), Class::Never);
-        assert_eq!(c("settings.decision_backfill.put"), Class::Never);
-        assert_eq!(c("topologies.create"), Class::Never);
-        assert_eq!(c("topologies.edit"), Class::Never);
-        assert_eq!(c("topologies.list"), Class::Read);
-        assert_eq!(c("topologies.get"), Class::Read);
         assert_eq!(c("decisions.discussion"), Class::Read);
         assert_eq!(c("decisions.discuss"), Class::Never);
         assert_eq!(c("decisions.discussion_session"), Class::Never);
@@ -1686,6 +1606,52 @@ mod tests {
         assert_eq!(kind_needed(catalog::find("calendar.events").unwrap()), Some("event"));
         assert_eq!(kind_needed(catalog::find("chat.messages").unwrap()), Some("chat"));
         assert_eq!(kind_needed(catalog::find("work.add").unwrap()), None);
+    }
+
+    #[tokio::test]
+    async fn exact_skill_approval_applies_once_as_the_requesting_child() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        sqlx::query(
+            "INSERT INTO sessions(id,parent_id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm)
+             SELECT 'child',id,worker_id,title,cwd,connection_id,model,status,0,0,realm FROM sessions WHERE id='session'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let args = json!({"body":{
+            "skill":{"name":"approval-fixture","description":"Test fixture","body":"Approved body"},
+            "reason":"Verify exact approval", "expected_version":0
+        }});
+        let authors = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT h.changed_by FROM record_history h JOIN records r ON r.id=h.record_id \
+                 WHERE r.collection='skills' AND json_extract(h.fields,'$.name')='approval-fixture' \
+                 AND json_extract(h.fields,'$.body')='Approved body'",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        };
+        let asked = call_for(st, "child", "skills.propose", args.clone()).await.unwrap();
+        let id = asked["asked"].as_i64().unwrap();
+        let card = crate::decisions::get(st, id).await.unwrap().unwrap();
+        assert_eq!(card.context["input"], args);
+        assert!(authors().await.is_empty());
+        let allow = c6_api::DecisionAnswer { option: Some("Allow".into()), ..Default::default() };
+        crate::decisions::answer(st, id, &allow, "test").await.unwrap();
+        assert_eq!(authors().await, ["session:child"]);
+        assert!(decided(st, &card, Some("Allow")).await.is_err());
+        let restore = json!({"body":{"version":1,"expected_version":1,"reason":"Verify denial"}});
+        let asked = call_for(st, "child", "skills.restore", restore).await.unwrap();
+        let id = asked["asked"].as_i64().unwrap();
+        let card = crate::decisions::get(st, id).await.unwrap().unwrap();
+        let deny = c6_api::DecisionAnswer { option: Some("Deny".into()), ..Default::default() };
+        crate::decisions::answer(st, id, &deny, "test").await.unwrap();
+        assert!(decided(st, &card, Some("Allow")).await.is_err());
+        assert_eq!(authors().await, ["session:child"]);
+        head.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1795,7 +1761,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn place_requires_fresh_exact_consent_even_with_a_grant() {
+    async fn untrusted_place_requires_fresh_exact_consent() {
         use c6_proto::session_event::Kind;
         let dir = tempfile::tempdir().unwrap();
         let head = crate::start(crate::HeadConfig {
@@ -1851,7 +1817,6 @@ mod tests {
         let mut stale = args.clone();
         stale["body"]["expected_place_seq"] = json!(99);
         assert!(call_for(st, "root", CHANGE_PLACE, stale).await.is_err());
-        grant(st, "home", "session:root", "root").await.unwrap();
 
         let ask = |session| call_for(st, session, CHANGE_PLACE, args.clone());
         let read = |id| crate::decisions::get(st, id);

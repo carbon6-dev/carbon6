@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::{HeadState, bad_request};
 
 /// What a session's tools may ask the memex.
-const SESSION_METHODS: [&str; 30] = [
+const SESSION_METHODS: [&str; 29] = [
     "memex.search",
     // Claims (docs/apps.md §9): owned by the session's app, or the realm.
     "memex.claims.add",
@@ -21,7 +21,6 @@ const SESSION_METHODS: [&str; 30] = [
     "memex.knowledge.verify",
     "memex.knowledge.set",
     "memex.knowledge.list",
-    "memex.knowledge.page",
     "memex.get",
     "memex.related",
     "memex.note",
@@ -160,17 +159,10 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         // A side chat or subagent works for its parent's conversation.
         let target = session.parent_id.clone().unwrap_or(session_id);
         return match what {
-            "browser.begin" | "browser.policy" | "browser.finish" => {
-                crate::authority::browser_call(&st.store.pool, &session, what, &params).await
-            }
-            "principles_in_scope" | "principle_receipt" => crate::principles::policy::session_call(st, &session, what, &params).await,
-            "self_check" | "principle_review_baseline" => {
-                Box::pin(crate::principles::review::session_call(st, &session, what, &params)).await
-            }
+            "browser.begin" | "browser.policy" | "browser.finish" => crate::browser::browser_call(st, &session, what, &params).await,
             "memory_read" | "memory_search" | "memory_remember" | "memory_forget" => {
                 crate::memory::session_call(st, &session, &what[7..], &params).await
             }
-            "batches" => crate::batches::for_session(st, from, &session, &params).await,
             "handoff" => crate::obligations::handoffs::for_session(st, &session, &params).await,
             "obligations_list" => {
                 // Worker authentication above binds this to the real caller;
@@ -189,8 +181,6 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
                     .await?,
                 )?)
             }
-            "capability" => crate::project_contract::capability(st, &session, &params).await,
-            "contract_failure" => crate::project_contract::failure(st, &session, &params).await,
             "updates" => match (params.get("every_minutes"), params.get("off")) {
                 (None, Some(Value::Bool(true))) => {
                     crate::status_updates::clear(st, &session.id).await?;
@@ -229,9 +219,6 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             // A template, in the session's realm or one whose app exports it
             // to this one (docs/packages.md §6).
             "template_start" => {
-                if crate::sessions::session_requires_topology(st, &session.id).await? {
-                    return Err(crate::forbidden("topology sessions cannot use standalone template_start"));
-                }
                 let own = if session.incognito {
                     session.realm.clone()
                 } else {
@@ -263,11 +250,6 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             "series_record" | "series_query" => {
                 let realm = crate::realms::of_session(st, &target).await?.unwrap_or_else(|| crate::realms::HOME.to_owned());
                 crate::series::for_session(st, &realm, &target, what, &params).await
-            }
-            // Asking for another realm's data (docs/os.md §3.7).
-            "grant_request" => {
-                let realm = crate::realms::of_session(st, &target).await?.unwrap_or_else(|| crate::realms::HOME.to_owned());
-                crate::grants::request(st, &target, &realm, &params).await
             }
             // Proposing a record or fact for commons (docs/os.md §3.3).
             "commons_publish" => {
@@ -358,7 +340,7 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
 /// have their own effect check; direct put/write routes never run here.
 fn incognito_session_call(method: &str, params: &Value) -> bool {
     match method {
-        "memory_read" | "memory_search" | "principles_in_scope" => true,
+        "memory_read" | "memory_search" => true,
         "decision" => params["push_approval"].is_null(),
         "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec" | "collections" | "records_query"
         | "records_get" | "series_query" | "template_start" | "subagent_start" | "subagent_continue" | "subagent_message"
@@ -377,7 +359,6 @@ fn incognito_memex_read(method: &str) -> bool {
             | "memex.trail"
             | "memex.claims.list"
             | "memex.knowledge.list"
-            | "memex.knowledge.page"
             | "memex.requests.list"
             | "memex.drafts.get"
             | "memex.chat.messages"
@@ -1110,52 +1091,6 @@ mod tests {
         let next = c6_testkit::within("guardian notification barrier", received.recv()).await.unwrap();
         assert_eq!(next["title"], "guardian barrier", "card refresh and ordinary telemetry must not notify");
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn topology_lead_and_local_role_cannot_escape_through_template_start() {
-        use prost::Message as _;
-
-        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
-        let st = &head.state;
-        let worker = WorkerId::new();
-        sqlx::query("UPDATE sessions SET worker_id = ? WHERE id = 'session'")
-            .bind(worker.to_string())
-            .execute(&st.store.pool)
-            .await
-            .unwrap();
-        let command = c6_proto::SessionCommand {
-            command_id: "topology-create".into(),
-            session_id: "session".into(),
-            kind: Some(c6_proto::session_command::Kind::Create(c6_proto::CreateSession {
-                topology_json: Some(
-                    json!({
-                        "id": "widget", "revision": 1, "name": "Widget", "kind": "development",
-                        "playbook": "Review changes", "roles": [{"name": "lead", "count": 1, "prompt": "Plan reviews", "capabilities": {}}]
-                    })
-                    .to_string(),
-                ),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        st.store
-            .enqueue_command(&crate::store::NewCommand {
-                id: &command.command_id,
-                session_id: "session",
-                worker_id: worker,
-                data: command.encode_to_vec(),
-                text: None,
-            })
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO sessions (id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm, parent_id, parent_call_id) VALUES ('role-child', ?, 'Writer', '', 'cc', 'opus', 'idle', 1, 1, ?, 'session', 'task-call')")
-            .bind(worker.to_string()).bind(crate::realms::HOME).execute(&st.store.pool).await.unwrap();
-        for session in ["session", "role-child"] {
-            let error =
-                handle(st, worker, "session.template_start", json!({"session_id": session, "template": "widget-check"})).await.unwrap_err();
-            assert!(error.to_string().contains("standalone template_start"), "{error:#}");
-        }
     }
 
     #[tokio::test]

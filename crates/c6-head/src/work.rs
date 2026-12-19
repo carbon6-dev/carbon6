@@ -198,11 +198,6 @@ pub async fn items_in_project(st: &HeadState, project: &str) -> anyhow::Result<V
     view(st, rows.iter().map(stored).collect()).await
 }
 
-/// Whether a work item holds a ref.
-pub async fn holds(st: &HeadState, id: &str, reference: &str) -> bool {
-    load(st, id).await.ok().flatten().is_some_and(|r| r.fields.attached.iter().any(|a| a.reference == reference))
-}
-
 /// The refs a work item holds.
 pub async fn refs(st: &HeadState, id: &str) -> Vec<String> {
     load(st, id).await.ok().flatten().map(|r| r.fields.attached.into_iter().map(|a| a.reference).collect()).unwrap_or_default()
@@ -871,7 +866,6 @@ async fn view(st: &HeadState, rows: Vec<Stored>) -> anyhow::Result<Vec<WorkItem>
 
 /// As they are at `now`.
 async fn view_at(st: &HeadState, rows: Vec<Stored>, now: i64) -> anyhow::Result<Vec<WorkItem>> {
-    let mut line_states = crate::lines::work_states(st, &rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()).await?;
     // The memex's requests, per realm, in one call each.
     let mut requests: HashMap<(String, i64), Value> = HashMap::new();
     let mut wanted: HashMap<String, Vec<i64>> = HashMap::new();
@@ -914,7 +908,6 @@ async fn view_at(st: &HeadState, rows: Vec<Stored>, now: i64) -> anyhow::Result<
             p => crate::projects::title_of(st, &r.realm, p).await.unwrap_or_default(),
         };
         out.push(WorkItem {
-            line_state: line_states.remove(&r.id),
             project_title,
             id: r.id,
             realm: r.realm,
@@ -1301,10 +1294,9 @@ pub async fn keep_todo(
     }
     let mut todo = new_todo(&d.title, d.context["prompt"].as_str().unwrap_or(""), &crate::agent_ops::by("you"))?;
     todo.from = format!("decision:{}", d.id);
-    let scan_destination = crate::principles::scans::remedy_destination(st, d).await?;
     // The read-only scanner is evidence provenance, not the fix worker's
     // placement. Never inherit its restricted session/folder for a remedy.
-    todo.origin = if scan_destination.is_some() { String::new() } else { origin };
+    todo.origin = origin;
     let id = match target {
         Some(id) => {
             modify(st, &id, &crate::agent_ops::by("you"), None, |f| {
@@ -1320,10 +1312,6 @@ pub async fn keep_todo(
         }
         None => {
             let mut f = WorkFields { title: check_title(new_title.unwrap_or(&d.title))?, status: "open".into(), ..Default::default() };
-            if let Some((project, template)) = scan_destination {
-                f.project = project;
-                f.start_with = template;
-            }
             add_todo_to(&mut f, todo)?;
             insert(st, &d.realm, &f, &[], &crate::agent_ops::by("you")).await?
         }

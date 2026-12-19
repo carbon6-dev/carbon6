@@ -139,7 +139,6 @@ pub async fn run_for_session(
     if session.incognito && session.realm != realm {
         return Err(crate::forbidden("incognito sessions can only start templates in their own realm"));
     }
-    crate::project_contract::guard_runner_template(st, session, realm, name).await?;
     start(st, name, input, labels, realm, None, Some(session)).await
 }
 
@@ -216,7 +215,7 @@ async fn targets(
         } else if !(t.agents && realm == s.realm) && (s.incognito || !crate::grants::may_reach(st, realm, &s.realm, name, &by).await) {
             return Err(bad_request(format!(
                 "template {name:?} runs on other workers, hosts or SSH targets; a session starts it only on its own worker unless you \
-                 allow it: ask with grant_request (from_realm {realm}, kind workers, mode start, scope {{\"template\": {name:?}}})"
+                 allow it on the template or create a workers/start grant from realm {realm} for this template"
             )));
         }
     }
@@ -346,13 +345,11 @@ async fn start(
             work_refs: Vec::new(),
             todo: None,
             todos: Vec::new(),
-            topology: private.then(String::new),
             subagent_connection_id: None,
             subagent_model: None,
             subagent_effort: None,
-            topology_models: Default::default(),
         };
-        match crate::sessions::create_template(st, req, &acting, from).await {
+        match crate::sessions::create_as(st, req, &acting).await {
             Ok(s) => sessions.push(s),
             Err(e) => errors.push(format!("{tname}: {e:#}")),
         }
@@ -374,7 +371,6 @@ pub struct SubagentStart<'a> {
     pub call_id: &'a str,
     /// The parent's depth in its tree (a top-level session is 0).
     pub depth: u32,
-    pub capability: Option<crate::project_contract::RunStart>,
 }
 
 /// The prompt a template gives a subagent's task: its prompt with
@@ -398,9 +394,6 @@ pub async fn start_subagent(
 ) -> anyhow::Result<(api::Session, api::RemoteSubagent)> {
     let name = req.template;
     let realm = parent.realm.clone();
-    if req.capability.is_none() {
-        crate::project_contract::guard_runner_template(st, parent, &realm, name).await?;
-    }
     let Some((t, layer)) = templates_in(st, &realm, None).await?.into_iter().find(|(t, _)| t.name == name) else {
         return Err(not_found(format!("no template named {name:?}; {}", agent_list(st, &realm).await)));
     };
@@ -411,17 +404,15 @@ pub async fn start_subagent(
     start_subagent_with(st, parent, req, &t, &acting).await
 }
 
-/// Shared placement and delegation limits for saved templates and an exact
-/// worker/folder capability explicitly accepted in a project contract.
-pub(crate) async fn start_subagent_with(
+async fn start_subagent_with(
     st: &HeadState,
     parent: &crate::store::SessionRow,
     req: &SubagentStart<'_>,
     t: &api::Template,
     acting: &str,
 ) -> anyhow::Result<(api::Session, api::RemoteSubagent)> {
-    if parent.incognito && (req.capability.is_some() || t.worktree || !t.ssh.is_empty() || !t.hosts.is_empty()) {
-        return Err(crate::forbidden("incognito remote subagents cannot use SSH, worktrees, or tracked capabilities"));
+    if parent.incognito && (t.worktree || !t.ssh.is_empty() || !t.hosts.is_empty()) {
+        return Err(crate::forbidden("incognito remote subagents cannot use SSH or worktrees"));
     }
     let name = req.template;
     let realm = parent.realm.clone();
@@ -506,11 +497,9 @@ pub(crate) async fn start_subagent_with(
         work_refs: Vec::new(),
         todo: None,
         todos: Vec::new(),
-        topology: None,
         subagent_connection_id: None,
         subagent_model: None,
         subagent_effort: None,
-        topology_models: Default::default(),
     };
     let link = crate::sessions::Link {
         parent_id: parent.id.clone(),
@@ -519,7 +508,6 @@ pub(crate) async fn start_subagent_with(
         depth: req.depth + 1,
         template: name.to_owned(),
         colour: parent.colour.clone(),
-        capability: req.capability.clone(),
     };
     let session = crate::sessions::create_linked(st, create, acting, Some(link)).await?;
     let remote = api::RemoteSubagent {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use c6_core::{WorkerId, now_ms, protocol_compatible};
 use c6_proto::{
     EnrollRequest, EnrollResponse, EventAck, HeadMsg, Hello, Pong, PtyFrame, Welcome, WorkerMsg, enrollment_server::Enrollment, head_msg,
-    pty_frame, session_command, worker_hub_server::WorkerHub, worker_msg,
+    pty_frame, worker_hub_server::WorkerHub, worker_msg,
 };
 use futures::Stream;
 use prost::Message as _;
@@ -841,21 +841,6 @@ async fn deliver_pending_while(
                 *delivered = row.seq;
                 continue;
             }
-            let has_topology = match &cmd.kind {
-                Some(session_command::Kind::Create(spec)) => spec.topology_json.is_some() || spec.topology_role_json.is_some(),
-                Some(session_command::Kind::Restore(restore)) => {
-                    restore.spec.as_ref().is_some_and(|spec| spec.topology_json.is_some() || spec.topology_role_json.is_some())
-                }
-                _ => false,
-            };
-            if !has(capabilities, c6_proto::TOPOLOGY_CAPABILITY)
-                && (has_topology || sessions::session_requires_topology(st, &cmd.session_id).await.map_err(command_read_error)?)
-            {
-                // Hold all durable traffic for the next capable attach. The
-                // worker could have downgraded after an admitted start/move.
-                *delivered = row.seq;
-                continue;
-            }
             // Durable inputs (including remote notices) all pass this lane.
             // Rebuild settings at delivery, not enqueue time, so an idle
             // session's next turn sees edits made while it was waiting.
@@ -898,12 +883,7 @@ async fn deliver_pending_while(
                         Some(c6_proto::session_command::Kind::RefreshSpec(settings)),
                     ) => {
                         if let Some(spec) = &mut restore.spec {
-                            // Restore imports the last acknowledged topology, not a revision
-                            // only offered by the head. The worker pulls current settings at
-                            // its next quiet boundary and journals the change there.
-                            let mut settings = settings.clone();
-                            settings.topology_json = None;
-                            spec.apply_derived(&settings);
+                            spec.apply_derived(settings);
                         }
                     }
                     _ => refresh = Some(fresh),
@@ -1417,39 +1397,6 @@ mod tests {
         }
         assert!(rx.try_recv().is_err(), "later pending commands were already sent");
         assert_eq!(st.store.pending_commands(worker, 0).await.unwrap().len(), 2, "retry is not a terminal rejection");
-    }
-
-    #[tokio::test]
-    async fn queued_topology_create_and_input_wait_for_a_capable_connection() {
-        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
-        let st = &head.state;
-        let worker = WorkerId::new();
-        sqlx::query("UPDATE sessions SET worker_id = ? WHERE id = 'session'")
-            .bind(worker.to_string())
-            .execute(&st.store.pool)
-            .await
-            .unwrap();
-        let spec = c6_proto::CreateSession { topology_json: Some("{}".into()), ..Default::default() };
-        for (id, kind) in
-            [("topology-create", session_command::Kind::Create(spec)), ("topology-input", session_command::Kind::Input(Default::default()))]
-        {
-            let data =
-                c6_proto::SessionCommand { command_id: id.into(), session_id: "session".into(), kind: Some(kind), ownership_epoch: 0 }
-                    .encode_to_vec();
-            st.store
-                .enqueue_command(&crate::store::NewCommand { id, session_id: "session", worker_id: worker, data, text: None })
-                .await
-                .unwrap();
-        }
-        let (tx, mut rx) = crate::registry::HeadTx::new();
-        assert!(deliver_pending(st, worker, &mut 0, &tx, &[]).await.unwrap());
-        assert!(rx.try_recv().is_err());
-        assert_eq!(st.store.pending_commands(worker, 0).await.unwrap().len(), 2);
-        assert!(deliver_pending(st, worker, &mut 0, &tx, &[c6_proto::TOPOLOGY_CAPABILITY.into()]).await.unwrap());
-        for id in ["topology-create", "topology-input"] {
-            let msg = rx.try_recv().unwrap().unwrap();
-            assert!(matches!(msg.msg, Some(head_msg::Msg::Command(cmd)) if cmd.command_id == id));
-        }
     }
 
     #[tokio::test]

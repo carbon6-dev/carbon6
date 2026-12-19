@@ -15,7 +15,6 @@ mod explore;
 pub mod extract;
 pub mod faces;
 pub mod ingest;
-pub mod knowledge;
 pub mod llm;
 pub mod mail;
 pub mod media;
@@ -1054,27 +1053,6 @@ impl Memex {
             "memex.explore.list" => explore::list(self, &params, &allowed).await,
             "memex.explore.thing" => explore::about_thing(self, params["id"].as_str().unwrap_or_default(), &allowed).await,
             "memex.months" => Ok(review::histogram(&self.store, params["id"].as_str().unwrap_or_default(), &allowed).await?),
-            "memex.knowledge.record" => {
-                let v = knowledge::record(self, &params).await?;
-                // Whose claim it is, as the head says (docs/apps.md §9).
-                if let (Some(owner), Some(id)) = (params["owner"].as_str().filter(|o| !o.is_empty()), v["id"].as_str()) {
-                    sqlx::query("UPDATE facts SET owner = ? WHERE id = ?").bind(owner).bind(id).execute(&self.store.pool).await?;
-                }
-                Ok(v)
-            }
-            "memex.knowledge.verify" => knowledge::verify(self, &params).await,
-            "memex.knowledge.set" => knowledge::set(self, &params).await,
-            "memex.knowledge.list" => knowledge::list(self, &params).await,
-            "memex.knowledge.get" => {
-                let mut out = Vec::new();
-                for id in params["ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
-                    if let Some(f) = knowledge::get(self, id).await? {
-                        out.push(f);
-                    }
-                }
-                Ok(json!(out))
-            }
-            "memex.knowledge.page" => knowledge::page(self, params["key"].as_str().or(params["id"].as_str()).unwrap_or_default()).await,
             "memex.reload" => {
                 self.reload.notify_one();
                 for m in self.realms.lock().await.values() {
@@ -1315,17 +1293,6 @@ impl Memex {
             }
             if allowed.iter().any(|k| k == "session") {
                 recent.extend(self.store.about(Some(t), &["session".to_owned()], 5).await?);
-            }
-        }
-        // Environment knowledge: facts about these things and the systems
-        // they touch, with how each is known and where it applies.
-        if allowed.iter().any(|k| k == "fact") {
-            let facts = knowledge::for_brief(self, &names, &labels, 30).await.unwrap_or_default();
-            if !facts.is_empty() {
-                let now = c6_core::now_ms();
-                let lines: Vec<String> = facts.iter().map(|f| knowledge::brief_line(f, now)).collect();
-                let guidance = self.prompt("memex.brief.knowledge", api::prompts::BRIEF_KNOWLEDGE);
-                sections.push(format!("## Environment knowledge\n{guidance}\n{}", lines.join("\n")));
             }
         }
         let mut seen = std::collections::HashSet::new();

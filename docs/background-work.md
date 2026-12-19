@@ -127,7 +127,6 @@ the shared counters, but not a replacement for every data source below.
 | Mail outbox, `ui/mail.rs:354-364` | Initial and 3 s, even empty | No outgoing-mail event; empty state cannot stop polling (remote mail can arrive). Pause hidden. |
 | Chat sync, `ui/chat/mod.rs:276-283` | Slack sync and refresh every 30 s; metadata refresh includes channels/sections/threads and periodically people | No Slack change event in global feed. Preserve visible cadence, pause hidden; no draft change. |
 | Update settings, `ui/settings.rs:1636-1653` | Workers snapshots | Event-driven but heartbeats over-invalidate. No dedicated update-progress event; unchanged. |
-| Workflow runs, `ui/settings.rs:2385-2407` | Initial; 3 s timer, HTTP only while any run is running/waiting | Decisions do not cover every workflow transition. Retain visible-only timer; it still wakes without HTTP while idle and visible. |
 | Fleet last-seen clock, `ui/fleet.rs:138-149` | 5 s local clock; worker data pushed | No HTTP. Pause hidden. |
 | Relative clocks, `ui/util.rs:197-206` | 5 s per caller: sessions list/hover, tasks list/detail, deck presenter | No HTTP. Pause hidden; text dates still refresh on return. |
 | Login-code countdown, `ui/auth.rs:445-456` | 1 s local clock | No HTTP. Pause hidden; still ticks while visible without an active code. |
@@ -782,7 +781,7 @@ performance cohort. All evidence remains local under `/tmp/s15-bg/`.
 
 Unchanged baseline work / follow-up limits (not new task cards):
 
-- Quotas, Brief generation, mail outbox, workflow runs, model-call detail and
+- Quotas, Brief generation, mail outbox, model-call detail and
   activity still need visible fallbacks because existing global push is
   incomplete. Removing their timers requires corresponding server events first.
 - Work's duplicate navigation resources and broad snapshot invalidation were

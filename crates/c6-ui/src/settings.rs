@@ -38,16 +38,15 @@ const GROUPS: &[(&str, &[Page])] = &[
         "Agents and tools",
         &[
             ("tools", "MCP servers", "Connectors started for each session"),
+            ("browser", "Browser", "Running Chrome policy and controls"),
             ("commands", "Slash commands", "Your own /commands"),
             ("agents", "Agents", "Subagents the model can launch, and their limits"),
             ("skills", "Skills", "Instructions loaded when they apply"),
             ("hooks", "Hooks", "Commands run around the agent's actions"),
             ("web-search", "Web search", "How agents search the web"),
             ("suggestions", "Suggestions", "Suggested next messages"),
-            ("decision-clarity", "Decision clarity", "Question rewrites, backfill, and stale requests"),
             ("secrets", "Secrets", "Tokens and passwords, used by name"),
             ("prompts", "Prompts", "What carbon6 tells models: sessions, the assistant, the memex"),
-            ("topologies", "Topologies", "Lead playbooks and roles for sessions"),
             ("rules", "Policies", "Ask or deny the agent's tool calls"),
         ],
     ),
@@ -55,11 +54,10 @@ const GROUPS: &[(&str, &[Page])] = &[
         "Automation",
         &[
             ("automation", "Templates", "Saved ways to start sessions"),
-            ("workflows", "Workflows", "Steps of templates, approvals and notices"),
             ("triggers", "Triggers", "Schedules, webhooks and events that start work"),
             ("views", "Views", "Tables, boards, charts, feeds and pages of each realm"),
             ("work", "Work", "What you've left open: guesses, notes, nudges"),
-            ("docs", "Docs", "Which documents sessions write without asking"),
+            ("docs", "Docs", "Google accounts for document exports"),
             ("decks", "Decks", "Themes for decks"),
         ],
     ),
@@ -108,10 +106,10 @@ pub fn in_console(id: &str) -> bool {
 
 /// Pages of lists a realm inherits from root (and adds its own to).
 const LIST_PAGES: &[&str] =
-    &["notifications", "budgets", "tools", "commands", "agents", "skills", "hooks", "secrets", "rules", "automation", "workflows", "views"];
+    &["notifications", "budgets", "tools", "commands", "agents", "skills", "hooks", "secrets", "rules", "automation", "views"];
 
 /// Each realm's alone: the console has no such defaults to inherit.
-const REALM_ONLY: &[&str] = &["memory", "memex-folders", "memex-scopes", "mail", "slack", "views", "triggers", "workflows"];
+const REALM_ONLY: &[&str] = &["browser", "memory", "memex-folders", "memex-scopes", "mail", "slack", "views", "triggers"];
 
 /// Whether a page is shown on this page: a realm's own pages in a realm;
 /// in the console, its own and the defaults realms inherit.
@@ -191,6 +189,7 @@ pub fn SettingsPage(note: Option<String>, section: String) -> impl IntoView {
                     })}
                 </div>
                 {move || match current.get().as_str() {
+                    "browser" => view! { <BrowserSettings /> }.into_any(),
                     "appearance" => view! {
                         <AppearanceSetting />
                         <SessionBarSetting />
@@ -288,16 +287,7 @@ pub fn SettingsPage(note: Option<String>, section: String) -> impl IntoView {
                         <OwnOrRoot name="claude-code-tools" />
                         <ClaudeCodeToolsSetting />
                     }.into_any(),
-                    "skills" => view! {
-                    <ListSetting
-                        name="skills"
-                        title="Skills"
-                        noun="skill"
-                        help="Instructions the agent loads by name when they apply; only the name and description sit in its prompt until then. New sessions pick up changes."
-                        fields=SKILL_FIELDS
-                        examples=skill_examples
-                    />
-                    }.into_any(),
+                    "skills" => view! { <SkillsSetting /> }.into_any(),
                     "hooks" => view! {
                         <HooksSetting />
                     }.into_any(),
@@ -310,7 +300,6 @@ pub fn SettingsPage(note: Option<String>, section: String) -> impl IntoView {
                         <WorkSetting />
                     }.into_any(),
                     "docs" => view! {
-                        <OwnOrRoot name="docs" />
                         <DocsSetting />
                     }.into_any(),
                     "decks" => view! { <crate::deck::BringIn /> <crate::deck::ThemesSetting /> }.into_any(),
@@ -318,18 +307,11 @@ pub fn SettingsPage(note: Option<String>, section: String) -> impl IntoView {
                         <OwnOrRoot name="suggestions" />
                         <SuggestionsSetting />
                     }.into_any(),
-                    "decision-clarity" => view! {
-                        <OwnOrRoot name="decision-clarity" />
-                        <DecisionClaritySetting />
-                    }.into_any(),
                     "secrets" => view! {
                         <SecretsSetting />
                     }.into_any(),
                     "prompts" => view! {
                         <Prompts />
-                    }.into_any(),
-                    "topologies" => view! {
-                        <crate::topologies::TopologySettings realm=crate::place::realm().unwrap_or_else(|| "home".into()) />
                     }.into_any(),
                     "rules" => view! {
                     <ListSetting
@@ -350,21 +332,6 @@ pub fn SettingsPage(note: Option<String>, section: String) -> impl IntoView {
                         fields=TEMPLATE_FIELDS
                         examples=template_examples
                     />
-                    }.into_any(),
-                    "workflows" => view! {
-                    <JsonSetting
-                        name="workflows"
-                        title="Workflows"
-                        help="Steps in order: run a template (its sessions' last replies are the step's output), approve (wait for your go-ahead: in the panel below, or from the notification's link), or notify. In inputs, titles and messages, {{input}} is the workflow's input and {{steps.<id>.output}} an earlier step's output. when: {\"step\": id, \"contains\" / \"not_contains\": text, or \"changed\": true} runs a step only if that holds (changed compares the output's last RESULT: line with the previous run's, so ask the template for one). A failed run step ends the run unless continue_on_failure. Run workflows by hand below, or from an automation (choose the workflow as its template)."
-                        presets=workflow_presets
-                        example=r#"[
-          {"name": "disk-watch", "steps": [
-            {"id": "check", "kind": "run", "template": "disk-check", "input": "{{input}}"},
-            {"id": "tell", "kind": "notify", "title": "Disks changed", "message": "{{steps.check.output}}", "when": {"step": "check", "changed": true}}
-          ]}
-        ]"#
-                    />
-                        <WorkflowRunsPanel />
                     }.into_any(),
                     "triggers" => view! {
                         <AutomationsSetting />
@@ -471,6 +438,54 @@ extern "C" {
 fn radio_name(group: &str) -> String {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     format!("{group}-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+#[component]
+fn BrowserSettings() -> impl IntoView {
+    let policy = LocalResource::new(move || {
+        api::realm().track();
+        api::browser_policy()
+    });
+    view! { {move || match policy.get() {
+        None => view! { <p>"Loading browser policy…"</p> }.into_any(),
+        Some(Err(message)) => view! { <ErrorBox message /> }.into_any(),
+        Some(Ok(initial)) => view! { <BrowserPolicyForm initial /> }.into_any(),
+    }} }
+}
+
+#[component]
+fn BrowserPolicyForm(initial: c6_api::BrowserPolicy) -> impl IntoView {
+    let enabled = RwSignal::new(initial.enabled);
+    let deny = RwSignal::new(initial.deny.join("\n"));
+    let read = RwSignal::new(initial.read_only.join("\n"));
+    let eval = RwSignal::new(initial.eval);
+    let busy = RwSignal::new(false);
+    let message = RwSignal::new(None::<String>);
+    let hosts = |field: RwSignal<String>| field.get_untracked().split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    view! {
+        <fieldset class="space-y-3" disabled=move || busy.get()>
+            <legend class="font-semibold">"Browser policy for this realm"</legend>
+            <p>"Only trusted user-started sessions can use Chrome. Tab leases, deny rules and read-only sites still apply. Defaults cannot identify every sensitive site."</p>
+            <label class="block"><input type="checkbox" prop:checked=move || enabled.get()
+                on:change=move |ev| enabled.set(event_target_checked(&ev)) />" Enable browser access"</label>
+            <label class="block">"Blocked"<textarea class=INPUT rows="5" prop:value=move || deny.get()
+                on:input=move |ev| deny.set(event_target_value(&ev)) /></label>
+            <label class="block">"Read only"<textarea class=INPUT rows="3" prop:value=move || read.get()
+                on:input=move |ev| read.set(event_target_value(&ev)) /></label>
+            <label class="block"><input type="checkbox" prop:checked=move || eval.get()
+                on:change=move |ev| eval.set(event_target_checked(&ev)) />" Allow JavaScript evaluation"</label>
+            <button class=BUTTON on:click=move |_| {
+                busy.set(true);
+                message.set(None);
+                let policy = c6_api::BrowserPolicy { enabled: enabled.get_untracked(), deny: hosts(deny), read_only: hosts(read), eval: eval.get_untracked() };
+                spawn_local(async move {
+                    message.set(Some(match api::save_browser_policy(policy).await { Ok(()) => "Browser policy saved".into(), Err(e) => e }));
+                    busy.set(false);
+                });
+            }>"Save browser policy"</button>
+            {move || message.get().map(|text| view! { <p role="status">{text}</p> })}
+        </fieldset>
+    }
 }
 
 /// Light, dark, or as the system is: kept in this browser.
@@ -909,7 +924,7 @@ fn Realms() -> impl IntoView {
                 }
             }).collect_view())}
             <div class="flex flex-wrap gap-2">
-                <input class=format!("{INPUT} w-32") placeholder="id (e.g. factory)" prop:value=move || id.get() on:input=move |ev| id.set(event_target_value(&ev)) />
+                <input class=format!("{INPUT} w-32") placeholder="id (e.g. research)" prop:value=move || id.get() on:input=move |ev| id.set(event_target_value(&ev)) />
                 <input class=format!("{INPUT} w-40") placeholder="Name" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) />
                 <input class=format!("{INPUT} min-w-0 flex-1") placeholder="What it is for" prop:value=move || description.get() on:input=move |ev| description.set(event_target_value(&ev)) />
                 <button class=BUTTON on:click=create>"Create a realm"</button>
@@ -1480,140 +1495,6 @@ fn SessionImportsSetting() -> impl IntoView {
     }
 }
 
-#[component]
-fn DecisionClaritySetting() -> impl IntoView {
-    let shown = RwSignal::new(None::<bool>);
-    let pending = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let loaded = LocalResource::new(move || {
-        api::realm().track();
-        api::decision_clarity()
-    });
-    Effect::new(move || match loaded.get() {
-        Some(Ok(enabled)) => {
-            shown.set(Some(enabled));
-            error.set(None);
-        }
-        Some(Err(err)) => {
-            shown.set(None);
-            error.set(Some(err));
-        }
-        None => shown.set(None),
-    });
-    let change = move |enabled| {
-        pending.set(true);
-        spawn_local(async move {
-            match api::set_decision_clarity(enabled).await {
-                Ok(()) => {
-                    shown.set(Some(enabled));
-                    error.set(None);
-                }
-                Err(err) => error.set(Some(err)),
-            }
-            pending.set(false);
-        });
-    };
-    view! {
-        <section class="space-y-2 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-            <h2 class="font-medium">"Decision clarity"</h2>
-            <p class="text-sm text-muted">"Allow one clarity pass on dense agent questions. This requires a "
-                <a class="underline" href="/settings/routing">"task:decision routing rule"</a>
-                ". Edit decision.rewrite in "<a class="underline" href="/settings/prompts">"Prompts"</a>
-                ". The original wording stays in Details; options and actions do not change."</p>
-            <crate::components::Switch on=move || shown.get().unwrap_or(false) on_change=change
-                disabled=move || shown.get().is_none() || pending.get() label="Allow clarity rewrites" />
-            {move || error.get().map(|err| view! { <p class="text-sm text-red-600">{err}</p> })}
-            <DecisionBackfillSettings />
-        </section>
-    }
-}
-
-#[component]
-fn DecisionBackfillSettings() -> impl IntoView {
-    let realm = api::realm();
-    let loaded = LocalResource::new(move || {
-        realm.track();
-        api::decision_backfill_settings()
-    });
-    let pending = RwSignal::new(false);
-    let saved = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    Effect::new(move || {
-        realm.track();
-        saved.set(false);
-        error.set(None);
-    });
-    view! {
-        <div class="space-y-2 border-t border-zinc-200 pt-3 dark:border-zinc-800">
-            <h3 class="font-medium">"Backfill and stale requests"</h3>
-            <p class="text-sm text-muted">"Once a task:decision model is routed, Decisions can retry skipped rewrites for cards that were already open at upgrade. Changing these settings does not start a retry. These settings apply to this realm."</p>
-            {move || loaded.get().map(|result| match result {
-                Err(message) => view! { <ErrorBox message /> }.into_any(),
-                Ok(settings) => {
-                    let enabled = NodeRef::<leptos::html::Input>::new();
-                    let batch = NodeRef::<leptos::html::Input>::new();
-                    let cap = NodeRef::<leptos::html::Input>::new();
-                    let stale = NodeRef::<leptos::html::Input>::new();
-                    let save = move |ev: leptos::ev::SubmitEvent| {
-                        ev.prevent_default();
-                        if pending.get_untracked() {
-                            return;
-                        }
-                        let number = |field: NodeRef<leptos::html::Input>| field.get_untracked()?.value().parse::<u64>().ok();
-                        let (Some(enabled), Some(batch_size), Some(model_call_cap), Some(stale_days)) =
-                            (enabled.get_untracked().map(|input| input.checked()), number(batch), number(cap), number(stale)) else {
-                            error.set(Some("Enter whole numbers for the backfill and stale-request limits.".into()));
-                            return;
-                        };
-                        pending.set(true);
-                        saved.set(false);
-                        error.set(None);
-                        let name = realm.get_untracked();
-                        let request = api::set_decision_backfill_settings(api::DecisionBackfillSettings { enabled, batch_size, model_call_cap, stale_days });
-                        spawn_local(async move {
-                            let result = request.await;
-                            if realm.try_get_untracked().as_ref() == Some(&name) {
-                                match result {
-                                    Ok(()) => { saved.try_set(true); }
-                                    Err(message) => { error.try_set(Some(message)); }
-                                }
-                            }
-                            pending.try_set(false);
-                        });
-                    };
-                    view! {
-                        <form on:submit=save on:input=move |_| { saved.set(false); error.set(None); }>
-                            <fieldset class="space-y-2" disabled=move || pending.get()>
-                                <label class="flex items-center gap-2 text-sm">
-                                    <input type="checkbox" class=crate::components::CHECKBOX node_ref=enabled prop:checked=settings.enabled />
-                                    "Allow upgrade backfill and on-demand retries"
-                                </label>
-                                <div class="grid gap-2 @lg/settings:grid-cols-3">
-                                    <label class="space-y-0.5 text-sm">
-                                        <span>"Cards per batch"</span>
-                                        <input type="number" min="1" max="50" required node_ref=batch class=format!("{INPUT} py-1") prop:value=settings.batch_size.to_string() />
-                                    </label>
-                                    <label class="space-y-0.5 text-sm">
-                                        <span>"Backfill model-call limit"</span>
-                                        <input type="number" min="0" max="10000" required node_ref=cap class=format!("{INPUT} py-1") prop:value=settings.model_call_cap.to_string() />
-                                    </label>
-                                    <label class="space-y-0.5 text-sm">
-                                        <span>"Days without activity before suggesting stale closure"</span>
-                                        <input type="number" min="1" max="3650" required node_ref=stale class=format!("{INPUT} py-1") prop:value=settings.stale_days.to_string() />
-                                    </label>
-                                </div>
-                                <button type="submit" class=BUTTON>"Save backfill and stale settings"</button>
-                            </fieldset>
-                        </form>
-                    }.into_any()
-                }
-            })}
-            <Show when=move || saved.get()><p class="text-sm text-muted" role="status">"Settings saved."</p></Show>
-            {move || error.get().map(|message| view! { <ErrorBox message /> })}
-        </div>
-    }
-}
-
 /// Suggested next messages and session names (docs/suggestions.md), and
 /// what new sessions start with (the catch-up card, finished turns folded),
 /// per realm.
@@ -1658,47 +1539,12 @@ fn SuggestionsSetting() -> impl IntoView {
     }
 }
 
-/// How documents behave (docs/docs.md §9): which documents sessions may
-/// write without asking.
 #[component]
 fn DocsSetting() -> impl IntoView {
-    let write_name = radio_name("docs-write");
-    let shown = RwSignal::new(None::<c6_api::docs::DocsSettings>);
-    let loaded = crate::resources::local(move || {
-        api::realm().track();
-        api::get_setting("docs")
-    });
-    Effect::new(move || {
-        if let Some(Ok(v)) = loaded.get() {
-            shown.set(serde_json::from_value(v).ok());
-        }
-    });
-    let error = RwSignal::new(None::<String>);
-    let set = move |write: &'static str| {
-        let s = c6_api::docs::DocsSettings { write: write.into() };
-        shown.set(Some(s.clone()));
-        spawn_local(async move {
-            error.set(api::put_setting("docs", serde_json::to_value(&s).unwrap_or_default()).await.err());
-        });
-    };
-    let choice = move |value: &'static str, text: &'static str| {
-        view! {
-            <label class="flex items-start gap-2 text-sm">
-                <input type="radio" name=write_name.clone() class="mt-1" prop:checked=move || shown.get().is_some_and(|s| s.write == value)
-                    on:change=move |_| set(value) />
-                <span>{text}</span>
-            </label>
-        }
-    };
     view! {
         <section class="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
             <h2 class="font-medium">"Docs"</h2>
             <p class="text-sm text-muted">"Docs and decks you and agents write together (the Docs page). Sessions have a doc tool; how they write is the prompt docs.style (Settings → Prompts). Every session reads any document of the realm."</p>
-            <p class="text-sm font-medium">"Which documents a session edits without asking"</p>
-            {choice("work", "The ones it made and its work's. Any other, once you allow it (a decision per document). The default.")}
-            {choice("realm", "Any document in this realm.")}
-            {choice("own", "Only the ones it made; never others.")}
-            {move || error.get().map(|e| view! { <p class="text-sm text-red-600">{e}</p> })}
             <DocsGoogle />
         </section>
     }
@@ -2882,164 +2728,6 @@ fn ChatGptSignIn(
 type Preset = (&'static str, &'static str, serde_json::Value);
 
 /// Ready-made MCP servers: (label, the secrets it needs, its config).
-fn workflow_presets() -> Vec<Preset> {
-    use serde_json::json;
-    vec![
-        (
-            "Tell me only when a check's result changes",
-            "a template (here check) whose reply ends with a RESULT: line",
-            json!({"name": "watch", "steps": [
-                {"id": "check", "kind": "run", "template": "check", "input": "{{input}}"},
-                {"id": "tell", "kind": "notify", "title": "Something changed", "message": "{{steps.check.output}}", "when": {"step": "check", "changed": true}}
-            ]}),
-        ),
-        (
-            "Check, ask me, then fix",
-            "templates check (ending with RESULT: OK or RESULT: PROBLEM) and fix",
-            json!({"name": "check-and-fix", "steps": [
-                {"id": "check", "kind": "run", "template": "check", "input": "{{input}}"},
-                {"id": "approve", "kind": "approve", "title": "Fix it?", "message": "{{steps.check.output}}", "when": {"step": "check", "contains": "RESULT: PROBLEM"}},
-                {"id": "fix", "kind": "run", "template": "fix", "input": "{{steps.check.output}}", "when": {"step": "check", "contains": "RESULT: PROBLEM"}},
-                {"id": "done", "kind": "notify", "title": "Fixed", "message": "{{steps.fix.output}}", "when": {"step": "check", "contains": "RESULT: PROBLEM"}}
-            ]}),
-        ),
-        (
-            "Research, then write it up",
-            "templates research and write-up",
-            json!({"name": "brief", "steps": [
-                {"id": "research", "kind": "run", "template": "research", "input": "{{input}}"},
-                {"id": "write", "kind": "run", "template": "write-up", "input": "Write a one-page brief from these notes:\n{{steps.research.output}}"},
-                {"id": "tell", "kind": "notify", "title": "Brief ready", "message": "{{steps.write.output}}"}
-            ]}),
-        ),
-    ]
-}
-
-fn step_tone(status: &str) -> &'static str {
-    match status {
-        "ok" => "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300",
-        "failed" | "denied" => "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300",
-        "running" => "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300",
-        "waiting" => "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200",
-        _ => "bg-zinc-100 text-muted dark:bg-zinc-800",
-    }
-}
-
-/// Run workflows and follow their runs; answer approve steps.
-#[component]
-fn WorkflowRunsPanel() -> impl IntoView {
-    let flows = LocalResource::new(api::workflows);
-    let runs = LocalResource::new(api::workflow_runs);
-    let (pick, input) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
-    let status = RwSignal::new(None::<Result<String, String>>);
-    let ws = crate::workspace::use_workspace();
-    // Follow runs while any is unfinished.
-    let busy =
-        move || runs.get().and_then(Result::ok).is_some_and(|v| v.iter().any(|r| matches!(r.status.as_str(), "running" | "waiting")));
-    let tick = leptos::prelude::set_interval_with_handle(
-        move || {
-            if busy() {
-                runs.refetch();
-            }
-        },
-        std::time::Duration::from_secs(3),
-    )
-    .ok();
-    on_cleanup(move || {
-        if let Some(t) = tick {
-            t.clear();
-        }
-    });
-    let start = move |_| {
-        let name = pick.get_untracked();
-        if name.is_empty() {
-            status.set(Some(Err("Choose a workflow".into())));
-            return;
-        }
-        spawn_local(async move {
-            match api::run_workflow(name.clone(), input.get_untracked()).await {
-                Ok(_) => {
-                    status.set(Some(Ok(format!("Started {name}."))));
-                    runs.refetch();
-                }
-                Err(e) => status.set(Some(Err(e))),
-            }
-        });
-    };
-    let decide = move |run: String, step: String, allow: bool| {
-        spawn_local(async move {
-            if let Err(e) = api::decide_workflow_step(run, step, allow).await {
-                status.set(Some(Err(e)));
-            }
-            runs.refetch();
-        });
-    };
-    view! {
-        <section class="space-y-3 rounded-lg border border-zinc-200 p-4 text-sm dark:border-zinc-800">
-            <div class="flex flex-wrap items-end gap-2">
-                <label class="space-y-0.5">
-                    <span class="text-xs text-muted">"Run a workflow"</span>
-                    <select class=format!("{INPUT} py-1") prop:value=move || pick.get() on:change=move |ev| pick.set(event_target_value(&ev))>
-                        <option value="">"Choose…"</option>
-                        {move || flows.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|w| w.enabled).map(|w| view! { <option value=w.name.clone()>{w.name.clone()}</option> }).collect_view()}
-                    </select>
-                </label>
-                <label class="min-w-0 flex-1 space-y-0.5">
-                    <span class="text-xs text-muted">"Input ({{input}})"</span>
-                    <input class=format!("{INPUT} py-1") placeholder="optional" prop:value=move || input.get() on:input=move |ev| input.set(event_target_value(&ev)) />
-                </label>
-                <button class=BUTTON on:click=start>"Run"</button>
-            </div>
-            {move || status.get().map(|r| match r {
-                Ok(m) => view! { <p class="text-sm text-emerald-600">{m}</p> }.into_any(),
-                Err(e) => view! { <p class="text-sm text-red-600">{e}</p> }.into_any(),
-            })}
-            <div class="divide-y divide-zinc-200 dark:divide-zinc-800">
-                {move || runs.get().map(|r| match r {
-                    Err(e) => view! { <ErrorBox message=e /> }.into_any(),
-                    Ok(v) if v.is_empty() => view! { <p class="py-1 text-xs text-muted">"No workflow runs yet."</p> }.into_any(),
-                    Ok(v) => v.into_iter().map(|run| {
-                        let rid = run.id.clone();
-                        view! {
-                            <div class="space-y-1 py-2">
-                                <div class="flex flex-wrap items-center gap-2">
-                                    <span class="font-medium">{run.workflow.clone()}</span>
-                                    <span class=format!("rounded px-1.5 text-[11px] {}", step_tone(&run.status))>{run.status.clone()}</span>
-                                    <span class="text-xs text-muted">{format!("{} · {}", when(run.started_at), run.trigger)}</span>
-                                    {run.error.clone().map(|e| view! { <span class="text-xs text-red-600">{e}</span> })}
-                                </div>
-                                <div class="flex flex-wrap items-center gap-1">
-                                    {run.steps.into_iter().map(|s| {
-                                        let (r1, r2, s1, s2) = (rid.clone(), rid.clone(), s.id.clone(), s.id.clone());
-                                        let sessions = s.sessions.clone();
-                                        let waiting = s.status == "waiting";
-                                        let tip: String = s.output.chars().take(600).collect();
-                                        view! {
-                                            <span class=format!("inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] {}", step_tone(&s.status))
-                                                title=tip>
-                                                {format!("{} · {}", s.id, s.status)}
-                                                {sessions.into_iter().map(|sid| view! {
-                                                    <button class="underline" title="Open the session" on:click=move |_| ws.open(None, crate::workspace::View::session(sid.clone()), crate::workspace::How::Beside)>{crate::icons::icon(crate::icons::Icon::ArrowUpRight, crate::icons::Size::S14)}</button>
-                                                }).collect_view()}
-                                            </span>
-                                            {waiting.then(|| view! {
-                                                <span class="flex gap-1">
-                                                    <button class="rounded bg-emerald-600 px-2 text-xs text-white" on:click=move |_| decide(r1.clone(), s1.clone(), true)>"Go ahead"</button>
-                                                    <button class="rounded bg-red-600 px-2 text-xs text-white" on:click=move |_| decide(r2.clone(), s2.clone(), false)>"Stop"</button>
-                                                </span>
-                                            })}
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
-                        }
-                    }).collect_view().into_any(),
-                })}
-            </div>
-        </section>
-    }
-}
-
 fn connector_presets() -> Vec<Preset> {
     use serde_json::json;
     vec![
@@ -4032,7 +3720,168 @@ fn skill_examples() -> Vec<(&'static str, serde_json::Value)> {
     ]
 }
 
-/// A list setting (commands, agents, skills) edited item by item and saved
+#[component]
+fn SkillsSetting() -> impl IntoView {
+    let tick = RwSignal::new(0u64);
+    let refresh = Callback::new(move |()| tick.update(|n| *n += 1));
+    let loaded = crate::resources::local(move || {
+        tick.track();
+        api::skills()
+    });
+    let shown = RwSignal::new(None::<api::Skills>);
+    Effect::new(move || {
+        if let Some(Ok(data)) = loaded.get() {
+            shown.set(Some(data));
+        }
+    });
+    let discussions = RwSignal::new(std::collections::BTreeSet::<i64>::new());
+    let discussion_errors = RwSignal::new(std::collections::BTreeMap::<i64, String>::new());
+    let draft = RwSignal::new(None::<serde_json::Value>);
+    let notice = RwSignal::new(String::new());
+    view! {
+        <section class="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+            <div class="flex items-center justify-between">
+                <h2 class="font-medium">"Skills"</h2>
+                <button class=BUTTON_QUIET on:click=move |_| refresh.run(())>"Refresh"</button>
+            </div>
+            <p class="text-sm text-muted">"The agent uses the description to decide when to load the instructions. A session must have all listed labels. Leave labels empty to apply everywhere."</p>
+            <Inherited name="skills" />
+            <p class="text-sm" role="status">{move || notice.get()}</p>
+            {move || loaded.get().and_then(Result::err).map(|message| view! { <ErrorBox message /> })}
+            <div class="space-y-2" data-decisions>
+                {move || shown.with(|v| v.as_ref().is_some_and(|s| !s.pending.is_empty())).then(|| view! { <h3 class="font-medium">"Pending changes"</h3> })}
+                <For each=move || shown.get().map(|s| s.pending).unwrap_or_default() key=|d| (d.id, d.updated_at) let:d>
+                    <crate::decisions::DecisionCard d refresh discussions discussion_errors />
+                </For>
+            </div>
+            {move || match draft.get() {
+                Some(value) => view! {
+                    <SkillEditor value version=0 refresh notice close=Callback::new(move |()| draft.set(None)) />
+                }.into_any(),
+                None => view! {
+                    <select class=format!("{INPUT} w-auto!") aria-label="Add a skill" on:change=move |ev| {
+                        let label = event_target_value(&ev);
+                        draft.set(skill_examples().into_iter().find(|(l, _)| *l == label).map(|(_, v)| v));
+                    }>
+                        <option value="">"Add a skill…"</option>
+                        {skill_examples().into_iter().map(|(l, _)| view! { <option value=l>{l}</option> }).collect_view()}
+                    </select>
+                }.into_any(),
+            }}
+            {move || shown.with(|v| v.as_ref().is_some_and(|s| s.skills.is_empty())).then(|| view! { <p class="text-sm text-muted">"No local skills."</p> })}
+            <For each=move || shown.get().map(|s| s.skills).unwrap_or_default()
+                key=|s| (s.skill.name.clone(), s.skill.applies_to.clone(), s.version) let:s>
+                <SkillRow info=s shown refresh notice />
+            </For>
+        </section>
+    }
+}
+
+#[component]
+fn SkillRow(info: api::SkillInfo, shown: RwSignal<Option<api::Skills>>, refresh: Callback<()>, notice: RwSignal<String>) -> impl IntoView {
+    let editing = RwSignal::new(false);
+    let version = info.version;
+    let value = StoredValue::new(serde_json::json!(info.skill));
+    let scope = if info.skill.applies_to.is_empty() { "Everywhere".to_owned() } else { info.skill.applies_to.join(", ") };
+    // Usage changes on refresh should not remount an open editor.
+    let usage = move || {
+        shown.with(|data| {
+            let row = data.as_ref()?.skills.iter().find(|s| s.version == version)?;
+            let last = row.last_used.map(|ms| format!("Last used {}", when(ms))).unwrap_or_else(|| "Never used".into());
+            Some(format!("{} uses in 30 days · {last}", row.uses_30d))
+        })
+    };
+    let history = StoredValue::new(info.history);
+    view! {
+        <article class="space-y-2 rounded-md border border-zinc-200 p-3 dark:border-zinc-800">
+            <h3 class="font-medium break-words">{info.skill.name}{if info.skill.enabled { "" } else { " (disabled)" }}</h3>
+            <p class="text-sm text-muted">{format!("{scope} · v{version} · ")}{usage}</p>
+            <p class="text-sm">{info.skill.description}</p>
+            {move || if editing.get() {
+                view! { <SkillEditor value=value.get_value() version refresh notice history=history.get_value()
+                    close=Callback::new(move |()| editing.set(false)) /> }.into_any()
+            } else {
+                view! { <button class=BUTTON_QUIET on:click=move |_| editing.set(true)>"Edit or view history"</button> }.into_any()
+            }}
+        </article>
+    }
+}
+
+#[component]
+fn SkillEditor(
+    value: serde_json::Value,
+    version: i64,
+    #[prop(optional)] history: Vec<api::SkillRevision>,
+    refresh: Callback<()>,
+    notice: RwSignal<String>,
+    close: Callback<()>,
+) -> impl IntoView {
+    let item = RwSignal::new(value.as_object().cloned().unwrap_or_default());
+    let previous = StoredValue::new((version != 0).then_some(value));
+    let reason = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let submit = move |remove: bool, restore: Option<i64>| {
+        if busy.get_untracked() {
+            return;
+        }
+        let reason = reason.get_untracked().trim().to_owned();
+        if reason.is_empty() {
+            error.set(Some("Enter a reason for the change.".into()));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let previous = previous.get_value();
+        let skill = if remove { serde_json::json!(previous) } else { serde_json::Value::Object(item.get_untracked()) };
+        spawn_local(async move {
+            let result = if let Some(target) = restore {
+                api::restore_skill(target, version, reason).await
+            } else {
+                api::propose_skill(serde_json::json!({"skill": skill, "previous": previous, "expected_version": version, "reason": reason, "remove": remove})).await
+            };
+            busy.set(false);
+            match result {
+                Ok(_) => {
+                    notice.set("Change submitted. Review any pending decisions above.".into());
+                    close.run(());
+                    refresh.run(());
+                }
+                Err(message) => error.set(Some(message)),
+            }
+        });
+    };
+    view! {
+        <fieldset class="min-w-0 space-y-2" disabled=move || busy.get()>
+            <ListItem item fields=SKILL_FIELDS on_remove=move || close.run(()) remove_label="Cancel" />
+            <label class="block text-sm">"Reason for change or restore"
+                <input class=INPUT on:input=move |ev| reason.set(event_target_value(&ev)) />
+            </label>
+            {move || error.get().map(|message| view! { <ErrorBox message /> })}
+            <div class="flex flex-wrap gap-2">
+                <button class=BUTTON on:click=move |_| submit(false, None)>"Propose change"</button>
+                {(version != 0).then(|| view! { <button class=BUTTON_QUIET on:click=move |_| submit(true, None)>"Propose removal"</button> })}
+            </div>
+            {history.into_iter().map(|revision| {
+                let target = revision.version;
+                let skill = revision.skill;
+                let source = revision.session.map(|s| format!(" · Session {s}")).unwrap_or_default();
+                let scope = if skill.applies_to.is_empty() { "Everywhere".to_owned() } else { skill.applies_to.join(", ") };
+                view! {
+                    <details class="space-y-1 text-sm break-words">
+                        <summary class="cursor-pointer">{format!("v{target} · {} · {}{source}", when(revision.at), revision.reason)}</summary>
+                        <p>{format!("{} · {scope} · {}", skill.name, if skill.enabled { "enabled" } else { "disabled" })}</p>
+                        <p>{skill.description}</p>
+                        <pre class="whitespace-pre-wrap text-xs">{skill.body}</pre>
+                        {(target != version).then(|| view! { <button class=BUTTON_QUIET on:click=move |_| submit(false, Some(target))>{format!("Restore v{target}")}</button> })}
+                    </details>
+                }
+            }).collect_view()}
+        </fieldset>
+    }
+}
+
+/// A list setting (commands, agents) edited item by item and saved
 /// to the head, which checks it. `realm`: in the console, whose own list
 /// it edits (root's, or one realm's); else this page's.
 /// Keep the typed editor behind one shared view boundary rather than
@@ -4153,6 +4002,7 @@ fn ListItem(
     item: RwSignal<serde_json::Map<String, serde_json::Value>>,
     fields: &'static [Field],
     on_remove: impl Fn() + Copy + Send + Sync + 'static,
+    #[prop(default = "Remove")] remove_label: &'static str,
 ) -> impl IntoView {
     // Labels fields hold lists, shown as comma-separated text.
     let get = move |k: &'static str| {
@@ -4222,7 +4072,7 @@ fn ListItem(
                     on:change=move |ev| item.update(|m| { m.insert("enabled".into(), serde_json::Value::Bool(event_target_checked(&ev))); }) />
                 <input class=format!("{} w-auto! min-w-0 flex-1", input_class(first)) placeholder=first.placeholder prop:value=get(first.key)
                     on:input=move |ev| set(first.key, event_target_value(&ev)) />
-                <button class=format!("{BUTTON_QUIET} text-xs text-red-600") on:click=move |_| on_remove()>"Remove"</button>
+                <button class=format!("{BUTTON_QUIET} text-xs text-red-600") on:click=move |_| on_remove()>{remove_label}</button>
             </div>
             <div class="grid gap-2 @lg/settings:grid-cols-2">
                 {lines.into_iter().map(|f| if f.kind == FieldKind::Check {
@@ -4441,10 +4291,6 @@ fn SecretsSetting() -> impl IntoView {
 #[component]
 fn SubagentLimitsSetting() -> impl IntoView {
     let setting = RwSignal::new(c6_api::SubagentLimits::default());
-    let shift_status = LocalResource::new(move || {
-        let _ = api::realm().get();
-        api::task_shift_status()
-    });
     // Reuse the shared input renderer; parse the draft values only when saving.
     let threshold_tokens = RwSignal::new(setting.with_untracked(|s| s.keep_warm.threshold_tokens.to_string()));
     let margin_seconds = RwSignal::new(setting.with_untracked(|s| s.keep_warm.margin_seconds.to_string()));
@@ -4536,25 +4382,6 @@ fn SubagentLimitsSetting() -> impl IntoView {
             <p class="text-xs text-muted">
                 "Uses the session's own model before its learned cache lifetime expires, only after a normally completed turn with nothing running. The margin is 20% of the lifetime, capped at 5 minutes and at least 1 minute. Uses the minimum context size above. This has not been measured; enabling it spends a model call. Edit session.idle_compact in Prompts."
             </p>
-            <label class="flex items-center gap-2 text-sm">
-                <input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || setting.with(|s| s.keep_warm.task_shift_enabled)
-                    on:change=move |ev| setting.update(|s| s.keep_warm.task_shift_enabled = event_target_checked(&ev)) />
-                "Detect new tasks and offer a handover (experimental, off by default)"
-            </label>
-            <p class="text-xs text-muted">
-                "Inactive without a Memex embedding model and a task:shift or task:suggest API routing rule. Only borderline matches use that small model. A new task can trim old tool output; only your Yes starts a fresh session. Keep context preserves everything. Edit session.task_shift and session.handover in Prompts."
-            </p>
-            {move || shift_status.get().map(|result| {
-                let text = match result {
-                    Ok(s) if s.embedding_configured && s.routing_configured => "Embedding and routing configured (session-label routing rules still apply).".to_owned(),
-                    Ok(s) => format!("Task detection inactive: {}{}{}.",
-                        if s.embedding_configured { "" } else { "choose a Memex embedding model" },
-                        if !s.embedding_configured && !s.routing_configured { "; " } else { "" },
-                        if s.routing_configured { "" } else { "add a task:shift or task:suggest API routing rule" }),
-                    Err(e) => format!("Task detection configuration could not be checked: {e}"),
-                };
-                view! { <p class="text-xs text-muted" role="status">{text}</p> }
-            })}
             <div>
                 <h3 class="font-medium">"Automatic notice delivery"</h3>
                 <p class="text-sm text-muted">
@@ -5073,7 +4900,6 @@ fn view_examples() -> Vec<(&'static str, serde_json::Value)> {
 fn AutomationsSetting() -> impl IntoView {
     let list = LocalResource::new(api::automations);
     let templates = LocalResource::new(api::templates);
-    let workflow_list = LocalResource::new(api::workflows);
     let filter = crate::labels::use_filter().0;
     let ws = crate::workspace::use_workspace();
     let (name, template, trigger, cron, input) = (
@@ -5172,7 +4998,7 @@ fn AutomationsSetting() -> impl IntoView {
             <div>
                 <h2 class="font-medium">"Triggers"</h2>
                 <p class="text-sm text-muted">
-                    "When something happens (a schedule in the head's local time, a webhook call, mail arriving, a record changing, a decision being answered, a session finishing or failing), do something: start a template or workflow, write a record, ask you a decision, or notify you. A filter picks which events count, and parameters take the event's values: \"$.path\" is the value, {{$.path}} puts it in text. A webhook's URL is its only credential, so keep it private. Loop protection stops chains of triggers deeper than five and triggers that run more than their limit an hour."
+                    "When something happens (a schedule in the head's local time, a webhook call, mail arriving, a record changing, a decision being answered, a session finishing or failing), do something: start a template, write a record, ask you a decision, or notify you. A filter picks which events count, and parameters take the event's values: \"$.path\" is the value, {{$.path}} puts it in text. A webhook's URL is its only credential, so keep it private. Loop protection stops chains of triggers deeper than five and triggers that run more than their limit an hour."
                 </p>
             </div>
             {move || url.get().map(|u| view! {
@@ -5339,7 +5165,7 @@ fn AutomationsSetting() -> impl IntoView {
                 <label class="space-y-0.5">
                     <span class="text-xs text-muted">"Then"</span>
                     <select class=format!("{INPUT} py-1 text-sm") prop:value=move || action.get() on:change=move |ev| action.set(event_target_value(&ev))>
-                        <option value="start">"Start a template or workflow"</option>
+                        <option value="start">"Start a template"</option>
                         <option value="write">"Write a record"</option>
                         <option value="ask">"Ask (open a decision)"</option>
                         <option value="notify">"Notify"</option>
@@ -5347,11 +5173,10 @@ fn AutomationsSetting() -> impl IntoView {
                     </select>
                 </label>
                 <label class="space-y-0.5" class:hidden=move || action.get() != "start">
-                    <span class="text-xs text-muted">"Template or workflow"</span>
+                    <span class="text-xs text-muted">"Template"</span>
                     <select class=format!("{INPUT} py-1 text-sm") prop:value=move || template.get() on:change=move |ev| template.set(event_target_value(&ev))>
                         <option value="">"Choose…"</option>
                         {move || templates.get().and_then(Result::ok).unwrap_or_default().into_iter().map(|t| view! { <option value=t.name.clone()>{t.name.clone()}</option> }).collect_view()}
-                        {move || workflow_list.get().and_then(Result::ok).unwrap_or_default().into_iter().map(|w| view! { <option value=w.name.clone()>{format!("{} (workflow)", w.name)}</option> }).collect_view()}
                     </select>
                 </label>
                 <label class="space-y-0.5 @lg/settings:col-span-2">
@@ -5445,6 +5270,8 @@ fn MemorySetting() -> impl IntoView {
     let archived = RwSignal::new(false);
     let evidence = RwSignal::new(String::new());
     let list = LocalResource::new(move || api::memories(archived.get()));
+    let proposals = LocalResource::new(api::memory_proposals);
+    let pending = RwSignal::new(None::<String>);
     let reviews = LocalResource::new(api::memory_reviews);
     let model_review = RwSignal::new(false);
     let busy = RwSignal::new(false);
@@ -5460,10 +5287,17 @@ fn MemorySetting() -> impl IntoView {
             text: text.get_untracked(),
             ..Default::default()
         };
+        let proposal = pending.get_untracked();
         spawn_local(async move {
-            match api::save_memory(m).await {
+            let result = match proposal {
+                Some(id) => api::answer_memory(&id, Some(m)).await,
+                None => api::save_memory(m).await.map(|_| ()),
+            };
+            match result {
                 Ok(_) => {
                     status.set(Some(Ok("Saved.")));
+                    pending.set(None);
+                    proposals.refetch();
                     text.set(String::new());
                     details.set(Default::default());
                     editing.set(None);
@@ -5477,6 +5311,43 @@ fn MemorySetting() -> impl IntoView {
         <section class="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
             <div>
                 <h2 class="font-medium">"Memory"</h2>
+                <crate::memory::corrections::CorrectionSettings />
+                <div class="space-y-2 text-sm">
+                    <button class=BUTTON_QUIET on:click=move |_| {proposals.refetch();list.refetch();}>"Refresh notes and proposals"</button>
+                    {move || proposals.get().map(|r| match r {
+                        Err(e) => view!{<ErrorBox message=e />}.into_any(),
+                        Ok(v) => v.into_iter().map(|(id,source,m)| {
+                            let reject=id.clone();
+                            let delete=source.starts_with("Delete requested by session:");
+                            view!{<div class="rounded border p-3">
+                                <strong>{format!("Pending · {} · {source}",m.details.name)}</strong>
+                                <p>{format!("{} · {}",if m.details.rule {"Rule"} else {"Note"},if m.scope.is_empty(){"all"}else{&m.scope})}</p>
+                                <p class="whitespace-pre-wrap">{m.text.clone()}</p>
+                                <button class=BUTTON_QUIET on:click=move |_| {
+                                    if delete {
+                                        let id=id.clone();
+                                        spawn_local(async move {
+                                            match api::resolve_memory(&id,"delete",None).await {
+                                                Ok(())=>{proposals.refetch();list.refetch();},
+                                                Err(e)=>status.set(Some(Err(e)))
+                                            }
+                                        });
+                                        return;
+                                    }
+                                    pending.set(Some(id.clone()));editing.set(None);scope.set(m.scope.clone());text.set(m.text.clone());details.set(m.details.clone());
+                                }>{if delete {"Confirm deletion"} else {"Edit and confirm below"}}</button>
+                                <button class=BUTTON_QUIET on:click=move |_| {
+                                    let id=reject.clone();spawn_local(async move {
+                                        match api::answer_memory(&id,None).await {
+                                            Ok(())=>{if pending.get_untracked().as_ref()==Some(&id){pending.set(None);details.set(Default::default());text.set(String::new());}proposals.refetch();},
+                                            Err(e)=>status.set(Some(Err(e)))
+                                        }
+                                    });
+                                }>"Reject"</button>
+                            </div>}
+                        }).collect_view().into_any()
+                    })}
+                </div>
                 <details class="text-sm">
                     <summary class="cursor-pointer">"Review existing notes"</summary>
                     <p class="text-muted">"Prepare a review document and a decision. Nothing changes until you approve. Undo applies to the entire batch and stops if a changed note has been edited again."</p>
@@ -5532,9 +5403,18 @@ fn MemorySetting() -> impl IntoView {
                                 }}
                                 <div class="min-w-0 flex-1">
                                     <strong>{m.details.name.clone()}</strong>
+                                    {m.details.rule.then_some(" · Must follow")}
                                     <span class="text-xs text-muted">{format!(" · {}{} · {}", m.details.kind, if m.details.pinned == Some(true) { " · pinned" } else { "" }, if m.details.last_verified_at.is_some() { "verified" } else { "unverified" })}</span>
                                     <p class="text-muted">{m.details.description.clone()}</p>
                                     <p class="whitespace-pre-wrap">{m.text.clone()}</p>
+                                    {m.details.fact.clone().map(|f| view!{
+                                        <details class="text-xs text-muted">
+                                            <summary>{format!("Environment · {}{} · {}",f.status,if f.due {" · due for verification"}else{""},f.about.join(", "))}</summary>
+                                            <p>{format!("Labels: {} · {}",f.labels.join(", "),f.conditions)}</p>
+                                            {f.check.map(|probe| view!{<code>{probe.command}</code>})}
+                                            {f.evidence.into_iter().map(|proof| view!{<pre class="whitespace-pre-wrap">{proof.to_string()}</pre>}).collect_view()}
+                                        </details>
+                                    })}
                                     {m.details.stale.clone().map(|why| view! { <p class="text-amber-600">"Check: "{why}</p> })}
                                 </div>
                                 {m.session_id.clone().map(|s| view! { <crate::workspace::Go to=crate::workspace::View::session(s) class="shrink-0 text-xs text-muted underline">"by an agent"</crate::workspace::Go> })}
@@ -5548,6 +5428,7 @@ fn MemorySetting() -> impl IntoView {
                                 }>{if inactive{"Restore"}else{"Archive"}}</button>
                                 <button disabled=inactive class=format!("{BUTTON_QUIET} text-xs") on:click=move |_| {
                                     scope.set(edit.scope.clone());
+                                    pending.set(None);
                                     evidence.set(String::new());
                                     text.set(edit.text.clone());
                                     details.set(edit.details.clone());
@@ -5568,9 +5449,10 @@ fn MemorySetting() -> impl IntoView {
             <div class="grid gap-2 @xl/settings:grid-cols-[14rem_1fr]">
                 <input class=INPUT placeholder="Name" prop:value=move || details.get().name on:input=move |e| details.update(|d| d.name = event_target_value(&e)) />
                 <input class=INPUT placeholder="When to use this note" prop:value=move || details.get().description on:input=move |e| details.update(|d| d.description = event_target_value(&e)) />
-                <select class=INPUT prop:value=move || { let k=details.get().kind; if k.is_empty() { "reference".to_owned() } else { k } } on:change=move |e| details.update(|d| d.kind = event_target_value(&e))>
+                <select class=INPUT prop:value=move || { let k=details.get().kind; if k.is_empty() { "reference".to_owned() } else { k } } on:change=move |e| details.update(|d| { d.kind = event_target_value(&e); if d.kind!="feedback" {d.rule=false;} })>
                     <option value="reference">"Reference"</option><option value="user">"User"</option><option value="project">"Project"</option><option value="feedback">"Feedback"</option>
                 </select>
+                <label><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || details.get().rule on:change=move |e| details.update(|d| { d.rule=event_target_checked(&e); if d.rule {d.kind="feedback".into();} }) />" Must follow (feedback only). Include separate Why: and Apply: lines."</label>
                 <label><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || details.get().pinned.unwrap_or(false) on:change=move |e| details.update(|d| d.pinned=Some(event_target_checked(&e))) />" Pin in session index"</label>
                 {move || editing.get().map(|id|view!{
                     <input class=INPUT placeholder="Evidence for saved version" prop:value=move || evidence.get() on:input=move |e| evidence.set(event_target_value(&e)) />
@@ -5593,8 +5475,8 @@ fn MemorySetting() -> impl IntoView {
                     Ok(m) => view! { <span class="text-sm text-emerald-600">{m}</span> }.into_any(),
                     Err(e) => view! { <span class="text-sm text-red-600">{e}</span> }.into_any(),
                 })}
-                {move || editing.get().is_some().then(|| view! { <button class=BUTTON_QUIET on:click=move |_| { editing.set(None); details.set(Default::default()); text.set(String::new()); }>"Cancel"</button> })}
-                <button class=BUTTON on:click=save>{move || if editing.get().is_some() { "Save note" } else { "Add note" }}</button>
+                {move || (editing.get().is_some() || pending.get().is_some()).then(|| view! { <button class=BUTTON_QUIET on:click=move |_| { editing.set(None); pending.set(None); details.set(Default::default()); text.set(String::new()); }>"Cancel"</button> })}
+                <button class=BUTTON on:click=save>{move || if pending.get().is_some() { "Confirm proposal" } else if editing.get().is_some() { "Save note" } else { "Add note" }}</button>
             </div>
         </section>
     }
@@ -5681,7 +5563,7 @@ mod session_bar_tests {
 
     #[test]
     fn radio_groups_are_unique_across_mounted_settings() {
-        for group in ["theme", "motion", "docs-write", "cc-native", "cc-tools"] {
+        for group in ["theme", "motion", "cc-native", "cc-tools"] {
             let first = radio_name(group);
             let second = radio_name(group);
             assert!(first.starts_with(&format!("{group}-")));

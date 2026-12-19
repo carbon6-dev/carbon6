@@ -202,25 +202,17 @@ pub async fn create(st: &HeadState, req: api::CreateSession) -> anyhow::Result<a
 
 /// Creates a session with server-authenticated provenance on its first input.
 pub async fn create_from(st: &HeadState, req: api::CreateSession, caller: &crate::realms::Caller) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, StartOrigin::Request(caller), None).await
+    create_linked_with_origin(st, req, "", None, StartOrigin::Request(caller)).await
 }
 
 #[derive(Clone, Copy)]
 enum StartOrigin<'a> {
     Request(&'a crate::realms::Caller),
-    Template(&'a str),
     TaskCard,
     Internal,
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum StartAuthority<'a> {
-    User,
-    Template(&'a str),
-    None,
-}
-
-impl<'a> StartOrigin<'a> {
+impl StartOrigin<'_> {
     fn input(self, auth_required: bool) -> UserInput {
         match self {
             Self::Request(c) => UserInput { api_origin: c.api_origin(), human_origin: c.human_origin(auth_required), ..Default::default() },
@@ -229,30 +221,81 @@ impl<'a> StartOrigin<'a> {
         }
     }
 
-    fn authority(self) -> StartAuthority<'a> {
-        match self {
-            // Unlike transcript provenance, a page header alone with sign-in
-            // disabled is not a login. Never use prompt text or labels here.
-            Self::Request(c) if c.human_origin(true) => StartAuthority::User,
-            Self::Template(parent) => StartAuthority::Template(parent),
-            _ => StartAuthority::None,
-        }
+    fn trusted(self) -> bool {
+        // A realm-scoped token may belong to someone else. The empty name is
+        // the anonymous API caller when authentication is disabled.
+        matches!(self, Self::Request(c) if c.human_origin(true)
+            || (c.realm.is_none() && c.api_token_name.as_deref().is_some_and(|n| !n.is_empty())))
     }
 }
 
-pub(crate) async fn create_template(
-    st: &HeadState,
-    req: api::CreateSession,
-    instance: &str,
-    from: Option<&SessionRow>,
-) -> anyhow::Result<api::Session> {
-    let origin = from.map_or(StartOrigin::Internal, |s| StartOrigin::Template(&s.id));
-    create_linked_with_origin(st, req, instance, None, origin, None).await
+/// Only the head records root_id. Neither messages received later nor changes
+/// to labels can change the origin of a conversation tree.
+pub(crate) async fn trusted(st: &HeadState, session: &str) -> anyhow::Result<bool> {
+    if let Some(trusted) = st.store.incognito.trusted(session) {
+        return Ok(trusted);
+    }
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN sessions r ON r.id=coalesce(s.root_id,s.id)
+         WHERE s.id=? AND r.realm=s.realm AND r.parent_id IS NULL AND r.trusted=1)",
+    )
+    .bind(session)
+    .fetch_one(&st.store.pool)
+    .await?)
+}
+
+// Legacy commands do not distinguish user tokens from scoped tokens. Only
+// accept an authenticated browser opening input, never a later follow-up.
+pub(crate) async fn backfill_start_origins(st: &HeadState) -> anyhow::Result<()> {
+    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if st.auth.required {
+        let ids = sqlx::query_scalar::<_, String>("SELECT id FROM sessions WHERE trusted IS NULL").fetch_all(&mut *tx).await?;
+        for id in ids {
+            // insert allocates the opening input UUIDv7 before the Create
+            // UUIDv7, then enqueues both consecutively in one transaction.
+            let pair: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+                "SELECT c.data,i.data FROM commands c JOIN commands i ON i.seq=c.seq+1 AND i.session_id=c.session_id
+                 WHERE c.seq=(SELECT min(seq) FROM commands WHERE session_id=?) AND i.enqueued_after_seq=0
+                 AND substr(i.id,15,1)='7' AND substr(c.id,15,1)='7' AND i.id<c.id",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((create, input)) = pair else { continue };
+            let (Ok(create), Ok(input)) = (c6_proto::decode_stored_command(&create), c6_proto::decode_stored_command(&input)) else {
+                continue;
+            };
+            if create.session_id != id || input.session_id != id {
+                continue;
+            }
+            let (Some(session_command::Kind::Create(spec)), Some(session_command::Kind::Input(first))) = (create.kind, input.kind) else {
+                continue;
+            };
+            if !spec.incognito
+                && spec.seed.is_empty()
+                && first.human_origin
+                && first.api_origin.is_none()
+                && first.task_card_origin == 0
+                && first.delegated_by.is_empty()
+                && !spec.labels.iter().any(|l| {
+                    matches!(
+                        l.split(':').next(),
+                        Some("trigger" | "watcher" | "schedule" | "webhook" | "mail" | "chat" | "intake" | "side-chat" | "incognito")
+                    )
+                })
+            {
+                sqlx::query("UPDATE sessions SET trusted=1 WHERE id=?").bind(id).execute(&mut *tx).await?;
+            }
+        }
+    }
+    sqlx::query("UPDATE sessions SET trusted=0 WHERE trusted IS NULL").execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Only a task-card start records this provenance on its initial command.
 pub async fn create_from_task_card(st: &HeadState, req: api::CreateSession) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, StartOrigin::TaskCard, None).await
+    create_linked_with_origin(st, req, "", None, StartOrigin::TaskCard).await
 }
 
 /// A session acting as an app instance in its realm (docs/apps.md §5.3),
@@ -272,18 +315,12 @@ pub struct Link {
     pub depth: u32,
     pub template: String,
     pub colour: String,
-    pub capability: Option<crate::project_contract::RunStart>,
 }
 
 /// A session, linked to a parent's call when `link` is set: the parent's
 /// call waits on its first turn.
 pub async fn create_linked(st: &HeadState, req: api::CreateSession, instance: &str, link: Option<Link>) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, instance, link, StartOrigin::Internal, None).await
-}
-
-/// Internal-only; the run is claimed atomically with the session and commands.
-pub(crate) async fn create_scan(st: &HeadState, req: api::CreateSession, run: String) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, StartOrigin::Internal, Some(run)).await
+    create_linked_with_origin(st, req, instance, link, StartOrigin::Internal).await
 }
 
 /// The HTTP caller's provenance for the initial prompt, never request-body
@@ -295,7 +332,6 @@ async fn create_linked_with_origin(
     instance: &str,
     link: Option<Link>,
     origin: StartOrigin<'_>,
-    scan: Option<String>,
 ) -> anyhow::Result<api::Session> {
     let worker_id = WorkerId(req.worker_id);
     let worker = st.store.worker(worker_id).await?.ok_or_else(|| bad_request("no such worker"))?;
@@ -417,7 +453,6 @@ async fn create_linked_with_origin(
         subagent_model,
         subagent_connection_id,
         subagent_effort,
-        topology_models: "{}".into(),
         tools: serde_json::to_string(&tools)?,
         realm,
         agent: String::new(),
@@ -428,7 +463,7 @@ async fn create_linked_with_origin(
         colour: String::new(),
         remote_template: String::new(),
     };
-    let mut row = match &link {
+    let row = match &link {
         Some(l) => SessionRow {
             parent_id: Some(l.parent_id.clone()),
             parent_call_id: Some(l.parent_call_id.clone()),
@@ -440,40 +475,10 @@ async fn create_linked_with_origin(
         None => row,
     };
     let mut spec = session_spec(st, &row, Vec::new(), Some(&req)).await?;
-    if scan.is_some() {
-        let connection = st.store.effective_connection(&row.connection_id).await?.ok_or_else(|| bad_request("scan connection missing"))?;
-        anyhow::ensure!(connection.kind != "claude_code" && row.ssh_target.is_empty(), "scan requires a local managed-model session");
-        crate::principles::scans::restrict(&mut spec)?;
-        row.tools = serde_json::to_string(&spec.tools)?;
-    }
     if incognito && (spec.worktree || !spec.ssh_target.is_empty()) {
         return Err(bad_request(
             "Incognito sessions need a local folder or scratch space; they do not start SSH sessions or make worktrees",
         ));
-    }
-    if let Some(run) = link.as_ref().and_then(|l| l.capability.as_ref()) {
-        spec.running_capabilities.push(run.name.clone());
-        crate::project_contract::filter_spec(st, &row.realm, &mut spec, &run.contract).await?;
-    }
-    if spec.topology_json.is_some() && !worker_supports_topology(st, worker_id) {
-        return Err(bad_request(format!("connect or update {} before starting a topology session there", worker.name)));
-    }
-    if !req.topology_models.is_empty() {
-        let json = spec.topology_json.as_deref().ok_or_else(|| bad_request("role models need a topology session"))?;
-        let topology: api::topology::Topology = serde_json::from_str(json)?;
-        check_role_models_worker(st, worker_id)?;
-        let mut models = api::topology::RoleModels::new();
-        for (role, choice) in &req.topology_models {
-            check_task_role(&topology, role)?;
-            let choice = normalize_subagent_choice(&choice.connection_id, &choice.model, &choice.effort)?;
-            validate_role_choice(st, &row, worker_id, &choice).await?;
-            if !choice.is_empty() {
-                models.insert(role.clone(), choice);
-            }
-        }
-        row.topology_models = serde_json::to_string(&models)?;
-        let connections = subagent_catalog(&spec.subagent_connections_json)?.0;
-        spec.subagent_connections_json = serde_json::to_string(&api::SubagentCatalog::new(connections, models))?;
     }
     spec.depth = link.as_ref().map_or(0, |l| l.depth);
     // How its worktree is made (docs/dev-starts.md §2): {{name}} from its
@@ -509,14 +514,14 @@ async fn create_linked_with_origin(
     if !incognito && let (Some(l), Some(_)) = (&link, prompt) {
         st.store.add_remote_delegation(&input_id, &row.id, &l.parent_id, &l.parent_call_id).await?;
     }
-    let brief = scan.is_none().then(|| Brief { labels: brief_labels, text: prompt.unwrap_or("").to_owned() });
+    let brief = Some(Brief { labels: brief_labels, text: prompt.unwrap_or("").to_owned() });
     // Your session with its first line for a title is named after its
     // first turn (waiting for it before that can end).
     if !incognito && link.is_none() && named_by_first_line {
         crate::naming::expect(st, &row.id).await?;
     }
     let first = prompt.map(|p| UserInput { text: p.to_owned(), attachments: files, ..origin.input(st.auth.required) });
-    insert(st, row, spec, first, input_id, brief, link.and_then(|l| l.capability), scan, origin.authority()).await
+    insert(st, row, spec, first, input_id, brief, origin.trusted()).await
 }
 
 /// A conversation with the assistant (it runs in the head).
@@ -608,7 +613,6 @@ async fn create_assistant_with_origin(st: &HeadState, req: api::AskAssistant, or
         subagent_model: String::new(),
         subagent_connection_id: String::new(),
         subagent_effort: String::new(),
-        topology_models: "{}".into(),
         tools: "[]".into(),
         realm: realm.clone(),
         agent: String::new(),
@@ -651,7 +655,7 @@ async fn create_assistant_with_origin(st: &HeadState, req: api::AskAssistant, or
     };
     crate::naming::expect(st, &row.id).await?;
     let first = UserInput { text: prompt.to_owned(), ..origin.input(st.auth.required) };
-    let session = insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None, None, origin.authority()).await?;
+    let session = insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, origin.trusted()).await?;
     crate::assistant::started(&session.id);
     Ok(session)
 }
@@ -732,7 +736,6 @@ async fn create_side_chat_with_origin(
         subagent_model: parent.subagent_model.clone(),
         subagent_connection_id: parent.subagent_connection_id.clone(),
         subagent_effort: parent.subagent_effort.clone(),
-        topology_models: "{}".into(),
         tools: parent.tools.clone(),
         // A side chat is in its parent's realm.
         realm: parent.realm.clone(),
@@ -749,7 +752,7 @@ async fn create_side_chat_with_origin(
     let seed = fork_seed(st, &parent, req.anchor_seq).await?;
     let spec = session_spec(st, &row, seed, None).await?;
     let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
-    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, None, None, StartAuthority::None).await
+    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, false).await
 }
 
 fn check_effort(effort: Option<String>) -> anyhow::Result<Option<String>> {
@@ -798,29 +801,20 @@ async fn with_builtin_policies(st: &HeadState, yours: String) -> String {
     serde_json::to_string(&list).unwrap_or(yours)
 }
 
-pub(crate) async fn session_project(
-    st: &HeadState,
-    row: &SessionRow,
-    work: Option<&str>,
-) -> anyhow::Result<(Option<String>, Option<api::project_contract::ProjectContract>)> {
+pub(crate) async fn session_project(st: &HeadState, row: &SessionRow, work: Option<&str>) -> anyhow::Result<Option<String>> {
     // Explicit membership is persisted after creation, so resolve it before
-    // the first turn, even for a project without a contract.
+    // the first turn.
     if let Some(work) = work.map(str::trim) {
         let id = match work.strip_prefix("project:") {
             Some(id) => Some(id.to_owned()),
             None => crate::work::project_of(st, work).await,
         };
         if let Some(id) = id
-            && let Some(project) = crate::projects::load(st, &id).await?.filter(|p| p.realm == row.realm)
+            && crate::projects::load(st, &id).await?.is_some_and(|p| p.realm == row.realm)
         {
-            return Ok((Some(id), project.fields.contract_history.last().cloned()));
+            return Ok(Some(id));
         }
     }
-    if let Some((id, contract)) = crate::project_contract::for_row(st, row).await? {
-        return Ok((Some(id), Some(contract)));
-    }
-    // for_row returns no ID for a project that has not adopted a contract.
-    // Use the same direct membership and same-realm ancestry in that case.
     let mut current = row.clone();
     let mut seen = std::collections::HashSet::new();
     while current.realm == row.realm && seen.insert(current.id.clone()) {
@@ -836,13 +830,13 @@ pub(crate) async fn session_project(
         if let Some(id) = project
             && crate::projects::load(st, &id).await?.is_some_and(|p| p.realm == row.realm)
         {
-            return Ok((Some(id), None));
+            return Ok(Some(id));
         }
         let Some(parent) = &current.parent_id else { break };
         let Some(parent) = st.store.session(parent).await? else { break };
         current = parent;
     }
-    Ok((None, None))
+    Ok(None)
 }
 
 async fn session_spec(
@@ -852,46 +846,10 @@ async fn session_spec(
     start: Option<&api::CreateSession>,
 ) -> anyhow::Result<CreateSession> {
     let connection = st.store.effective_connection(&row.connection_id).await?.ok_or_else(|| bad_request("no such connection"))?;
-    let (project, contract) = session_project(st, row, start.and_then(|req| req.work.as_deref())).await?;
-    let selected = start.and_then(|req| {
-        req.topology
-            .as_deref()
-            // A linked template is an external delegation, not an assignment
-            // to the calling project's default topology.
-            .or_else(|| contract.as_ref().filter(|_| row.remote_template.is_empty())?.content.default_topology.as_deref())
-            .filter(|id| !id.is_empty())
-    });
-    let (topology_json, topology_role_json, topology_prompt, topology_worktree) = if let Some(id) = selected {
-        let topology = crate::topologies::get(st, &row.realm, id).await?;
-        let prompt = crate::topologies::render_lead(st, &row.realm, &topology).await;
-        let lead = topology.role("lead");
-        (
-            Some(serde_json::to_string(&topology)?),
-            lead.map(serde_json::to_string).transpose()?,
-            Some(prompt),
-            lead.is_some_and(|role| role.capabilities.own_worktree),
-        )
-    } else {
-        (None, None, None, false)
-    };
-    if topology_worktree {
-        if !row.ssh_target.is_empty() {
-            return Err(bad_request("the topology lead requires its own worktree, which is unavailable over SSH"));
-        }
-        if row.cwd.is_empty() {
-            return Err(bad_request("the topology lead requires its own worktree; select a repository folder"));
-        }
-    }
-    let journal_topology = if start.is_none() {
-        original_topology(st, row).await?.map(|(_, spec)| journal_topology(&spec)).transpose()?.map(|topology| topology.id)
-    } else {
-        None
-    };
-    let mut config = session_config(st, row, contract.as_ref()).await?;
-    config.memories_json = crate::memory::index(st, row, project.as_deref(), selected.or(journal_topology.as_deref())).await;
-    config.principles_policy_json =
-        Some(crate::principles::policy::snapshot(st, row, project.as_deref(), topology_role_json.as_deref()).await?);
-    materialize_runtime_settings(&mut config, project.as_deref(), selected.or(journal_topology.as_deref()));
+    let project = session_project(st, row, start.and_then(|req| req.work.as_deref())).await?;
+    let mut config = session_config(st, row).await?;
+    config.memories_json = crate::memory::index(st, row, project.as_deref()).await;
+    materialize_runtime_settings(&mut config, project.as_deref());
     let mut spec = CreateSession {
         incognito: row.incognito,
         model: Some(ModelSpec {
@@ -903,10 +861,7 @@ async fn session_spec(
             compact_at_percent: compact_at(&connection),
         }),
         cwd: row.cwd.clone(),
-        worktree: topology_worktree || start.is_some_and(|req| req.worktree),
-        topology_json,
-        topology_role_json,
-        topology_prompt,
+        worktree: start.is_some_and(|req| req.worktree),
         labels: row.head_labels(),
         ssh_target: row.ssh_target.clone(),
         subagent_model: row.subagent_model.clone(),
@@ -916,7 +871,6 @@ async fn session_spec(
         ..Default::default()
     };
     spec.apply_derived(&config);
-    crate::principles::scans::restrict_saved(st, row, &mut spec).await?;
     Ok(spec)
 }
 
@@ -924,15 +878,10 @@ async fn session_spec(
 /// The head drops entries with unmatched scopes and replaces matched selectors
 /// on the outgoing copy to preserve specificity. The worker still checks
 /// ordinary label selectors against its own runtime context.
-fn materialize_runtime_settings(spec: &mut CreateSession, project: Option<&str>, topology: Option<&str>) {
+fn materialize_runtime_settings(spec: &mut CreateSession, project: Option<&str>) {
     let matches_scope = |selector: &str| {
-        let (kind, id) = selector.trim().split_once(':')?;
-        let actual = match kind {
-            "project" => project,
-            "topology" => topology,
-            _ => return None,
-        };
-        Some(!id.is_empty() && actual == Some(id))
+        let id = selector.trim().strip_prefix("project:")?;
+        Some(!id.is_empty() && project == Some(id))
     };
     fn materialize(json: &mut String, retain: impl FnMut(&mut Value) -> bool) {
         if let Ok(mut entries) = serde_json::from_str::<Vec<Value>>(json) {
@@ -965,22 +914,7 @@ fn materialize_runtime_settings(spec: &mut CreateSession, project: Option<&str>,
 
 /// Realm/instance-derived settings, shared by creation and refresh. Session
 /// identity, model choices, transcript and runtime state are not settings.
-async fn session_config(
-    st: &HeadState,
-    row: &SessionRow,
-    contract: Option<&api::project_contract::ProjectContract>,
-) -> anyhow::Result<CreateSession> {
-    let running_capabilities = crate::project_contract::running_capabilities(st, row).await?;
-    let mut effective = contract.cloned();
-    if let Some(contract) = &mut effective {
-        contract.content.capabilities.retain(|c| !running_capabilities.contains(&c.value.name));
-    }
-    let contract = effective.as_ref();
-    let project_contract_json = contract.map(crate::project_contract::worker_json).transpose()?;
-    let project_contract_prompt = match contract {
-        Some(contract) => Some(crate::project_contract::render(st, &row.realm, contract).await),
-        None => None,
-    };
+async fn session_config(st: &HeadState, row: &SessionRow) -> anyhow::Result<CreateSession> {
     let memex = crate::memex::ready(st);
     let scope = crate::memex::scope_for(st, &row.realm, &row.all_labels()).await;
     let connections = st.store.effective_connections().await?;
@@ -992,9 +926,6 @@ async fn session_config(
         if row.fork_seq.is_some() { format!("{base}\n\n{}", crate::prompts::get(st, "session.side_chat", &row.realm).await) } else { base };
     Ok(CreateSession {
         base_prompt,
-        project_contract_json,
-        project_contract_prompt,
-        running_capabilities,
         mcp_servers_json: st.store.setting_in(MCP_SERVERS, &row.realm, &row.instance).await?.unwrap_or_else(|| "[]".into()),
         skills_json: st.store.setting_in(SKILLS, &row.realm, &row.instance).await?.unwrap_or_else(|| "[]".into()),
         hooks_json: st.store.setting_in(HOOKS, &row.realm, &row.instance).await?.unwrap_or_else(|| "[]".into()),
@@ -1007,10 +938,7 @@ async fn session_config(
         // route. Refresh must not widen a delegated session's authority.
         tools: serde_json::from_str(&row.tools)?,
         subagent_target: subagent_target(row, &connections),
-        subagent_connections_json: serde_json::to_string(&api::SubagentCatalog::new(
-            subagent_connections,
-            serde_json::from_str(&row.topology_models)?,
-        ))?,
+        subagent_connections_json: serde_json::to_string(&subagent_connections)?,
         memex_tools: memex,
         memex_mail: memex && scope.iter().any(|k| k == "email"),
         memex_calendar: memex && scope.iter().any(|k| k == "event"),
@@ -1063,14 +991,10 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
         kind: Some(session_command::Kind::RefreshSpec(
             crate::store::SETTINGS_REALM
                 .scope(row.realm.clone(), async {
-                    let (project, contract) = session_project(st, row, None).await?;
-                    let mut spec = session_config(st, row, contract.as_ref()).await?;
-                    let topology = refresh_topology(st, row, &mut spec).await?;
-                    spec.memories_json = crate::memory::index(st, row, project.as_deref(), topology.as_deref()).await;
-                    spec.principles_policy_json =
-                        Some(crate::principles::policy::snapshot(st, row, project.as_deref(), spec.topology_role_json.as_deref()).await?);
-                    materialize_runtime_settings(&mut spec, project.as_deref(), topology.as_deref());
-                    crate::principles::scans::restrict_saved(st, row, &mut spec).await?;
+                    let project = session_project(st, row, None).await?;
+                    let mut spec = session_config(st, row).await?;
+                    spec.memories_json = crate::memory::index(st, row, project.as_deref()).await;
+                    materialize_runtime_settings(&mut spec, project.as_deref());
                     Ok::<_, anyhow::Error>(spec)
                 })
                 .await?
@@ -1213,13 +1137,6 @@ fn subagent_connections(connections: &[crate::store::ConnectionRow], realm: &str
         .collect()
 }
 
-fn subagent_catalog(json: &str) -> anyhow::Result<(Vec<api::SubagentConnection>, api::topology::RoleModels)> {
-    if json.is_empty() {
-        return Ok(Default::default());
-    }
-    Ok(serde_json::from_str::<api::SubagentCatalog>(json)?.into_parts())
-}
-
 fn worker_has_claude_subagents(st: &HeadState, worker: WorkerId) -> bool {
     st.registry.get(worker).is_some_and(|live| claude_code_subagents(&live.capabilities))
 }
@@ -1299,33 +1216,6 @@ fn default_subagent_model(
         .clone()
         .filter(|m| !m.trim().is_empty())
         .ok_or_else(|| bad_request(format!("the connection {} has no default model: pick a subagent model", connection.name)))
-}
-
-pub(crate) fn check_role_models_worker(st: &HeadState, worker: WorkerId) -> anyhow::Result<()> {
-    if !st.registry.get(worker).is_some_and(|live| live.capabilities.iter().any(|c| c == api::topology::ROLE_MODELS_CAPABILITY)) {
-        return Err(bad_request("connect or update this session's worker before choosing topology role models"));
-    }
-    Ok(())
-}
-
-fn check_task_role(topology: &api::topology::Topology, role: &str) -> anyhow::Result<()> {
-    if role == "lead" || topology.role(role).is_none() {
-        return Err(bad_request(format!("{role:?} is not a Task role in this topology")));
-    }
-    Ok(())
-}
-
-async fn validate_role_choice(st: &HeadState, row: &SessionRow, worker: WorkerId, choice: &api::SubagentModelChoice) -> anyhow::Result<()> {
-    if choice.is_empty() {
-        return Ok(());
-    }
-    let connections = st.store.effective_connections().await?;
-    let base = subagent_target(row, &connections);
-    let (base_id, base_model) =
-        base.as_ref().map(|m| (m.connection_id.as_str(), m.model.as_str())).unwrap_or((&row.connection_id, &row.model));
-    let c = validate_subagent_connection(st, worker, &row.realm, !row.ssh_target.is_empty(), base_id, choice).await?;
-    default_subagent_model(&c, base_id, base_model, choice)?;
-    Ok(())
 }
 
 /// A connection's compaction point for its sessions (0: the default).
@@ -1491,19 +1381,14 @@ async fn insert(
     first: Option<UserInput>,
     input_id: String,
     brief: Option<Brief>,
-    capability: Option<crate::project_contract::RunStart>,
-    scan: Option<String>,
-    authority: StartAuthority<'_>,
+    trusted: bool,
 ) -> anyhow::Result<api::Session> {
     let worker_id: WorkerId = row.worker_id.parse()?;
     let session_id = row.id.clone();
     let labels = row.head_labels();
     let realm = row.realm.clone();
     let create_id = Uuid::now_v7().to_string();
-    let mut first = first;
-    if let (Some(input), Some(parent), Some(_)) = (&mut first, &row.parent_id, &row.parent_call_id) {
-        input.parent_grant = Some(if row.incognito { 0 } else { crate::remote::parent_grant(st, parent, "task.label", &row.id).await });
-    }
+    let trusted = trusted && row.parent_id.is_none() && realm != crate::realms::COMMONS;
     let create = SessionCommand {
         command_id: create_id.clone(),
         session_id: session_id.clone(),
@@ -1511,24 +1396,19 @@ async fn insert(
         ownership_epoch: 0,
     };
     if row.incognito {
-        anyhow::ensure!(capability.is_none() && scan.is_none(), "tracked runs are not available in incognito sessions");
         let mut live = vec![create];
         if let Some(input) = first {
             live.push(SessionCommand::decode(input_command(&input_id, &session_id, input).as_slice())?);
         }
-        crate::remote::private_register_and_send(st, &row, &create_id, &input_id, worker_id, live)?;
+        crate::remote::private_register_and_send(st, &row, &create_id, &input_id, worker_id, live, trusted)?;
         st.registry.bump();
         return Ok(convert::session(&row, st.assistant.head_id()));
     }
     let mut commands = vec![NewCommand { id: &create_id, session_id: &session_id, worker_id, data: create.encode_to_vec(), text: None }];
     let text = first.as_ref().map(|input| input.text.clone());
     if let Some(mut input) = first {
-        // Pinned artifact text is data, not a request to expand mentions or
-        // slash commands against mutable, out-of-inventory content.
-        if scan.is_none() {
-            input.prompt = mentioned(st, &row, &input.text).await;
-            input = with_command(st, &realm, labels.clone(), input).await?;
-        }
+        input.prompt = mentioned(st, &row, &input.text).await;
+        input = with_command(st, &realm, labels.clone(), input).await?;
         commands.push(NewCommand {
             id: &input_id,
             session_id: &session_id,
@@ -1538,8 +1418,7 @@ async fn insert(
         });
     }
     // Persist the run with the session and its first commands, before dispatch.
-    let colour =
-        st.store.create_session_with_capability(&row, &commands, brief.is_some(), capability.as_ref(), scan.as_deref(), authority).await?;
+    let colour = st.store.create_session_with_origin(&row, &commands, brief.is_some(), trusted).await?;
     match brief {
         Some(brief) => hand_over_later(st, worker_id, create, &realm, brief).await,
         None => st.registry.deliver(worker_id),
@@ -1666,22 +1545,11 @@ pub(crate) fn prepare_worker_subagents(capabilities: &[String], command: &mut Se
         _ => None,
     };
     if let Some(spec) = spec {
-        if !capabilities.iter().any(|c| c == api::principles::POLICY_CAPABILITY) {
-            spec.principles_policy_json = None;
-        }
         check_worker_subagent_target(capabilities, spec.subagent_target.as_ref())?;
-        if !spec.subagent_connections_json.is_empty() {
-            let (mut connections, roles) = subagent_catalog(&spec.subagent_connections_json)?;
-            if !roles.is_empty() && !capabilities.iter().any(|c| c == api::topology::ROLE_MODELS_CAPABILITY) {
-                return Err(bad_request("update this session's worker to use topology role models"));
-            }
-            if !claude_code_subagents(capabilities) {
-                if roles.values().any(|target| connections.iter().any(|c| c.id == target.connection_id && c.kind == "claude_code")) {
-                    return Err(bad_request(CLAUDE_CODE_SUBAGENTS_UNAVAILABLE));
-                }
-                connections.retain(|c| c.kind != "claude_code");
-                spec.subagent_connections_json = serde_json::to_string(&api::SubagentCatalog::new(connections, roles))?;
-            }
+        if !claude_code_subagents(capabilities) && !spec.subagent_connections_json.is_empty() {
+            let mut connections: Vec<api::SubagentConnection> = serde_json::from_str(&spec.subagent_connections_json)?;
+            connections.retain(|c| c.kind != "claude_code");
+            spec.subagent_connections_json = serde_json::to_string(&connections)?;
         }
     }
     Ok(())
@@ -1697,20 +1565,11 @@ fn check_worker_subagent_target(capabilities: &[String], target: Option<&ModelSp
 /// A refused restore or model-setting command must not let a later input
 /// run with the worker's previous default. The durable target stays saved.
 pub(crate) async fn check_worker_subagent_input(st: &HeadState, capabilities: &[String], session_id: &str) -> anyhow::Result<()> {
-    if (!claude_code_subagents(capabilities) || !capabilities.iter().any(|c| c == api::topology::ROLE_MODELS_CAPABILITY))
+    if !claude_code_subagents(capabilities)
         && let Some(row) = st.store.session(session_id).await?
     {
         let connections = st.store.effective_connections().await?;
         check_worker_subagent_target(capabilities, subagent_target(&row, &connections).as_ref())?;
-        let roles: api::topology::RoleModels = serde_json::from_str(&row.topology_models)?;
-        if !roles.is_empty() && !capabilities.iter().any(|c| c == api::topology::ROLE_MODELS_CAPABILITY) {
-            return Err(bad_request("update this session's worker to use topology role models"));
-        }
-        if !claude_code_subagents(capabilities)
-            && roles.values().any(|role| connections.iter().any(|c| c.id == role.connection_id && c.kind == "claude_code"))
-        {
-            return Err(bad_request(CLAUDE_CODE_SUBAGENTS_UNAVAILABLE));
-        }
     }
     Ok(())
 }
@@ -1842,9 +1701,6 @@ pub async fn set_subagent_model(st: &HeadState, session_id: &str, req: &api::Set
     let worker_id: WorkerId = session.worker_id.parse()?;
     check_subagent_worker(st, worker_id, &session.realm).await?;
     let choice = normalize_subagent_choice(&req.connection_id, &req.model, &req.effort)?;
-    if let Some(role) = &req.role {
-        return set_topology_role_model(st, session, worker_id, role, choice).await;
-    }
     let spec = if choice.is_empty() {
         None
     } else {
@@ -1876,57 +1732,6 @@ pub async fn set_subagent_model(st: &HeadState, session_id: &str, req: &api::Set
     st.registry.bump();
     let row = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
     Ok(crate::convert::session(&row, st.assistant.head_id()))
-}
-
-async fn set_topology_role_model(
-    st: &HeadState,
-    mut session: SessionRow,
-    worker: WorkerId,
-    role: &str,
-    choice: api::SubagentModelChoice,
-) -> anyhow::Result<api::Session> {
-    check_role_models_worker(st, worker)?;
-    let topology = topology_for_role_models(st, &session).await?.ok_or_else(|| bad_request("role models need a topology session"))?;
-    // Additions to an already refreshed topology are also valid choices;
-    // allow clearing a saved override even if the definition removed it.
-    let previous = session.topology_models.clone();
-    let mut models: api::topology::RoleModels = serde_json::from_str(&previous)?;
-    if !choice.is_empty() || !models.contains_key(role) {
-        check_task_role(&topology, role)?;
-    }
-    validate_role_choice(st, &session, worker, &choice).await?;
-    if choice.is_empty() {
-        models.remove(role);
-    } else {
-        models.insert(role.to_owned(), choice);
-    }
-    session.topology_models = serde_json::to_string(&models)?;
-    // Use the same derived snapshot as a normal refresh, but queue it even
-    // for a worker that normally pulls settings at the start of a turn.
-    let command = refresh_spec(st, &session).await?.ok_or_else(|| bad_request("this session cannot refresh its role models"))?;
-    let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let changed = sqlx::query("UPDATE sessions SET topology_models = ? WHERE id = ? AND topology_models = ? AND ownership_epoch = ?")
-        .bind(&session.topology_models)
-        .bind(&session.id)
-        .bind(previous)
-        .bind(session.ownership_epoch)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if changed == 0 {
-        return Err(crate::conflict("the session's models or worker changed; refresh and try again"));
-    }
-    crate::store::insert_command(
-        &mut tx,
-        &NewCommand { id: &command.command_id, session_id: &session.id, worker_id: worker, data: command.encode_to_vec(), text: None },
-        false,
-    )
-    .await?;
-    tx.commit().await?;
-    st.registry.config_changed();
-    st.registry.deliver(worker);
-    st.registry.bump();
-    Ok(crate::convert::session(&session, st.assistant.head_id()))
 }
 
 /// Replaces the labels you attached to a session (and its side chats keep
@@ -2017,33 +1822,6 @@ pub(crate) const UNARCHIVED_CONTINUE_NOTE: &str = "unarchived to continue";
 
 pub async fn send_input(st: &HeadState, session_id: &str, req: &api::SendMessage) -> anyhow::Result<api::QueuedInput> {
     send_input_as(st, session_id, req, Uuid::now_v7().to_string(), "", None, false).await
-}
-
-/// A Yes click requests the draft from the original session, with no routing
-/// or model switch. Queue it only at an idle boundary, without @ expansion or
-/// reclassification of the internal prompt.
-pub(crate) async fn queue_task_handover(
-    st: &HeadState,
-    session: &SessionRow,
-    offered_for: &str,
-    id: &str,
-    text: String,
-) -> anyhow::Result<()> {
-    takes_input(session)?;
-    if let Some(why) = crate::usage::blocked(st, &session.all_labels(), &session.realm).await? {
-        return Err(bad_request(format!("handover not sent: {why}")));
-    }
-    let worker_id = session.worker_id.parse()?;
-    let data = input_command(id, &session.id, UserInput { text, labels: session.head_labels(), ..Default::default() });
-    let command = NewCommand { id, session_id: &session.id, worker_id, data, text: Some("Preparing a handover note") };
-    if !st.store.enqueue_task_handover(&command, offered_for).await? {
-        return Err(conflict(
-            "The old session is not idle or the offer has changed. Wait for the current turn before asking for a handover.",
-        ));
-    }
-    publish_queue(st, &session.id).await;
-    st.registry.deliver(worker_id);
-    Ok(())
 }
 
 /// A button sends your message as typed, marked so Watchers do not mistake
@@ -2176,15 +1954,7 @@ pub(crate) async fn send_input_with(
         UserInput { text: text.to_owned(), model, attachments: files, wake, send_now: req.send_now, ..input },
     )
     .await?;
-    let mut input = UserInput { prompt: mentioned(st, &session, text).await, ..input };
-    let shift = match crate::task_shift::classify(st, &session, &input).await {
-        Ok(shift) => shift,
-        Err(e) => {
-            debug!(%session_id, "task shift unavailable: {e:#}");
-            None
-        }
-    };
-    input.trim_context = matches!(shift, Some(crate::task_shift::Shift::New | crate::task_shift::Shift::Unrelated));
+    let input = UserInput { prompt: mentioned(st, &session, text).await, ..input };
     // Send now to a connected worker that doesn't know it (an older one):
     // as before, the turn stops and this starts the next.
     if req.send_now && !sends_now(st, worker_id) {
@@ -2197,11 +1967,6 @@ pub(crate) async fn send_input_with(
         crate::idle::enqueue_user(st, &command).await?;
     } else {
         st.store.enqueue_command(&command).await?;
-    }
-    if let Some(shift) = shift
-        && let Err(e) = crate::task_shift::record(st, &session, &id, shift).await
-    {
-        warn!(%session_id, "saving task shift: {e:#}");
     }
     publish_queue(st, session_id).await;
     st.registry.deliver(worker_id);
@@ -2295,7 +2060,6 @@ pub async fn edit_queued(
         input.api_origin = caller.api_origin();
         input.human_origin = caller.human_origin(st.auth.required);
         input.task_card_origin = 0;
-        input.trim_context = false; // This text was not the one classified.
         input.attachments.retain(|a| !a.name.starts_with("@memex:"));
         input.command.clear();
         input.command_candidates_json.clear();
@@ -2337,7 +2101,6 @@ pub async fn edit_queued(
     if !st.store.update_pending_command(command_id, &input_command(command_id, session_id, new_input), Some(&shown)).await? {
         return Err(conflict("that message is on its way to the agent now; wait for its turn"));
     }
-    crate::task_shift::invalidate(st, session_id, command_id).await;
     publish_queue(st, session_id).await;
     st.registry.deliver(worker_id);
     Ok(api::QueuedInput { command_id: command_id.to_owned(), text: shown, created_at, rejected: None, with_agent: false })
@@ -2378,7 +2141,6 @@ pub async fn cancel_queued(st: &HeadState, session_id: &str, command_id: &str) -
     if !st.store.cancel_pending_command(command_id).await? {
         return Err(conflict("that message is on its way to the agent now; wait for its turn"));
     }
-    crate::task_shift::invalidate(st, session_id, command_id).await;
     publish_queue(st, session_id).await;
     Ok(())
 }
@@ -2426,7 +2188,6 @@ pub async fn take_back_message(st: &HeadState, session_id: &str, command_id: &st
     if !st.store.take_back_pending_input(session_id, command_id).await? {
         return Err(conflict(TAKEN));
     }
-    crate::task_shift::invalidate(st, session_id, command_id).await;
     publish_queue(st, session_id).await;
     Ok(())
 }
@@ -2473,7 +2234,6 @@ pub async fn pull_queued(st: &HeadState, session_id: &str, command_id: &str) -> 
         if !st.store.cancel_pending_command(&row.id).await? {
             return Err(conflict("that message is on its way to the agent now; wait for its turn"));
         }
-        crate::task_shift::invalidate(st, session_id, &row.id).await;
     }
     publish_queue(st, session_id).await;
     Ok(rows
@@ -3483,7 +3243,6 @@ pub async fn check_routes(st: &HeadState, routes: &[api::Route]) -> anyhow::Resu
                     crate::projects::ROUTE_LABEL,
                     "task:transcribe",
                     "task:tidy",
-                    "task:shift",
                 ]
                 .contains(&l.as_str())
             });
@@ -3492,7 +3251,7 @@ pub async fn check_routes(st: &HeadState, routes: &[api::Route]) -> anyhow::Resu
                     c,
                     &format!(
                         "routing rule {:?} (unless it applies to assistant, task:suggest, task:catchup, task:timeline, task:name, \
-                         task:work, task:projects, task:transcribe, task:tidy or task:shift)",
+                         task:work, task:projects, task:transcribe or task:tidy)",
                         r.name
                     ),
                 )?;
@@ -3911,8 +3670,8 @@ async fn ingest_batch(
     }
     notify_events(st, &batch.session_id, &ing.events).await;
     crate::watchers::on_events(st, &batch.session_id, subagent, &ing.events).await;
-    if let Err(error) = crate::corrections::observe(st, &batch.session_id, &ing.events).await {
-        tracing::warn!(%error, "could not record principle candidates");
+    if let Err(error) = crate::memory::corrections::observe(st, &batch.session_id, &ing.events).await {
+        tracing::warn!(%error, "could not record correction candidates");
     }
     crate::memex::on_events(st, &batch.session_id, &ing.events).await;
     crate::decisions::on_events(st, &batch.session_id, &ing.events).await;
@@ -3927,9 +3686,6 @@ async fn ingest_batch(
     crate::starts::on_events(st, &batch.session_id, &ing.events).await;
     // How a run's session went: its first turn's end.
     for ev in &ing.events {
-        if matches!(ev.kind, Some(c6_proto::session_event::Kind::TurnStarted(_))) {
-            crate::project_contract::observe(st, &batch.session_id).await?;
-        }
         if let Some(c6_proto::session_event::Kind::TurnEnded(t)) = &ev.kind {
             let outcome = match c6_proto::TurnEndReason::try_from(t.reason) {
                 Ok(c6_proto::TurnEndReason::Completed) => "ok",
@@ -3962,9 +3718,6 @@ async fn ingest_batch(
         ing.events.iter().filter(|e| matches!(e.kind, Some(c6_proto::session_event::Kind::TurnEnded(_)))).map(|e| e.seq).collect();
     if st.otlp.is_some() && !ended.is_empty() {
         export_turns(st, worker_id, &batch.session_id, ended).await;
-    }
-    if let Err(error) = crate::lines::sync(st, &batch.session_id, c6_core::now_ms()).await {
-        tracing::warn!(session = %batch.session_id, %error, "line ledger reconciliation failed");
     }
     Ok(Some(ing.last_seq))
 }
@@ -4159,281 +3912,6 @@ pub async fn on_rejected(st: &HeadState, worker_id: WorkerId, r: CommandRejected
     Ok(())
 }
 
-pub(crate) fn worker_supports_topology(st: &HeadState, worker: WorkerId) -> bool {
-    st.registry.get(worker).is_some_and(|live| live.capabilities.iter().any(|c| c == c6_proto::TOPOLOGY_CAPABILITY))
-}
-
-fn started_role(events: &[SessionEvent]) -> Option<&str> {
-    match events.first().and_then(|e| e.kind.as_ref()) {
-        Some(session_event::Kind::Started(started)) => Some(&started.topology_role),
-        _ => None,
-    }
-}
-
-/// A hand-off role is scoped to the original delegation instance, never the
-/// editable topology catalog or a side chat/template's caller. The immutable
-/// root snapshot authorizes role names; the worker's Started assigns a member.
-pub(crate) async fn handoff_topology(
-    st: &HeadState,
-    session: &SessionRow,
-) -> anyhow::Result<Option<(String, String, api::topology::Topology)>> {
-    let mut root = session.clone();
-    let mut seen = std::collections::HashSet::new();
-    while root.parent_call_id.is_some() && root.remote_template.is_empty() {
-        anyhow::ensure!(seen.insert(root.id.clone()), "cycle in hand-off topology ancestry");
-        let Some(parent) = &root.parent_id else {
-            break;
-        };
-        let Some(parent) = st.store.session(parent).await?.filter(|s| s.realm == session.realm) else {
-            return Ok(None);
-        };
-        root = parent;
-    }
-    let Some((owner, spec)) = original_topology(st, &root).await? else {
-        return Ok(None);
-    };
-    if owner != root.id {
-        return Ok(None);
-    }
-    let topology = journal_topology(&spec)?;
-    let role = if session.id == root.id {
-        spec.topology_role_json
-            .as_deref()
-            .map(serde_json::from_str::<api::topology::Role>)
-            .transpose()?
-            .map(|r| r.name)
-            .unwrap_or_else(|| "lead".into())
-    } else {
-        started_role(&st.store.events_after(&session.id, 0, 1).await?).unwrap_or_default().into()
-    };
-    if topology.role(&role).is_none() {
-        return Ok(None);
-    }
-    Ok(Some((root.id, role, topology)))
-}
-
-fn journal_topology(spec: &CreateSession) -> anyhow::Result<api::topology::Topology> {
-    Ok(serde_json::from_str(spec.topology_json.as_deref().unwrap_or_default())?)
-}
-
-/// A local role inherits its topology owner's pin unless it has an explicit
-/// choice of its own. An empty value is an explicit follow-latest override.
-async fn pinned_topology(st: &HeadState, session: &SessionRow, owner: &str) -> anyhow::Result<Option<api::topology::Topology>> {
-    let mut row = session.clone();
-    let mut seen = std::collections::HashSet::new();
-    loop {
-        anyhow::ensure!(seen.insert(row.id.clone()), "cycle in session topology ancestry");
-        let pin: Option<String> = sqlx::query_scalar("SELECT topology_json FROM session_topology_pins WHERE session_id=?")
-            .bind(&row.id)
-            .fetch_optional(&st.store.pool)
-            .await?;
-        if let Some(pin) = pin {
-            return if pin.is_empty() { Ok(None) } else { Ok(Some(serde_json::from_str(&pin)?)) };
-        }
-        if row.id == owner {
-            return Ok(None);
-        }
-        let Some(parent) = row.parent_id.as_deref() else { return Ok(None) };
-        row = st.store.session(parent).await?.ok_or_else(|| not_found("no topology parent"))?;
-    }
-}
-
-pub async fn topology_pin(st: &HeadState, session_id: &str) -> anyhow::Result<bool> {
-    let row = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
-    let Some((owner, _)) = original_topology(st, &row).await? else { return Ok(false) };
-    Ok(pinned_topology(st, &row, &owner).await?.is_some())
-}
-
-/// Freeze the acknowledged assignment, never a newer catalog revision that
-/// has merely been offered to a busy worker. The worker's monotonic revision
-/// guard also prevents an in-flight acknowledgement from being rolled back.
-pub async fn set_topology_pin(st: &HeadState, session_id: &str, pinned: bool) -> anyhow::Result<bool> {
-    let row = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
-    if original_topology(st, &row).await?.is_none() {
-        return Err(bad_request("this session has no topology"));
-    }
-    let json = if pinned {
-        let events = st.store.events_after(session_id, 0, i64::MAX).await?;
-        let mut applied = CreateSession::default();
-        restore_topology(st, &row, &events, &mut applied).await?;
-        applied.topology_json.ok_or_else(|| bad_request("no acknowledged topology"))?
-    } else {
-        String::new()
-    };
-    sqlx::query("INSERT INTO session_topology_pins(session_id,topology_json) VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET topology_json=excluded.topology_json")
-        .bind(session_id)
-        .bind(json)
-        .execute(&st.store.pool)
-        .await?;
-    refresh_specs(st, None).await?;
-    st.registry.bump();
-    Ok(pinned)
-}
-
-/// The journal's topology still determines membership if a role was removed
-/// and we leave the worker's last applied role unchanged.
-async fn refresh_topology(st: &HeadState, row: &SessionRow, spec: &mut CreateSession) -> anyhow::Result<Option<String>> {
-    // Internal scan roles are durable restrictions, not editable catalog
-    // topologies. Reconstruct them without resolving a synthetic catalog ID.
-    if crate::principles::scans::restrict_saved(st, row, spec).await? {
-        return Ok(None);
-    }
-    let Some((owner, original)) = original_topology(st, row).await? else { return Ok(None) };
-    let original = journal_topology(&original)?;
-    let topology = match pinned_topology(st, row, &owner).await? {
-        Some(topology) if topology.id == original.id => topology,
-        _ => crate::topologies::get(st, &row.realm, &original.id).await?,
-    };
-    let (role, prompt) = if owner == row.id {
-        // A removed lead retains its last applied policy, not unrestricted access.
-        if original.role("lead").is_some() && topology.role("lead").is_none() {
-            return Ok(Some(original.id));
-        }
-        (topology.role("lead"), crate::topologies::render_lead(st, &row.realm, &topology).await)
-    } else {
-        let events = st.store.events_after(&row.id, 0, 1).await?;
-        let Some(name) = started_role(&events) else { return Ok(Some(original.id)) };
-        if name.is_empty() {
-            (None, crate::topologies::render_lead(st, &row.realm, &topology).await)
-        } else {
-            let Some(role) = topology.role(name) else { return Ok(Some(original.id)) };
-            let prompt = crate::topologies::render_role(st, &row.realm, role).await;
-            (Some(role), format!("{prompt}\n\n# Topology playbook\n\n{}", topology.playbook))
-        }
-    };
-    spec.topology_json = Some(serde_json::to_string(&topology)?);
-    spec.topology_role_json = role.map(serde_json::to_string).transpose()?;
-    spec.topology_prompt = Some(prompt);
-    Ok(Some(original.id))
-}
-
-/// Local Tasks were created by the worker. Walk only local delegations to
-/// the head-created spec that owns their frozen topology, not a live project
-/// default, a side chat's parent, or a remote template's caller.
-pub(crate) async fn memory_topology(st: &HeadState, session: &SessionRow) -> anyhow::Result<Option<String>> {
-    Ok(original_topology(st, session).await?.map(|(_, spec)| journal_topology(&spec)).transpose()?.map(|t| t.id))
-}
-
-async fn original_topology(st: &HeadState, session: &SessionRow) -> anyhow::Result<Option<(String, CreateSession)>> {
-    let mut row = session.clone();
-    let mut seen = std::collections::HashSet::new();
-    loop {
-        anyhow::ensure!(seen.insert(row.id.clone()), "cycle in session topology ancestry");
-        if let Some(spec) = st.store.created_spec(&row.id).await? {
-            return Ok(spec.topology_json.is_some().then_some((row.id, spec)));
-        }
-        let Some(parent) = row.parent_id.as_ref().filter(|_| row.parent_call_id.is_some() && row.remote_template.is_empty()) else {
-            return Ok(None);
-        };
-        let Some(parent) = st.store.session(parent).await? else { return Ok(None) };
-        // A legacy cross-realm link is an inheritance boundary, not a
-        // reason to break refreshes for otherwise plain sessions. Never
-        // read the other realm's topology; an applied role stays in the
-        // worker's snapshot and session_requires_topology checks its marker.
-        if parent.realm != session.realm {
-            return Ok(None);
-        }
-        row = parent;
-    }
-}
-
-pub(crate) async fn topology_for_role_models(st: &HeadState, row: &SessionRow) -> anyhow::Result<Option<api::topology::Topology>> {
-    let Some((owner, spec)) = original_topology(st, row).await? else { return Ok(None) };
-    let original: api::topology::Topology = serde_json::from_str(spec.topology_json.as_deref().unwrap_or_default())?;
-    let latest = match pinned_topology(st, row, &owner).await? {
-        Some(topology) if topology.id == original.id => topology,
-        _ => match crate::topologies::get(st, &row.realm, &original.id).await {
-            Ok(latest) => latest,
-            Err(error) if matches!(error.downcast_ref::<crate::UserError>(), Some(crate::UserError::NotFound(_))) => {
-                return Ok(Some(original));
-            }
-            Err(error) => return Err(error),
-        },
-    };
-    // Fall back to the saved definition when refresh would remove this
-    // session's own role rather than publish the newer topology to it.
-    let assigned = if owner == row.id {
-        original.role("lead").map(|role| role.name.clone())
-    } else {
-        started_role(&st.store.events_after(&row.id, 0, 1).await?).map(str::to_owned)
-    };
-    if assigned.as_deref().is_some_and(|name| !name.is_empty() && latest.role(name).is_none()) {
-        return Ok(Some(original));
-    }
-    Ok(Some(latest))
-}
-
-pub(crate) async fn topology_roles(st: &HeadState, row: &SessionRow) -> anyhow::Result<Vec<String>> {
-    Ok(topology_for_role_models(st, row)
-        .await?
-        .into_iter()
-        .flat_map(|topology| topology.roles)
-        .filter_map(|role| (role.name != "lead").then_some(role.name))
-        .collect())
-}
-
-pub(crate) async fn session_requires_topology(st: &HeadState, id: &str) -> anyhow::Result<bool> {
-    let Some(session) = st.store.session(id).await? else { return Ok(false) };
-    if session.incognito {
-        // No durable spec to consult. Until a Started event proves this is
-        // a plain session, refuse standalone tools that would bypass a role.
-        return Ok(started_role(&st.store.incognito.events(id, 0, usize::MAX).unwrap_or_default()).is_none_or(|role| !role.is_empty()));
-    }
-    if original_topology(st, &session).await?.is_some() {
-        return Ok(true);
-    }
-    // A role marker without its original spec is not permission to send a
-    // plain session to an older worker.
-    let events = st.store.events_after(id, 0, 1).await?;
-    Ok(started_role(&events).is_some_and(|name| !name.is_empty()))
-}
-
-async fn restore_topology(st: &HeadState, session: &SessionRow, events: &[SessionEvent], spec: &mut CreateSession) -> anyhow::Result<()> {
-    let name = started_role(events);
-    // Only a worker-journaled refresh is proof that a revision took effect.
-    // Never substitute an edit merely because the head sent it or saved it.
-    if let Some(assignment) = events.iter().rev().find_map(|event| match event.kind.as_ref() {
-        Some(session_event::Kind::SpecRefreshed(refresh)) => refresh.spec.as_ref()?.topology_assignment(),
-        _ => None,
-    }) {
-        spec.set_topology_assignment(assignment);
-        return Ok(());
-    }
-    if let Some(session_event::Kind::Started(started)) = events.first().and_then(|event| event.kind.as_ref())
-        && let Some(assignment) = &started.topology_assignment
-    {
-        spec.set_topology_assignment(assignment.clone());
-        return Ok(());
-    }
-    let Some((owner, initial)) = original_topology(st, session).await? else {
-        anyhow::ensure!(name.is_none_or(str::is_empty), "cannot restore topology role without its original topology snapshot");
-        return Ok(());
-    };
-    spec.topology_json = initial.topology_json;
-    if owner == session.id {
-        spec.topology_role_json = initial.topology_role_json;
-        spec.topology_prompt = initial.topology_prompt;
-        return Ok(());
-    }
-    let name = name.ok_or_else(|| anyhow::anyhow!("cannot restore a topology Task without its original Started event"))?;
-    if name.is_empty() {
-        // A role-less Task can only have come from an unassigned parent.
-        let parent = session.parent_id.as_deref().expect("original topology found through a parent");
-        let parent_events = st.store.events_after(parent, 0, 1).await?;
-        anyhow::ensure!(
-            started_role(&parent_events) == Some("") && (parent != owner || initial.topology_role_json.is_none()),
-            "cannot restore a Task with a missing inherited topology role"
-        );
-        return Ok(());
-    }
-    let topology: api::topology::Topology = serde_json::from_str(spec.topology_json.as_deref().unwrap_or_default())?;
-    let role =
-        topology.role(name).ok_or_else(|| anyhow::anyhow!("cannot restore role {name:?}: absent from original topology snapshot"))?;
-    spec.topology_role_json = Some(serde_json::to_string(role)?);
-    spec.topology_prompt = Some(crate::topologies::render_role(st, &session.realm, role).await);
-    Ok(())
-}
-
 /// Queues a `Restore` and a fresh copy of the rejected input, in that order.
 async fn restore(st: &HeadState, worker_id: WorkerId, epoch: i64, session_id: &str, command_id: &str) -> anyhow::Result<bool> {
     let Some(session) = st.store.session(session_id).await? else { return Ok(false) };
@@ -4466,11 +3944,6 @@ async fn restore(st: &HeadState, worker_id: WorkerId, epoch: i64, session_id: &s
         _ => Vec::new(),
     };
     let mut spec = session_spec(st, &session, seed, None).await?;
-    restore_topology(st, &session, &events, &mut spec).await?;
-    anyhow::ensure!(
-        spec.topology_json.is_none() || worker_supports_topology(st, worker_id),
-        "cannot restore a topology session to a worker without topology support"
-    );
     // A remote subagent is a session of its own; it keeps its depth.
     if !session.remote_template.is_empty() {
         spec.depth = match events.first().and_then(|e| e.kind.as_ref()) {
@@ -5027,7 +4500,7 @@ mod input_compatibility_tests {
     }
 
     #[tokio::test]
-    async fn only_signed_in_root_starts_get_default_authority() {
+    async fn only_verified_user_starts_are_trusted_even_without_a_prompt() {
         use crate::realms::{Caller, HOME};
 
         let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
@@ -5060,29 +4533,22 @@ mod input_compatibility_tests {
         let page = Caller { browser: true, ..Caller::in_realm(HOME) };
         let token = Caller { api_token_name: Some("script".into()), ..Caller::root() };
         let root = create_from(st, req(), &login).await.unwrap();
-        for caller in [&page, &token, &Caller::in_realm(HOME)] {
-            create_from(st, req(), caller).await.unwrap();
+        assert!(trusted(st, &root.id).await.unwrap());
+        let api = create_from(st, req(), &token).await.unwrap();
+        assert!(trusted(st, &api.id).await.unwrap());
+        let scoped = Caller { api_token_name: Some("other".into()), ..Caller::in_realm(HOME) };
+        for caller in [&page, &scoped, &Caller::in_realm(HOME)] {
+            let other = create_from(st, req(), caller).await.unwrap();
+            assert!(!trusted(st, &other.id).await.unwrap());
         }
-        create_from_task_card(st, req()).await.unwrap();
-        create_template(st, req(), "", None).await.unwrap();
-        let parent = st.store.session(&root.id).await.unwrap().unwrap();
-        let run = create_template(st, req(), "", Some(&parent)).await.unwrap();
-        let edges: Vec<(String, String)> =
-            sqlx::query_as("SELECT id, authority_parent_id FROM sessions WHERE authority_parent_id IS NOT NULL")
-                .fetch_all(&st.store.pool)
-                .await
-                .unwrap();
-        let grant = crate::authority::effective(&st.store.pool, &root.id, "any").await.unwrap().unwrap();
-        assert_eq!(crate::authority::effective(&st.store.pool, &run.id, "any").await.unwrap(), Some(grant));
-        assert_eq!(edges, vec![(run.id, root.id.clone())]);
+        let card = create_from_task_card(st, req()).await.unwrap();
+        assert!(!trusted(st, &card.id).await.unwrap());
+        let internal = create_as(st, req(), "").await.unwrap();
+        assert!(!trusted(st, &internal.id).await.unwrap());
 
         let ask = serde_json::from_value(json!({"prompt":"Hi", "realm":HOME, "connection":"api", "model":"m"})).unwrap();
         let assistant = create_assistant_from(st, ask, &login).await.unwrap();
-        let grants: Vec<String> = sqlx::query_scalar("SELECT session_id FROM authority_grants WHERE origin='default' ORDER BY id")
-            .fetch_all(&st.store.pool)
-            .await
-            .unwrap();
-        assert_eq!(grants, vec![root.id, assistant.id]);
+        assert!(trusted(st, &assistant.id).await.unwrap());
         head.shutdown().await.unwrap();
     }
 
@@ -5091,13 +4557,12 @@ mod input_compatibility_tests {
         let notes = json!([
             {"id":"project", "scope":"project:p"},
             {"id":"other", "scope":"project:other"},
-            {"id":"topology", "scope":"topology:t"},
             {"id":"label", "scope":"repo:notes"},
             {"id":"global", "scope":""}
         ]);
         let entries = json!([
-            {"name":"both", "applies_to":["project:p", "repo:notes", "topology:t", "model:m"], "extra":42},
-            {"name":"one mismatch", "applies_to":["project:p", "topology:other"]},
+            {"name":"both", "applies_to":["project:p", "repo:notes", "model:m"], "extra":42},
+            {"name":"one mismatch", "applies_to":["project:p", "project:other"]},
             {"name":"ordinary", "applies_to":["folder:~/work"]},
             {"name":"global"}
         ]);
@@ -5109,15 +4574,14 @@ mod input_compatibility_tests {
             ..Default::default()
         };
         let mut matching = original.clone();
-        materialize_runtime_settings(&mut matching, Some("p"), Some("t"));
+        materialize_runtime_settings(&mut matching, Some("p"));
         let actual: Value = serde_json::from_str(&matching.memories_json).unwrap();
         assert_eq!(
             actual,
             json!([
                 {"id":"project", "scope":""},
-                {"id":"topology", "scope":""},
-                notes[3].clone(),
-                notes[4].clone()
+                notes[2].clone(),
+                notes[3].clone()
             ])
         );
         for list in [&matching.skills_json, &matching.hooks_json, &matching.policies_json] {
@@ -5126,17 +4590,17 @@ mod input_compatibility_tests {
             assert_eq!(
                 actual,
                 json!([
-                    {"name":"both", "applies_to":[verified, "repo:notes", verified, "model:m"], "extra":42},
+                    {"name":"both", "applies_to":[verified, "repo:notes", "model:m"], "extra":42},
                     entries[2].clone(),
                     entries[3].clone()
                 ])
             );
         }
         let mut unrelated = original.clone();
-        unrelated.labels = vec!["project:p".into(), "topology:t".into()];
-        materialize_runtime_settings(&mut unrelated, None, None);
+        unrelated.labels = vec!["project:p".into()];
+        materialize_runtime_settings(&mut unrelated, None);
         let actual: Value = serde_json::from_str(&unrelated.memories_json).unwrap();
-        assert_eq!(actual, json!([notes[3].clone(), notes[4].clone()]));
+        assert_eq!(actual, json!([notes[2].clone(), notes[3].clone()]));
         let actual: Value = serde_json::from_str(&unrelated.skills_json).unwrap();
         assert_eq!(actual, json!([entries[2].clone(), entries[3].clone()]));
     }
@@ -5148,7 +4612,7 @@ mod input_compatibility_tests {
         for entries in [[generic.clone(), scoped.clone()], [scoped.clone(), generic.clone()]] {
             for (project, expected_count, expected_body) in [("p", 2, "scoped"), ("other", 1, "generic")] {
                 let mut spec = CreateSession { skills_json: json!(entries).to_string(), ..Default::default() };
-                materialize_runtime_settings(&mut spec, Some(project), None);
+                materialize_runtime_settings(&mut spec, Some(project));
                 let skills: Vec<api::SkillDef> = serde_json::from_str(&spec.skills_json).unwrap();
                 assert_eq!(skills.len(), expected_count);
                 let best = api::labels::best(&skills, |skill| &skill.applies_to, &[]).unwrap();
@@ -5340,7 +4804,7 @@ mod input_compatibility_tests {
                 let mut command = SessionCommand { kind: Some(session_command::Kind::Create(spec)), ..Default::default() };
                 prepare_worker_subagents(&capabilities, &mut command).unwrap();
                 let Some(session_command::Kind::Create(spec)) = command.kind else { unreachable!() };
-                let task = subagent_catalog(&spec.subagent_connections_json).unwrap().0;
+                let task: Vec<api::SubagentConnection> = serde_json::from_str(&spec.subagent_connections_json).unwrap();
                 assert_eq!(form, task, "the form and Task must expose the same authorized connections");
                 assert_eq!(form.iter().find(|c| c.id == "api").unwrap().name, "Sample API label");
                 assert!(!form.iter().any(|c| matches!(c.id.as_str(), "private" | "pool")));
@@ -5356,275 +4820,6 @@ mod input_compatibility_tests {
         sqlx::query("UPDATE workers SET realms='[]',revoked_at=1 WHERE id=?").bind(&row.worker_id).execute(&st.store.pool).await.unwrap();
         assert!(worker_subagent_connections(st, worker, &row.realm, false).await.is_err());
         head.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn topology_start_snapshots_default_and_honors_explicit_selection_and_plain() {
-        use api::topology::{Role, Topology};
-
-        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
-        let st = &head.state;
-        let realm = crate::realms::HOME;
-        let caller = crate::realms::Caller { browser: true, authenticated_browser: true, ..crate::realms::Caller::in_realm(realm) };
-        let worker = WorkerId::new();
-        st.store
-            .insert_worker(
-                &crate::store::NewWorker {
-                    id: worker,
-                    name: "widget-worker",
-                    hostname: "localhost",
-                    os: "test",
-                    arch: "test",
-                    version: "test",
-                    cert_serial: "topology-test",
-                },
-                "unused",
-                now_ms(),
-            )
-            .await
-            .unwrap();
-
-        let mut edit: Topology = serde_json::from_value(json!({
-            "id": "", "name": "Widget review", "kind": "review", "playbook": "Check all widget labels.",
-            "roles": [{"name": "lead", "prompt": "Plan the checks.", "count": 1, "capabilities": {}},
-                      {"name": "reviewer", "prompt": "Check the labels.", "count": 2, "capabilities": {"read_only": true}}]
-        }))
-        .unwrap();
-        let first = crate::topologies::save(st, realm, None, &edit, &caller).await.unwrap();
-        let req = |work: Option<&str>, topology: Option<&str>| {
-            serde_json::from_value(json!({
-                "worker_id": worker.0, "connection_id": "api", "model": "m", "realm": realm,
-                "title": "Widget review", "work": work, "topology": topology
-            }))
-            .unwrap()
-        };
-        let project =
-            crate::projects::create(st, &caller, &api::projects::ProjectNew { title: "Widget".into(), ..Default::default() }, "you")
-                .await
-                .unwrap();
-        let work = format!("project:{}", project.id);
-        let skills = json!([
-            {"name":"widget-project", "body":"Project skill.", "applies_to":[work.clone()]},
-            {"name":"widget-review", "body":"Topology skill.", "applies_to":[format!("topology:{}", first.id)]},
-            {"name":"unrelated-project", "body":"Unrelated skill.", "applies_to":["project:other"]}
-        ]);
-        st.store.set_setting(SKILLS, &skills.to_string()).await.unwrap();
-        let has_skill = |spec: &CreateSession, name: &str| {
-            serde_json::from_str::<Vec<Value>>(&spec.skills_json).unwrap().iter().any(|skill| skill["name"] == name)
-        };
-        let plain_row = st.store.session("session").await.unwrap().unwrap();
-        let spec = session_spec(st, &plain_row, Vec::new(), Some(&req(Some(&work), None))).await.unwrap();
-        assert!(has_skill(&spec, "widget-project"), "project membership does not require a contract");
-        assert!(!has_skill(&spec, "widget-review") && !has_skill(&spec, "unrelated-project"));
-        let change = api::project_contract::ContractSet {
-            expected_version: 0,
-            contract: api::project_contract::ContractContent { default_topology: Some(first.id.clone()), ..Default::default() },
-        };
-        crate::project_contract::set(st, &project.id, &change, &caller).await.unwrap();
-        let (tx, _old_rx) = crate::registry::HeadTx::new();
-        let _old = st.registry.attach(worker, now_ms(), tx, Vec::new(), "worker").await;
-        let error = create(st, req(Some(&work), None)).await.unwrap_err();
-        assert!(error.to_string().contains("before starting a topology session"));
-        let plain = create(st, req(Some(&work), Some(""))).await.unwrap();
-        assert!(st.store.created_spec(&plain.id).await.unwrap().unwrap().topology_json.is_none());
-        assert!(plain.topology_models.is_empty(), "legacy starts have no role overrides");
-        let plain_row = st.store.session(&plain.id).await.unwrap().unwrap();
-        assert!(topology_roles(st, &plain_row).await.unwrap().is_empty());
-        let catalog = worker_subagent_connections(st, worker, realm, false).await.unwrap();
-        assert_eq!(catalog.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["api"]);
-
-        let mut start: api::CreateSession = req(None, Some(&first.id));
-        start.subagent_connection_id = Some("cc".into());
-        start.subagent_model = Some("m".into());
-        assert!(create(st, start.clone()).await.unwrap_err().to_string().contains(CLAUDE_CODE_SUBAGENTS));
-        start.subagent_connection_id = Some("api".into());
-        start.subagent_effort = Some("low".into());
-        start.topology_models.insert("reviewer".into(), api::SubagentModelChoice { model: "role-model".into(), ..Default::default() });
-
-        let (tx, _capable_rx) = crate::registry::HeadTx::new();
-        let _capable = st.registry.attach(worker, now_ms(), tx, vec![c6_proto::TOPOLOGY_CAPABILITY.into()], "worker").await;
-        assert!(create(st, start.clone()).await.unwrap_err().to_string().contains("before choosing topology role models"));
-        let (tx, _models_rx) = crate::registry::HeadTx::new();
-        let _models = st
-            .registry
-            .attach(
-                worker,
-                now_ms(),
-                tx,
-                vec![c6_proto::TOPOLOGY_CAPABILITY.into(), api::topology::ROLE_MODELS_CAPABILITY.into()],
-                "worker",
-            )
-            .await;
-        let with_models = create(st, start).await.unwrap();
-        assert_eq!(with_models.subagent_effort, "low");
-        assert_eq!(with_models.topology_models["reviewer"].model, "role-model");
-        let initial = st.store.created_spec(&with_models.id).await.unwrap().unwrap();
-        assert_eq!(subagent_catalog(&initial.subagent_connections_json).unwrap().1, with_models.topology_models);
-        let update = api::SetSubagentModel { role: Some("reviewer".into()), model: "new-role-model".into(), ..Default::default() };
-        let updated = set_subagent_model(st, &with_models.id, &update).await.unwrap();
-        assert_eq!(updated.topology_models["reviewer"].model, "new-role-model");
-        let old = st.store.created_spec(&with_models.id).await.unwrap().unwrap();
-        assert_eq!(subagent_catalog(&old.subagent_connections_json).unwrap().1["reviewer"].model, "role-model");
-        let bad_role = api::SetSubagentModel { role: Some("lead".into()), ..update };
-        assert!(set_subagent_model(st, &with_models.id, &bad_role).await.unwrap_err().to_string().contains("not a Task role"));
-
-        sqlx::query("INSERT INTO connections (id, name, kind, base_url, created_at) VALUES ('sub', 'sub', 'openai_compat', '', 0)")
-            .execute(&st.store.pool)
-            .await
-            .unwrap();
-        st.store
-            .set_setting(
-                ROUTES,
-                &json!([{"name":"route", "enabled":true, "connection":"api", "model":"lead-model",
-            "subagent_connection":"sub", "subagent_model":"route-model", "subagent_effort":"low"}])
-                .to_string(),
-            )
-            .await
-            .unwrap();
-        let mut partial = req(None, Some(""));
-        partial.model.clear();
-        partial.subagent_effort = Some("high".into());
-        let effort_only = create(st, partial.clone()).await.unwrap();
-        assert_eq!(
-            (effort_only.subagent_connection_id.as_str(), effort_only.subagent_model.as_str(), effort_only.subagent_effort.as_str()),
-            ("sub", "route-model", "high")
-        );
-        partial.subagent_effort = None;
-        partial.subagent_model = Some("form-model".into());
-        let model_only = create(st, partial).await.unwrap();
-        assert_eq!(
-            (model_only.subagent_connection_id.as_str(), model_only.subagent_model.as_str(), model_only.subagent_effort.as_str()),
-            ("sub", "form-model", "low")
-        );
-
-        let default = create(st, req(Some(&work), None)).await.unwrap();
-        crate::projects::add_session(st, &project.id, &default.id, "you").await.unwrap();
-        assert!(default.topology_models.is_empty());
-        let default_row = st.store.session(&default.id).await.unwrap().unwrap();
-        assert_eq!(topology_roles(st, &default_row).await.unwrap(), ["reviewer"]);
-        let target = WorkerId::new();
-        let (tx, _move_rx) = crate::registry::HeadTx::new();
-        let _old_target = st.registry.attach(target, now_ms(), tx, vec![c6_proto::SESSION_MOVE_CAPABILITY.into()], "worker").await;
-        let error = crate::session_moves::start(st, &default.id, worker, target, 1, json!({})).await.unwrap_err();
-        assert!(error.to_string().contains("both workers must support topology sessions"));
-        edit = first.clone();
-        edit.playbook = "Edited playbook".into();
-        edit.roles[1].prompt = "Edited reviewer prompt".into();
-        edit.roles[1].capabilities.read_only = false;
-        edit.roles[1].capabilities.may_build = true;
-        let edited = crate::topologies::save(st, realm, Some(&first.id), &edit, &caller).await.unwrap();
-        assert_eq!(edited.revision, first.revision + 1);
-        let spec = st.store.created_spec(&default.id).await.unwrap().unwrap();
-        assert!(has_skill(&spec, "widget-project") && has_skill(&spec, "widget-review"));
-        assert!(!has_skill(&spec, "unrelated-project"));
-        assert_eq!(serde_json::from_str::<Topology>(spec.topology_json.as_deref().unwrap()).unwrap(), first);
-        assert_eq!(serde_json::from_str::<Role>(spec.topology_role_json.as_deref().unwrap()).unwrap().name, "lead");
-        let prompt = spec.topology_prompt.unwrap();
-        assert!(prompt.contains("Check all widget labels.") && prompt.contains("reviewer"));
-        let projected: Value = serde_json::from_str(spec.project_contract_json.as_deref().unwrap()).unwrap();
-        assert_eq!(projected["version"], 1);
-        assert!(projected["content"].get("default_topology").is_none());
-        edit.playbook = "A different playbook".into();
-        let explicit = crate::topologies::save(st, realm, None, &edit, &caller).await.unwrap();
-        let selected = create(st, req(Some(&work), Some(&explicit.id))).await.unwrap();
-        let spec = st.store.created_spec(&selected.id).await.unwrap().unwrap();
-        assert!(has_skill(&spec, "widget-project") && !has_skill(&spec, "widget-review"));
-        assert_eq!(serde_json::from_str::<Topology>(spec.topology_json.as_deref().unwrap()).unwrap(), explicit);
-        let change = api::project_contract::ContractSet {
-            expected_version: 1,
-            contract: api::project_contract::ContractContent { default_topology: Some(explicit.id.clone()), ..Default::default() },
-        };
-        crate::project_contract::set(st, &project.id, &change, &caller).await.unwrap();
-        let row = st.store.session(&default.id).await.unwrap().unwrap();
-        let refresh = refresh_spec(st, &row).await.unwrap().unwrap();
-        let Some(session_command::Kind::RefreshSpec(refresh)) = refresh.kind else { panic!("expected refresh spec") };
-        assert!(has_skill(&refresh, "widget-project"));
-        assert!(has_skill(&refresh, "widget-review"), "refresh uses journaled topology, not the new project default");
-        let mut refreshed = CreateSession::default();
-        refresh_topology(st, &row, &mut refreshed).await.unwrap();
-        assert_eq!(serde_json::from_str::<Topology>(refreshed.topology_json.as_deref().unwrap()).unwrap(), edited);
-        assert!(refreshed.topology_prompt.as_deref().unwrap().contains("Edited playbook"));
-        let mut child = row;
-        child.id = "review-child".into();
-        child.parent_id = Some(default.id.clone());
-        child.root_id = Some(default.id.clone());
-        child.parent_call_id = Some("task-call".into());
-        st.store.create_session(&child, &[], false).await.unwrap();
-        let mut events = [SessionEvent {
-            seq: 1,
-            ts_ms: 1,
-            kind: Some(session_event::Kind::Started(c6_proto::SessionStarted { topology_role: "reviewer".into(), ..Default::default() })),
-        }];
-        let mut restored = CreateSession::default();
-        restore_topology(st, &child, &events, &mut restored).await.unwrap();
-        assert_eq!(serde_json::from_str::<Topology>(restored.topology_json.as_deref().unwrap()).unwrap(), first);
-        let role: Role = serde_json::from_str(restored.topology_role_json.as_deref().unwrap()).unwrap();
-        assert!(role.capabilities.read_only && !role.capabilities.may_build);
-        assert!(restored.topology_prompt.unwrap().contains("Check the labels."));
-        crate::store::tests::insert_events(&st.store, &child.id, &events).await;
-        let mut refreshed_child = CreateSession::default();
-        refresh_topology(st, &child, &mut refreshed_child).await.unwrap();
-        assert_eq!(serde_json::from_str::<Topology>(refreshed_child.topology_json.as_deref().unwrap()).unwrap(), edited);
-        let role: Role = serde_json::from_str(refreshed_child.topology_role_json.as_deref().unwrap()).unwrap();
-        assert!(role.capabilities.may_build && !role.capabilities.read_only);
-        let prompt = refreshed_child.topology_prompt.as_deref().unwrap();
-        assert!(prompt.contains("Edited reviewer prompt") && prompt.contains("Edited playbook"));
-        // Pin the acknowledged revision 1, not revision 2 which has only
-        // been offered above. Local roles inherit it at their own boundary.
-        assert!(!topology_pin(st, &default.id).await.unwrap());
-        assert!(set_topology_pin(st, &default.id, true).await.unwrap());
-        assert!(topology_pin(st, &child.id).await.unwrap());
-        let mut pinned = CreateSession::default();
-        refresh_topology(st, &st.store.session(&default.id).await.unwrap().unwrap(), &mut pinned).await.unwrap();
-        assert_eq!(journal_topology(&pinned).unwrap(), first);
-        let mut pinned_child = CreateSession::default();
-        refresh_topology(st, &child, &mut pinned_child).await.unwrap();
-        assert_eq!(journal_topology(&pinned_child).unwrap(), first);
-        assert!(serde_json::from_str::<Role>(pinned_child.topology_role_json.as_deref().unwrap()).unwrap().capabilities.read_only);
-        assert!(!set_topology_pin(st, &child.id, false).await.unwrap());
-        refresh_topology(st, &child, &mut pinned_child).await.unwrap();
-        assert_eq!(journal_topology(&pinned_child).unwrap(), edited);
-        assert!(!set_topology_pin(st, &default.id, false).await.unwrap());
-        refresh_topology(st, &st.store.session(&default.id).await.unwrap().unwrap(), &mut pinned).await.unwrap();
-        assert_eq!(journal_topology(&pinned).unwrap(), edited);
-        let mut newest = edited.clone();
-        newest.playbook = "Saved but not applied".into();
-        let newest = crate::topologies::save(st, realm, Some(&first.id), &newest, &caller).await.unwrap();
-        assert!(newest.revision > edited.revision);
-        let acknowledged = [
-            events[0].clone(),
-            SessionEvent {
-                seq: 2,
-                ts_ms: 2,
-                kind: Some(session_event::Kind::SpecRefreshed(c6_proto::SpecRefreshed {
-                    spec: Some(refreshed_child.derived()),
-                    ..Default::default()
-                })),
-            },
-        ];
-        let mut restored = CreateSession::default();
-        restore_topology(st, &child, &acknowledged, &mut restored).await.unwrap();
-        assert_eq!(restored.topology_assignment(), refreshed_child.topology_assignment());
-        crate::store::tests::insert_events(&st.store, &child.id, &acknowledged[1..]).await;
-        assert!(set_topology_pin(st, &child.id, true).await.unwrap());
-        let mut pinned_after_ack = CreateSession::default();
-        refresh_topology(st, &child, &mut pinned_after_ack).await.unwrap();
-        assert_eq!(journal_topology(&pinned_after_ack).unwrap(), edited, "pin freezes the acknowledgement, not the newer saved revision");
-        assert!(!set_topology_pin(st, &child.id, false).await.unwrap());
-        let mut removed = newest;
-        removed.roles.retain(|role| role.name != "reviewer");
-        crate::topologies::save(st, realm, Some(&first.id), &removed, &caller).await.unwrap();
-        let mut refresh_after_removal = CreateSession::default();
-        refresh_topology(st, &child, &mut refresh_after_removal).await.unwrap();
-        assert!(refresh_after_removal.topology_json.is_none(), "a removed role must not receive a replacement policy");
-        restored.apply_derived(&refresh_after_removal);
-        assert_eq!(restored.topology_assignment(), refreshed_child.topology_assignment());
-        assert!(session_requires_topology(st, &child.id).await.unwrap());
-        assert!(restore_topology(st, &child, &[], &mut CreateSession::default()).await.is_err());
-        if let Some(session_event::Kind::Started(started)) = &mut events[0].kind {
-            started.topology_role.clear();
-        }
-        assert!(restore_topology(st, &child, &events, &mut CreateSession::default()).await.is_err());
     }
 
     #[tokio::test]

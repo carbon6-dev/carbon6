@@ -54,33 +54,19 @@ async fn realms_have_their_own_knowledge() {
     let lab_brief = c6_head::memex::brief(st, "lab", &["ci:buildkite".to_owned()], "fix CI").await;
     assert!(lab_brief.contains("Lab CI runs on Buildkite"), "{lab_brief}");
     assert!(!c6_head::memex::brief(st, "home", &["ci:buildkite".to_owned()], "fix CI").await.contains("Buildkite"));
-    // The explorer reads lab's knowledge: counts, lists, a thing and its facts.
+    // The explorer reads lab's knowledge: counts and lists.
     let sum: c6_api::RealmSummary = http.get(format!("{api}/realms/lab/summary")).send().await.unwrap().json().await.unwrap();
     assert!(sum.knowledge, "{sum:?}");
     assert!(sum.entries.iter().any(|e| e.section == "items:note" && e.count >= 1), "{:?}", sum.entries);
-    assert!(sum.entries.iter().any(|e| e.section.starts_with("facts:") && e.count >= 1), "{:?}", sum.entries);
-    let things: Vec<c6_api::ExRef> = http.get(format!("{api}/realms/lab/list?section=things:")).send().await.unwrap().json().await.unwrap();
-    assert!(!things.is_empty());
-    let t: c6_api::ExObject =
-        http.get(format!("{api}/realms/lab/object?kind=thing&id=ci:buildkite")).send().await.unwrap().json().await.unwrap();
-    let facts = t.connected.iter().find(|g| g.label == "Facts about it").expect("facts");
-    assert_eq!(facts.items[0].title, "Lab CI runs on Buildkite");
     let notes: Vec<c6_api::ExRef> =
         http.get(format!("{api}/realms/lab/list?section=items:note")).send().await.unwrap().json().await.unwrap();
     let item: c6_api::ExObject =
         http.get(format!("{api}/realms/lab/object?kind=item&id={}", notes[0].id)).send().await.unwrap().json().await.unwrap();
     assert!(item.body.contains("eu-west"), "{item:?}");
-    // Search reaches the knowledge: items and the facts.
+    // Search reaches the knowledge: items.
     let found: Vec<c6_api::ExGroup> = http.get(format!("{api}/realms/lab/search?q=staging")).send().await.unwrap().json().await.unwrap();
     let k = found.iter().find(|g| g.label == "Knowledge").expect("knowledge hits");
     assert!(k.items.iter().any(|i| i.sub.contains("eu-west")), "{k:?}");
-    let found: Vec<c6_api::ExGroup> = http.get(format!("{api}/realms/lab/search?q=Buildkite")).send().await.unwrap().json().await.unwrap();
-    assert!(found.iter().any(|g| g.label == "Facts"), "{found:?}");
-    // And a thing's two-hop neighborhood: its fact, and what that fact is about.
-    let n: serde_json::Value =
-        http.get(format!("{api}/realms/lab/neighborhood?kind=thing&id=ci:buildkite")).send().await.unwrap().json().await.unwrap();
-    assert!(n["nodes"].as_array().unwrap().iter().any(|x| x["ref"]["kind"] == "fact"), "{n}");
-
     // Home's mail and photos link out to their own pages.
     let home: c6_api::RealmSummary = http.get(format!("{api}/realms/home/summary")).send().await.unwrap().json().await.unwrap();
     assert!(home.knowledge);

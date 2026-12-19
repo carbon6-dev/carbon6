@@ -46,6 +46,12 @@ while read -r line; do
   printf '%s\n' '{"type":"system","subtype":"init"}'
   echo_of "$line"
   case "$line" in
+    *LOADSKILL*)
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_skill","name":"mcp__carbon6__load_skill","input":{"name":"fixture"}}],"stop_reason":"tool_use"},"parent_tool_use_id":null}'
+      post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"load_skill","arguments":{"name":"fixture"}}}' > skill.json
+      content=$(sed -n 's/.*"content":\(\[.*\]\).*/\1/p' skill.json)
+      printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_skill","content":%s}]},"parent_tool_use_id":null}\n' "${content:-[]}"
+      say "Loaded."; done_ok;;
     *BGSTART*)
       printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"bg1","description":"Build","task_type":"local_bash"}'
       say "Started."; done_ok;;
@@ -126,7 +132,8 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
             "TaskPropose",
             "TaskWithdraw",
             "wait_for",
-            "Updates"
+            "Updates",
+            "load_skill"
         ])
     );
     let available: Vec<&str> = setting["available"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -143,6 +150,16 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
         assert!(r.status().is_success(), "{}", r.status());
     };
     choose(json!({"tools": ["doc", "publish_file", "remember", "Forget"], "core": ["doc", "remember"]})).await;
+    http.put(format!("{api}/settings/skills"))
+        .json(&json!([
+            {"name":"fixture","description":"Selected instructions","body":"BODY-ON-DEMAND","applies_to":["model:opus"]},
+            {"name":"other","description":"OTHER-MODEL","body":"Unused","applies_to":["model:other"]}
+        ]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     // A note for the memory guidance to carry.
     let r = http.post(format!("{api}/memories")).json(&json!({"text": "The build runs on thalassa."})).send().await.unwrap();
     assert!(r.status().is_success(), "{}", r.status());
@@ -191,6 +208,7 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     };
     assert_eq!(offered(), up_front(&["doc", "Remember"]), "only those chosen (no connection for subagents here), two up front");
     let system = file("system.txt");
+    assert!(!system.contains("Selected instructions"), "no index without a loader");
     assert!(system.starts_with(c6_agent::CLAUDE_CODE_NOTE), "{system}");
     assert!(
         system.contains("# Memory") && system.contains("The build runs on thalassa."),
@@ -230,12 +248,26 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
 
     // Automatic: every carbon6 tool the session has.
     choose(json!({"automatic": true, "tools": []})).await;
-    send("auto").await;
+    send("LOADSKILL").await;
     turns_ended(7).await;
     assert_eq!(spawns(), 3);
     let names: Vec<String> = offered().into_iter().map(|(n, _)| n).collect();
     assert!(names.len() > 4 && names.contains(&"TaskPropose".to_owned()) && names.contains(&"Work".to_owned()), "{names:?}");
     assert!(offered().iter().any(|(n, up)| n == "TaskPropose" && *up), "the defaults up front");
+    for name in ["load_skill", "Carbon6"] {
+        assert!(offered().iter().any(|(n, up)| n == name && *up), "{names:?}");
+    }
+    let system = file("system.txt");
+    assert!(system.contains("mcp__carbon6__load_skill") && system.contains("- fixture: Selected instructions"));
+    assert!(!system.contains("OTHER-MODEL") && !system.contains("BODY-ON-DEMAND"));
+    let loaded: Value = serde_json::from_str(&file("skill.json")).unwrap();
+    assert_eq!(loaded["result"]["isError"], false, "{loaded}");
+    let text = loaded["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("# Skill: fixture (version ") && text.ends_with(")\n\nBODY-ON-DEMAND"), "{text}");
+    assert!(events().await.iter().any(|e| matches!(
+        &e.kind, EventKind::ToolResult { call_id, tool, output, is_error: false, .. }
+            if call_id == "toolu_skill" && tool == "mcp__carbon6__load_skill" && output == text
+    )));
     assert_eq!(restarts().await, 2);
 
     // The escape hatch: all of Claude Code's own tools, as without carbon6.
@@ -253,117 +285,10 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     assert_eq!(settings["effortLevel"], "high");
     assert_eq!(settings["disableAllHooks"], false);
     let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-    assert_eq!(pre.len(), 2, "role checks and advisory polling stay independent in native-all mode");
+    assert_eq!(pre.len(), 1, "advisory polling stays enabled in native-all mode");
     assert_eq!(pre[0]["matcher"], "Bash");
-    assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().contains(" claude-role "));
-    assert_eq!(pre[1]["matcher"], "Bash");
-    assert!(pre[1]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
+    assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
     assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
-    // Start from a real template, then attach a contract while idle. This is
-    // not a capability runner: only template identity can exempt its commands.
-    let template_dir = tempfile::tempdir().unwrap();
-    let r = http
-        .put(format!("{api}/settings/templates"))
-        .json(&json!([{
-            "name":"tool-observer", "workers":[worker.name()], "cwd":template_dir.path(),
-            "connection":cc["id"], "model":"opus", "agents":true, "prompt":"{{input}}"
-        }]))
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_success());
-    let launched = c6_head::templates::run(&head.state, "tool-observer", "Template ready", &[], "home").await.unwrap();
-    assert!(launched.errors.is_empty());
-    let ordinary = &launched.sessions[0];
-    let template_turns = async |count: usize| {
-        eventually("the ordinary template turn", async || {
-            let events: Vec<Event> = http.get(format!("{api}/sessions/{}/events", ordinary.id)).send().await.ok()?.json().await.ok()?;
-            (events.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count() >= count).then_some(())
-        })
-        .await;
-    };
-    template_turns(1).await;
-    assert!(ordinary.labels.iter().any(|label| label == "template:tool-observer"));
-    let r = http.post(format!("{api}/projects")).json(&json!({"title":"Hook fixture", "plan":false})).send().await.unwrap();
-    assert!(r.status().is_success());
-    let project: Value = r.json().await.unwrap();
-    let pid = project["id"].as_str().unwrap();
-    let browser = reqwest::Client::builder()
-        .default_headers(
-            [(reqwest::header::HeaderName::from_static("x-c6-realm"), reqwest::header::HeaderValue::from_static("home"))]
-                .into_iter()
-                .collect(),
-        )
-        .build()
-        .unwrap();
-    let capability = |name: &str, template: &str, pattern: &str| {
-        json!({"value":{
-            "name":name, "description":"Synthetic command observer",
-            "location":{"kind":"template", "name":template}, "command_patterns":[pattern],
-        "inputs":{"type":"object", "properties":{}}, "result_schema":{"type":"object", "properties":{}}
-        }})
-    };
-    let r = browser
-        .put(format!("{api}/projects/{pid}/contract"))
-        .json(&json!({
-            "expected_version":0, "contract":{"capabilities":[
-                capability("own observer", "tool-observer", "fixture-own-command"),
-                capability("other observer", "different-template", "fixture-other-command")
-            ]}
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let r = http.post(format!("{api}/projects/{pid}/sessions")).json(&json!({"session":ordinary.id})).send().await.unwrap();
-    assert!(r.status().is_success());
-    let r =
-        http.post(format!("{api}/sessions/{}/messages", ordinary.id)).json(&json!({"text":"Check template hooks"})).send().await.unwrap();
-    assert!(r.status().is_success());
-    template_turns(2).await;
-    let args = std::fs::read_to_string(template_dir.path().join("spawns.txt")).unwrap();
-    let settings = args.lines().last().unwrap().split_once("--settings ").unwrap().1;
-    let settings = serde_json::Deserializer::from_str(settings).into_iter::<Value>().next().unwrap().unwrap();
-    assert!(settings["hooks"]["PreToolUse"].as_array().unwrap().iter().all(|group| {
-        group["hooks"].as_array().unwrap().iter().all(|hook| !hook["command"].as_str().unwrap_or_default().contains(" claude-capability "))
-    }));
-    let command = settings["hooks"]["PostToolUseFailure"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|group| group["hooks"].as_array().unwrap())
-        .filter_map(|hook| hook["command"].as_str())
-        .find(|command| command.contains(" claude-capability "))
-        .expect("unrelated capability keeps its failure-advice hook");
-    // Decode configure's single-quoted JSON argument, then exercise the same
-    // handler the command hook dispatches to (the test executable is not c6w).
-    let policy = command.split_once(" claude-capability '").unwrap().1.strip_suffix('\'').unwrap().replace("'\\''", "'");
-    let policy: c6_worker::claude_capability::Policy = serde_json::from_str(&policy).unwrap();
-    assert_eq!(policy.capabilities.len(), 1);
-    assert_eq!(policy.capabilities[0].name, "other observer");
-    let hook_state = template_dir.path().join("hook-state.json");
-    let hook = |event: &str, command: &str| {
-        c6_worker::claude_capability::handle(
-            &policy,
-            &hook_state,
-            &json!({
-                "hook_event_name":event, "session_id":ordinary.id, "tool_name":"Bash", "tool_input":{"command":command},
-                "error":"Exit code 3\nSynthetic failure", "is_interrupt":false
-            })
-            .to_string(),
-        )
-        .unwrap()
-    };
-    for event in ["PreToolUse", "PostToolUse"] {
-        assert!(hook(event, "fixture-other-command").is_none(), "no verdict before execution or advice on success");
-    }
-    assert!(hook("PostToolUseFailure", "fixture-own-command").is_none(), "template's own failure stays exempt");
-    let advice = hook("PostToolUseFailure", "fixture-other-command").expect("unrelated capability still offers advice");
-    assert!(advice["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("other observer"));
-    for field in ["permissionDecision", "permissionDecisionReason", "decision", "continue"] {
-        assert!(advice.get(field).is_none() && advice["hookSpecificOutput"].get(field).is_none(), "advice must never carry {field}");
-    }
-    assert!(hook("PostToolUseFailure", "fixture-other-command").is_none(), "second failure in the same turn is silent");
     worker.stop();
     head.shutdown().await.unwrap();
 }

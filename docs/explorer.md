@@ -54,7 +54,7 @@ Each entry shows a count, and a dot when something changed in the last day.
 | Overview | (the realm's dashboard, 5) | summary endpoint |
 | Data | each collection (record count); each series (points, last value) | collections, series |
 | Knowledge | things by kind (people, organizations, systems, topics); facts by status; items by kind (email, document, note, session…); trails | memex graph, knowledge.list, memex.months |
-| Work | sessions (running / waiting / done), decisions (open / answered), triggers (with failing ones flagged), workflow runs | sessions, decisions, triggers |
+| Work | sessions (running / waiting / done), decisions (open / answered), triggers (with failing ones flagged) | sessions, decisions, triggers |
 | Config | views, templates, skills, agents, commands, hooks, MCP servers, policies, budgets, prompts overridden, memory notes, secrets (names only) | settings lists (`?realm=`), with "inherited from root" shown separately |
 | Flow | grants in, grants out, commons (published by this realm, read from it), the app and its version | grants, apps |
 | Infrastructure | workers and connections that serve this realm | workers, connections |

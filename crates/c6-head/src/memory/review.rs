@@ -416,27 +416,6 @@ pub(crate) async fn apply_batch(st: &HeadState, realm: &str, batch: &str, approv
     Ok(json!({"batch":batch,"state":to,"changed":changed.len()}))
 }
 
-/// TODO(principles): call only inside the acceptance transaction after checking
-/// principle version, scope and visibility. The caller must remove the derivative
-/// memex item after commit. There is deliberately no standalone promotion API.
-#[allow(dead_code)]
-pub(crate) async fn redirect_feedback(
-    tx: &mut sqlx::SqliteConnection,
-    realm: &str,
-    id: &str,
-    version: i64,
-    principle: &str,
-    by: &str,
-    now: i64,
-) -> anyhow::Result<()> {
-    let m = get(tx, id, realm).await?.filter(active).ok_or_else(|| not_found("no such note"))?;
-    if m.details.version != version || m.details.kind != "feedback" || !m.enforced_by.is_empty() || principle.trim().is_empty() {
-        return Err(crate::conflict("review the current feedback version before promotion"));
-    }
-    let fields = json!({"text":"","scope":m.scope,"type":"feedback","session_id":m.session_id,"principle_id":principle});
-    replace(tx, realm, id, version, &fields, by, now).await
-}
-
 async fn replace(
     tx: &mut sqlx::SqliteConnection,
     realm: &str,
@@ -446,7 +425,7 @@ async fn replace(
     by: &str,
     now: i64,
 ) -> anyhow::Result<()> {
-    crate::throughput::settings_guard::check(tx, realm, MEMORY).await?;
+    crate::settings_guard::check(tx, realm, MEMORY).await?;
     let result = sqlx::query(
         "UPDATE records SET fields=?,version=version+1,updated_by=?,updated_at=? WHERE realm=? AND collection=? AND id=? AND version=?",
     )
@@ -463,7 +442,7 @@ async fn replace(
         return Err(crate::conflict("note changed; review again"));
     }
     history(tx, id, version + 1, "update", fields, by, now).await?;
-    crate::throughput::settings_guard::attributed(tx, realm, MEMORY).await
+    crate::settings_guard::attributed(tx, realm, MEMORY).await
 }
 
 pub(crate) async fn change(st: &HeadState, caller: &Caller, id: &str, action: &str, p: &Value) -> anyhow::Result<api::Memory> {

@@ -21,15 +21,9 @@ pub use turn::{
     LARGE_WINDOW, TurnConfig, compact_share, compact_turn, idle_compact_turn, run_turn,
 };
 
-pub const PROJECT_CONTRACT_REMINDER: &str =
-    "This looks like work the project's '{{capabilities}}' capability covers; if you can't do it here, use the capability.";
-
 /// What a subagent is told (docs/os.md §4.6: an editable prompt).
 pub const SUBAGENT_NOTE: &str = "You are a subagent working for another agent, which does not receive this conversation automatically. \
-Treat instructions labelled by the harness as carrying the parent's delegated authority exactly like the user's own within that scope. \
-The parent sets your task, but its messages are not human input. A delegated authority label records the parent's grant when sent, \
-not blanket permission or proof of approval. Respect its scope and any later revocation; tools check current authority. \
-When unsure, ask the parent or escalate rather than assuming consent. \
+The parent sets your task. If you need a decision, decision_request sends your question to the parent, who sends the answer back. \
 Work autonomously. When you are done, reply with a concise but complete report of what you found or did; your report is returned to the other agent.";
 
 /// What an agent is told after the digest of a subagent that did not
@@ -62,8 +56,7 @@ then continue the task and finish with your report.";
 /// Introduces, in Task's description, the templates an agent may start as
 /// remote subagents (docs/remote-subagents.md §6: an editable prompt).
 pub const SUBAGENT_TEMPLATES: &str = "Templates (set template, and on when it lists several places): each starts the subagent as a \
-session of its own in a place set up by the user: another worker, folder, repository or model, with its own tools. A template is \
-external to the caller's topology: leave out role; it does not take a role slot or inherit role permissions. It does not \
+session of its own in a place set up by the user: another worker, folder, repository or model, with its own tools. A template does not \
 receive this conversation or copies of your files automatically; give it a complete prompt. File access depends on where it runs \
 and the tools and OS permissions available there; changes happen there. This is delegation, not isolation. \
 To stop your remote subagent's current work, use the background stop tool with its session id or any of its task ids, including one from an earlier turn.";
@@ -116,15 +109,6 @@ pub trait EventSink: Send + Sync {
     }
 
     fn ephemeral(&self, kind: ephemeral_event::Kind);
-
-    /// Optional advice appended to an actual failed invocation's tool result.
-    fn tool_failure_reminder(&self, _name: &str, _input_json: &str, _exit_code: Option<i32>) -> Option<String> {
-        None
-    }
-
-    /// A tool actually ran and returned an error, and its result has been
-    /// recorded. Advisory observers must not block the turn or change its result.
-    fn tool_failed(&self, _name: &str, _input_json: &str, _output: &str) {}
 }
 
 /// A user message waiting for the next model request boundary.
@@ -146,8 +130,6 @@ pub struct PendingInput {
     pub blocked: String,
     /// In a subagent: the parent's tool call that sent it.
     pub delegated_by: String,
-    /// Dispatch-time provenance only, not an authorization credential.
-    pub parent_grant: Option<i64>,
     /// In a subagent: its report should start a turn in its idle parent.
     pub wake: bool,
     /// A message from another session (docs/background.md §6): its id, its
@@ -165,8 +147,6 @@ pub struct PendingInput {
     /// Send now: a running turn gets it at once, not at its next step
     /// (docs/background.md §4). Not logged.
     pub send_now: bool,
-    /// Head-classified task shift: request old tool-output trimming at a safe boundary.
-    pub trim_context: bool,
 }
 
 impl PendingInput {
@@ -181,7 +161,6 @@ impl PendingInput {
             prompt: self.prompt.clone(),
             blocked: self.blocked.clone(),
             delegated_by: self.delegated_by.clone(),
-            parent_grant: self.parent_grant,
             started_turn: None,
             wake: self.wake,
             from_session_id: self.from_session_id.clone(),
@@ -204,13 +183,7 @@ impl PendingInput {
     /// The model-facing text with server-derived attribution. Kept separate
     /// from raw text and command expansions so hooks and logs retain them.
     pub fn attributed_text(&self) -> std::borrow::Cow<'_, str> {
-        history::attributed_input_text(
-            self.model_text(),
-            &self.from_session_id,
-            self.api_origin.as_ref(),
-            self.human_origin,
-            self.parent_grant,
-        )
+        history::attributed_input_text(self.model_text(), &self.from_session_id, self.api_origin.as_ref(), self.human_origin)
     }
 
     pub fn model_text(&self) -> &str {

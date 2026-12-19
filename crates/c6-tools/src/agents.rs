@@ -131,18 +131,16 @@ pub struct ModelChoice {
     /// A model id, or `<connection>/<model>`.
     pub model: String,
     pub effort: String,
-    /// An optional role in the parent session's topology, not a routing choice.
-    pub role: String,
 }
 
 impl ModelChoice {
     pub fn from_input(input: &Value) -> Self {
         let s = |k: &str| input[k].as_str().unwrap_or_default().trim().to_owned();
-        Self { connection: s("connection"), model: s("model"), effort: s("effort"), role: s("role") }
+        Self { connection: s("connection"), model: s("model"), effort: s("effort") }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.connection.is_empty() && self.model.is_empty() && self.effort.is_empty() && self.role.is_empty()
+        self.connection.is_empty() && self.model.is_empty() && self.effort.is_empty()
     }
 }
 
@@ -257,7 +255,6 @@ impl Tool for Task {
             "model": {"type": "string", "description": "The model to run it on, when the user asks for one (a model id, or connection/model); omit for the default"},
             "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Its reasoning effort, when the user asks for one; omit for the default"}
         });
-        properties["role"] = json!({"type": "string", "description": "Role from the current topology for this one subagent. The role count is a planning default, not a cap; use separate Task calls within the existing subagent limits. Not for template or named-agent Tasks."});
         if self.background {
             properties["run_in_background"] = json!({"type": "boolean", "description": format!("Start it in the background and continue; its report arrives as a notice when it finishes (stop it with {})", self.kill_tool)});
             properties["group"] =
@@ -331,9 +328,6 @@ impl Tool for Task {
             Err(e) => return ToolOutput::err(e),
         };
         let template = input["template"].as_str().map(str::trim).filter(|t| !t.is_empty());
-        if template.is_some() && input.get("role").is_some() {
-            return ToolOutput::err("choose either template or a topology role, not both");
-        }
         let agent = match input["subagent_type"].as_str().filter(|t| !t.is_empty() && *t != "general-purpose") {
             None => None,
             Some(t) => match self.agents.iter().find(|a| a.name == t) {
@@ -344,13 +338,7 @@ impl Tool for Task {
                 }
             },
         };
-        if input.get("role").is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
-            return ToolOutput::err("role must be a nonempty topology role name");
-        }
         let choice = ModelChoice::from_input(&input);
-        if agent.is_some() && !choice.role.is_empty() {
-            return ToolOutput::err("choose either a topology role or subagent_type, not both");
-        }
         if let Some(template) = template {
             if agent.is_some() || !choice.is_empty() {
                 return ToolOutput::err(
@@ -515,6 +503,7 @@ impl Tool for SendMessage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Skill {
     pub name: String,
+    pub version: i64,
     pub description: String,
     pub body: String,
     /// Where its supporting files live, if it came from disk.
@@ -569,7 +558,8 @@ impl Tool for SkillTool {
         let name = input["skill"].as_str().or(input["name"].as_str()).unwrap_or_default();
         match self.skills.iter().find(|s| s.name == name) {
             Some(s) => {
-                let mut out = format!("# Skill: {}\n\n{}", s.name, s.body);
+                let version = if s.version == 0 { String::new() } else { format!(" (version {})", s.version) };
+                let mut out = format!("# Skill: {}{version}\n\n{}", s.name, s.body);
                 if let Some(d) = &s.dir {
                     out.push_str(&format!("\n\n(This skill's files are in {d}.)"));
                 }
@@ -751,7 +741,8 @@ mod tests {
 
     #[test]
     fn skills_index() {
-        let skills = vec![Skill { name: "release".into(), description: "Cut a release".into(), body: "1. Bump.".into(), dir: None }];
+        let skills =
+            vec![Skill { name: "release".into(), version: 0, description: "Cut a release".into(), body: "1. Bump.".into(), dir: None }];
         assert!(Skill::index(&skills, "Skill").contains("- release: Cut a release"));
     }
 
@@ -807,10 +798,7 @@ mod tests {
         let fg = Task::claude().foreground_only().spec();
         assert!(fg.parameters["properties"].get("run_in_background").is_none());
         let choice = ModelChoice::from_input(&json!({"connection": " gpt ", "model": "gpt-6.1-sol", "effort": "high"}));
-        assert_eq!(
-            choice,
-            ModelChoice { connection: "gpt".into(), model: "gpt-6.1-sol".into(), effort: "high".into(), ..Default::default() }
-        );
+        assert_eq!(choice, ModelChoice { connection: "gpt".into(), model: "gpt-6.1-sol".into(), effort: "high".into() });
         assert!(ModelChoice::from_input(&json!({})).is_empty());
     }
 }

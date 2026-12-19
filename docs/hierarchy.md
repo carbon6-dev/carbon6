@@ -17,12 +17,10 @@ Reject cycles. This is a hierarchy of explicit links, not nested realms or a
 single global administrator.
 
 Build on realms, grants and deliberate commons publication in
-[docs/os.md](os.md), project contracts in [docs/projects.md](projects.md) and
-[docs/factory.md](factory.md), and topology revisions in
-[docs/topologies.md](topologies.md). A bridge is a proposed cross-head protocol,
+[docs/os.md](os.md) and projects in [docs/projects.md](projects.md).
+A bridge is a proposed cross-head protocol,
 not an existing realm grant. Today's single-person head remains the default;
-team identity and federated search are new work. Shared operational agents are
-the event-started processes in [docs/processes.md](processes.md).
+team identity and federated search are new work.
 
 ## 2. The bridge
 
@@ -67,8 +65,8 @@ The **never** row is not overridden by a sharing default.
 
 | Direction | Objects | Default and handling |
 |---|---|---|
-| Down | Policies: contracts, topologies, prompts, skills, templates, capabilities, project definitions and team decisions | Available to the bridged realm, pinned to upstream revisions; each policy is marked locked or overridable |
-| Down, on query | Team knowledge: memex, docs and decisions ledger | Federated search of authorized upstream data, with source links, provenance and explicit cache/retention limits; no bulk private-history replication |
+| Down | Policies: prompts, skills, templates, project definitions and team decisions | Available to the bridged realm, pinned to upstream revisions; each policy is marked locked or overridable |
+| Down, on query | Team knowledge: memex, docs and decisions | Federated search of authorized upstream data, with source links, provenance and explicit cache/retention limits; no bulk private-history replication |
 | Both | Shared projects, work items and assignments | Explicitly shared objects; upstream shared record is canonical, local changes are revision-guarded proposals or accepted operations |
 | Both | Shared docs and decks | Stable block ids and a common base; merge disjoint block edits, turn conflicting edits or deletes into cards |
 | Both | Decisions | Sync questions, discussion, rulings and outcomes; only an authorized actor on the owning head can bind an action |
@@ -77,11 +75,10 @@ The **never** row is not overridden by a sharing default.
 | Up, opt-in only | Transcripts and transcript excerpts | Off by default; separate selection, preview, redaction, purpose and retention for each permitted scope |
 | Never | Secrets, credentials, private realms or anything outside the bridged realm | No bridge export or remote enumeration; local keys are used locally, not copied upstream |
 
-Contracts can describe local capabilities without carrying secret values or
-private execution details. A team template is not permission to execute it.
+A team template is not permission to execute it.
 Project definitions are downstream policy; shared project progress is mutable
 shared data. Do not resolve that distinction by letting a progress edit overwrite
-a locked contract.
+a locked policy.
 
 Federated search sends only the query needed to authorized upstream realms and
 checks access at query and result-fetch time. Label upstream results and stale
@@ -120,7 +117,7 @@ revocations propagate as tombstones; replay cannot resurrect an object.
 
 - **Local sessions** use local workers and the person's own model connections
   and keys. Upstream policy arrives only in the bridged realm's configuration.
-- **Team processes** (docs/processes.md) use team workers, team connections,
+- **Team sessions** use team workers, team connections,
   service identities and team budgets. They judge shared submissions without
   requiring access to a person's whole head.
 - **Borrowed team capacity** is optional, through approved templates and remote
@@ -143,12 +140,12 @@ Each head is sovereign. **Locked** means upstream will not accept non-compliant
 work; it does not give upstream remote control over a personal machine. The
 local head shows mandatory policy and records acknowledged revisions, but its
 owner can disconnect or alter local software. Actual acceptance enforcement
-lives in team processes, repository protections and CI.
+lives in team sessions, repository protections and CI.
 
 An overridable policy carries its base revision and the local override; later
 upstream changes are compared, not silently substituted. Locked requirements
 are not relaxed by local overrides. A submission includes the actual policy
-and topology revisions observed during execution and its evidence. Missing or
+revisions observed during execution and its evidence. Missing or
 stale acknowledgements are unknown compliance, not proof of compliance.
 Configuration refresh follows [docs/session-specs.md](session-specs.md): derived
 policy refreshes at safe boundaries without rewriting session state. A signed
@@ -164,7 +161,7 @@ isolation and separation from privileged identities.
 
 1. **Observe locally.** A lesson or proposal includes a specific correction,
    contrast pair, evidence scope, observed policy revisions and expected effect,
-   using docs/topologies.md and [docs/watchers.md](watchers.md).
+   using [docs/watchers.md](watchers.md).
 2. **Promote deliberately.** A person previews a scrubbed proposal from the
    bridged realm. Remove transcripts, private identifiers, credentials and
    unrelated source material; keep enough evidence to test the claim. Sharing
@@ -173,8 +170,8 @@ isolation and separation from privileged identities.
    cross-member contrasts under comparable conditions. Track provenance to avoid
    counting copies of one lesson as independent observations. Measure processes,
    not people; aggregate small cohorts carefully and restrict raw evidence access.
-4. **Adopt through owners.** The responsible owner accepts a contract, topology,
-   prompt, capability or package revision. A popularity count or model proposal
+4. **Adopt through owners.** The responsible owner accepts a
+   prompt, skill or package revision. A popularity count or model proposal
    does not change policy. Preserve dissent, limitations and the prior revision.
 5. **Roll out down every bridge in scope.** Publish the revision, compatibility
    requirements and trial window. Record pending, acknowledged, overridden and
@@ -269,7 +266,7 @@ applied identical instructions.
    assignment operations, federated search, guarded block merge, conflict cards
    and decision authority checks. Test duplicate operations, delete/edit races,
    revoked membership, cache expiry and incompatible revisions.
-4. **Team processes and borrowing capacity.** Run docs/processes.md on team
+4. **Team sessions and borrowing capacity.** Run named agents on team
    workers with team identities and budgets. Extend remote templates/subagents
    across heads with scoped inputs, reports, cancellation and cost reservations;
    keep personal workers and keys local.

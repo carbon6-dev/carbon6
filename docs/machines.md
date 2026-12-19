@@ -260,7 +260,7 @@ Agent starts and continuations never wait on pressure, including below 5%
 free disk. A quiet session notice records high pressure once per observed
 episode, with “started anyway”; macOS uses CPU utilization and memory pressure,
 not load average, while Linux can use load per core. The resource guardian
-continues to warn and request cleanup (see factory §2.5).
+continues to warn and request cleanup.
 Kit jobs also proceed without a disk-percentage wait, so a foreground kit tool
 cannot hold the agent behind a soft pressure gate. Actual filesystem and
 journal errors still fail the operation. Thresholds and sampling interval are

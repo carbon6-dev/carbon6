@@ -1,6 +1,6 @@
 //! Decisions (docs/os.md §4.2): a tool call held for approval opens one,
 //! answered either in Decisions (the call runs) or in its session (the
-//! decision follows); a workflow's approve step is one; an agent asks with
+//! decision follows); an agent asks with
 //! decision_request without stopping and gets the answer as a message, also
 //! answerable from a notification's link; answers are checked; a deadline
 //! takes the default answer.

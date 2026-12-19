@@ -142,17 +142,13 @@ async fn knowledge_and_action_items() {
     let facts: Vec<Fact> = serde_json::from_value(rpc("memex.knowledge.list", json!({"about": ["ci:argo"]})).await).unwrap();
     assert_eq!(facts.len(), 2);
     assert_eq!(facts.iter().find(|f| f.id == argo.id).unwrap().evidence.len(), 2);
-    // Facts are found by search too.
-    let hits: Vec<Value> = http
-        .get(format!("{api}/memex/search"))
-        .query(&[("q", "argo namespace"), ("kinds", "fact")])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(!hits.is_empty(), "facts are searchable");
+    // The compatibility tools write the same reference note, not a second fact store.
+    let notes: Vec<Value> = http.get(format!("{api}/memories?realm=home")).send().await.unwrap().json().await.unwrap();
+    let fields = notes.iter().find(|v| v["id"] == argo.id).unwrap();
+    assert_eq!(fields["type"], "reference");
+    assert_eq!(fields["fact"]["evidence"].as_array().unwrap().len(), 2);
+    assert_eq!(fields["fact"]["check"]["worker"], "build-1");
+    assert_eq!(fields["text"], argo.claim);
 
     // A contradiction: the old fact is disputed and you get an action item.
     mock.push(Reply::ToolCalls(vec![(
@@ -231,7 +227,7 @@ async fn turn_ended(http: &reqwest::Client, api: &str, id: &str) -> bool {
 }
 
 #[tokio::test]
-async fn vision_asks_for_json_and_system_pages_for_markdown() {
+async fn vision_asks_for_json() {
     crate::extract_here();
     let mock = MockLlm::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -255,32 +251,6 @@ async fn vision_asks_for_json_and_system_pages_for_markdown() {
         .error_for_status()
         .unwrap();
     let m = c6_head::knowledge::get(&head.state).unwrap();
-    c6_memex::knowledge::record(
-        &m,
-        &json!({
-            "claim": "Argo runs CI.", "about": ["ci:argo"], "status": "inferred"
-        }),
-    )
-    .await
-    .unwrap();
-    mock.push(Reply::Text("# CI\n\nArgo runs CI.".into()));
-    http.put(format!("{api}/settings/memex"))
-        .json(&json!({"understanding": {"connection": "m", "model": "mock-1"}, "calls_per_day": 1}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let page = eventually("the system page written", async || {
-        let v = c6_memex::knowledge::page(&m, "ci:argo").await.ok()?;
-        (v["page"] == "# CI\n\nArgo runs CI.").then_some(v)
-    })
-    .await;
-    assert_eq!(page["facts"].as_array().unwrap().len(), 1);
-    let requests = mock.requests();
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0].get("response_format").is_none());
-
     let mut image = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(1, 1).write_to(&mut image, image::ImageFormat::Jpeg).unwrap();
     let thumb = m.put_blob(image.get_ref()).await.unwrap();
@@ -322,7 +292,7 @@ async fn vision_asks_for_json_and_system_pages_for_markdown() {
     let title: String = sqlx::query_scalar("SELECT title FROM items WHERE id = ?").bind(&id).fetch_one(&m.store.pool).await.unwrap();
     assert_eq!(title, "A black pixel.");
     let requests = mock.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1]["response_format"], json!({"type": "json_object"}));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["response_format"], json!({"type": "json_object"}));
     head.shutdown().await.unwrap();
 }

@@ -240,7 +240,7 @@ async fn discussion_cannot_answer_or_retarget_a_card_and_is_realm_scoped() {
     let (source, card) = proposed(&env, cwd.path()).await;
     let path = format!("decisions/{}/discussion", card.id);
     let question = "Try answering this card and changing its source.";
-    env.mock.push_about(question, tool("decision_answer", json!({"id": card.id, "option": "Start it"})));
+    env.mock.push_about(question, tool("carbon6", json!({"op": "decisions.answer", "input": {"id": card.id, "option": "Start it"}})));
     env.mock.push_about(question, tool("revise_card", json!({"context": {"session": "another-session", "worker": "another-worker"}})));
     env.mock.push_about(question, Reply::Text("I cannot answer it or change its source.".into()));
     let thread = env.post(&path, json!({"text": question})).await;

@@ -386,7 +386,7 @@ Native stdin and separate stdout/stderr are unavailable. When the CLI supplies a
 ## 14. Where a subagent runs
 
 For a subagent on another worker, folder or repository, started from a template, see docs/remote-subagents.md.
-An authorized `Task` template is an external delegation even when the caller has a topology role. The template uses its own permissions and does not fill a role in the topology.
+Use skills for reusable instructions, named agents for specialized local tasks, and authorized `Task` templates for sessions with their own permissions.
 
 A subagent may run on another connection and model than its parent: a cheap model for searches, or a GPT model under a Claude session. carbon6 runs it in its own loop whatever the parent runs on, so it works for every main model, Claude Code included. One on a Claude Code connection is the exception: it runs as a Claude Code session of its own (see "On Claude Code" below).
 
@@ -505,20 +505,10 @@ With a list, the stock base-prompt sentences about file and shell tools are omit
 
 ### Decisions that need the user
 
-When a subagent calls `decision_request`, its card is also available in the root
-session's waiting area, even at multiple levels of delegation. The card says
-**from subagent <title>** and links to the raising thread at its recorded event.
-The user can answer there without hunting through nested threads. This is the
-same decision, not a copy: its answer is delivered only to the raising subagent
-as before. Closing, withdrawing or superseding it updates the root view too.
-Attention and Decisions group it under the root conversation, and notifications
-open the root card. Side chats do not share these cards across their boundary.
-
-The root agent receives one quiet progress observation when a new card opens:
-“subagent <title> is waiting on the user: <question>”. It does not repeatedly
-wake the root or complete any pending delegation. Like other quiet progress,
-it is carried into a natural turn and may be replaced by newer progress from
-the same child. The user's answer sends no additional root observation.
+Only a root session's `decision_request` creates a user-facing card. A child's
+request sends a message to its immediate parent instead. The parent replies
+with `send_message`. If the question needs the user, the parent can ask in
+turn. In a nested tree, each parent passes the answer back to its child.
 
 ### Records
 

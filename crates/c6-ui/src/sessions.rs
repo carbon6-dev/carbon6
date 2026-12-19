@@ -16,31 +16,6 @@ use crate::workspace::{Go, How, Popover, View, below, use_column, use_workspace}
 /// may be monospace).
 const PLACEHOLDER: &str = "placeholder:font-sans placeholder:text-muted";
 
-#[component]
-fn RoleModelRow(name: String, choices: RwSignal<c6_api::topology::RoleModels>, catalog: Signal<Vec<String>>) -> impl IntoView {
-    let initial = choices.with_untracked(|map| map.get(&name).cloned()).unwrap_or_default();
-    let connection = RwSignal::new(initial.connection_id);
-    let model = RwSignal::new(initial.model);
-    let effort = RwSignal::new(initial.effort);
-    let role = name.clone();
-    Effect::new(move || {
-        let choice = c6_api::SubagentModelChoice { connection_id: connection.get(), model: model.get(), effort: effort.get() };
-        choices.update(|map| {
-            if choice.is_empty() {
-                map.remove(&role);
-            } else {
-                map.insert(role.clone(), choice);
-            }
-        });
-    });
-    view! {
-        <div data-subagent-role=name.clone() class="min-w-0 space-y-1">
-            <div class="font-medium">{name.clone()}</div>
-            <crate::session::SubagentModelPicker connection model effort catalog default_label="Same as Subagents" />
-        </div>
-    }
-}
-
 /// A choice among a few, as a chip to tap: filled when chosen.
 fn chip(on: bool) -> &'static str {
     if on {
@@ -460,8 +435,7 @@ fn SortChips(choices: ListChoices, #[prop(optional)] done: Option<Callback<()>>)
 
 /// Session properties and the keys of your labels, shared by both group pickers.
 fn label_keys(sessions: &[Session]) -> Vec<String> {
-    let mut keys: Vec<String> =
-        ["repo", "host", "model", "work", "project", "topology", "template", "connection", "realm"].map(str::to_owned).to_vec();
+    let mut keys: Vec<String> = ["repo", "host", "model", "work", "project", "template", "connection", "realm"].map(str::to_owned).to_vec();
     for s in sessions {
         for key in s.grouping.keys() {
             if !keys.contains(key) {
@@ -767,17 +741,12 @@ fn grouped(
                                 // Independent checks run together: one slow lookup must not delay the form by the sum of all of them.
                                 let check_work = !seed.work.is_empty() && !seed.work.starts_with("project:");
                                 let check_folder = seed.ssh.is_none() && !seed.cwd.is_empty();
-                                let (topologies, works, projects, models, folder) = futures::join!(
-                                    async { if seed.topology.is_empty() { None } else { Some(api::topologies(&seed.realm).await) } },
+                                let (works, projects, models, folder) = futures::join!(
                                     async { if check_work { Some(api::work_list(false).await) } else { None } },
                                     async { if seed.work.is_empty() && path_value(&path, "project").is_none() { None } else { Some(api::projects_list(false).await) } },
                                     async { if seed.model.is_empty() { None } else { Some(api::models(seed.connection_id.clone()).await) } },
                                     async { if check_folder { Some(api::fs_list(seed.worker_id.clone(), seed.cwd.clone(), false).await) } else { None } },
                                 );
-                                if topologies.is_some_and(|r| !r.is_ok_and(|ts| ts.iter().any(|t| t.id == seed.topology))) {
-                                    seed.unapplied.push(format!("topology:{}", seed.topology));
-                                    seed.topology.clear();
-                                }
                                 if works.is_some_and(|r| !r.is_ok_and(|ws| ws.iter().any(|w| w.id == seed.work))) {
                                     seed.unapplied.push(format!("work:{}", seed.work));
                                     seed.work = path_value(&path, "project").map(|v| format!("project:{v}")).unwrap_or_default();
@@ -1304,7 +1273,6 @@ pub struct SessionSeed {
     pub work: String,
     pub unapplied: Vec<String>,
     pub grouped: bool,
-    pub topology: String,
     pub template: String,
     pub prompt: String,
 }
@@ -1384,10 +1352,6 @@ fn group_seed(path: &str, workers: &[c6_api::Worker], sessions: &[Session], conn
             }
             "template" => {
                 seed.template = value.to_owned();
-                true
-            }
-            "topology" => {
-                seed.topology = value.split('\u{1e}').next().unwrap_or_default().to_owned();
                 true
             }
             "realm" => true,
@@ -1874,36 +1838,8 @@ fn SessionForm(
     let subagent_connection = RwSignal::new(String::new());
     let subagent_model = RwSignal::new(String::new());
     let subagent_effort = RwSignal::new(String::new());
-    let topology_models = RwSignal::new(c6_api::topology::RoleModels::new());
     let (subagent_connections, subagent_catalog_error) =
         crate::session::subagent_catalog(Signal::derive(move || Some((worker.get(), start_realm.get(), remote.get()))));
-    let topology = crate::topologies::SessionTopologySetup::new(
-        Signal::derive(move || {
-            let r = start_realm.get();
-            if r.is_empty() { "home".into() } else { r }
-        }),
-        Signal::derive(move || {
-            let work = work_pick.get();
-            if let Some(id) = work.strip_prefix("project:") {
-                return Some(id.to_owned());
-            }
-            if matches!(work.as_str(), "" | "new" | "none" | "guess") {
-                return Some(String::new());
-            }
-            work_items.get().map(|items| {
-                items.ok().and_then(|items| items.into_iter().find(|w| w.id == work)).map(|w| w.fields.project).unwrap_or_default()
-            })
-        }),
-    );
-    if !seed.topology.is_empty() {
-        let id = seed.topology.clone();
-        let applied = StoredValue::new(false);
-        Effect::new(move || {
-            if !applied.get_value() && topology.seed(id.clone()) {
-                applied.set_value(true);
-            }
-        });
-    }
     if !seed.from.is_empty() && work_pick.get_untracked().is_empty() {
         let from = seed.from.clone();
         spawn_local(async move {
@@ -2140,13 +2076,6 @@ fn SessionForm(
             error.set(Some("Pick a worker".into()));
             return;
         };
-        let chosen_topology = match topology.session() {
-            Ok(t) => t,
-            Err(e) => {
-                error.set(Some(e));
-                return;
-            }
-        };
         let req = CreateSession {
             incognito: private,
             worker_id,
@@ -2157,11 +2086,6 @@ fn SessionForm(
             subagent_connection_id: Some(subagent_connection.get_untracked()).filter(|s| !s.is_empty()),
             subagent_model: Some(subagent_model.get_untracked()).filter(|s| !s.trim().is_empty()),
             subagent_effort: Some(subagent_effort.get_untracked()).filter(|s| !s.is_empty()),
-            topology_models: topology_models
-                .get_untracked()
-                .into_iter()
-                .filter(|(name, choice)| !choice.is_empty() && topology.subagent_roles().iter().any(|r| &r.name == name))
-                .collect(),
             title: None,
             prompt: Some(prompt.get_untracked()).filter(|p| !p.trim().is_empty()),
             attachments: attachments.get_untracked(),
@@ -2175,7 +2099,6 @@ fn SessionForm(
                 .map(|o| c6_api::starts::WorktreeOptions { branch: branch.get_untracked().trim().to_owned(), ..o }),
             // A seed's realm; else the realm you are looking at (else home).
             realm: Some(start_realm.get_untracked()).filter(|r| !r.is_empty()),
-            topology: chosen_topology,
             // "An agent picks" asks for its guess.
             work: Some(if private { "none".to_owned() } else { work_pick.get_untracked() })
                 .map(|w| if w.is_empty() { "guess".to_owned() } else { w }),
@@ -2478,7 +2401,7 @@ fn SessionForm(
                 {on_cancel.map(|c| view! { <button class=tool on:click=move |_| c.run(())>"Cancel"</button> })}
                 <button class=move || format!("{SEND} {SEND_SHAPE} {}", if ready() { SEND_READY } else { SEND_EMPTY })
                     title=send_title aria-label=send_title prop:disabled=move || pending.get() || !draft_ready.get()
-                        || (template.with(Option::is_none) && topology.session().is_err()) on:click=move |_| submit()>
+                        on:click=move |_| submit()>
                     {move || if pending.get() {
                         view! { <span class="h-2.5 w-2.5 animate-spin rounded-full border-2 border-current border-t-transparent"></span> }.into_any()
                     } else {
@@ -2494,15 +2417,8 @@ fn SessionForm(
                     {move || subagent_catalog_error.get().map(|e| view! {
                         <p role="status" class="text-muted">{e}</p>
                     })}
-                    <For each=move || topology.subagent_roles() key=|r| r.name.clone() children=move |role| view! {
-                        <RoleModelRow name=role.name choices=topology_models catalog=subagent_connections />
-                    } />
                 </div>
-                <crate::topologies::SessionTopologyChooser setup=topology />
             </div>
-            {move || template.with(Option::is_some).then(|| view! {
-                <p class="px-2 pb-1 text-xs text-muted" role="status">"Templates cannot use a session topology. Clear the template to start with a topology."</p>
-            })}
             <Popover at=template_at class="w-80">
                 {move || template.with(Option::is_some).then(|| view! {
                     <button class="block w-full rounded-md px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800" on:click=move |_| pick_template(None)>
@@ -2804,10 +2720,8 @@ mod tests {
             assert_eq!(seed.connection_id, "second");
             assert_eq!(seed.model, "sample-model");
         }
-        let seed =
-            group_seed("template:sample-template\u{1f}topology:sample-topology\u{1e}lead\u{1f}realm:sample-realm", &[], &[], &[], "home");
+        let seed = group_seed("template:sample-template\u{1f}realm:sample-realm", &[], &[], &[], "home");
         assert_eq!(seed.template, "sample-template");
-        assert_eq!(seed.topology, "sample-topology");
         assert_eq!(seed.realm, "sample-realm");
         assert!(seed.labels.is_empty());
     }
@@ -2820,7 +2734,7 @@ mod tests {
         assert_eq!(group_value(&s, "work").as_deref(), Some("actual-work"));
         assert_eq!(group_value(&s, "client").as_deref(), Some("sample"));
         let keys = label_keys(&[s]);
-        for key in ["work", "project", "topology", "template", "connection", "model", "realm", "client"] {
+        for key in ["work", "project", "template", "connection", "model", "realm", "client"] {
             assert!(keys.iter().any(|k| k == key), "{key}");
         }
     }

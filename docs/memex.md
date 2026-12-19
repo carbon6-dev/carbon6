@@ -88,18 +88,18 @@ The memex holds more sensitive data than anything else in carbon6, so every call
   - a client's material for `client:acme`.
 
   The head stamps the scope on each relayed call, and the memex enforces it in every query. A worker can't widen it.
-- **Automations and workflows:** get the scope of the sessions they start, decided by those sessions' labels.
+- **Automations:** get the scope of the sessions they start, decided by those sessions' labels.
 
 ### 2.4 What the memex may do on the head
 
 The memex's certificate authorizes only these actions:
 
-- `workflows.start(name, input)` and `templates.run(name, input, labels)`: for memex event triggers, such as "new mail from a key contact → triage";
+- `templates.run(name, input, labels)`: for memex event triggers, such as "new mail from a key contact → triage";
 - `notify(event, title, message, labels)`;
 - `credentials.get(connection or secret)`: short-lived credentials for model calls and mail servers. This is the same broker workers use, with secrets scoped by the labels `memex` and `source:<kind>`;
 - `sessions.digest(since)`: carbon6's own events, for its ingestion (3.1).
 
-It can't run shell commands, change settings, or create sessions outside templates and workflows.
+It can't run shell commands, change settings, or create sessions outside templates.
 
 ## 3. Context flowing both ways
 
@@ -112,7 +112,7 @@ It can't run shell commands, change settings, or create sessions outside templat
 - **Outputs:** published files become items, linked to their session.
 - **Web pages** read by the browser tool or web fetch become web items: URL, title, text and when they were read.
 - **Memory notes** become notes on things. `remember` and `forget` keep their meaning, and the head's `memories` table migrates into the memex once one is attached.
-- **Decisions:** approvals, denials and workflow results become events linked to the policy, the host and the session.
+- **Decisions:** approvals, denials and template results become events linked to the policy, the host and the session.
 - **Deliberate writes:** agents call `notes.put` and `trails.*`; every write is attributed to the session that made it.
 
 ### 3.2 memex → carbon6: knowledge becomes context
@@ -133,7 +133,7 @@ It can't run shell commands, change settings, or create sessions outside templat
   - `item.added` (source, topic);
   - `entity.changed`.
 - **Inbox:** mail that needs a reply and commitments due appear in carbon6's inbox next to sessions waiting for you.
-- **Pages link both ways:** a thing's page lists the sessions, workflows and outputs about it, and a session lists the things it touched.
+- **Pages link both ways:** a thing's page lists the sessions and outputs about it, and a session lists the things it touched.
 
 ### 3.3 Keeping the loop honest
 
@@ -415,7 +415,7 @@ carbon6 replaces the mail client, the calendar and the address book, starting wi
   - signatures, per account;
   - attachments from files, Outputs or the memex;
   - undo send (a short hold), send later, and reminders to follow up.
-- **Rules:** filters on sender, recipient, subject and content (or an agent's classification) that apply labels, archive, set priority, or start a workflow. Gmail's own filters keep working on Gmail's side.
+- **Rules:** filters on sender, recipient, subject and content (or an agent's classification) that apply labels, archive, set priority, or start a template. Gmail's own filters keep working on Gmail's side.
 - **Keyboard first** on desktop, and a phone layout (phase 5's work applies).
 
 ### 6.4 Calendar
@@ -432,7 +432,7 @@ carbon6 replaces the mail client, the calendar and the address book, starting wi
   - Before a meeting, a brief can gather the attendees' recent threads, open commitments and related documents.
 - **Agents:**
   - **Scheduling:** find times across your calendars and propose them in a reply.
-  - **Meeting preparation:** a workflow before each meeting, delivered as a notification.
+  - **Meeting preparation:** a template before each meeting, delivered as a notification.
   - **Follow-up:** after the meeting, draft notes and commitments.
   - Anything that writes to the calendar or sends an invite is held for your approval by default, like `mail_send`.
 - **Reminders** use carbon6's notifications, so web push reaches your phone.
@@ -453,7 +453,7 @@ carbon6 replaces the mail client, the calendar and the address book, starting wi
 
 The triage, requests and drafts sketched here are built as the brief: see [brief.md](brief.md).
 
-- **Triage** (a workflow, on new mail or a schedule):
+- **Triage** (a template, on new mail or a schedule):
   - classify, summarize, extract commitments;
   - fill Needs reply and Waiting;
   - send a daily digest.
@@ -562,7 +562,7 @@ Each step is usable on its own:
    - the mail client UI, sending with approval, rules;
    - Calendar sync and UI, invites and RSVP;
    - People sync and contacts built from mail;
-   - triage, drafting, scheduling and meeting-prep workflows, memex event triggers, and inbox integration.
+   - triage, drafting, scheduling and meeting-prep templates, memex event triggers, and inbox integration.
 4. **Understanding tiers:** summaries, topics, commitments, the graph explorer and timelines. (Built: see 5.1.)
 5. **Photos and videos:** EXIF and places, captions, objects, faces and naming, transcripts. (Built: see 7.1.)
 6. **One ingest API (4.5).** (Built: see 4.5, "As built".)

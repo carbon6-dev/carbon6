@@ -68,8 +68,8 @@ such maintenance rather than relying on the two-second expiry.
 | Sessions | all session ops, search, session decisions, suggestions, grouping | | imports settings |
 | Decisions, memory notes, collections, records, series, views | all | | |
 | Memex, mail and calendar | all, in the realm's partition | | Google client id |
-| Automation | templates, workflows and their runs, triggers | | |
-| Settings lists (skills, agents, commands, hooks, MCP servers, policies, budgets, prompts, secrets, channels, views, templates, workflows, memex folders and scopes) | the realm's own entries, with what it inherits from root shown read-only | | root's entries (the defaults) |
+| Automation | templates and their runs, triggers | | |
+| Settings lists (skills, agents, commands, hooks, MCP servers, policies, budgets, prompts, secrets, channels, views, templates, memex folders and scopes) | the realm's own entries, with what it inherits from root shown read-only | | root's entries (the defaults) |
 | Realm toggles (web search, suggestions, assistant, subagent limits) | the realm's | | root's defaults |
 | Usage, analytics | the realm's sessions only | | across realms |
 | Explorer | its own realm | | every realm, the map |
@@ -137,7 +137,7 @@ The same shell, with its own nav:
 
 - **Realm toggles are each realm's, root's by default:** suggestions, web search, the assistant's settings and subagent limits. Root's (set in the console) applies to a realm until its page changes it; the realm's own is kept as `<key>@<realm>`. The page says which, with **Use root's** to go back (`GET`/`DELETE /api/v1/settings/own/{name}`). Prompts work the same way, per prompt. Sessions read the value for their realm. The memex's settings stay the console's: the memex is one service.
 - **Inherited list entries:** a realm's list pages (skills, agents, commands, hooks, MCP servers, policies, budgets…) show root's entries in use there, read-only ("Also in use, from root"); its own entry of the same name replaces one.
-- **The console's lists are root's:** in the console, Settings' list pages (skills, policies, budgets, secrets…) edit root's entries, the defaults every realm inherits. Pages that are each realm's alone (memory, memex folders and scopes, mail, views, triggers, workflows) aren't in the console.
+- **The console's lists are root's:** in the console, Settings' list pages (skills, policies, budgets, secrets…) edit root's entries, the defaults every realm inherits. Pages that are each realm's alone (memory, memex folders and scopes, mail, views, triggers) aren't in the console.
 - **Saved browser state** lives under `c6.<realm>.…` and `c6.admin.…`. Home starts from what was saved before (`c6.…`). Theme, Motion and the last place (`c6.place`) are per browser.
 - **Old addresses:** `/` goes to the last place. `/sessions/<id>` asks the head for its realm (root's go to the console). Console settings pages go to the console, anything else to the last place.
 

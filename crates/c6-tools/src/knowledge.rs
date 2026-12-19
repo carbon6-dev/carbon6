@@ -251,8 +251,8 @@ simple_tool!(
     DecisionRequest,
     "decision_request",
     "DecisionRequest",
-    "Asks the user to decide something, without stopping: carry on with what you can meanwhile, and the answer arrives later in \
-     this conversation as a message (\"Your question was answered (decision #N …)\"). Lead with one short, plain-language question. \
+    "At the root, asks the user with a decision card. In a subagent, sends the question to the parent instead; the parent \
+     replies with send_message. Carry on with independent steps meanwhile. Lead with one short, plain-language question. \
      Give the situation, the practical impact, and what happens without an answer (even if nothing changes). Put precise identifiers, \
      technical evidence and longer context in details. Offer at least two distinct options with concrete outcomes for a choice; \
      otherwise invite an answer in the user's own words or add a form. Give a recommendation with why and confidence; for a choice \
@@ -308,7 +308,13 @@ simple_tool!(
             Err(error) => return ToolOutput::err(format!("decision_request: {error}")),
         };
         result(call(ctx, "session.decision", input).await, |v| {
-            if push { v.to_string() } else { format!("decision #{} asked; carry on, and its answer will arrive as a message", v["id"]) }
+            if push {
+                v.to_string()
+            } else if let Some(parent) = v["sent_to_parent"].as_str() {
+                format!("Question sent to parent {parent}; the answer will arrive as a message.")
+            } else {
+                format!("decision #{} asked; carry on, and its answer will arrive as a message", v["id"])
+            }
         })
     }
 );
@@ -706,37 +712,6 @@ mod decision_request_tests {
         assert!(decision_params(combined).unwrap_err().contains("use push_approval alone"));
     }
 }
-
-simple_tool!(
-    GrantRequest,
-    "grant_request",
-    "GrantRequest",
-    "Asks the user to let this realm use another realm's data, without stopping: the request comes to them as a decision, and \
-     its answer arrives as a message. kind collection with mode read (its records; scope {collection, where?}), append (add \
-     records) or snapshot (a copy once); kind memex with mode read (its knowledge; scope {kinds?}); kind operations with mode \
-     call (scope {methods: [\"memex.mail.draft\", …]}); kind workers with mode start (scope {template}; from_realm: the \
-     template's, this realm's too) to start a template on the other workers, hosts or SSH targets it names, where \
-     template_start otherwise runs only on this session's worker unless its same-realm Agents may start it approval allows more. \
-     Once allowed, give realm on records_* calls to reach the \
-     collection; memex searches include the granted knowledge, and granted operations run in the realm that owns them.",
-    json!({"type": "object", "properties": {
-        "from_realm": {"type": "string", "description": "The realm whose data you need"},
-        "kind": {"type": "string", "enum": ["collection", "memex", "operations", "workers"]},
-        "mode": {"type": "string", "enum": ["read", "append", "snapshot", "call", "start"]},
-        "scope": {"type": "object"},
-        "why": {"type": "string", "description": "What you need it for, for the user"}
-    }, "required": ["from_realm", "kind", "mode", "scope", "why"], "additionalProperties": false}),
-    Concurrency::Shared,
-    |ctx, input| {
-        result(call(ctx, "session.grant_request", input).await, |v| {
-            format!(
-                "grant {} requested (decision #{}); carry on, and the answer will arrive as a message",
-                v["grant"].as_str().unwrap_or(""),
-                v["decision"]
-            )
-        })
-    }
-);
 
 simple_tool!(
     CommonsPublish,

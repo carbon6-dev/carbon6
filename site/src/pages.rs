@@ -201,7 +201,7 @@ const LEVERS: &[Lever] = &[
         how: &[
             "Gmail, Calendar and Contacts, synced both ways",
             "Documents and papers, with the citations between them",
-            "Apps for your own workflows, built from configuration, not code",
+            "Apps for your own processes, built from configuration, not code",
         ],
     },
     Lever {

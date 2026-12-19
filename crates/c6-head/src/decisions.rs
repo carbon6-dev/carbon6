@@ -1,6 +1,6 @@
 //! Decisions (docs/os.md §4.2): every time carbon6 needs you, in one list.
 //! An agent's question (asked without stopping: the answer comes back to
-//! its session as a message), a tool call or workflow step waiting for
+//! its session as a message), a tool call waiting for
 //! approval, a question from the assistant, something to confirm or
 //! provide, a dispute to settle. A decision with `ref` has something
 //! waiting on it: answering it here answers that, and answering that
@@ -13,7 +13,6 @@ use std::time::Duration;
 use c6_api as api;
 use c6_core::now_ms;
 use c6_proto::{SessionEvent, session_event};
-use prost::Message;
 use serde_json::{Value, json};
 use sqlx::Row;
 use tracing::{info, warn};
@@ -21,7 +20,7 @@ use tracing::{info, warn};
 use crate::realms::Caller;
 use crate::{HeadState, bad_request, not_found};
 
-const KINDS: [&str; 9] = ["approve", "choose", "confirm", "provide", "question", "dispute", "follow_up", "task", "principle_proposal"];
+const KINDS: [&str; 8] = ["approve", "choose", "confirm", "provide", "question", "dispute", "follow_up", "task"];
 /// How long a tool call waits for approval on the worker (then it is "no").
 const APPROVAL_WAIT_MS: i64 = 60 * 60 * 1000;
 // The routing reference, never caller-supplied display context, determines
@@ -70,19 +69,10 @@ fn stale_reason(
         Some("The raising session ended.")
     } else if work_closed {
         Some("The referenced work was closed.")
-    } else if decision_activity_at(d) <= now.saturating_sub(i64::from(days.clamp(1, 3650)) * 86_400_000) {
+    } else if d.updated_at <= now.saturating_sub(i64::from(days.clamp(1, 3650)) * 86_400_000) {
         Some("The request has had no activity for the configured stale threshold.")
     } else {
         None
-    }
-}
-
-fn decision_activity_at(d: &api::Decision) -> i64 {
-    let backfill = &d.context["_decision_backfill"];
-    if backfill["revised_at"].as_i64() == Some(d.updated_at) {
-        backfill["activity_at"].as_i64().unwrap_or(d.updated_at)
-    } else {
-        d.updated_at
     }
 }
 
@@ -278,20 +268,8 @@ fn decision_of(r: &sqlx::sqlite::SqliteRow) -> api::Decision {
     if !context.is_object() {
         context = json!({});
     }
-    for key in [
-        "stale_reason",
-        "source_session_status",
-        "source_session_title",
-        "root_session",
-        "root_session_title",
-        "delegate_session",
-        "delegate_until",
-    ] {
+    for key in ["stale_reason", "source_session_status", "source_session_title", "root_session", "root_session_title"] {
         context.as_object_mut().unwrap().remove(key);
-    }
-    if let Some(delegate) = r.get::<Option<String>, _>("delegate_session") {
-        context["delegate_session"] = json!(delegate);
-        context["delegate_until"] = json!(r.get::<i64, _>("delegate_until"));
     }
     let presentation = context.as_object_mut().and_then(|c| c.remove("_presentation")).and_then(|v| serde_json::from_value(v).ok());
     let source_status = r.try_get::<Option<String>, _>("source_status").ok().flatten();
@@ -359,32 +337,6 @@ pub async fn open(st: &HeadState, d: &api::DecisionIn, realm: &str, reference: &
     open_replacing(st, d, realm, reference, &[]).await
 }
 
-/// Internal recall outbox: fence a grouped remedy card with its durable result.
-/// Unlike ordinary `open`, an answered card still consumes this reference.
-/// The caller commits, then bumps attention; there is no per-artifact announce.
-pub(crate) async fn open_scan_on(
-    tx: &mut sqlx::SqliteConnection,
-    d: &api::DecisionIn,
-    realm: &str,
-    reference: &str,
-    now: i64,
-) -> anyhow::Result<i64> {
-    validate_case(d)?;
-    anyhow::ensure!(reference.starts_with("task:principle-scan:") && d.kind == "task", "invalid scan remedy card");
-    if let Some(id) = sqlx::query_scalar("SELECT id FROM decisions WHERE realm=? AND ref=? ORDER BY id LIMIT 1")
-        .bind(realm)
-        .bind(reference)
-        .fetch_optional(&mut *tx)
-        .await?
-    {
-        return Ok(id);
-    }
-    Ok(sqlx::query_scalar("INSERT INTO decisions(kind,title,document,context,source,priority,grp,created_at,updated_at,realm,options,form,ref) VALUES(?,?,?,?,?,'low','Principle scan remedies',?,?,?,?,?,?) RETURNING id")
-        .bind(&d.kind).bind(&d.title).bind(&d.document).bind(serde_json::to_string(&d.context)?)
-        .bind(&d.source).bind(now).bind(now).bind(realm).bind(serde_json::to_string(&d.options)?)
-        .bind(serde_json::to_string(&d.form)?).bind(reference).fetch_one(tx).await?)
-}
-
 fn validate_case(d: &api::DecisionIn) -> anyhow::Result<()> {
     if d.title.trim().is_empty() || d.title.trim().len() > 500 {
         return Err(bad_request("a decision needs a title (up to 500 characters)"));
@@ -426,12 +378,6 @@ async fn open_replacing(
     for key in [
         "_presentation",
         "_decision_metrics",
-        "_decision_backfill",
-        "_escalation",
-        "_delegated_answer",
-        "delegate_session",
-        "delegate_until",
-        "supersede_candidates",
         "closed_without_answer",
         "supersedes",
         "superseded_by",
@@ -524,18 +470,6 @@ async fn open_replacing(
             }
         }
     }
-    let route = if let Some(source) = request_raiser(reference)
-        && matches!(kind, "choose" | "question" | "confirm" | "follow_up")
-        && d.form.is_empty()
-        && d.deadline.is_none_or(|deadline| deadline > now)
-    {
-        find_delegate(st, realm, source).await.unwrap_or_else(|e| {
-            warn!(%source, "routing decision to user: {e:#}");
-            None
-        })
-    } else {
-        None
-    };
     let mut tx = st.store.pool.begin().await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO decisions (kind, title, document, context, source, priority, grp, created_at, updated_at, realm, options, form, \
@@ -558,54 +492,18 @@ async fn open_replacing(
     .bind(reference)
     .fetch_one(&mut *tx)
     .await?;
-    if reference.starts_with("principle:") {
-        crate::principles::register(&mut tx, realm, d, id, now).await?;
-    }
     for &old in replaces {
         let reason = format!("Replaced by decision #{id}.");
         close_row(&mut tx, old, "superseded", &reason, Some(id)).await?;
     }
-    // Commit the quiet observation with the new card, never on refresh, answer
-    // or closure. The existing progress path journals it without waking a turn.
-    let notice_worker = if let Some((delegate, grant, until)) = &route {
-        sqlx::query("UPDATE decisions SET delegate_session=?, delegate_grant=?, delegate_until=? WHERE id=?")
-            .bind(delegate)
-            .bind(grant)
-            .bind(until)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        None
-    } else if reference.starts_with("session:") {
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT_DECISION} WHERE d.id = ?"))).bind(id).fetch_one(&mut *tx).await?;
-        queue_root_notice(&mut tx, &decision_of(&row)).await?
-    } else {
-        None
-    };
     tx.commit().await?;
-    if let Some(worker) = notice_worker {
-        st.registry.deliver(worker);
-    }
     st.registry.bump();
     st.attention.changed();
     let decision = get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"))?;
     for &old in replaces {
         publish_closed(st, old).await;
     }
-    if let Some((delegate, _, until)) = route {
-        let notice = json!({"event":"delegated_decision", "id": id, "until":until, "source":request_raiser(reference),
-            "question":decision.title, "document":decision.document, "options":decision.options, "presentation":decision.presentation,
-            "answer":"decisions.answer", "escalate":"decisions.escalate"});
-        // Keep child-provided @mentions inert in the parent's knowledge scope.
-        let input = api::SendMessage { text: notice.to_string().replace('@', "\\u0040"), ..Default::default() };
-        if let Err(e) = crate::sessions::send_input(st, &delegate, &input).await {
-            warn!(decision = id, "delivering delegated decision: {e:#}");
-            let _guard = crate::card_chat::lock(st, id).await;
-            escalate_locked(st, id, "Could not reach the delegate.").await?;
-        }
-    } else {
-        announce(st, &decision, reference).await;
-    }
+    announce(st, &decision, reference).await;
     crate::triggers::on_decision(st, &decision, "opened").await;
     if let Some(session) = reference.strip_prefix("approval:").and_then(|r| r.split(':').next()) {
         crate::triggers::on_session(st, session, "needs_approval", &decision.title).await;
@@ -613,262 +511,15 @@ async fn open_replacing(
     Ok(decision)
 }
 
-// Only the head's lineage, never a root/session supplied in display context.
-async fn find_delegate(st: &HeadState, realm: &str, source: &str) -> anyhow::Result<Option<(String, i64, i64)>> {
-    let pool = &st.store.pool;
-    let mut child = source.to_owned();
-    let mut seen = std::collections::HashSet::from([child.clone()]);
-    while let Some(parent) = sqlx::query_scalar::<_, String>(
-        "SELECT p.id FROM sessions s JOIN sessions p ON p.id=COALESCE(s.authority_parent_id,s.parent_id) AND p.realm=s.realm \
-         WHERE s.id=? AND s.realm=? AND p.archived=0 AND p.status NOT IN ('ended','failed')",
-    )
-    .bind(&child)
-    .bind(realm)
-    .fetch_optional(pool)
-    .await?
-    {
-        if !seen.insert(parent.clone()) || st.store.is_incognito(&parent) {
-            break;
-        }
-        if let Some(grant) = crate::authority::effective(pool, &parent, "decisions").await? {
-            let until = now_ms().saturating_add(crate::authority::timeout_ms(pool).await);
-            return Ok(Some((parent, grant, until)));
-        }
-        child = parent;
-    }
-    Ok(None)
-}
-
-async fn escalate_locked(st: &HeadState, id: i64, reason: &str) -> anyhow::Result<()> {
-    let changed = sqlx::query(
-        "UPDATE decisions SET context=json_set(context, '$._escalation', json_object('session',delegate_session,'reason',?)), \
-         delegate_session=NULL, delegate_grant=NULL, delegate_until=NULL, updated_at=MAX(updated_at+1,?) \
-         WHERE id=? AND state='open' AND delegate_session IS NOT NULL",
-    )
-    .bind(reason)
-    .bind(now_ms())
-    .bind(id)
-    .execute(&st.store.pool)
-    .await?;
-    if changed.rows_affected() != 0 {
-        st.registry.bump();
-        st.attention.changed();
-        if let Some(d) = get(st, id).await? {
-            announce(st, &d, &reference_of(st, id).await?).await;
-        }
-    }
-    Ok(())
-}
-
-async fn check_assignment(st: &HeadState, id: i64, session: &str) -> anyhow::Result<i64> {
-    let (realm, reference, grant, until): (String, String, i64, i64) = sqlx::query_as(
-        "SELECT realm,ref,delegate_grant,delegate_until FROM decisions WHERE id=? AND state='open' AND delegate_session=? \
-         AND (deadline IS NULL OR deadline>?)",
-    )
-    .bind(id)
-    .bind(session)
-    .bind(now_ms())
-    .fetch_optional(&st.store.pool)
-    .await?
-    .ok_or_else(|| not_found("no such assignment"))?;
-    let source = request_raiser(&reference).ok_or_else(|| bad_request("not a session request"))?;
-    let reason = if until <= now_ms() {
-        "The delegate's response window elapsed."
-    } else if !matches!(find_delegate(st, &realm, source).await?, Some((s,g,_)) if s == session && g == grant) {
-        "The delegate is no longer authorized or available."
-    } else {
-        return Ok(grant);
-    };
-    escalate_locked(st, id, reason).await?;
-    Err(crate::forbidden(reason))
-}
-
-// Project authority is independent of the ordinary question assignment. Only
-// head-issued proposal references may reach these two acceptance handlers.
-async fn accept_project(st: &HeadState, session: &str, id: i64, reference: &str, input: &Value) -> anyhow::Result<Value> {
-    let pool = &st.store.pool;
-    let grant =
-        crate::authority::effective(pool, session, "projects").await?.ok_or_else(|| crate::forbidden("projects authority required"))?;
-    let realm = crate::realms::of_session(st, session).await?.ok_or_else(|| not_found("no such session"))?;
-    let d = get(st, id)
-        .await?
-        .filter(|d| d.realm == realm && d.state == "open" && d.answer.is_none())
-        .ok_or_else(|| not_found("no pending proposal"))?;
-    let principle = reference.starts_with("principle:");
-    let option = if principle { "Confirm" } else { "Accept" };
-    if input["option"] != option || !input["text"].is_null() || !d.options.iter().any(|o| o.label == option) {
-        return Err(bad_request(format!("use {option} to accept this proposal")));
-    }
-    if principle {
-        // decide() also rechecks the registered payload and scope in the
-        // transaction that records the answer and creates recall obligations.
-        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principles WHERE realm=? AND card=? AND state='proposed')")
-            .bind(&realm)
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
-        if d.kind != "principle_proposal" || !pending {
-            return Err(bad_request("not a pending principle"));
-        }
-    } else {
-        let project = d.context["project"].as_str().ok_or_else(|| bad_request("missing project"))?;
-        if d.kind != "confirm"
-            || !d.context["topology_proposal"].is_null()
-            || !reference.strip_prefix(&format!("contract:{project}:")).is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
-            || !crate::projects::load(st, project).await?.is_some_and(|p| p.realm == realm)
-        {
-            return Err(bad_request("not a project contract proposal"));
-        }
-    }
-    crate::authority::audit(pool, grant, session, "decisions.answer", &id.to_string()).await?;
-    let answer = json!({"option":option,"values":{},"answered_by_session":session,"grant_id":grant});
-    let a = api::DecisionAnswer { option: Some(option.into()), ..Default::default() };
-    crate::agent_ops::ACTOR
-        .scope(format!("session:{session} grant:{grant}"), async {
-            if !principle {
-                crate::project_contract::decided(st, &d, Some(option)).await?;
-            }
-            record_with_reversal(st, id, "answered", &answer, "", &format!("delegated:{session}"), false, principle.then_some((&d, &a)))
-                .await
-        })
-        .await?;
-    Ok(json!({"id":id,"answered":true}))
-}
-
-pub(crate) async fn delegated(st: &HeadState, session: &str, op: &str, input: &Value) -> anyhow::Result<Value> {
-    let id = input["id"].as_i64().ok_or_else(|| bad_request("id is required"))?;
-    let _guard = crate::card_chat::lock(st, id).await;
-    if op == "decisions.answer" && !is_live(id) {
-        let reference = reference_of(st, id).await?;
-        if reference.starts_with("contract:") || reference.starts_with("principle:") {
-            return accept_project(st, session, id, &reference, input).await;
-        }
-    }
-    let grant = check_assignment(st, id, session).await?;
-    let field = |k: &str| input[k].as_str().filter(|s| !s.trim().is_empty());
-    match op {
-        "decisions.escalate" => {
-            let reason = field("reason").ok_or_else(|| bad_request("give a reason for escalation"))?;
-            crate::authority::audit(&st.store.pool, grant, session, op, &id.to_string()).await?;
-            escalate_locked(st, id, reason).await?;
-            Ok(json!({"id":id,"escalated":true}))
-        }
-        "decisions.answer" => {
-            let d = get(st, id).await?.ok_or_else(|| not_found("no such decision"))?;
-            let (option, note) = match (field("option"), field("text")) {
-                (Some(o), None) if d.options.iter().any(|x| x.label == o) => (Some(o), ""),
-                (None, Some(text)) if d.options.is_empty() => (None, text),
-                _ => return Err(bad_request("give one exact option or a nonempty free-text answer")),
-            };
-            let reference = reference_of(st, id).await?;
-            if !ordinary_request(&d, &reference) || !d.form.is_empty() {
-                return Err(crate::forbidden("only ordinary session questions can be delegated"));
-            }
-            crate::authority::audit(&st.store.pool, grant, session, op, &id.to_string()).await?;
-            act(st, &d, &reference, option, &Default::default(), note, AnswerOrigin::Delegate(session)).await?;
-            let answer = json!({"option":option,"values":{},"answered_by_session":session,"grant_id":grant,"text":note});
-            record(st, id, "answered", &answer, note, &format!("delegated:{session}")).await?;
-            Ok(json!({"id":id,"answered":true}))
-        }
-        _ => Err(bad_request("unknown delegated operation")),
-    }
-}
-
-pub(crate) async fn reopen_delegated(st: &HeadState, realm: &str, id: i64) -> anyhow::Result<()> {
-    let _guard = crate::card_chat::lock(st, id).await;
-    // A revision is already in history. Review it without applying it twice,
-    // or pretending a dismissal undoes a contract or active policy.
-    let review = json!([{"label":"Uphold","does":"Keep the applied revision."},
-        {"label":"Needs correction","does":"Record disagreement. A new revision is needed to change the applied policy."}]);
-    let changed = sqlx::query(
-        "UPDATE decisions SET state='open', deadline=NULL, default_answer=NULL, note='', updated_at=MAX(updated_at+1,?), \
-         options=CASE WHEN ref LIKE 'session:%' THEN options ELSE ? END, \
-         form=CASE WHEN ref LIKE 'session:%' THEN form ELSE '[]' END, \
-         kind=CASE WHEN ref LIKE 'session:%' THEN kind ELSE 'confirm' END, \
-         title=CASE WHEN ref LIKE 'session:%' THEN title ELSE 'Review applied change: ' || title END, \
-         ref=CASE WHEN ref LIKE 'session:%' THEN ref ELSE 'applied-review:' || ref END, \
-         context=json_set(context,'$._decision_metrics.reopened_answered_at',answered_at,'$._delegated_answer',json(answer)) \
-         WHERE realm=? AND id=? AND state='answered' AND (ref LIKE 'session:%' OR ref LIKE 'contract:%' OR ref LIKE 'principle:%') \
-         AND json_type(answer,'$.answered_by_session')='text' AND json_type(answer,'$.grant_id')='integer'",
-    )
-    .bind(now_ms())
-    .bind(review.to_string())
-    .bind(realm)
-    .bind(id)
-    .execute(&st.store.pool)
-    .await?;
-    if changed.rows_affected() == 0 {
-        return Err(not_found("no such delegated answer"));
-    }
-    st.registry.bump();
-    st.attention.changed();
-    Ok(())
-}
-
-async fn queue_root_notice(tx: &mut sqlx::SqliteConnection, d: &api::Decision) -> anyhow::Result<Option<c6_core::WorkerId>> {
-    let (Some(source), Some(root)) = (d.context["session"].as_str(), d.context["root_session"].as_str()) else {
-        return Ok(None);
-    };
-    if source == root {
-        return Ok(None);
-    }
-    let worker: String = sqlx::query_scalar("SELECT worker_id FROM sessions WHERE id = ? AND realm = ?")
-        .bind(root)
-        .bind(&d.realm)
-        .fetch_one(&mut *tx)
-        .await?;
-    let worker = worker.parse()?;
-    let title = d.context["source_session_title"].as_str().filter(|t| !t.is_empty()).unwrap_or(source);
-    let text = format!("subagent {title} is waiting on the user: {}", d.title);
-    let id = format!("subagent:decision:{}:waiting", d.id);
-    let command = c6_proto::SessionCommand {
-        command_id: id.clone(),
-        session_id: root.into(),
-        ownership_epoch: 0,
-        kind: Some(c6_proto::session_command::Kind::DelegationEnded(c6_proto::DelegationEnded {
-            child_session_id: source.into(),
-            reason: c6_proto::TurnEndReason::Completed as i32,
-            report: text.clone(),
-            wake: false,
-            task_notice: Some(c6_proto::TaskNotice {
-                kind: "subagent".into(),
-                title: title.into(),
-                session_id: source.into(),
-                status: "progress".into(),
-                markdown: text,
-                ..Default::default()
-            }),
-            ..Default::default()
-        })),
-    };
-    crate::store::insert_command(
-        tx,
-        &crate::store::NewCommand { id: &id, session_id: root, worker_id: worker, data: command.encode_to_vec(), text: None },
-        false,
-    )
-    .await?;
-    Ok(Some(worker))
-}
-
 /// Tells you about a new decision (approvals have their own notification,
 /// with their link; those you raised yourself, and task cards, need none).
 pub(crate) async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
     // Task cards aren't urgent: they wait in their session and in Decisions.
-    if reference.starts_with("approval:")
-        || reference.starts_with("workflow:")
-        || d.source == "you"
-        || d.context["decision_class"] == "housekeeping"
-    {
+    if reference.starts_with("approval:") || d.source == "you" || d.context["decision_class"] == "housekeeping" {
         return;
     }
     let cleanup = reference.starts_with(crate::fabric::CLEANUP_REFERENCE);
-    let actionable = !d.options.is_empty()
-        && !cleanup
-        && !reference.starts_with("contract:")
-        && !reference.starts_with("line:")
-        && !reference.starts_with("topology:")
-        && !reference.starts_with("principle:")
-        && !reference.starts_with("settings-proposal:");
+    let actionable = !d.options.is_empty() && !cleanup && !reference.starts_with("settings-proposal:");
     st.notifier.send(crate::notify::Note {
         event: "decision",
         title: format!("Decision needed: {}", d.title),
@@ -945,7 +596,7 @@ pub async fn list(st: &HeadState, state: &str, caller: &Caller) -> anyhow::Resul
     Ok(out)
 }
 
-/// A session's and its delegated descendants' open decisions, to answer
+/// A session's and its subagent descendants' open decisions, to answer
 /// without opening nested threads. Tool approvals and questions remain in
 /// their source logs and the waiting list. Side chats are independent.
 fn of_session_sql() -> String {
@@ -1039,7 +690,7 @@ pub(crate) fn erase_live(st: &HeadState, ids: &[crate::store::SessionRow]) {
 
 pub async fn open_count(st: &HeadState, caller: &Caller) -> anyhow::Result<i64> {
     let stored: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM decisions WHERE delegate_session IS NULL AND (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?)) AND NOT {HOUSEKEEPING} AND (? IS NULL OR realm = ?)"
+        "SELECT COUNT(*) FROM decisions WHERE (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?)) AND NOT {HOUSEKEEPING} AND (? IS NULL OR realm = ?)"
     )))
     .bind(now_ms())
     .bind(caller.listing_realm())
@@ -1212,16 +863,16 @@ pub(crate) async fn stats(st: &HeadState, caller: &Caller) -> anyhow::Result<Val
         "SELECT state, {HOUSEKEEPING} AS housekeeping, created_at, answered_at, \
          (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?)) AS actionable, \
          json_type(answer, '$._from_review') AS review_batch, \
-         json_type(context, '$._decision_metrics.reversed_at') AS reversal, \
-         json_extract(context, '$._presentation.rewritten') AS rewritten FROM decisions WHERE (? IS NULL OR realm = ?)"
+         json_type(context, '$._decision_metrics.reversed_at') AS reversal \
+         FROM decisions WHERE (? IS NULL OR realm = ?)"
     )))
     .bind(now_ms())
     .bind(caller.listing_realm())
     .bind(caller.listing_realm())
     .fetch_all(&st.store.pool)
     .await?;
-    let (mut blocking, mut housekeeping, mut individual, mut review, mut stale, mut superseded, mut withdrawn, mut reversed, mut rewritten) =
-        (0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let (mut blocking, mut housekeeping, mut individual, mut review, mut stale, mut superseded, mut withdrawn, mut reversed) =
+        (0, 0, 0, 0, 0, 0, 0, 0);
     let mut times = Vec::new();
     for row in rows {
         if row.get::<Option<i64>, _>("actionable") == Some(1) {
@@ -1230,9 +881,6 @@ pub(crate) async fn stats(st: &HeadState, caller: &Caller) -> anyhow::Result<Val
             } else {
                 blocking += 1;
             }
-        }
-        if row.get::<Option<i64>, _>("rewritten") == Some(1) {
-            rewritten += 1;
         }
         if row.get::<Option<String>, _>("reversal").as_deref() == Some("integer") {
             reversed += 1;
@@ -1264,7 +912,7 @@ pub(crate) async fn stats(st: &HeadState, caller: &Caller) -> anyhow::Result<Val
     Ok(json!({"open": blocking + housekeeping, "blocking": blocking, "housekeeping": housekeeping,
         "answered": individual + review, "answered_individually": individual, "answered_in_review": review,
         "closed_without_answer": stale + superseded + withdrawn, "closed_stale": stale, "superseded": superseded,
-        "withdrawn": withdrawn, "reversed": reversed, "rewritten": rewritten, "median_resolution_ms": median}))
+        "withdrawn": withdrawn, "reversed": reversed, "median_resolution_ms": median}))
 }
 
 /// Snoozes, dismisses or reopens a decision (answering is `answer`).
@@ -1278,6 +926,12 @@ pub async fn edit(st: &HeadState, id: i64, e: &api::DecisionEdit) -> anyhow::Res
     if let Some(s) = &e.state {
         if d.context["closed_without_answer"].is_string() && s != &d.state {
             return Err(bad_request("this request was closed without an answer; raise a fresh request instead"));
+        }
+        if matches!(s.as_str(), "open" | "snoozed")
+            && matches!(d.context["op"].as_str(), Some("skills.propose" | "skills.restore"))
+            && (d.state == "answered" || !d.context["skill_consumed"].is_null())
+        {
+            return Err(bad_request("a skill approval is one-use and cannot be reopened"));
         }
         if matches!(s.as_str(), "open" | "snoozed")
             && d.context["op"] == "docs.archive_many"
@@ -1425,14 +1079,9 @@ async fn answer_locked(
     }
     let mut note = a.note.clone();
     // What waits on it first: if that fails, the decision stays open.
-    let principle = reference.starts_with("principle:");
     if reference.starts_with("applied-review:") {
         if !browser_user || in_review {
             return Err(crate::forbidden("only the user can review an applied change"));
-        }
-    } else if principle {
-        if !browser_user || in_review {
-            return Err(crate::forbidden("only the user can answer a principle proposal directly"));
         }
     } else if reference.starts_with(crate::fabric::CLEANUP_REFERENCE) {
         if let Some(outcome) = crate::fabric::answer_build_folder_cleanup(st, &d, &reference, option, a, caller).await? {
@@ -1441,13 +1090,6 @@ async fn answer_locked(
             }
             note.push_str(&outcome);
         }
-    } else if reference.starts_with("topology:")
-        || (reference.starts_with("settings-proposal:") && d.source == "topology-throughput-setting")
-        || (reference.starts_with("contract:")
-            && d.source.starts_with("topology-throughput:")
-            && d.context["topology_proposal"].is_object())
-    {
-        crate::throughput::decided(st, &d, option, caller).await?;
     } else {
         let origin =
             if browser_user || (caller.is_none() && via == "a notification link") { AnswerOrigin::Human } else { AnswerOrigin::Other };
@@ -1458,7 +1100,7 @@ async fn answer_locked(
         // a token named `carbon6`. Unlike the display note it is immutable.
         answer["_browser_note"] = json!(a.note);
     }
-    record_with_reversal(st, id, "answered", &answer, &note, via, reversed, (principle || reversed).then_some((&d, a))).await?;
+    record_with_reversal(st, id, "answered", &answer, &note, via, reversed, reversed.then_some(&d)).await?;
     info!(decision = id, ?option, via, "decision answered");
     get(st, id).await?.ok_or_else(|| anyhow::anyhow!("decision gone"))
 }
@@ -1554,27 +1196,13 @@ async fn record_with_reversal(
     note: &str,
     via: &str,
     reversed: bool,
-    principle: Option<(&api::Decision, &api::DecisionAnswer)>,
+    reversal: Option<&api::Decision>,
 ) -> anyhow::Result<()> {
     let now = now_ms();
-    let reversal_project =
-        if let Some((d, _)) = principle.filter(|_| reversed) { crate::corrections::reversal_project(st, d).await? } else { None };
+    let reversal_project = if let Some(d) = reversal { crate::memory::corrections::reversal_project(st, d).await? } else { None };
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some((d, _)) = principle.filter(|_| reversed) {
-        crate::corrections::reversal(&mut tx, d, answer, now, reversal_project.as_deref()).await?;
-    }
-    let principle = principle.filter(|(d, _)| d.kind == "principle_proposal");
-    if let Some((d, a)) = principle {
-        let current: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM decisions WHERE id=? AND updated_at=? AND state IN ('open','snoozed'))")
-                .bind(id)
-                .bind(d.updated_at)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !current {
-            return Err(crate::conflict("proposal changed; reload before answering"));
-        }
-        crate::principles::decide(&mut tx, d, a, now).await?;
+    if let Some(d) = reversal {
+        crate::memory::corrections::reversal(&mut tx, d, answer, now, reversal_project.as_deref()).await?;
     }
     sqlx::query(
         "UPDATE decisions SET state = ?, answer = ?, note = CASE WHEN ? = '' THEN note ELSE ? END, answered_via = ?, answered_at = ?, \
@@ -1595,9 +1223,6 @@ async fn record_with_reversal(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    if principle.is_some() {
-        st.registry.config_changed();
-    }
     st.registry.bump();
     st.attention.changed();
     if let Ok(Some(d)) = get(st, id).await {
@@ -1608,18 +1233,14 @@ async fn record_with_reversal(
 
 /// Answers what waits on a decision.
 #[derive(Clone, Copy)]
-enum AnswerOrigin<'a> {
-    Delegate(&'a str),
+enum AnswerOrigin {
     Human,
     Other,
     Deadline,
 }
 
-fn answer_heading(d: &api::Decision, origin: AnswerOrigin<'_>) -> String {
+fn answer_heading(d: &api::Decision, origin: AnswerOrigin) -> String {
     match origin {
-        AnswerOrigin::Delegate(session) => {
-            format!("Decision #{} ({}) was answered by delegate session {session}. This is not a user ruling.", d.id, d.title)
-        }
         AnswerOrigin::Deadline => {
             format!("Decision #{} ({}) reached its deadline. No user ruling was made; the configured default applies.", d.id, d.title)
         }
@@ -1638,7 +1259,7 @@ async fn act(
     option: Option<&str>,
     values: &serde_json::Map<String, Value>,
     note: &str,
-    origin: AnswerOrigin<'_>,
+    origin: AnswerOrigin,
 ) -> anyhow::Result<()> {
     let mut parts = reference.splitn(3, ':');
     match (parts.next(), parts.next(), parts.next()) {
@@ -1650,9 +1271,6 @@ async fn act(
                 )));
             }
         }
-        (Some("docwrite"), Some(_), Some(_)) => crate::docs::session::decided(st, reference, option).await?,
-        (Some("contract"), Some(_), Some(_)) => crate::project_contract::decided(st, d, option).await?,
-        (Some("line"), Some(_), Some(_)) => crate::lines::decided(st, d, option).await?,
         (Some("agentop"), Some(_), Some(_)) => crate::agent_ops::decided(st, d, option).await?,
         (Some("watch"), Some(_), Some(_)) => crate::watchers::decided(st, d, option).await?,
         (Some("memory"), Some(batch), Some(digest)) => {
@@ -1660,11 +1278,6 @@ async fn act(
                 return Err(crate::forbidden("memory cleanup requires the user's answer"));
             }
             crate::memory::review::decided(st, d, batch, digest, option).await?;
-        }
-        (Some("workflow"), Some(run), Some(step)) => {
-            if !crate::workflows::decide(st, run, step, option == Some("Go ahead")).await? {
-                return Err(bad_request("that step is not waiting any more"));
-            }
         }
         (Some("question"), Some(session), Some(call)) => {
             if d.kind == "provide" && d.form.is_empty() {
@@ -1677,14 +1290,6 @@ async fn act(
         (Some("grant"), Some(id), _) => {
             let allow = option == Some("Allow");
             crate::grants::answer_request(st, id, allow).await?;
-            // The session that asked hears the answer.
-            if let Some(session) = d.context["session"].as_str() {
-                let text =
-                    format!("Your grant request was {} (decision #{}: {}).", if allow { "allowed" } else { "denied" }, d.id, d.title);
-                if let Err(e) = crate::sessions::send_input(st, session, &api::SendMessage { text, ..Default::default() }).await {
-                    warn!(decision = d.id, "telling the session: {e:#}");
-                }
-            }
         }
         (Some("force"), Some(_), _) => {
             crate::collections::answer_force(st, d, option).await?;
@@ -1956,8 +1561,7 @@ fn question_decision(title: &str, session_id: &str, q: &c6_proto::Question) -> a
 }
 
 /// Opens decisions for what already waits without one (after an upgrade,
-/// or a head that was down): tool calls waiting for approval, and workflow
-/// steps waiting at an approve step.
+/// or a head that was down): tool calls waiting for approval.
 pub async fn reconcile(st: &HeadState) -> anyhow::Result<()> {
     let waiting: Vec<(String,)> = sqlx::query_as("SELECT id FROM sessions WHERE awaiting > 0").fetch_all(&st.store.pool).await?;
     for (session_id,) in waiting {
@@ -1973,30 +1577,7 @@ pub async fn reconcile(st: &HeadState) -> anyhow::Result<()> {
         }
         on_events(st, &session_id, &pending).await;
     }
-    for (run, step, title, message, workflow, realm) in crate::workflows::all_waiting(st).await? {
-        let reference = format!("workflow:{run}:{step}");
-        if let Err(e) = open(st, &workflow_decision(&run, &step, &title, &message, &workflow), &realm, &reference).await {
-            warn!(run = %run, "opening a workflow decision: {e:#}");
-        }
-    }
     Ok(())
-}
-
-/// The decision for a workflow's approve step.
-pub fn workflow_decision(run: &str, step: &str, title: &str, message: &str, workflow: &str) -> api::DecisionIn {
-    api::DecisionIn {
-        kind: "approve".into(),
-        title: if title.is_empty() { format!("Go ahead with {workflow}?") } else { title.to_owned() },
-        document: format!("Workflow **{workflow}** waits for your go-ahead at step `{step}`.\n\n{message}"),
-        context: json!({"workflow": workflow, "run": run, "step": step}),
-        source: format!("workflow:{run}"),
-        priority: "high".into(),
-        options: vec![
-            api::DecisionOption { label: "Go ahead".into(), does: "The workflow continues.".into() },
-            api::DecisionOption { label: "Stop".into(), does: "The run ends here.".into() },
-        ],
-        ..Default::default()
-    }
 }
 
 /// Takes the default answer of decisions past their deadline, every half
@@ -2016,15 +1597,6 @@ pub fn spawn_sweeper(st: Arc<HeadState>) {
 /// Decisions past their deadline take their default answer (else "no"),
 /// and what waits on them gets it.
 pub async fn sweep(st: &HeadState) {
-    let pending = sqlx::query_as::<_, (i64, String)>("SELECT id,delegate_session FROM decisions WHERE delegate_session IS NOT NULL")
-        .fetch_all(&st.store.pool)
-        .await
-        .unwrap_or_default();
-    for (id, session) in pending {
-        let _guard = crate::card_chat::lock(st, id).await;
-        // Revalidate even before timeout: a grant may have been revoked.
-        let _ = check_assignment(st, id, &session).await;
-    }
     for card in live_cards(st, None).await {
         if card.decision.deadline.is_some_and(|deadline| deadline <= now_ms()) {
             live_remove(st, card.decision.id);
@@ -2140,6 +1712,31 @@ pub async fn start_session(st: &HeadState, id: i64) -> anyhow::Result<api::Sessi
 /// carry on (`decision`: the answer comes back as a message).
 pub async fn from_session(st: &HeadState, session_id: &str, what: &str, params: &Value) -> anyhow::Result<Value> {
     let session = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
+    if what == "decision"
+        && let Some(parent) = &session.parent_id
+    {
+        // Use the stored parent, never an address supplied by the agent. A failed
+        // message must not fall back to asking the user or creating a deadline.
+        let target = st.store.session(parent).await?.ok_or_else(|| not_found("no such parent session"))?;
+        if target.id == session.id || target.realm != session.realm || target.incognito != session.incognito {
+            return Err(crate::forbidden("this parent cannot receive the question"));
+        }
+        let d: api::DecisionIn = serde_json::from_value(params.clone()).map_err(|e| bad_request(format!("{e}")))?;
+        validate_case(&d)?;
+        let text = format!("Question from subagent {session_id}. Reply by message to {session_id}. No user card was opened.\n{params}");
+        // The immediate parent can itself be a subagent, not a public message target.
+        let input = c6_proto::UserInput { from_session_id: session.id, from_title: session.title, hops: 1, ..Default::default() };
+        crate::sessions::send_input_with(
+            st,
+            parent,
+            &api::SendMessage { text, ..Default::default() },
+            uuid::Uuid::now_v7().to_string(),
+            input,
+            false,
+        )
+        .await?;
+        return Ok(json!({"sent_to_parent":parent}));
+    }
     let private = session.incognito;
     let realm = session.realm;
     match what {
@@ -2185,11 +1782,6 @@ pub async fn from_session(st: &HeadState, session_id: &str, what: &str, params: 
                         return Err(bad_request(format!("decision {id} is not an open request raised by this session")));
                     }
                 }
-            }
-            // Validate authority before spending on a clarity pass; never hold
-            // card locks across the model call. The commit rechecks below.
-            if what == "decision" && !private {
-                crate::decision_clarity::maybe_rewrite(st, &realm, session_id, &mut d).await;
             }
             let mut guards = Vec::new();
             if !replaces.is_empty() {
@@ -2308,7 +1900,6 @@ pub(crate) async fn push_approval(st: &HeadState, session: &crate::store::Sessio
                 && u.human_origin
                 && u.api_origin.is_none()
                 && u.from_session_id.is_empty()
-                && u.delegated_by.is_empty()
                 && u.command.is_empty()
                 && u.blocked.is_empty()
                 && u.task_notice.is_none()
@@ -2345,15 +1936,7 @@ pub(crate) async fn push_approval(st: &HeadState, session: &crate::store::Sessio
             }
         }
     }
-    let grant = crate::authority::effective(&st.store.pool, &session.id, "push").await?;
-    if let Some(id) = grant {
-        // Do not copy URL credentials into the persistent authority ledger.
-        let audit_repo = repository.split(['?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default();
-        let target = json!({"repository":audit_repo,"branch":branch,"sha":sha}).to_string();
-        crate::authority::audit(&st.store.pool, id, &session.id, "push_approval", &target).await?;
-    }
     Ok(json!({"root": root, "repository": repository, "branch": branch, "sha": sha, "root_user_messages": messages,
-            "delegated_push":grant.is_some(), "grant":grant,
             "root_context_bounded": root_context_bounded, "user_answered_decisions": decisions}))
 }
 
@@ -2746,22 +2329,6 @@ mod tests {
     }
 
     #[test]
-    fn presentation_migration_preserves_inactivity_until_real_activity() {
-        let now = STALE_MS + 100;
-        let mut card = api::Decision {
-            kind: "question".into(),
-            state: "open".into(),
-            updated_at: now,
-            context: json!({"_decision_backfill":{"activity_at":100,"revised_at":now}}),
-            ..Default::default()
-        };
-        let reference = "session:sample:request";
-        assert!(stale_reason(&card, reference, Some("running"), false, false, now, 7).is_some());
-        card.updated_at += 1;
-        assert_eq!(stale_reason(&card, reference, Some("running"), false, false, now + 1, 7), None);
-    }
-
-    #[test]
     fn stale_sweep_uses_injected_time_and_keeps_gated_cards_out() {
         let now = STALE_MS + 100;
         let mut card = api::Decision { kind: "question".into(), state: "open".into(), updated_at: 101, ..Default::default() };
@@ -2809,164 +2376,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn projects_authority_accepts_only_registered_proposals_and_reopens_without_replay() {
-        let (_dir, head) = question_head().await;
-        let st = &head.state;
-        let pool = &st.store.pool;
-        let realm = crate::realms::HOME;
-        let user = Caller { browser: true, ..Caller::in_realm(realm) };
-        let project =
-            crate::projects::create(st, &user, &api::projects::ProjectNew { title: "Policy".into(), ..Default::default() }, "you")
-                .await
-                .unwrap();
-        let change = api::project_contract::ContractSet { expected_version: 0, contract: Default::default() };
-        let contract = crate::project_contract::propose(st, &project.id, &change, &user, "agent").await.unwrap();
-        let accept = json!({"id":contract.id,"option":"Accept"});
-        assert!(delegated(st, "session", "decisions.answer", &accept).await.is_err());
-        let grant: i64 = sqlx::query_scalar(
-            "INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,granted_by,granted_at,origin)
-            VALUES (?,'session',0,'projects','user',0,'explicit') RETURNING id",
-        )
-        .bind(realm)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        let forged = api::DecisionIn {
-            kind: "confirm".into(),
-            title: contract.title.clone(),
-            context: contract.context.clone(),
-            options: contract.options.clone(),
-            ..Default::default()
-        };
-        let fake = open(st, &forged, realm, "").await.unwrap();
-        assert!(delegated(st, "session", "decisions.answer", &json!({"id":fake.id,"option":"Accept"})).await.is_err());
-        delegated(st, "session", "decisions.answer", &accept).await.unwrap();
-        let proposal = serde_json::from_value(
-            json!({"scope":"project","scope_ref":project.id,"expected_contract_version":1,"statement":"Review before release"}),
-        )
-        .unwrap();
-        let rule = crate::principles::propose(st, realm, proposal, "agent").await.unwrap();
-        delegated(st, "session", "decisions.answer", &json!({"id":rule.id,"option":"Confirm"})).await.unwrap();
-        assert_eq!(
-            sqlx::query_scalar::<_, String>("SELECT accepter FROM principles WHERE card=? AND state='active'")
-                .bind(rule.id)
-                .fetch_one(pool)
-                .await
-                .unwrap(),
-            format!("session:session grant:{grant}")
-        );
-        for id in [contract.id, rule.id] {
-            let answer = get(st, id).await.unwrap().unwrap().answer.unwrap();
-            assert_eq!(answer["answered_by_session"], "session");
-            assert_eq!(answer["grant_id"], grant);
-            reopen_delegated(st, realm, id).await.unwrap();
-            let review = api::DecisionAnswer { option: Some("Uphold".into()), ..Default::default() };
-            answer_as(st, id, &review, "browser", Some(&user)).await.unwrap();
-        }
-        assert_eq!(crate::project_contract::history(st, &project.id, &user).await.unwrap().len(), 2);
-        head.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn delegated_answers_are_assigned_audited_and_reopen_for_the_user_only() {
-        let (_dir, head) = question_head().await;
-        let st = &head.state;
-        let pool = &st.store.pool;
-        let realm = crate::realms::HOME;
-        sqlx::query(
-            "INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm,authority_parent_id)
-            SELECT 'child',worker_id,'Child',cwd,connection_id,model,status,0,0,realm,id FROM sessions WHERE id='session'",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO authority_grants(realm,session_id,includes_descendants,scopes,granted_by,granted_at,origin)
-            VALUES (?,'session',1,'decisions,push','user',0,'explicit')",
-        )
-        .bind(realm)
-        .execute(pool)
-        .await
-        .unwrap();
-        let ask = json!({"title":"Which route?", "options":[{"label":"North"}], "context":{"delegate_session":"child"}});
-        let id = from_session(st, "child", "decision", &ask).await.unwrap()["id"].as_i64().unwrap();
-        assert_eq!(get(st, id).await.unwrap().unwrap().context["delegate_session"], "session");
-        assert_eq!(open_count(st, &Caller::root()).await.unwrap(), 0);
-        let input = json!({"id":id,"option":"North"});
-        assert!(delegated(st, "child", "decisions.answer", &input).await.is_err());
-        assert!(delegated(st, "session", "decisions.answer", &json!({"id":id,"option":"South"})).await.is_err());
-        delegated(st, "session", "decisions.answer", &input).await.unwrap();
-        let d = get(st, id).await.unwrap().unwrap();
-        assert_eq!(d.answered_via, "delegated:session");
-        assert!(d.answer.unwrap()["_browser_note"].is_null());
-        assert_eq!(
-            sqlx::query_scalar::<_, String>("SELECT target FROM authority_audit WHERE op='decisions.answer'")
-                .fetch_one(pool)
-                .await
-                .unwrap(),
-            id.to_string()
-        );
-        assert!(reopen_delegated(st, "other", id).await.is_err());
-        reopen_delegated(st, realm, id).await.unwrap();
-        assert!(delegated(st, "session", "decisions.answer", &input).await.is_err());
-        assert_eq!(open_count(st, &Caller::root()).await.unwrap(), 1);
-        let push = json!({"repository":"example/repo","branch":"main","sha":"a".repeat(40)});
-        let parent = st.store.session("session").await.unwrap().unwrap();
-        assert_eq!(push_approval(st, &parent, &push).await.unwrap()["delegated_push"], true);
-        for title in ["May I push fixture/repo main at the pinned SHA?", "May I use /fixture/child for this task?"] {
-            let question = json!({"title":title,"options":[{"label":"Yes"},{"label":"No"}]});
-            let id = from_session(st, "child", "decision", &question).await.unwrap()["id"].as_i64().unwrap();
-            assert_eq!(get(st, id).await.unwrap().unwrap().context["delegate_session"], "session");
-            delegated(st, "session", "decisions.answer", &json!({"id":id,"option":"Yes"})).await.unwrap();
-            let d = get(st, id).await.unwrap().unwrap();
-            assert_eq!(d.answered_via, "delegated:session");
-            assert!(answer_heading(&d, AnswerOrigin::Delegate("session")).contains("not a user ruling"));
-        }
-        // These are backend approval/structured-input references, not ordinary
-        // child questions whose prose happens to mention placement or push.
-        for (reference, kind, form) in [
-            ("approval:child:call", "approve", json!([])),
-            ("agentop:home:placement", "approve", json!([])),
-            ("grant:fixture", "approve", json!([])),
-            ("workflow:fixture:step", "approve", json!([])),
-            ("question:child:structured", "question", json!([{ "name":"destination", "kind":"text" }])),
-            ("session:child:structured", "question", json!([{ "name":"destination", "kind":"text" }])),
-            ("session:child:secret", "provide", json!([])),
-            ("task:fixture", "task", json!([])),
-        ] {
-            let d: api::DecisionIn = serde_json::from_value(json!({"title":"Protected fixture", "kind":kind,
-                "form":form,"options":[{"label":"Allow"}],"source":"session:child"}))
-            .unwrap();
-            let card = open(st, &d, realm, reference).await.unwrap();
-            assert!(card.context["delegate_session"].is_null(), "protected {reference} must go to the user");
-            assert!(delegated(st, "session", "decisions.answer", &json!({"id":card.id,"option":"Allow"})).await.is_err());
-            assert_eq!(get(st, card.id).await.unwrap().unwrap().state, "open");
-        }
-        for mode in ["explicit", "timeout", "revoked"] {
-            let id = from_session(st, "child", "decision", &ask).await.unwrap()["id"].as_i64().unwrap();
-            assert_eq!(get(st, id).await.unwrap().unwrap().context["delegate_session"], "session");
-            match mode {
-                "explicit" => {
-                    delegated(st, "session", "decisions.escalate", &json!({"id":id,"reason":"Needs owner"})).await.unwrap();
-                }
-                "timeout" => {
-                    sqlx::query("UPDATE decisions SET delegate_until=0 WHERE id=?").bind(id).execute(pool).await.unwrap();
-                }
-                _ => {
-                    sqlx::query("UPDATE authority_grants SET revoked_at=1").execute(pool).await.unwrap();
-                }
-            }
-            sweep(st).await;
-            let card = get(st, id).await.unwrap().unwrap();
-            assert!(card.context["delegate_session"].is_null());
-            assert!(card.context["_escalation"]["reason"].is_string());
-            assert_eq!(card.state, "open");
-        }
-        assert_eq!(push_approval(st, &parent, &push).await.unwrap()["delegated_push"], false);
-        head.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn blank_free_text_is_not_an_answer() {
         let (_dir, head) = question_head().await;
         let st = &head.state;
@@ -2978,13 +2387,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn depth_two_decision_is_answerable_at_root_but_delivers_only_to_raiser() {
+    async fn depth_two_question_messages_only_the_immediate_parent_without_a_card() {
         let (_dir, head) = question_head().await;
         let st = &head.state;
         for (id, parent, call, realm) in [
             ("child", "session", Some("task-1"), "home"),
             ("grandchild", "child", Some("task-2"), "home"),
-            ("side", "session", None, "home"),
             ("foreign", "session", Some("task-3"), "root"),
         ] {
             sqlx::query(
@@ -3000,109 +2408,20 @@ mod tests {
             .await
             .unwrap();
         }
-        let raised = from_session(
-            st,
-            "grandchild",
-            "decision",
-            &json!({
-                "title":"Retry the synthetic job?", "options":[{"label":"Retry"}],
-                "context":{"root_session":"foreign", "root_session_title":"Untrusted title"}
-            }),
-        )
-        .await
-        .unwrap();
-        let id = raised["id"].as_i64().unwrap();
-        let caller = Caller::in_realm("home");
-        let cards = of_session(st, "session", &caller).await.unwrap();
-        assert_eq!(cards.len(), 1);
-        let card = &cards[0];
-        assert_eq!(card.id, id);
-        assert_eq!(card.context["session"], "grandchild");
-        assert_eq!(card.context["source_session_title"], "Synthetic grandchild");
-        assert_eq!(card.context["root_session"], "session");
-        assert_eq!(card.context["root_session_title"], "Asking agent");
-        assert_eq!(decision_root_path(card), Some(format!("/sessions/session#decision-{id}")));
-        let waiting = crate::attention::of_session(st, "session", &caller).await.unwrap();
-        assert_eq!(waiting.len(), 1);
-        assert_eq!(waiting[0].decision_id, Some(id));
-        assert_eq!(waiting[0].session_id.as_deref(), Some("session"));
-        let attention = crate::attention::get(st, &caller).await.unwrap();
-        assert_eq!(attention.waiting[0].session_id.as_deref(), Some("session"));
-        assert_eq!(attention.waiting[0].detail, "Asking agent");
-
-        // A refresh of the same request does not enqueue another root notice.
-        let reference = reference_of(st, id).await.unwrap();
-        open(
-            st,
-            &api::DecisionIn {
-                title: card.title.clone(),
-                context: card.context.clone(),
-                source: card.source.clone(),
-                ..Default::default()
-            },
-            "home",
-            &reference,
-        )
-        .await
-        .unwrap();
-        let commands: Vec<Vec<u8>> =
-            sqlx::query_scalar("SELECT data FROM commands WHERE session_id = 'session'").fetch_all(&st.store.pool).await.unwrap();
-        assert_eq!(commands.len(), 1);
-        let notice = c6_proto::SessionCommand::decode(commands[0].as_slice()).unwrap();
-        let Some(c6_proto::session_command::Kind::DelegationEnded(notice)) = notice.kind else { panic!("quiet report") };
-        assert!(!notice.wake);
-        assert!(notice.call_id.is_empty());
-        assert_eq!(notice.child_session_id, "grandchild");
-        assert_eq!(notice.report, "subagent Synthetic grandchild is waiting on the user: Retry the synthetic job?");
-        assert_eq!(notice.task_notice.unwrap().status, "progress");
-
-        // Answer through the root's card, not a second request or a root input.
-        let http = reqwest::Client::new();
-        let response = http
-            .post(format!("http://127.0.0.1:{}/api/v1/decisions/{id}/answer", head.ui_addrs[0].port()))
-            .json(&json!({"option":"Retry"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-        assert!(of_session(st, "session", &caller).await.unwrap().is_empty());
-        assert!(crate::attention::of_session(st, "session", &caller).await.unwrap().is_empty());
-        let commands: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT session_id, text FROM commands ORDER BY created_at, id").fetch_all(&st.store.pool).await.unwrap();
-        assert_eq!(commands.len(), 2, "answer adds no extra root notice");
-        assert!(
-            commands.iter().any(|(session, text)| session == "grandchild" && text.as_deref().is_some_and(|t| t.contains("Answer: Retry")))
-        );
-
-        for source in ["side", "foreign"] {
-            let raised = from_session(st, source, "decision", &json!({"title":"Independent question"})).await.unwrap();
-            let card = get(st, raised["id"].as_i64().unwrap()).await.unwrap().unwrap();
-            assert_eq!(card.context["root_session"], source);
-            assert!(decision_root_path(&card).is_none());
+        let ask = json!({"title":"Which route?", "options":[{"label":"North"},{"label":"South"}],
+            "presentation":{"question":"Which route?", "recommendation":{"option":"North","why":"Shorter","confidence":"high"}},
+            "context":{"root_session":"foreign"}, "to":"session"});
+        let result = from_session(st, "grandchild", "decision", &ask).await.unwrap();
+        assert_eq!(result, json!({"sent_to_parent":"child"}));
+        assert!(from_session(st, "foreign", "decision", &ask).await.is_err());
+        let messages: Vec<(String, String)> =
+            sqlx::query_as("SELECT session_id, text FROM commands").fetch_all(&st.store.pool).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, "child");
+        for expected in ["grandchild", "Which route?", "North", "South", "Shorter"] {
+            assert!(messages[0].1.contains(expected));
         }
-        assert!(of_session(st, "session", &caller).await.unwrap().is_empty(), "no side-chat or cross-realm descendants");
-        let old = from_session(st, "grandchild", "decision", &json!({"title":"Use the first synthetic plan?"})).await.unwrap();
-        let next = from_session(
-            st,
-            "grandchild",
-            "decision",
-            &json!({
-                "title":"Use the revised synthetic plan?", "supersedes":[old["id"]]
-            }),
-        )
-        .await
-        .unwrap();
-        let cards = of_session(st, "session", &caller).await.unwrap();
-        assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].id, next["id"].as_i64().unwrap());
-        assert_eq!(get(st, old["id"].as_i64().unwrap()).await.unwrap().unwrap().state, "superseded");
-        from_session(st, "grandchild", "decision_withdraw", &json!({"id":next["id"], "reason":"The synthetic plan is obsolete."}))
-            .await
-            .unwrap();
-        assert!(of_session(st, "session", &caller).await.unwrap().is_empty());
-        let notices: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE session_id = 'session'").fetch_one(&st.store.pool).await.unwrap();
-        assert_eq!(notices, 3, "only opening each new descendant request queues a quiet notice");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM decisions").fetch_one(&st.store.pool).await.unwrap(), 0);
         head.shutdown().await.unwrap();
     }
 
@@ -3157,7 +2476,14 @@ mod tests {
         assert!(from_session(st, "different-agent", "decision_withdraw", &json!({"id": new, "reason": "No longer needed"})).await.is_err());
         from_session(st, "session", "decision_withdraw", &json!({"id": new, "reason": "No longer needed"})).await.unwrap();
         assert_eq!(get(st, new).await.unwrap().unwrap().answer, None);
-        let child_request = from_session(st, "child", "decision", &req("Synthetic child question?")).await.unwrap()["id"].as_i64().unwrap();
+        // A parent can still withdraw a child card created before message routing.
+        let legacy = api::DecisionIn {
+            kind: "question".into(),
+            title: "Synthetic child question?".into(),
+            context: json!({"session":"child"}),
+            ..Default::default()
+        };
+        let child_request = open(st, &legacy, crate::realms::HOME, "session:child:legacy").await.unwrap().id;
         from_session(st, "session", "decision_withdraw", &json!({"id": child_request, "reason": "Parent withdrew this request"}))
             .await
             .unwrap();
@@ -3250,7 +2576,7 @@ mod tests {
         assert_eq!(reversal(final_answer.clone()), final_answer.answered_at);
         assert_eq!(stats(st, &user).await.unwrap()["reversed"], 1);
         let candidate: (String, Option<String>) =
-            sqlx::query_as("SELECT status,evidence FROM principle_candidates WHERE realm=? AND trigger='reversal'")
+            sqlx::query_as("SELECT status,evidence FROM correction_candidates WHERE realm=? AND trigger='reversal'")
                 .bind(realm)
                 .fetch_one(&st.store.pool)
                 .await
@@ -3334,8 +2660,8 @@ mod tests {
         assert_eq!(direct["root_user_messages"], expected_chat);
         assert_eq!(direct["user_answered_decisions"], json!([]));
 
-        // An ordinary decision asked in a sibling, answered on the Decisions page.
-        let id = from_session(st, "integrator", "decision", &request).await.unwrap()["id"].as_i64().unwrap();
+        // An ordinary decision asked at the root, answered on the Decisions page.
+        let id = from_session(st, "session", "decision", &request).await.unwrap()["id"].as_i64().unwrap();
         let url = format!("http://127.0.0.1:{}/api/v1/decisions/{id}/answer", head.ui_addrs[0].port());
         let response = reqwest::Client::new().post(url).header("x-c6-realm", crate::realms::HOME).json(&approval).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -3345,7 +2671,7 @@ mod tests {
         assert_eq!(result["root_user_messages"], expected_chat);
         let decisions = result["user_answered_decisions"].as_array().unwrap();
         assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0]["session"], "integrator");
+        assert_eq!(decisions[0]["session"], "session");
         assert_eq!(decisions[0]["id"], id);
         assert_eq!(decisions[0]["option"], "Go ahead");
         assert_eq!(decisions[0]["answer_text"], "Only this commit");

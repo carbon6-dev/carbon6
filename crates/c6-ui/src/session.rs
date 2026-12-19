@@ -1396,14 +1396,6 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         </ScrollBox>
         </div>
             <div class="hidden md:contents"><SubagentWaiting chrome /></div>
-            <Show when=move || decision_list.has_descendants()>
-                <section aria-label="Subagent decisions" class=format!("{READING_ROW} shrink-0 px-4 pt-2")>
-                    <div class=format!("{READING} min-w-0 max-h-[min(40dvh,22rem)] overflow-y-auto")>
-                        <crate::decisions::SessionDecisions session=id_stored.get_value() list=decision_list pinned=true />
-                    </div>
-                    {glance_room(wide)}
-                </section>
-            </Show>
             <PhoneStatus chrome streaming=feed.streaming latest=Signal::derive(move || feed.to.get().is_none()) />
             <Show when=move || own_session.with(Option::is_some) fallback=|| view! { <p class="px-3 py-2 text-xs text-muted">"Loading session…"</p> }>
             {move || {
@@ -1435,9 +1427,8 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
                             (SubagentChoice::follow(events, start), own_session)
                         });
                         view! {
-                            <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived error model=choice files subagents=subagents no_claude_code ask recovery=feed.composer header_model=model_disclosure shift_events=events
-                                top_level=top_level.get() incognito=incognito.get()
-                                topology_roles=Signal::derive(move || detail.get().and_then(Result::ok).map(|d| d.topology_roles).unwrap_or_default()) />
+                            <Composer id=id_stored.get_value() running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived error model=choice files subagents=subagents no_claude_code ask recovery=feed.composer header_model=model_disclosure
+                                top_level=top_level.get() incognito=incognito.get() />
                         }.into_any()
                     }
                 }
@@ -1733,11 +1724,7 @@ impl SessionChrome {
     pub(crate) fn go_waiting(&self, waiting: Waiting) {
         match waiting.target {
             WaitingTarget::Decision(id) => {
-                // A descendant card is already pinned, even while reading
-                // older messages. Only transcript cards need Latest.
-                if !self.decision_list.is_pinned(id) {
-                    self.go_latest.run(());
-                }
+                self.go_latest.run(());
                 reveal_when_rendered(self.root.get_value(), crate::decisions::card_id(id), "[]".into(), self.navigation);
             }
             WaitingTarget::Call { session, call, seq } => {
@@ -1904,7 +1891,6 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
         });
     };
     let flag = move |f: fn(&c6_api::SessionViewSettings) -> bool| Signal::derive(move || view_settings.with(|v| v.as_ref().is_some_and(f)));
-    let has_topology = move || detail.get().and_then(Result::ok).is_some_and(|d| d.has_topology || !d.topology_roles.is_empty());
     // Your own sessions are renamed; subagents and observed ones aren't.
     let renamable = move || session().is_some_and(|s| !s.incognito && s.parent_id.is_none() && !s.observed);
     let seeds = move || session().is_some_and(|s| !s.incognito && !s.observed && s.instance.is_empty());
@@ -1936,9 +1922,6 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
             <Show when=ordinary>
                 <crate::details::CopySession session=id.get_value() />
                 <crate::details::CopySession session=id.get_value() link=true />
-                {move || session().filter(|s| !s.observed).map(|s| view! {
-                    <crate::authority::SessionAuthority id=s.id realm=s.realm />
-                })}
             </Show>
             <Show when=seeds>
                 <div class=MENU_RULE></div>
@@ -1957,10 +1940,6 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
                     <Switch on=flag(|v| v.fold) label="Fold finished turns" hint="one row per finished turn"
                         on_change=move |on| set_view(|v, on| v.fold = on, on) />
                 })}
-            </Show>
-            <Show when=move || ordinary() && has_topology()>
-                <div class=MENU_RULE></div>
-                <TopologyPin id />
             </Show>
             <Show when=move || session().is_some_and(|s| s.is_user_session() && s.incognito)>
                 <button class=format!("{MENU_ITEM} text-red-600 dark:text-red-400") on:click=move |_| {
@@ -1991,52 +1970,6 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
                 }>{move || if session().is_some_and(|s| s.archived) { "Unarchive" } else { "Archive" }}</button>
             </Show>
         </div>
-    }
-}
-
-/// Re-read when the menu opens: a parent session's pin can change independently.
-#[component]
-fn TopologyPin(id: StoredValue<String>) -> impl IntoView {
-    let pinned = RwSignal::new(None::<bool>);
-    let saving = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let read = api::topology_pin(id.get_value());
-    spawn_local(async move {
-        match read.await {
-            Ok(value) => {
-                let _ = pinned.try_set(Some(value));
-            }
-            Err(message) => {
-                let _ = error.try_set(Some(message));
-            }
-        }
-    });
-    view! {
-        <label class="flex min-h-8 items-center justify-between gap-3 rounded px-1 text-sm pointer-coarse:min-h-11"
-            title="Keep the current topology revision, or uncheck to follow updates even if the parent is pinned">
-            <span>"Pin topology revision"</span>
-            <input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || pinned.get().unwrap_or(false)
-                prop:disabled=move || saving.get() || pinned.with(Option::is_none)
-                on:change=move |ev| {
-                    let Some(previous) = pinned.get_untracked() else { return };
-                    let value = event_target_checked(&ev);
-                    pinned.set(Some(value));
-                    saving.set(true);
-                    error.set(None);
-                    let session = id.get_value();
-                    spawn_local(async move {
-                        match api::set_topology_pin(session, value).await {
-                            Ok(saved) => { let _ = pinned.try_set(Some(saved)); }
-                            Err(message) => {
-                                let _ = pinned.try_set(Some(previous));
-                                let _ = error.try_set(Some(message));
-                            }
-                        }
-                        let _ = saving.try_set(false);
-                    });
-                } />
-        </label>
-        {move || error.get().map(|message| view! { <ErrorBox message /> })}
     }
 }
 
@@ -2829,7 +2762,6 @@ fn SessionOverview(
 ) -> impl IntoView {
     view! {
         <BackgroundWork chrome on_done wide phone visible />
-        <crate::topologies::BatchBoard session=chrome.id.get_value() />
     }
 }
 
@@ -5101,7 +5033,6 @@ impl SubagentChoice {
             connection_id: c,
             model: m,
             effort: e,
-            role: None,
         })
     }
 }
@@ -5229,12 +5160,11 @@ pub(crate) fn SubagentModelPicker(
     model: RwSignal<String>,
     effort: RwSignal<String>,
     catalog: Signal<Vec<String>>,
-    #[prop(default = "Default")] default_label: &'static str,
     #[prop(optional)] inline_list: bool,
     #[prop(optional)] stacked: bool,
 ) -> impl IntoView {
     view! {
-        <ModelPicker connection model effort allowed_connections=catalog auto=Signal::derive(|| true) auto_label=default_label inherit_connection=true inline_list stacked />
+        <ModelPicker connection model effort allowed_connections=catalog auto=Signal::derive(|| true) auto_label="Default" inherit_connection=true inline_list stacked />
     }
 }
 
@@ -5384,84 +5314,36 @@ fn SubagentSettings(
     id: StoredValue<String>,
     choice: SubagentChoice,
     session: Memo<Option<Session>>,
-    topology_roles: Signal<Vec<String>>,
     stacked: bool,
     divided: bool,
 ) -> impl IntoView {
     let place = Memo::new(move |_| session.with(|s| s.as_ref().map(|s| (s.worker_id.to_string(), s.realm.clone(), s.ssh.is_some()))));
     let (catalog, catalog_error) = subagent_catalog(place.into());
-    let roles = Memo::new(move |_| {
-        let mut names: std::collections::BTreeSet<_> = topology_roles.get().into_iter().collect();
-        session.with(|row| {
-            if let Some(row) = row {
-                names.extend(row.topology_models.keys().cloned());
-            }
-        });
-        names.remove("lead");
-        names.into_iter().collect::<Vec<_>>()
-    });
     view! {
         <div data-session-subagents class=if divided { "space-y-2 border-t border-zinc-200 pt-2 dark:border-zinc-700" } else { "space-y-2" }>
             <div class="font-medium">"Subagents"</div>
             <p class="max-w-md text-muted">{SUBAGENTS_HELP}</p>
             <p class="text-muted">"Default inherits this session’s model."</p>
             {move || catalog_error.get().map(|message| view! { <ErrorBox message /> })}
-            <SubagentModelSetting id choice role=None catalog stacked />
-            <For each=move || roles.get() key=String::clone let:role>
-                <SubagentRoleModelSetting id role session catalog stacked />
-            </For>
+            <SubagentModelSetting id choice catalog stacked />
         </div>
     }
 }
 
 #[component]
-fn SubagentRoleModelSetting(
-    id: StoredValue<String>,
-    role: String,
-    session: Memo<Option<Session>>,
-    catalog: Signal<Vec<String>>,
-    stacked: bool,
-) -> impl IntoView {
-    let name = StoredValue::new(role.clone());
-    let current = Memo::new(move |_| {
-        session.with(|s| s.as_ref().map_or_else(Default::default, |s| name.with_value(|role| role_model_choice(s, role))))
-    });
-    let choice = SubagentChoice::new(current.into());
-    view! {
-        <div data-session-role-model=role.clone() class="space-y-2 border-t border-zinc-200 pt-2 dark:border-zinc-700">
-            <div class="font-medium">{role.clone()}</div>
-            <SubagentModelSetting id choice role=Some(role.clone()) catalog stacked />
-        </div>
-    }
-}
-
-#[component]
-fn SubagentModelSetting(
-    id: StoredValue<String>,
-    choice: SubagentChoice,
-    role: Option<String>,
-    catalog: Signal<Vec<String>>,
-    stacked: bool,
-) -> impl IntoView {
-    let default_label = if role.is_some() { "Same as Subagents" } else { "Default" };
-    let role = StoredValue::new(role);
+fn SubagentModelSetting(id: StoredValue<String>, choice: SubagentChoice, catalog: Signal<Vec<String>>, stacked: bool) -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let set = move |mut req: c6_api::SetSubagentModel| {
+    let set = move |req: c6_api::SetSubagentModel| {
         if busy.get_untracked() {
             return;
         }
         busy.set(true);
         error.set(None);
         let id = id.get_value();
-        req.role = role.get_value();
         spawn_local(async move {
-            let role = req.role.clone();
             match api::set_subagent_model(id, req).await {
-                Ok(row) => choice.sync(match role {
-                    None => (row.subagent_connection_id, row.subagent_model, row.subagent_effort),
-                    Some(role) => role_model_choice(&row, &role),
-                }),
+                Ok(row) => choice.sync((row.subagent_connection_id, row.subagent_model, row.subagent_effort)),
                 Err(e) => {
                     error.try_set(Some(e));
                 }
@@ -5471,7 +5353,7 @@ fn SubagentModelSetting(
     };
     view! {
         <div class=if stacked { "flex flex-col items-stretch gap-2" } else { "flex flex-wrap items-center gap-2" }>
-            <SubagentModelPicker connection=choice.connection model=choice.model effort=choice.effort catalog default_label inline_list=stacked stacked />
+            <SubagentModelPicker connection=choice.connection model=choice.model effort=choice.effort catalog inline_list=stacked stacked />
             {move || choice.change(catalog).map(|req| view! {
                 <button type="button" class="rounded-md bg-violet-600 px-2 py-1 text-white hover:bg-violet-700 disabled:opacity-50"
                     prop:disabled=move || busy.get() on:click=move |_| set(req.clone())>"Set"</button>
@@ -5479,10 +5361,6 @@ fn SubagentModelSetting(
         </div>
         {move || error.get().map(|message| view! { <ErrorBox message /> })}
     }
-}
-
-fn role_model_choice(row: &Session, role: &str) -> (String, String, String) {
-    row.topology_models.get(role).map_or_else(Default::default, |m| (m.connection_id.clone(), m.model.clone(), m.effort.clone()))
 }
 
 /// A model change waiting for Send, as (what it does, more about it).
@@ -6362,7 +6240,6 @@ fn render_event(
         }
         EventKind::User { text, command, task_notice: notice, .. } if command == "task-notification" => task_notice(text, notice.as_deref()),
         EventKind::User { command_id, .. } if command_id.starts_with("idle-compact:") => notice_line("Compacting while idle", "", "low"),
-        EventKind::User { command_id, .. } if command_id.starts_with("task-handover:") => notice_line("Preparing a handover note", "", "low"),
         EventKind::User { text, command, .. } if command == "stop-hook" => view! {
             <p class="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-400"><span>{crate::icons::rotate()}</span><span class="whitespace-pre-wrap">{text.clone()}</span></p>
         }
@@ -7547,96 +7424,6 @@ fn download(url: &str) {
     }
 }
 
-#[component]
-fn TaskShiftCard(
-    session: String,
-    offer: c6_api::TaskShiftOffer,
-    running: Signal<bool>,
-    refresh: RwSignal<u64>,
-    start_fresh: Callback<(String, c6_api::TaskShiftHandover, RwSignal<bool>)>,
-) -> impl IntoView {
-    let session = StoredValue::new(session);
-    let command_id = StoredValue::new(offer.command_id);
-    let busy = RwSignal::new(false);
-    let hidden = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let draft = RwSignal::new(None::<c6_api::TaskShiftHandover>);
-    let yes = move |_| {
-        if busy.get_untracked() || running.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        error.set(None);
-        let (session, id) = (session.get_value(), command_id.get_value());
-        spawn_local(async move {
-            match api::task_shift_handover(session, id).await {
-                Ok(handover) => {
-                    draft.try_set(Some(handover));
-                }
-                Err(e) => {
-                    error.try_set(Some(e));
-                }
-            }
-            busy.try_set(false);
-        });
-    };
-    let keep = move |_| {
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        error.set(None);
-        let (session, id) = (session.get_value(), command_id.get_value());
-        spawn_local(async move {
-            match api::task_shift_choice(session, id, false).await {
-                Ok(()) => {
-                    hidden.try_set(true);
-                    refresh.try_update(|n| *n += 1);
-                }
-                Err(e) => {
-                    error.try_set(Some(e));
-                }
-            }
-            busy.try_set(false);
-        });
-    };
-    let has_draft = Memo::new(move |_| draft.with(Option::is_some));
-    view! {
-        <Show when=move || !hidden.get()>
-            <aside class="space-y-2 rounded-md border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-800" aria-label="Fresh start suggestion">
-                <Show when=move || has_draft.get() fallback=move || view! {
-                    <p class="text-muted">"This looks like a new task. Start fresh with a handover note?"</p>
-                    <div class="flex gap-2">
-                        <button type="button" class=BUTTON disabled=move || busy.get() || running.get() title="The old session writes the note when idle" on:click=yes>"Yes"</button>
-                        <button type="button" class=BUTTON disabled=move || busy.get() on:click=keep>"Keep context"</button>
-                    </div>
-                    {move || busy.get().then(|| view! { <p role="status" class="text-muted">"Asking the old model for a handover…"</p> })}
-                }>
-                    <label class="block">
-                        <span class="text-muted">"Edit the first message for the new session. The old session stays as it is."</span>
-                        <textarea class="mt-1 block w-full rounded border border-zinc-300 bg-transparent p-2 dark:border-zinc-700" rows="6"
-                            prop:value=move || draft.with(|d| d.as_ref().map(|d| d.prompt.clone()).unwrap_or_default())
-                            disabled=move || busy.get()
-                            on:input=move |ev| draft.update(|d| { if let Some(d) = d { d.prompt = event_target_value(&ev); } }) />
-                    </label>
-                    <div class="flex gap-2">
-                        <button type="button" class=BUTTON disabled=move || busy.get() || draft.with(|d| d.as_ref().is_none_or(|d| d.prompt.trim().is_empty()))
-                            on:click=move |_| {
-                                if busy.get_untracked() { return; }
-                                if let Some(d) = draft.get_untracked().filter(|d| !d.prompt.trim().is_empty()) {
-                                    busy.set(true);
-                                    start_fresh.run((command_id.get_value(), d, busy));
-                                }
-                            }>"Start fresh"</button>
-                        <button type="button" class=BUTTON disabled=move || busy.get() on:click=keep>"Keep context"</button>
-                    </div>
-                </Show>
-                {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
-            </aside>
-        </Show>
-    }
-}
-
 fn unavailable_incognito(name: &str) -> bool {
     matches!(name, "updates" | "goal" | "export" | "todo" | "next" | "clear")
 }
@@ -7671,9 +7458,6 @@ fn Composer(
     /// Offer a picker for the model its subagents run on.
     #[prop(optional_no_strip)]
     subagents: Option<(SubagentChoice, Memo<Option<Session>>)>,
-    /// All non-lead roles, including those still inheriting the default.
-    #[prop(optional)]
-    topology_roles: Option<Signal<Vec<String>>>,
     /// Leave Claude Code out of the model picker (an SSH session).
     #[prop(optional)]
     no_claude_code: bool,
@@ -7681,9 +7465,6 @@ fn Composer(
     /// mail, chat and calendar (docs/ask.md §4).
     #[prop(optional)]
     ask: bool,
-    /// The main transcript's user/rewind events refresh its fresh-start offer.
-    #[prop(optional)]
-    shift_events: Option<RwSignal<Vec<Event>>>,
 ) -> impl IntoView {
     let archived = archived.unwrap_or_else(|| Signal::derive(|| false));
     let disabled = Signal::derive(move || disabled.get() || archived.get());
@@ -7873,10 +7654,9 @@ fn Composer(
         });
     };
     let (col, ws) = (crate::workspace::use_column(), crate::workspace::use_workspace());
-    // /clear, /incognito and an accepted handover reuse the place and model.
-    // Incognito starts independently; only a handover supplies a first message.
+    // /clear and /incognito reuse the place and model.
     let live = api::live();
-    let start_fresh = move |private: bool, handover: Option<(String, c6_api::TaskShiftHandover)>, pending: Option<RwSignal<bool>>| {
+    let start_fresh = move |private: bool| {
         let Some(m) = model else { return };
         let session_id = id.get_value();
         let (connection_id, model, effort) = (m.connection.get_untracked(), m.model.get_untracked(), m.effort.get_untracked());
@@ -7895,14 +7675,6 @@ fn Composer(
                 } else {
                     api::work_of(format!("session:{}", d.session.id)).await.ok().and_then(|w| w.first().map(|w| w.id.clone()))
                 };
-                let (command_id, prompt, attachments) = if let Some((command_id, handover)) = handover {
-                    if api::task_shift_offer(session_id.clone()).await?.is_none_or(|offer| offer.command_id != command_id) {
-                        return Err("That fresh-start offer is no longer current.".to_owned());
-                    }
-                    (Some(command_id), Some(handover.prompt), handover.attachments)
-                } else {
-                    (None, None, Vec::new())
-                };
                 let s = api::create_session(c6_api::CreateSession {
                     incognito: private,
                     work,
@@ -7918,30 +7690,21 @@ fn Composer(
                     subagent_connection_id: None,
                     subagent_model: None,
                     subagent_effort: None,
-                    topology_models: Default::default(),
                     title: None,
-                    prompt,
-                    attachments,
+                    prompt: None,
+                    attachments: Vec::new(),
                     effort: Some(effort).filter(|e| !e.is_empty()),
                     worktree: false,
                     worktree_options: None,
                     realm: Some(d.session.realm),
-                    // Task shifts start plain; they do not silently pick the project's topology.
-                    topology: Some(String::new()),
                 })
                 .await?;
-                if let Some(command_id) = command_id {
-                    let _ = api::task_shift_choice(session_id, command_id, true).await;
-                }
                 if s.incognito {
                     live.remember_session(s.clone());
                 }
                 Ok::<_, String>(s.id)
             }
             .await;
-            if let Some(pending) = pending {
-                pending.try_set(false);
-            }
             match result {
                 Ok(id) if private => match col {
                     Some(c) => c.open(crate::workspace::View::session(id), crate::workspace::How::OwnTile),
@@ -7957,30 +7720,6 @@ fn Composer(
             }
         });
     };
-    let shift_refresh = RwSignal::new(0u64);
-    let shift_anchor = Memo::new(move |_| {
-        shift_events.and_then(|events| {
-            events.with(|evs| {
-                evs.iter()
-                    .rev()
-                    .find(|e| match &e.kind {
-                        EventKind::User { command_id, .. } => {
-                            !command_id.starts_with("task-handover:") && !command_id.starts_with("idle-compact:")
-                        }
-                        EventKind::Rewound { .. } => true,
-                        _ => false,
-                    })
-                    .map(|e| e.seq)
-            })
-        })
-    });
-    let shift_offer = LocalResource::new(move || {
-        shift_anchor.track();
-        shift_refresh.track();
-        async move {
-            if !incognito && shift_events.is_some() && !ask { api::task_shift_offer(id.get_value()).await.ok().flatten() } else { None }
-        }
-    });
     // `now`: Send now (the agent gets it at once, not at its next step).
     let send_with = move |now: bool| {
         let t = text.get_untracked();
@@ -8005,7 +7744,7 @@ fn Composer(
             }
             text.set(String::new());
             command.set(None);
-            start_fresh(true, None, None);
+            start_fresh(true);
             return;
         }
         if incognito
@@ -8099,7 +7838,7 @@ fn Composer(
                 }
                 text.set(String::new());
                 command.set(None);
-                start_fresh(false, None, None);
+                start_fresh(false);
                 return;
             }
             _ => {}
@@ -8143,7 +7882,6 @@ fn Composer(
                 }
             } else {
                 error.set(None);
-                shift_refresh.try_update(|n| *n += 1);
             }
         });
     };
@@ -8235,12 +7973,6 @@ fn Composer(
                 })}
                 {(!inline).then(|| view! { <crate::capture::UpNext session=id.get_value() running=running /> })}
                 {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
-                <For each=move || { shift_offer.get().flatten().into_iter().filter(|_| !disabled.get()).collect::<Vec<_>>() }
-                    key=|offer| offer.command_id.clone() let:offer>
-                    <TaskShiftCard session=id.get_value() offer running refresh=shift_refresh start_fresh=Callback::new(move |(command_id, draft, pending)| {
-                        start_fresh(false, Some((command_id, draft)), Some(pending));
-                    }) />
-                </For>
                 <Show when=move || archived.get()>
                     <p class="text-xs text-muted" role="status">"This session is archived. Unarchive it to send messages."</p>
                 </Show>
@@ -8414,7 +8146,7 @@ fn Composer(
                                     <p class="text-muted">"It switches when you send your next message."</p>
                                 })}
                                 {subagents.map(|(choice, session)| view! {
-                                    <SubagentSettings id=subagent_id choice session topology_roles=topology_roles.unwrap_or_else(|| Signal::derive(Vec::new))
+                                    <SubagentSettings id=subagent_id choice session
                                         stacked=picking_phone.get_untracked() divided=model.is_some() />
                                 })}
                             }.into_any();
@@ -10477,7 +10209,7 @@ mod tests {
             let pending = RwSignal::new(Some(c6_api::PendingObserver {
                 count: 1,
                 registration_id: "exact-registration".into(),
-                target: "capability:run".into(),
+                target: "task:run".into(),
                 condition: "progress".into(),
                 state: "started".into(),
                 outcome: None,

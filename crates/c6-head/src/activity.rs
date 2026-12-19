@@ -117,7 +117,7 @@ pub async fn get(st: &HeadState) -> anyhow::Result<Value> {
     let incognito_running = st.store.incognito.rows().iter().filter(|row| row.parent_id.is_none() && row.status == "running").count();
     Ok(
         json!({"calls": calls, "sessions": sessions, "incognito_running": incognito_running, "connectors": connectors(st).await?, "memex": memex(st).await,
-              "liveness": crate::liveness::snapshot(st).await?, "decision_backfill": crate::decision_backfill::activity(st)}),
+              "liveness": crate::liveness::snapshot(st).await?}),
     )
 }
 

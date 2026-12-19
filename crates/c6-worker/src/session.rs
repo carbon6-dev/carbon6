@@ -3,14 +3,15 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
 use c6_agent::{Conversation, EventSink, PendingInput, TurnConfig, build_system_prompt, history_from_events, run_turn};
-use c6_api::project_contract::ProjectContract;
 use c6_llm::{Block, Message, Provider, Role, ToolProfile, model_info};
 use c6_proto::{
     BackgroundTask, Checkpoint, CreateSession, EphemeralEvent, ErrorEvent, ModelSpec, ModelSwitched, Notice, Rewound, SessionActivity,
@@ -39,7 +40,6 @@ pub struct SessionManager {
     /// Delegations running per top-level session (for its limit).
     working: Arc<Mutex<HashMap<String, usize>>>,
     pub(crate) launch_pressure: Arc<crate::resource_pressure::Gate>,
-    pub(crate) role_guard: Arc<crate::role_guard::Manager>,
     pub(crate) disk: Arc<crate::disk::Monitor>,
     /// The MCP server that gives Claude Code sessions carbon6's subagents
     /// (started on first use; `None` if it could not start).
@@ -358,7 +358,6 @@ pub(crate) enum ActorMsg {
     Notice(c6_tools::Notice),
     QuietNotice(c6_proto::Notice),
     MachinePressure(String),
-    CapabilityObservation(c6_proto::CapabilityObservation),
     MachineReclaim {
         folders: String,
         command_id: String,
@@ -901,7 +900,6 @@ impl SessionManager {
             journal,
             link,
             worktrees,
-            role_guard: crate::role_guard::Manager::open(&state_dir),
             browser_bridge: None,
             state_dir,
             actors: Arc::default(),
@@ -1579,7 +1577,7 @@ impl SessionManager {
             let home = dirs::home_dir().unwrap_or_default().display().to_string();
             let labels = session_labels(&spec.labels, &to.repo, &to.cwd, &home, &spawn_model(spec), "");
             let date = time::OffsetDateTime::now_utc().date().to_string();
-            let base = build_session_system_prompt(spec, &spec.base_prompt, cwd, &date);
+            let base = build_system_prompt(&spec.base_prompt, cwd, &date);
             let built = own_runtime(&self.link, session, &preparing, cwd, &labels, base, "resume").await;
             anyhow::ensure!(built.errors.is_empty(), "destination tool preparation failed: {}", built.errors.join("; "));
             (built.prompt, built.tools.iter().map(|t| t.spec().name).collect(), built.profile.as_str().to_owned())
@@ -1901,13 +1899,11 @@ impl SessionManager {
                     command: input.command,
                     wake: input.wake,
                     delegated_by: input.delegated_by,
-                    parent_grant: input.parent_grant,
                     from_session_id: input.from_session_id,
                     from_title: input.from_title,
                     hops: input.hops,
                     api_origin: input.api_origin,
                     human_origin: input.human_origin,
-                    trim_context: input.trim_context,
                     send_now: input.send_now,
                     prompt: input.prompt,
                     ..Default::default()
@@ -2081,10 +2077,6 @@ impl SessionManager {
                 let actor = self.actor(&cmd.session_id).await.map_err(internal)?.ok_or("unknown session on this worker")?;
                 actor.send(ActorMsg::QuietNotice(notice)).map_err(|_| "session stopped before recording notice".into())
             }
-            Some(session_command::Kind::CapabilityObservation(observation)) => {
-                let actor = self.actor(&cmd.session_id).await.map_err(internal)?.ok_or("unknown session on this worker")?;
-                actor.send(ActorMsg::CapabilityObservation(observation)).map_err(|_| "session stopped before observing capability".into())
-            }
             Some(session_command::Kind::RefreshSpec(spec)) => {
                 self.refresh_spec_for(&cmd.session_id, spec, self.config_generation.load(std::sync::atomic::Ordering::SeqCst)).await
             }
@@ -2208,7 +2200,7 @@ impl SessionManager {
         let home = dirs::home_dir().map(|h| h.display().to_string()).unwrap_or_default();
         let model_name = spec.model.as_ref().map(|m| m.model.clone()).unwrap_or_default();
         let labels = session_labels(&spec.labels, &repo, &cwd.display().to_string(), &home, &model_name, "");
-        let system_prompt = build_session_system_prompt(&spec, &spec.base_prompt, &cwd, &date);
+        let system_prompt = build_system_prompt(&spec.base_prompt, &cwd, &date);
         self.finish_create(
             session_id,
             command_id,
@@ -2319,8 +2311,6 @@ impl SessionManager {
             system,
             // A remote subagent's place in its tree.
             depth: spec.depth,
-            topology_role: crate::subagent::saved_role(&spec).map(|role| role.name).unwrap_or_default(),
-            topology_assignment: spec.topology_assignment(),
             ..Default::default()
         };
         let ev = SessionEvent { seq: 1, ts_ms: c6_core::now_ms(), kind: Some(session_event::Kind::Started(started.clone())) };
@@ -2778,22 +2768,9 @@ impl SessionManager {
         let launch_pressure =
             Arc::new(if remote { (*self.launch_pressure).clone() } else { self.launch_pressure.scoped(Path::new(&started.cwd)) });
         let session_tools = Arc::new(SessionTools::with_ssh(PathBuf::from(&started.cwd), ssh));
-        configure_batch_topology(&session_tools, &spec);
-        let role = crate::subagent::saved_role(&spec);
-        if let Some(role) = role {
-            self.role_guard.register_role(session_id, role);
-        }
         if !remote {
-            let mut env = crate::compile_cache::session_environment(self.state_dir.clone()).await;
-            env.push((
-                crate::role_guard_bridge::SOCKET_ENV.into(),
-                crate::role_guard_bridge::socket_path(&self.state_dir).to_string_lossy().into_owned(),
-            ));
-            env.push((crate::role_guard_bridge::SESSION_ENV.into(), session_id.into()));
+            let env = crate::compile_cache::session_environment(self.state_dir.clone()).await;
             session_tools.set_command_env(env);
-            session_tools.background.set_command_guard(self.role_guard.guard(session_id));
-        } else if spec.topology_json.is_some() {
-            session_tools.background.set_command_guard(self.role_guard.guard(session_id));
         }
         configure_subscriptions(&session_tools, &spec);
         session_tools.background.set_shell_owner(self.journal.shell_owner(session_id, &on_behalf_of));
@@ -2846,7 +2823,6 @@ impl SessionManager {
                     session_id: session_id.to_owned(),
                     on_behalf_of: on_behalf_of.clone(),
                     inherited: Some(inherited),
-                    tools: Arc::downgrade(&session_tools),
                 }) as Arc<dyn c6_tools::HeadCaller>
             }));
         } else {
@@ -2856,7 +2832,6 @@ impl SessionManager {
                 session_id: session_id.to_owned(),
                 on_behalf_of: on_behalf_of.clone(),
                 inherited: None,
-                tools: Arc::downgrade(&session_tools),
             })));
         }
         if parent.is_none() || parent_claude_code || started.tool_profile == crate::claude_code::PROFILE {
@@ -2977,7 +2952,7 @@ impl SessionManager {
             remote_receipts: Vec::new(),
             manager: self.clone(),
             subagent_default: Arc::new(Mutex::new(crate::subagent::SubagentDefault::of(&spec_default))),
-            subagent_catalog: Arc::new(Mutex::new(subagent_catalog(&spec_default))),
+            subagent_catalog: Arc::new(Mutex::new(subagent_connections(&spec_default))),
             launch_limits: Arc::new(Mutex::new(crate::subagent::LaunchLimits::of(&spec_default))),
             process_policy: process_policy.clone(),
             running_flag: Arc::default(),
@@ -3365,19 +3340,6 @@ fn withdrawn_input(sources: &HashSet<String>, input: &PendingInput) -> bool {
         || input.command_id.strip_prefix("task:").and_then(|s| s.rsplit_once(':')).is_some_and(|(id, _)| sources.contains(id))
 }
 
-fn policy_notice_id(recall: &c6_api::principles::Recall) -> String {
-    format!("principle-recall:{}:{}", recall.obligation_id, recall.epoch)
-}
-
-fn current_policy_notice(input: &PendingInput, policy: Option<&str>) -> bool {
-    if !input.command_id.starts_with("principle-recall:") {
-        return true;
-    }
-    policy
-        .and_then(|p| serde_json::from_str::<c6_api::principles::Policy>(p).ok())
-        .is_some_and(|p| p.recalls.iter().any(|r| policy_notice_id(r) == input.command_id))
-}
-
 /// A missing actor after restart is not evidence that its work stopped.
 /// Require a durable turn boundary, no pending notices, and closed raw tasks.
 fn rewind_child_history_stopped(id: &str, events: &[SessionEvent], registry: &[c6_tools::TaskInfo]) -> anyhow::Result<()> {
@@ -3522,7 +3484,7 @@ fn unavailable_subscriptions_in(events: &[SessionEvent]) -> Vec<(PendingInput, b
     {
         return Vec::new();
     }
-    let text = "Observer unavailable after worker recovery. The wait's in-memory observer could not be restored. Reattach to the task or capability observer, then register wait_for with its observed ID. Until then, do not retry or poll. This is not a claim that the task failed.".to_owned();
+    let text = "Observer unavailable after worker recovery. The wait's in-memory observer could not be restored. Reattach to the task observer, then register wait_for with its observed ID. Until then, do not retry or poll. This is not a claim that the task failed.".to_owned();
     vec![(
         PendingInput {
             command_id,
@@ -3660,14 +3622,6 @@ fn requested_progress_input(input: &PendingInput, events: &[SessionEvent]) -> Op
 /// the session.
 fn notices_of(events: &[SessionEvent]) -> (Vec<i64>, Vec<String>, Vec<(PendingInput, bool)>) {
     let events = c6_agent::effective_events(events);
-    let policy = events
-        .iter()
-        .rev()
-        .find_map(|e| match &e.kind {
-            Some(session_event::Kind::SpecRefreshed(fresh)) => fresh.spec.as_ref().map(|s| s.principles_policy_json.as_deref()),
-            _ => None,
-        })
-        .flatten();
     let mut noticed = Vec::new();
     let mut latest = HashMap::new();
     let mut taken = HashSet::new();
@@ -3730,11 +3684,6 @@ fn notices_of(events: &[SessionEvent]) -> (Vec<i64>, Vec<String>, Vec<(PendingIn
                 task_notice: n.task_notice.clone(),
                 ..Default::default()
             };
-            // The journaled replacement snapshot durably cancels obsolete
-            // versions and ownership epochs, including after a crash.
-            if !current_policy_notice(&input, policy) {
-                return None;
-            }
             if let Some(child) = progress_child(&input) {
                 if latest_progress.get(child).copied() != Some(id.as_str())
                     || !substantive_progress(&input)
@@ -4523,7 +4472,6 @@ struct TurnSink {
     writer: Arc<Writer>,
     inbox: Arc<Mutex<Inbox>>,
     task_fence: Option<TaskFenceSender>,
-    contract: Option<Arc<ProjectContractGuardian>>,
 }
 
 /// Background starts are sent synchronously by the tool before it returns,
@@ -4591,24 +4539,6 @@ impl EventSink for TurnSink {
             inbox.recorded(&input.command_id);
         }
         Ok(())
-    }
-
-    fn tool_failed(&self, name: &str, input_json: &str, _output: &str) {
-        let Some(proposal) = self.contract.as_ref().and_then(|guardian| guardian.claim_failure(name, input_json)) else { return };
-        let link = self.writer.link.clone();
-        let session_id = self.writer.session_id.clone();
-        // Advisory only; never block or fail the running turn on head I/O.
-        tokio::spawn(async move {
-            let (capabilities, detail) = proposal;
-            let params = serde_json::json!({"session_id": session_id, "capabilities": capabilities, "detail": detail});
-            if link.call("session.contract_failure", params).await.is_err() {
-                warn!(session = %session_id, "could not report project capability failure to the head");
-            }
-        });
-    }
-
-    fn tool_failure_reminder(&self, name: &str, input_json: &str, exit_code: Option<i32>) -> Option<String> {
-        self.contract.as_ref()?.failure_reminder(name, input_json, exit_code)
     }
 
     fn ephemeral(&self, kind: ephemeral_event::Kind) {
@@ -5393,23 +5323,6 @@ impl Actor {
                     self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
-            // Recover a crash after SpecRefreshed but before NoticeQueued even
-            // when the next pull returns "unchanged" (no RefreshSpec message).
-            if running.is_none()
-                && pending_spec.is_none()
-                && self.spec_ready()
-                && self.claude.as_ref().is_none_or(|p| p.trim_quiet())
-                && self
-                    .spec
-                    .principles_policy_json
-                    .as_deref()
-                    .and_then(|p| serde_json::from_str::<c6_api::principles::Policy>(p).ok())
-                    .is_some_and(|p| p.recalls.iter().any(|r| !self.noticed.contains(&policy_notice_id(r))))
-                && let Err(e) = Box::pin(self.policy_notices()).await
-            {
-                error!(session = %self.writer.session_id, "recovering policy recall notices: {e:#}");
-                return;
-            }
             // Recovery's editable continuation text must be rendered from the
             // refreshed prompts, not captured before the attach handshake.
             if self.spec_ready()
@@ -5725,7 +5638,7 @@ impl Actor {
                         crate::commands::expand(cwd, ssh.as_deref(), &mut input).await;
                         // The first linked Task is owned by the head's report
                         // relay, not a local Delegate. Keep its raw text intact.
-                        if input.parent_grant.is_some() && input.delegated_by.is_empty() {
+                        if self.spec.depth > 0 && self.spec.delegation.is_none() && self.turns == 0 && input.delegated_by.is_empty() {
                             let note = spec_prompt(&self.spec, "session.subagent", c6_agent::SUBAGENT_NOTE);
                             input.prompt = format!("{note}\n\n---\n{}", input.model_text());
                         }
@@ -5892,34 +5805,17 @@ impl Actor {
                             error!(session = %self.writer.session_id, "recovering a subagent's report: {e:#}");
                         }
                     }
-                    Some(ActorMsg::CapabilityObservation(observation)) => {
-                        self.session_tools.background.observe_capability_result(
-                            &observation.run_id, &observation.description, &observation.status, &observation.summary,
-                        );
-                    }
                     Some(ActorMsg::RefreshSpec(spec)) => {
-                        let mut candidate = self.refreshed_spec(&spec);
-                        if let Some(pending) = pending_spec.as_ref()
-                            && newer_topology(&spec, pending).is_some()
-                            && topology_refresh_allowed(&self.spec, &spec)
-                        {
-                            // An older valid topology may arrive with newer
-                            // settings. A missing or invalid assignment is
-                            // different: it could mean this role was removed.
-                            candidate.set_topology_assignment(pending.topology_assignment().expect("newer topology"));
-                        }
+                        let candidate = self.refreshed_spec(&spec);
                         // These are launch choices, not the running turn's
                         // model or tool policy. Publish to its next Task now.
-                        *self.subagent_catalog.lock().unwrap() = subagent_catalog(&candidate);
+                        *self.subagent_catalog.lock().unwrap() = subagent_connections(&candidate);
                         // Input delivery sends snapshots too. An equivalent
                         // snapshot must not gate a live native task's next
                         // input, and an equivalent snapshot can cancel older
-                        // pending non-topology settings without a restart.
+                        // pending settings without a restart.
                         let derived = candidate.derived();
-                        let missing_recall_notice = derived.principles_policy_json.as_deref()
-                            .and_then(|p| serde_json::from_str::<c6_api::principles::Policy>(p).ok())
-                            .is_some_and(|p| p.recalls.iter().any(|r| !self.noticed.contains(&policy_notice_id(r))));
-                        pending_spec = (self.needs_config_rebuild || derived != self.spec.derived() || missing_recall_notice)
+                        pending_spec = (self.needs_config_rebuild || derived != self.spec.derived())
                             .then(|| Box::new(derived));
                     }
                     Some(ActorMsg::SpecsReady(generation)) => {
@@ -6880,7 +6776,9 @@ impl Actor {
     /// notice, which wakes the session if a call had waited. The log then
     /// says it came, so the head stops sending it.
     async fn remote_report(&mut self, command_id: String, ended: c6_proto::DelegationEnded, busy: bool) -> anyhow::Result<()> {
-        if ended.task_notice.as_ref().is_some_and(|n| n.kind == "status_update") {
+        if ended.task_notice.as_ref().is_some_and(|n| matches!(n.kind.as_str(), "status_update" | "memory")) {
+            // Memory joins a running turn or the next input, never wakes an idle agent.
+            let wake = ended.task_notice.as_ref().is_some_and(|n| n.kind == "status_update");
             // The NoticeQueued receipt acknowledges this command itself. No
             // child completion, task observation, or wait re-registration.
             return self
@@ -6893,7 +6791,7 @@ impl Actor {
                         ..Default::default()
                     },
                     busy,
-                    true,
+                    wake,
                 )
                 .await;
         }
@@ -7990,7 +7888,7 @@ impl Actor {
         to.repo = repo_slug(&cwd).await;
         let labels = session_labels(&self.spec.labels, &to.repo, &to.cwd, &self.started.home, &spawn_model(&self.spec), "");
         let date = time::OffsetDateTime::now_utc().date().to_string();
-        let base_prompt = build_session_system_prompt(&self.spec, &self.spec.base_prompt, &cwd, &date);
+        let base_prompt = build_system_prompt(&self.spec.base_prompt, &cwd, &date);
         let mut preparing = self.spec.clone();
         preparing.hooks_json.clear();
         let built = own_runtime(&self.link, &self.on_behalf_of, &preparing, &cwd, &labels, base_prompt, "resume").await;
@@ -8110,7 +8008,7 @@ impl Actor {
     }
 
     fn withdrawn_input(&self, input: &PendingInput) -> bool {
-        withdrawn_input(&self.withdrawn, input) || !current_policy_notice(input, self.spec.principles_policy_json.as_deref())
+        withdrawn_input(&self.withdrawn, input)
     }
 
     /// Keep the actor and inbox alive. Only a possibly destructive failure
@@ -8524,11 +8422,6 @@ impl Actor {
     fn refreshed_spec(&self, fresh: &CreateSession) -> CreateSession {
         let mut spec = self.spec.clone();
         spec.apply_derived(fresh);
-        if fresh.topology_json.is_some() && !topology_refresh_allowed(&self.spec, fresh) {
-            spec.topology_json.clone_from(&self.spec.topology_json);
-            spec.topology_role_json.clone_from(&self.spec.topology_role_json);
-            spec.topology_prompt.clone_from(&self.spec.topology_prompt);
-        }
         if spec.delegation.is_some() {
             // These are worker-owned parts of a local delegation, not head
             // settings. Use the same effective snapshot for change detection
@@ -8551,7 +8444,7 @@ impl Actor {
                 let built = self.manager.session_tool_set(&self.writer.session_id, &spec, &self.started, ToolProfile::Claude).await;
                 self.tools = built.tools.into_iter().filter(|tool| tool.spec().name.starts_with("mcp__")).collect();
             }
-            return self.policy_notices().await;
+            return Ok(());
         }
         let sid = self.writer.session_id.clone();
         let cwd = self.session_tools.cwd();
@@ -8567,14 +8460,7 @@ impl Actor {
         let (prompt, tools, errors) = if self.runs_claude_code() {
             let built = self.manager.session_tool_set(&sid, &spec, &self.started, ToolProfile::Claude).await;
             let tools: Vec<_> = built.tools.into_iter().filter(|tool| tool.spec().name.starts_with("mcp__")).collect();
-            let prompt = if self.spec.topology_assignment() != spec.topology_assignment()
-                || self.spec.principles_policy_json != spec.principles_policy_json
-            {
-                let bridge: Vec<_> = claude_code_subagent_tools(&spec, &labels).into_iter().chain(tools.iter().cloned()).collect();
-                claude_code_system_prompt(&spec, &labels, &bridge)
-            } else {
-                self.started.system_prompt.clone()
-            };
+            let prompt = self.started.system_prompt.clone();
             (prompt, tools, built.errors)
         } else {
             let date = time::OffsetDateTime::now_utc().date().to_string();
@@ -8583,7 +8469,7 @@ impl Actor {
             // original provenance, never an already refreshed runtime prompt.
             let events = if spec.delegation.is_some() { self.journal.events_after(&sid, 0, u32::MAX).await? } else { Vec::new() };
             let instructions = named_child_instructions(&spec, &events);
-            let base = build_session_system_prompt(&spec, instructions.as_deref().unwrap_or(&spec.base_prompt), &cwd, &date);
+            let base = build_system_prompt(instructions.as_deref().unwrap_or(&spec.base_prompt), &cwd, &date);
             let saved = spec.delegation.as_ref().map(|_| crate::subagent::saved_tools(&self.spec, &self.started));
             let built =
                 own_runtime_with_tool_ceiling(&self.link, &self.on_behalf_of, &spec, &local, &labels, base, "refresh", saved.as_deref())
@@ -8608,20 +8494,7 @@ impl Actor {
         } else {
             "This session's configuration was updated".into()
         };
-        let (title, message) = topology_refresh_notice(&self.spec, &spec)
-            .or_else(|| contract_only_refresh_notice(&self.spec, &spec))
-            .map_or(("Session configuration refreshed".into(), message), |title| (title, String::new()));
-        let topology_changed = self.spec.topology_assignment() != spec.topology_assignment();
-        let policy_changed = self.spec.principles_policy_json != spec.principles_policy_json;
-        if (topology_changed || policy_changed)
-            && let Some(mut process) = self.claude.take()
-        {
-            // Native prompt and restrictions are process launch settings.
-            // The existing quiet check rules out in-flight tool calls;
-            // confirm the old group is gone before proceeding under new policy.
-            self.inbox.lock().unwrap().requeue(process.take_unsent());
-            process.close_for_replacement().await?;
-        }
+        let title = "Session configuration refreshed".to_owned();
         // Commit before publishing the runtime. Replay sees exactly this
         // prompt and allowlist even if a later diagnostic write fails.
         self.writer
@@ -8632,10 +8505,6 @@ impl Actor {
             }))
             .await?;
         self.spec = spec;
-        configure_batch_topology(&self.session_tools, &self.spec);
-        if topology_changed && let Some(role) = crate::subagent::saved_role(&self.spec) {
-            self.manager.role_guard.register_role(&sid, role);
-        }
         self.started.system_prompt = prompt;
         self.started.tools = names;
         self.tools = tools;
@@ -8644,7 +8513,7 @@ impl Actor {
         *self.process_policy.lock().unwrap() = crate::process_liveness::Policy::of(&self.spec);
         self.manager.disk.configure(&self.spec);
         *self.subagent_default.lock().unwrap() = crate::subagent::SubagentDefault::of(&self.spec);
-        *self.subagent_catalog.lock().unwrap() = subagent_catalog(&self.spec);
+        *self.subagent_catalog.lock().unwrap() = subagent_connections(&self.spec);
         *self.launch_limits.lock().unwrap() = crate::subagent::LaunchLimits::of(&self.spec);
         self.hooks = crate::hooks::HookRunner::new(&sid, &local, &self.spec.hooks_json, &labels).map(Arc::new);
         let (approval_log, mut approvals) = mpsc::unbounded_channel();
@@ -8673,34 +8542,6 @@ impl Actor {
             .await?;
         for message in errors {
             self.writer.append(session_event::Kind::Error(ErrorEvent { message })).await?;
-        }
-        self.policy_notices().await?;
-        Ok(())
-    }
-
-    async fn policy_notices(&mut self) -> anyhow::Result<()> {
-        let current = self.spec.principles_policy_json.as_deref();
-        self.deferred.retain(|(input, _)| current_policy_notice(input, current));
-        self.inbox.lock().unwrap().queue.retain(|(input, _)| current_policy_notice(input, current));
-        self.unrecorded_notices.retain(|(input, _)| current_policy_notice(input, current));
-        let Some(policy) = self.spec.principles_policy_json.as_deref() else { return Ok(()) };
-        let policy: c6_api::principles::Policy = serde_json::from_str(policy)?;
-        for recall in policy.recalls {
-            let command_id = policy_notice_id(&recall);
-            if self.noticed.contains(&command_id) {
-                continue;
-            }
-            let text = format!(
-                "Policy recall: principle {} version {}. Receipt identity: obligation_id {}, principle_id {}, version {}, epoch {}.\n\n{}",
-                recall.reference.id,
-                recall.reference.version,
-                recall.obligation_id,
-                recall.reference.id,
-                recall.reference.version,
-                recall.epoch,
-                spec_prompt(&self.spec, "principle.active_recall", c6_tools::principles::ACTIVE_RECALL_GUIDANCE)
-            );
-            Box::pin(self.notice(PendingInput { command_id, text, ..Default::default() }, false, true)).await?;
         }
         Ok(())
     }
@@ -8760,7 +8601,7 @@ impl Actor {
             let cwd = PathBuf::from(&self.started.cwd);
             let labels = session_labels(&spec.labels, &self.started.repo, &self.started.cwd, &self.started.home, &model.model, "");
             let date = time::OffsetDateTime::now_utc().date().to_string();
-            let base = build_session_system_prompt(&spec, &spec.base_prompt, &cwd, &date);
+            let base = build_system_prompt(&spec.base_prompt, &cwd, &date);
             let built = own_runtime(&self.link, &self.on_behalf_of, &spec, &cwd, &labels, base, "resume").await;
             let handoff = c6_proto::Handoff {
                 tool_profile: built.profile.as_str().to_owned(),
@@ -9023,8 +8864,7 @@ impl Actor {
         let task_fence = Some(self.task_fence.clone());
         let task = tokio::spawn(async move {
             let _build_use = journal.build_folder_lifecycle.clone().read_owned().await;
-            let contract = if claude_code { None } else { ProjectContractGuardian::new(&sub.spec).map(Arc::new) };
-            let sink: Arc<dyn EventSink> = Arc::new(TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence, contract });
+            let sink: Arc<dyn EventSink> = Arc::new(TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence });
             if !claude_code {
                 cfg.context_window = link.context_window(&on_behalf_of, &model).await;
                 // As the window the connection says, not the model's default.
@@ -9032,12 +8872,7 @@ impl Actor {
             }
             // Secrets for this turn's commands (values only in memory).
             if !remote_session {
-                let mut env = crate::compile_cache::session_environment(manager.state_dir.clone()).await;
-                env.push((
-                    crate::role_guard_bridge::SOCKET_ENV.into(),
-                    crate::role_guard_bridge::socket_path(&manager.state_dir).to_string_lossy().into_owned(),
-                ));
-                env.push((crate::role_guard_bridge::SESSION_ENV.into(), writer.session_id.clone()));
+                let env = crate::compile_cache::session_environment(manager.state_dir.clone()).await;
                 session_tools.set_command_env(env);
             }
             // Clear revoked secrets too; an empty catalog must not retain
@@ -9150,7 +8985,6 @@ impl Actor {
                     native: claude_native,
                 };
                 let process = claude.take();
-                let task_shift_trim = inbox.lock().unwrap().queue.iter().any(|(input, _)| input.trim_context);
                 let cold_resume = !idle_compact && process.is_none() && forced_cold_resume(&trim_spec, &writer).await;
                 let result = claude_turn(
                     &writer.session_id,
@@ -9158,7 +8992,7 @@ impl Actor {
                     process,
                     &conversation,
                     trim,
-                    cold_resume || task_shift_trim,
+                    cold_resume,
                     launch,
                     &session_tools.cwd(),
                     &cfg.model,
@@ -9772,84 +9606,6 @@ async fn claude_turn(
     Ok(None)
 }
 
-fn contract_only_refresh_notice(old: &CreateSession, new: &CreateSession) -> Option<String> {
-    if old.project_contract_json == new.project_contract_json && old.project_contract_prompt == new.project_contract_prompt {
-        return None;
-    }
-    let mut otherwise = new.derived();
-    otherwise.project_contract_json.clone_from(&old.project_contract_json);
-    otherwise.project_contract_prompt.clone_from(&old.project_contract_prompt);
-    if otherwise != old.derived() {
-        return None;
-    }
-    match new.project_contract_json.as_deref() {
-        Some(json) => {
-            let contract: ProjectContract = serde_json::from_str(json).ok()?;
-            Some(format!("project contract updated (v{})", contract.version))
-        }
-        None if new.project_contract_prompt.is_none() => Some("project contract removed".into()),
-        None => None,
-    }
-}
-
-struct ProjectContractGuardian {
-    contract: ProjectContract,
-    template: String,
-    reported_failure: AtomicBool,
-    reminded_failures: Mutex<HashSet<String>>,
-}
-
-impl ProjectContractGuardian {
-    fn new(spec: &CreateSession) -> Option<Self> {
-        let mut contract: ProjectContract = match serde_json::from_str(spec.project_contract_json.as_deref()?) {
-            Ok(contract) => contract,
-            Err(err) => {
-                // Don't log project contract content or offending strings.
-                warn!(line = err.line(), column = err.column(), "ignoring invalid project contract in session spec");
-                return None;
-            }
-        };
-        contract.content.capabilities.retain(|c| crate::claude_capability::needs_reminder(spec, &c.value));
-        Some(Self {
-            contract,
-            template: spec_prompt(spec, "project.contract_reminder", c6_agent::PROJECT_CONTRACT_REMINDER),
-            reported_failure: AtomicBool::new(false),
-            reminded_failures: Mutex::default(),
-        })
-    }
-
-    fn matched_capabilities(&self, name: &str, input_json: &str) -> Vec<String> {
-        let Ok(input) = serde_json::from_str(input_json) else { return Vec::new() };
-        let Some(command) = crate::claude_capability::command_text(name, &input) else { return Vec::new() };
-        self.contract.reminders(&command).into_iter().filter(|name| !name.trim().is_empty()).collect()
-    }
-
-    fn failure_reminder(&self, name: &str, input_json: &str, exit_code: Option<i32>) -> Option<String> {
-        // Invoked Bash tools also return errors for policy refusals, launch errors,
-        // etc. Only an actual nonzero exit is a shell failure for the reminder.
-        if matches!(name, "Bash" | "bash" | "shell") && !exit_code.is_some_and(|code| code != 0) {
-            return None;
-        }
-        let names = self.matched_capabilities(name, input_json);
-        let mut seen = self.reminded_failures.lock().unwrap();
-        crate::claude_capability::render_reminders(&self.template, names.into_iter().filter(|name| seen.insert(name.clone())))
-    }
-
-    fn claim_failure(&self, name: &str, input_json: &str) -> Option<(Vec<String>, String)> {
-        if self.reported_failure.load(Ordering::Relaxed) {
-            return None;
-        }
-        let names = self.matched_capabilities(name, input_json);
-        if names.is_empty() || self.reported_failure.swap(true, Ordering::Relaxed) {
-            return None;
-        }
-        // Don't copy commands, arguments, or untrusted output into the card.
-        let detail =
-            format!("Tool `{name}` returned an error after matching a declared project capability. See its result in the session.");
-        Some((names, detail))
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_session_turn(
     turn: u64,
@@ -9950,16 +9706,6 @@ pub(crate) struct OwnRuntime {
     pub errors: Vec<String>,
 }
 
-fn build_session_system_prompt(spec: &CreateSession, base: &str, cwd: &Path, date: &str) -> String {
-    if spec.tools == [c6_api::principles::SCAN_NO_TOOLS] {
-        // Scan input is a frozen inventory. Reading AGENTS.md/CLAUDE.md here
-        // would silently import mutable instructions outside that inventory.
-        base.trim_end().to_owned()
-    } else {
-        build_system_prompt(base, cwd, date)
-    }
-}
-
 /// Builds `OwnRuntime` for a session working in `local`, at creation
 /// (`source`: "startup") or when it is handed over from Claude Code
 /// ("resume"). `session_id` is whose secrets these are.
@@ -10020,7 +9766,6 @@ async fn own_runtime_with_tool_ceiling(
         prompt.push_str("\n\n");
         prompt.push_str(&Skill::index(&built.skills, SkillTool::tool_name(profile == ToolProfile::Claude)));
     }
-    append_project_contract_prompt(&mut prompt, spec);
     OwnRuntime { profile, tools: built.tools, prompt, errors: built.errors }
 }
 
@@ -10051,6 +9796,8 @@ fn memory_prompt(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>
             .join(", ");
         let labels = c6_api::labels::display_labels(labels).join(", ");
         let mut out = String::from("\n\n# Memory\n\n");
+        // Never interpret rule text as template syntax, even with custom prompts.
+        out.push_str(v["rules"].as_str().unwrap_or_default());
         let mut rest = template;
         while let Some((before, tail)) = rest.split_once("{{") {
             out.push_str(before);
@@ -10227,16 +9974,19 @@ pub(crate) fn session_agents(spec: &CreateSession, labels: &[String]) -> Vec<c6_
 
 /// The connections a session's subagents may run on (from the head).
 pub(crate) fn subagent_connections(spec: &CreateSession) -> Vec<c6_api::SubagentConnection> {
-    subagent_catalog(spec).0
-}
-
-fn subagent_catalog(spec: &CreateSession) -> (Vec<c6_api::SubagentConnection>, c6_api::topology::RoleModels) {
     // Only the head knows names, alias identities and realm eligibility.
     // Replayed model/default events are not a replacement catalog: making
     // rows from them advertises raw IDs and can widen an SSH session's list.
-    serde_json::from_str::<c6_api::SubagentCatalog>(&spec.subagent_connections_json)
-        .map(c6_api::SubagentCatalog::into_parts)
-        .unwrap_or_default()
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Catalog {
+        List(Vec<c6_api::SubagentConnection>),
+        Legacy { connections: Vec<c6_api::SubagentConnection> },
+    }
+    match serde_json::from_str(&spec.subagent_connections_json) {
+        Ok(Catalog::List(connections) | Catalog::Legacy { connections }) => connections,
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Those connections, as `Task` lists them.
@@ -10269,6 +10019,30 @@ fn configure_subscriptions(tools: &SessionTools, spec: &CreateSession) {
     tools.set_polling_note(spec_prompt(spec, "session.polling_detected", c6_tools::subscriptions::POLLING_NOTE));
 }
 
+pub(crate) fn applicable_skills(spec: &CreateSession, labels: &[String]) -> Vec<Skill> {
+    #[derive(serde::Deserialize)]
+    struct HeadSkill {
+        name: String,
+        #[serde(default)]
+        version: i64,
+        #[serde(default)]
+        description: String,
+        body: String,
+        #[serde(default = "yes")]
+        enabled: bool,
+        #[serde(default)]
+        applies_to: Vec<String>,
+    }
+    let all: Vec<HeadSkill> =
+        serde_json::from_str::<Vec<HeadSkill>>(&spec.skills_json).unwrap_or_default().into_iter().filter(|s| s.enabled).collect();
+    let mut skills: Vec<Skill> = applicable(all, |s| &s.name, |s| &s.applies_to, labels)
+        .into_iter()
+        .map(|s| Skill { name: s.name, version: s.version, description: s.description, body: s.body, dir: None })
+        .collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
 fn builtin_tools(
     spec: &CreateSession,
     profile: ToolProfile,
@@ -10294,14 +10068,6 @@ fn builtin_tools(
     tools.push(Arc::new(c6_tools::Remember::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::memory::Retrieve(true)));
     tools.push(Arc::new(c6_tools::memory::Retrieve(false)));
-    if spec.principles_policy_json.is_some() {
-        tools.push(Arc::new(c6_tools::principles::Principles(true)));
-        if !spec.incognito {
-            tools.push(Arc::new(c6_tools::principles::Principles(false)));
-            tools.push(Arc::new(c6_tools::principles::ReviewTool::SelfCheck));
-            tools.push(Arc::new(c6_tools::principles::ReviewTool::Baseline));
-        }
-    }
     tools.push(Arc::new(c6_tools::Forget::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::Notify::new(profile == ToolProfile::Claude)));
     // Questions for the user, for later (never stop to ask).
@@ -10309,27 +10075,13 @@ fn builtin_tools(
     tools.push(Arc::new(c6_tools::knowledge::TodoResolve::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::DecisionRequest::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::DecisionWithdraw::new(profile == ToolProfile::Claude)));
-    tools.push(Arc::new(c6_tools::records::DecisionAnswer::new(profile == ToolProfile::Claude)));
-    tools.push(Arc::new(c6_tools::records::DecisionEscalate::new(profile == ToolProfile::Claude)));
     // Work for another session, proposed as a card (docs/task-cards.md).
     tools.push(Arc::new(c6_tools::knowledge::TaskPropose::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::TaskWithdraw::new(profile == ToolProfile::Claude)));
-    tools.push(Arc::new(c6_tools::knowledge::GrantRequest::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::knowledge::CommonsPublish::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::kits::KitRun::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::kits::KitShell::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::templates::TemplateStart::new(profile == ToolProfile::Claude)));
-    if spec.topology_json.is_some() || spec.topology_role_json.is_some() {
-        tools.push(Arc::new(c6_tools::batches::Batches(profile == ToolProfile::Claude)));
-    }
-    if spec
-        .project_contract_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<ProjectContract>(json).ok())
-        .is_some_and(|contract| contract.content.capabilities.iter().any(|c| !spec.running_capabilities.contains(&c.value.name)))
-    {
-        tools.push(Arc::new(c6_tools::capabilities::Capability::new(profile == ToolProfile::Claude)));
-    }
     tools.push(Arc::new(c6_tools::apps::AppCall::new(profile == ToolProfile::Claude)));
     // The work the session belongs to (docs/work.md §4).
     tools.push(Arc::new(c6_tools::records::Work::new(profile == ToolProfile::Claude)));
@@ -10404,24 +10156,7 @@ fn builtin_tools(
         );
     }
 
-    #[derive(serde::Deserialize)]
-    struct HeadSkill {
-        name: String,
-        #[serde(default)]
-        description: String,
-        body: String,
-        #[serde(default = "yes")]
-        enabled: bool,
-        #[serde(default)]
-        applies_to: Vec<String>,
-    }
-    let all: Vec<HeadSkill> =
-        serde_json::from_str::<Vec<HeadSkill>>(&spec.skills_json).unwrap_or_default().into_iter().filter(|s| s.enabled).collect();
-    let mut skills: Vec<Skill> = applicable(all, |s| &s.name, |s| &s.applies_to, labels)
-        .into_iter()
-        .map(|s| Skill { name: s.name, description: s.description, body: s.body, dir: None })
-        .collect();
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    let skills = applicable_skills(spec, labels);
     if !skills.is_empty() {
         tools.push(Arc::new(SkillTool::new(profile == ToolProfile::Claude, Arc::new(skills.clone()))));
     }
@@ -10434,22 +10169,43 @@ fn builtin_tools(
         tools.push(Arc::new(c6_tools::WebSearch::new(profile == ToolProfile::Claude, search)));
     }
 
-    let role = crate::subagent::saved_role(spec);
-    tools.retain(|tool| crate::subagent::role_allows_tool(role.as_ref(), &tool.spec().name));
     (tools, skills)
 }
 
 /// carbon6's tools a Claude Code session gets over its MCP bridge unless
 /// Settings → Agents says otherwise (docs/background.md §4): its subagents,
-/// documents and session messages.
-pub const CLAUDE_CODE_DEFAULT_TOOLS: &[&str] =
-    &["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions", "wait_for", "Updates"];
+/// documents, session messages, skills and catalog.
+pub const CLAUDE_CODE_DEFAULT_TOOLS: &[&str] = &[
+    "Task",
+    "SendMessage",
+    "TaskOutput",
+    "TaskStop",
+    "doc",
+    "MessageSession",
+    "ListSessions",
+    "wait_for",
+    "Updates",
+    "load_skill",
+    "Carbon6",
+];
 
 /// carbon6's tools loaded into Claude Code's prompt up front unless
 /// Settings → Agents says otherwise; the rest wait behind its tool search:
 /// subagents, documents, the work it serves, memory and task cards.
-pub const CLAUDE_CODE_CORE_TOOLS: &[&str] =
-    &["Task", "SendMessage", "doc", "Work", "Carbon6", "Remember", "Forget", "TaskPropose", "TaskWithdraw", "wait_for", "Updates"];
+pub const CLAUDE_CODE_CORE_TOOLS: &[&str] = &[
+    "Task",
+    "SendMessage",
+    "doc",
+    "Work",
+    "Carbon6",
+    "Remember",
+    "Forget",
+    "TaskPropose",
+    "TaskWithdraw",
+    "wait_for",
+    "Updates",
+    "load_skill",
+];
 
 /// The tools chosen for the session's Claude Code: `None` for every one the
 /// session has (automatic), else those named (from an older head that
@@ -10476,15 +10232,13 @@ pub const CLAUDE_CODE_NATIVE_TOOLS: &[&str] = &["Bash", "Read", "Write", "Edit",
 pub(crate) fn claude_code_native(spec: &CreateSession) -> Option<Vec<String>> {
     // A subagent's named agent keeps it to its list (and so to these).
     let agent = crate::subagent::agent_tools(spec);
-    let role = crate::subagent::saved_role(spec);
-    if agent.is_none() && role.is_none() && spec.topology_json.is_none() && spec.claude_code.as_ref().is_some_and(|c| c.native_all) {
+    if agent.is_none() && spec.claude_code.as_ref().is_some_and(|c| c.native_all) {
         return None;
     }
     let agent = agent.unwrap_or_default();
     Some(
         CLAUDE_CODE_NATIVE_TOOLS
             .iter()
-            .filter(|t| crate::subagent::role_allows_tool(role.as_ref(), t))
             .filter(|t| **t == "ToolSearch" || (c6_tools::tool_allowed(&spec.tools, t) && c6_tools::tool_allowed(&agent, t)))
             .map(|t| (*t).to_owned())
             .collect(),
@@ -10507,7 +10261,6 @@ pub(crate) fn claude_code_settings(spec: &CreateSession, hooks: Option<&str>) ->
             obj.insert("hooks".into(), h);
         }
     }
-    crate::claude_capability::configure(&mut v, spec, spec_prompt(spec, "project.contract_reminder", c6_agent::PROJECT_CONTRACT_REMINDER));
     v.to_string()
 }
 
@@ -10526,7 +10279,7 @@ fn is_chosen(chosen: &[String], name: &str) -> bool {
 
 /// carbon6's tools that may be offered to Claude Code beyond its subagents
 /// and documents: carbon6's own, without those Claude Code keeps its own
-/// of (files, shell, plan, skills, its own background tasks), in Claude
+/// of (files, shell, plan, its own background tasks), in Claude
 /// Code's naming. Its own web tools are off unless it keeps all its tools,
 /// so carbon6's `WebFetch` comes instead, and `WebSearch` where a search
 /// provider is set up whose key (Brave, Tavily) the session has.
@@ -10537,28 +10290,30 @@ fn claude_code_extras(spec: &CreateSession, labels: &[String], chrome: Option<Pa
         let cfg: c6_tools::SearchConfig = serde_json::from_str(&spec.web_search_json).unwrap_or_default();
         !matches!(cfg.provider.as_str(), "brave" | "tavily") || applicable_secrets(spec, labels).iter().any(|(n, _)| *n == cfg.secret)
     };
-    let (tools, _) = builtin_tools(spec, ToolProfile::Claude, labels, chrome);
+    let (mut tools, skills) = builtin_tools(spec, ToolProfile::Claude, labels, chrome);
+    // Replace only an allowed loader; don't shadow Claude Code's native Skill.
+    if let Some(loader) = tools.iter_mut().find(|t| t.spec().name == "Skill") {
+        *loader = Arc::new(SkillTool::new(false, Arc::new(skills)));
+    }
+    tools.retain(|t| match t.spec().name.as_str() {
+        "wait_for" | "load_skill" => true,
+        "WebFetch" => web,
+        "WebSearch" => web && search(),
+        "Doc" => false,
+        name => !own.contains(name),
+    });
     tools
-        .into_iter()
-        .filter(|t| match t.spec().name.as_str() {
-            "wait_for" => true,
-            "WebFetch" => web,
-            "WebSearch" => web && search(),
-            "Skill" | "Doc" => false,
-            name => !own.contains(name),
-        })
-        .collect()
 }
 
 /// Every carbon6 tool a Claude Code session may be given (for Settings →
 /// Agents), with its description's first sentence, the defaults first.
 pub fn claude_code_tool_names() -> Vec<(String, String)> {
     let spec = CreateSession {
+        skills_json: r#"[{"name":"catalog","body":""}]"#.into(),
         memex_tools: true,
         memex_mail: true,
         memex_chat: true,
         memex_calendar: true,
-        principles_policy_json: Some("{}".into()),
         ..Default::default()
     };
     let first = |d: &str| d.split(". ").next().unwrap_or(d).trim_end_matches('.').to_owned() + ".";
@@ -10595,11 +10350,7 @@ fn claude_code_subagent_tools(spec: &CreateSession, labels: &[String]) -> Vec<Ar
     tools.extend(claude_code_extras(spec, labels, c6_tools::browser::find_chrome()));
     tools.retain(|t| {
         let name = t.spec().name;
-        if name == "Batches" {
-            c6_tools::tool_allowed(&agent, &name) && c6_tools::tool_allowed(&spec.tools, &name)
-        } else {
-            chosen(&name) && (name == "doc" || c6_tools::tool_allowed(&spec.tools, &name))
-        }
+        chosen(&name) && (name == "doc" || c6_tools::tool_allowed(&spec.tools, &name))
     });
     let connections = task_connections(spec);
     let templates = task_templates(spec);
@@ -10670,7 +10421,6 @@ fn claude_code_system_prompt(spec: &CreateSession, labels: &[String], tools: &[A
         prompt.push_str("\n\n# Subagents unavailable\n\n");
         prompt.push_str(&reason);
     }
-    append_project_contract_prompt(&mut prompt, spec);
     prompt
 }
 
@@ -10690,6 +10440,10 @@ fn claude_code_guidance(spec: &CreateSession, labels: &[String], tools: &[Arc<dy
         }
     }
     out.push_str(&carbon6_guidance(spec, tools));
+    if has_tool(tools, "load_skill") {
+        out.push_str("\n\n");
+        out.push_str(&Skill::index(&applicable_skills(spec, labels), "mcp__carbon6__load_skill"));
+    }
     out.push_str(&decision_guidance(spec, tools));
     if (has_tool(tools, "memex_search") || has_tool(tools, "memex_get")) && !spec.memex_brief.trim().is_empty() {
         out.push_str("\n\n# Memex\n\n");
@@ -10706,7 +10460,6 @@ pub fn builtin_tool_names(profile: ToolProfile) -> Vec<String> {
         memex_mail: true,
         memex_chat: true,
         memex_calendar: true,
-        principles_policy_json: Some("{}".into()),
         skills_json: r#"[{"name":"catalog","body":""}]"#.into(),
         web_search_json: r#"{"provider":"catalog","always":true}"#.into(),
         ..Default::default()
@@ -11153,17 +10906,6 @@ fn background_task_notice(t: &BackgroundTask, output: &str) -> c6_proto::TaskNot
 }
 
 fn task_notice(t: &BackgroundTask, output: &str, cause: Option<&str>) -> String {
-    if t.kind == "capability" {
-        // Structured project results are not process exits, and these IDs do
-        // not name shell-output handles.
-        return format!(
-            "<background-task id=\"{}\" kind=\"capability\" status=\"{}\">\nCapability: {}\n{}\n</background-task>",
-            t.task_id,
-            t.state,
-            t.description,
-            output.trim_end()
-        );
-    }
     // One of Claude Code's own tasks, lost with its process (its id is the
     // CLI's; Claude Code itself can no longer say what became of it).
     if t.kind == "claude_code" {
@@ -11208,8 +10950,6 @@ struct SessionHead {
     session_id: String,
     on_behalf_of: String,
     inherited: Option<Arc<dyn c6_tools::HeadCaller>>,
-    // SessionTools owns this HeadCaller, so this back-reference must be weak.
-    tools: std::sync::Weak<SessionTools>,
 }
 
 #[async_trait::async_trait]
@@ -11218,20 +10958,11 @@ impl c6_tools::HeadCaller for SessionHead {
         if self.incognito && incognito_head_write(method) {
             return Err("this operation would write to memory or start persistent work from an incognito session".into());
         }
-        if method == "session.capability" {
-            // Capture before any delegation to an inherited HeadCaller. Both
-            // the workspace and the run's owning session must be the caller's.
-            let tools = self.tools.upgrade();
-            let mut params = capability_call_params(params, tools.as_deref()).await;
-            params["session_id"] = serde_json::json!(self.session_id);
-            return self.link.call(method, params).await.map_err(|e| format!("{e:#}"));
-        }
         // Permission-sensitive calls use the actual subagent, not the lead
         // on whose behalf realm-wide helpers normally act.
         let caller = if matches!(
             method,
-            "session.batches"
-                | "session.browser.begin"
+            "session.browser.begin"
                 | "session.browser.finish"
                 | "session.browser.policy"
                 | "session.template_start"
@@ -11244,10 +10975,6 @@ impl c6_tools::HeadCaller for SessionHead {
                 | "session.memory_search"
                 | "session.memory_remember"
                 | "session.memory_forget"
-                | "session.principles_in_scope"
-                | "session.principle_receipt"
-                | "session.self_check"
-                | "session.principle_review_baseline"
         ) {
             &self.session_id
         } else {
@@ -11275,332 +11002,9 @@ fn incognito_head_write(method: &str) -> bool {
             | "memex.knowledge.record"
             | "memex.knowledge.verify"
             | "memex.knowledge.set"
-            | "session.capability"
             | "session.handoff"
             | "session.obligations_list"
-            | "session.principle_receipt"
-            | "session.self_check"
-            | "session.principle_review_baseline"
     )
-}
-
-async fn capability_call_params(mut params: serde_json::Value, tools: Option<&SessionTools>) -> serde_json::Value {
-    if !params.is_object() {
-        params = serde_json::json!({});
-    }
-    let fields = params.as_object_mut().expect("capability params are an object");
-    fields.remove("caller_context");
-    // List and run-status queries don't start a run and don't need to probe Git.
-    if fields.get("run_id").and_then(serde_json::Value::as_str).is_none()
-        && fields.get("action").and_then(serde_json::Value::as_str) != Some("list")
-        && fields.get("name").and_then(serde_json::Value::as_str).is_some()
-    {
-        fields.insert("caller_context".into(), capability_caller_context(tools).await);
-    }
-    params
-}
-
-// Fixed read-only commands; no model-supplied args or shell interpolation.
-const CAPABILITY_GIT_QUERIES: [&[&str]; 3] =
-    [&["remote", "get-url", "origin"], &["symbolic-ref", "--quiet", "HEAD"], &["rev-parse", "--verify", "HEAD"]];
-const CAPABILITY_CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn capability_git_args(query: &'static [&'static str]) -> impl Iterator<Item = &'static str> {
-    // The worker can read checkouts owned by another account. Do not let
-    // their repository config run an fsmonitor hook during these probes.
-    ["-c", "safe.directory=*", "-c", "core.fsmonitor=false"].into_iter().chain(query.iter().copied())
-}
-
-async fn capability_caller_context(tools: Option<&SessionTools>) -> serde_json::Value {
-    let cwd = tools.map(SessionTools::cwd);
-    let mut git = [String::new(), String::new(), String::new()];
-    if let Some(cwd) = &cwd {
-        if let Some(ssh) = tools.and_then(SessionTools::ssh) {
-            // Run all lookups in one SSH call; frame missing values as empty
-            // fields. Never probe the worker's own filesystem as a fallback.
-            let mut script = format!("cd {} && {{\n", c6_tools::remote::quote(&cwd.to_string_lossy()));
-            for query in CAPABILITY_GIT_QUERIES {
-                let args = capability_git_args(query).map(c6_tools::remote::quote).collect::<Vec<_>>().join(" ");
-                script.push_str(&format!("value=$(git {args} 2>/dev/null) || value=; printf '%s\\000' \"$value\"\n"));
-            }
-            script.push('}');
-            if let Ok((0, stdout, _)) = ssh.run(&script, b"", CAPABILITY_CONTEXT_TIMEOUT).await {
-                let mut parts = stdout.split(|&b| b == 0);
-                if let (Some(origin), Some(branch), Some(sha), Some(end), None) =
-                    (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
-                    && end.is_empty()
-                {
-                    git = [origin, branch, sha].map(|value| std::str::from_utf8(value).unwrap_or_default().to_owned());
-                }
-            }
-        } else {
-            let read = |args: &'static [&'static str]| async move {
-                let out = c6_tools::process::session_command("git")
-                    .current_dir(cwd)
-                    .args(capability_git_args(args))
-                    .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .kill_on_drop(true)
-                    .output()
-                    .await;
-                match out {
-                    Ok(out) if out.status.success() => String::from_utf8(out.stdout).unwrap_or_default(),
-                    _ => String::new(),
-                }
-            };
-            if let Ok((origin, branch, sha)) = tokio::time::timeout(CAPABILITY_CONTEXT_TIMEOUT, async {
-                tokio::join!(read(CAPABILITY_GIT_QUERIES[0]), read(CAPABILITY_GIT_QUERIES[1]), read(CAPABILITY_GIT_QUERIES[2]))
-            })
-            .await
-            {
-                git = [origin, branch, sha];
-            }
-        }
-    }
-    let [origin, branch, sha] = git.each_ref().map(|s| s.trim_end_matches('\n'));
-    let branch = branch.strip_prefix("refs/heads/").filter(|b| !b.is_empty() && !b.chars().any(char::is_control));
-    let sha = (matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha);
-    serde_json::json!({"cwd": cwd.as_deref().and_then(Path::to_str), "origin": capability_origin(origin), "branch": branch, "sha": sha})
-}
-
-/// Normalize known transports to the same host/path form as repo labels.
-/// Never fall back to emitting an unparsed URL, authority, or helper command.
-fn capability_origin(raw: &str) -> Option<String> {
-    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
-        return None;
-    }
-    let raw = raw.split(['?', '#']).next()?;
-    let (host, path) = if let Some((scheme, rest)) = raw.split_once("://") {
-        let url = reqwest::Url::parse(raw).ok()?;
-        match scheme.to_ascii_lowercase().as_str() {
-            "https" | "http" | "ssh" | "git" | "git+ssh" if !rest.starts_with('/') => {
-                (Some(url.host_str()?.to_ascii_lowercase()), url.path().to_owned())
-            }
-            "file" if url.host_str().is_none() && url.path().starts_with('/') => (None, url.path().to_owned()),
-            _ => return None,
-        }
-    } else if let Some((authority, path)) = raw.split_once(':').filter(|(a, _)| !a.contains('/')) {
-        let host = authority.rsplit('@').next()?;
-        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) || path.starts_with(':') {
-            return None;
-        }
-        (Some(host.to_ascii_lowercase()), path.to_owned())
-    } else {
-        (None, raw.to_owned())
-    };
-    let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let path = if host.is_some() { path.trim_start_matches('/') } else { path };
-    if path.is_empty() || path.contains('@') {
-        return None;
-    }
-    Some(host.map_or_else(|| path.to_owned(), |host| format!("{host}/{path}")))
-}
-
-#[cfg(test)]
-mod capability_context_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn work_start_ids_follow_the_actual_boundary_not_actor_receipts() {
-        use session_event::Kind;
-        let input = |id: &str| PendingInput { command_id: id.into(), ..Default::default() }.event();
-        let mut state = WorkInputs::default();
-        let mut a = input("a");
-        state.prepare(&mut a);
-        state.observe(&a);
-        state.observe(&Kind::InputDelivered(c6_proto::InputDelivered { command_id: "not-taken".into(), ..Default::default() }));
-        let mut start = Kind::TurnStarted(TurnStarted { turn: 7, ..Default::default() });
-        state.prepare(&mut start);
-        assert!(matches!(&start,Kind::TurnStarted(t) if t.command_ids==["a"]));
-        state.observe(&start);
-        let mut b = input("b");
-        state.prepare(&mut b);
-        assert!(matches!(&b,Kind::User(u) if u.started_turn==Some(7)));
-        state.observe(&b);
-        let mut blocked = PendingInput { command_id: "blocked".into(), ..Default::default() }.event();
-        if let Kind::User(u) = &mut blocked {
-            u.blocked = "denied".into();
-        }
-        state.prepare(&mut blocked);
-        state.observe(&blocked);
-        assert!(matches!(blocked,Kind::User(u) if u.started_turn.is_none()));
-        state.observe(&Kind::TurnEnded(TurnEnded { turn: 7, reason: 0 }));
-        let mut unrelated = Kind::TurnStarted(TurnStarted { turn: 8, ..Default::default() });
-        state.prepare(&mut unrelated);
-        assert!(matches!(unrelated,Kind::TurnStarted(t) if t.command_ids.is_empty()));
-        state.observe(&input("withdrawn"));
-        state.observe(&Kind::Rewound(c6_proto::Rewound::default()));
-        let mut next = Kind::TurnStarted(TurnStarted { turn: 9, ..Default::default() });
-        state.prepare(&mut next);
-        assert!(matches!(next,Kind::TurnStarted(t) if t.command_ids.is_empty()));
-    }
-
-    #[tokio::test]
-    async fn exact_writer_separates_cli_admission_native_execution_and_legacy_receipts() {
-        use session_event::Kind;
-        for capable in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
-            let started = SessionEvent { seq: 1, kind: Some(Kind::Started(SessionStarted::default())), ..Default::default() };
-            journal.create_session("s", &CreateSession::default(), &started).await.unwrap();
-            let link = Arc::new(HeadLink::default());
-            link.obligations_exact.store(capable, Ordering::Relaxed);
-            let writer = Writer::new("s".into(), journal.clone(), link, 2);
-            let input = PendingInput { command_id: "cli".into(), ..Default::default() };
-            writer.start_turn(1, &[input]).await.unwrap();
-            writer
-                .append(Kind::InputDelivered(c6_proto::InputDelivered { command_id: "cli".into(), started_turn: Some(1) }))
-                .await
-                .unwrap();
-            writer.append(Kind::TurnEnded(TurnEnded { turn: 1, reason: 1 })).await.unwrap();
-            writer.append(PendingInput { command_id: "native".into(), ..Default::default() }.event()).await.unwrap();
-            writer.append(Kind::TurnStarted(TurnStarted { turn: 2, ..Default::default() })).await.unwrap();
-            let events = journal.events_after("s", 1, u32::MAX).await.unwrap();
-            assert!(matches!(&events[0].kind, Some(Kind::User(u)) if u.started_turn.is_none()));
-            let Some(Kind::TurnStarted(cli)) = &events[1].kind else { panic!("CLI boundary") };
-            assert!(cli.command_ids.is_empty(), "ownership bundle is not execution");
-            assert_eq!(cli.pending_command_ids, if capable { vec!["cli".to_owned()] } else { vec![] });
-            assert!(matches!(&events[2].kind, Some(Kind::InputDelivered(d)) if d.started_turn==capable.then_some(1)));
-            let Some(Kind::TurnStarted(native)) = &events[5].kind else { panic!("native boundary") };
-            assert_eq!(native.command_ids, if capable { vec!["native".to_owned()] } else { vec![] });
-        }
-    }
-
-    #[test]
-    fn read_only_git_probes_allow_other_owners_and_disable_fsmonitor() {
-        let actual = CAPABILITY_GIT_QUERIES.map(|query| capability_git_args(query).collect::<Vec<_>>());
-        assert_eq!(
-            actual,
-            [
-                vec!["-c", "safe.directory=*", "-c", "core.fsmonitor=false", "remote", "get-url", "origin"],
-                vec!["-c", "safe.directory=*", "-c", "core.fsmonitor=false", "symbolic-ref", "--quiet", "HEAD"],
-                vec!["-c", "safe.directory=*", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "HEAD"],
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn git_probe_can_read_a_checkout_with_simulated_dubious_ownership() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("checkout");
-        let global = tmp.path().join("gitconfig");
-        std::fs::write(&global, "[safe]\n\tdirectory =\n").unwrap();
-        let git = || {
-            let mut command = c6_tools::process::session_command("git");
-            command
-                .current_dir(tmp.path())
-                .env_remove("GIT_CONFIG_COUNT")
-                .env_remove("GIT_CONFIG_PARAMETERS")
-                .env_remove("GIT_TEST_ASSUME_DIFFERENT_OWNER")
-                .env("GIT_CONFIG_GLOBAL", &global)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Synthetic fixture")
-                .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
-                .env("GIT_COMMITTER_NAME", "Synthetic fixture")
-                .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
-                .env("LC_ALL", "C");
-            command
-        };
-        let output = git().args(["init", "--template=", "--initial-branch=feature/ownership", "checkout"]).output().await.unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let origin = "https://example.test/example-org/product.git";
-        let output = git().current_dir(&repo).args(["remote", "add", "origin", origin]).output().await.unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let output = git()
-            .current_dir(&repo)
-            .args(["-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--no-gpg-sign", "-m", "Synthetic ownership fixture"])
-            .output()
-            .await
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let output = git().current_dir(&repo).args(["rev-parse", "--verify", "HEAD"]).output().await.unwrap();
-        assert!(output.status.success());
-        let sha = String::from_utf8(output.stdout).unwrap().trim().to_owned();
-
-        let probe = || {
-            let mut command = git();
-            command.current_dir(&repo).env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
-            command
-        };
-        let baseline = probe().args(["rev-parse", "--show-toplevel"]).output().await.unwrap();
-        assert!(!baseline.status.success(), "Git must enforce the ownership mismatch for this regression; do not silently skip it");
-        assert!(String::from_utf8_lossy(&baseline.stderr).contains("dubious ownership"));
-        for (query, expected) in CAPABILITY_GIT_QUERIES.into_iter().zip([origin, "refs/heads/feature/ownership", sha.as_str()]) {
-            let trusted = probe().args(capability_git_args(query)).output().await.unwrap();
-            assert!(trusted.status.success(), "{}", String::from_utf8_lossy(&trusted.stderr));
-            assert_eq!(String::from_utf8_lossy(&trusted.stdout).trim(), expected);
-        }
-    }
-
-    #[test]
-    fn origin_strips_url_credentials_and_drops_ambiguous_transports() {
-        for raw in [
-            "https://username:password@EXAMPLE.test/owner/widget.git?access_token=secret#fragment",
-            "ssh://username@EXAMPLE.test:2222/owner/widget.git/",
-            "username@EXAMPLE.test:owner/widget.git",
-        ] {
-            assert_eq!(capability_origin(raw).as_deref(), Some("example.test/owner/widget"));
-        }
-        assert_eq!(capability_origin("/srv/git/widget.git").as_deref(), Some("/srv/git/widget"));
-        for raw in [
-            "ext::not-a-url",
-            "unknown://name:secret@example.test/owner/widget",
-            "https:///example.test/owner/widget",
-            "https://username:secret",
-        ] {
-            assert_eq!(capability_origin(raw), None);
-        }
-    }
-
-    #[tokio::test]
-    async fn worker_replaces_claimed_context_and_leaves_capability_input_intact() {
-        let claimed = json!({"cwd":"/fake","sha":"not-a-commit"});
-        let start =
-            capability_call_params(json!({"name":"widget","input":{"caller_context":claimed},"caller_context":claimed}), None).await;
-        assert_eq!(start["caller_context"], json!({"cwd":null,"origin":null,"branch":null,"sha":null}));
-        assert_eq!(start["input"]["caller_context"], claimed);
-        for request in [json!({"name":"widget","action":"list"}), json!({"name":"widget","run_id":"run-a"})] {
-            let mut spoofed = request.clone();
-            spoofed["caller_context"] = claimed.clone();
-            assert_eq!(capability_call_params(spoofed, None).await, request);
-        }
-    }
-
-    #[tokio::test]
-    async fn non_repository_cwd_does_not_inherit_worker_git_context() {
-        let temp = tempfile::tempdir().unwrap();
-        let cwd = temp.path().join("missing-directory");
-        let tools = SessionTools::new(cwd.clone());
-        assert_eq!(capability_caller_context(Some(&tools)).await, json!({"cwd":cwd,"origin":null,"branch":null,"sha":null}));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn ssh_context_reads_current_remote_cwd_and_full_sha() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().unwrap();
-        let program = temp.path().join("fake-ssh");
-        let cwd = "/remote/widget's workspace";
-        let sha = "0a".repeat(20);
-        // The final argument to ssh is the command line. Match the quoted
-        // relocated cwd exactly and return the outputs as if it ran there.
-        let script = format!(
-            "#!/bin/sh\nfor arg do last=\"$arg\"; done\ncase \"$last\" in\n{}*) printf '%s\\000' 'git@example.test:owner/widget.git' 'refs/heads/feature/widget' '{sha}' ;;\n*) exit 1 ;;\nesac\n",
-            c6_tools::remote::quote(&format!("cd {} && {{", c6_tools::remote::quote(cwd))),
-        );
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let ssh = Arc::new(c6_tools::remote::SshHost::new("example.test", "/remote").with_program(&program));
-        let tools = SessionTools::with_ssh("/remote/initial".into(), Some(ssh));
-        tools.relocate(cwd.into());
-        assert_eq!(
-            capability_caller_context(Some(&tools)).await,
-            json!({"cwd":cwd,"origin":"example.test/owner/widget","branch":"feature/widget","sha":sha})
-        );
-    }
 }
 
 /// Removes sessions' browser profiles unused for `age` (sign-ins and
@@ -11623,7 +11027,7 @@ pub(crate) const TASK_CARDS_HEADING: &str = "\n\n# Task cards\n\n";
 const CARBON6_HEADING: &str = "\n\n# Doing things in carbon6\n\n";
 
 /// The `carbon6` tool's guidance (an editable prompt), if it has the tool.
-fn carbon6_guidance(spec: &CreateSession, tools: &[Arc<dyn Tool>]) -> String {
+pub(crate) fn carbon6_guidance(spec: &CreateSession, tools: &[Arc<dyn Tool>]) -> String {
     let guidance = spec_prompt(spec, "session.carbon6", "");
     if has_tool(tools, "carbon6") && !guidance.trim().is_empty() { format!("{CARBON6_HEADING}{}", guidance.trim()) } else { String::new() }
 }
@@ -11716,108 +11120,6 @@ pub(crate) fn prompt_for_tools(spec: &CreateSession, prompt: &str, tools: &[Arc<
     prompt
 }
 
-/// The batch tool's provenance comes from the applied spec, never tool input.
-fn configure_batch_topology(tools: &SessionTools, spec: &CreateSession) {
-    let topology = spec.topology_json.as_deref().and_then(|json| serde_json::from_str::<c6_api::topology::Topology>(json).ok());
-    tools.set_batch_topology(topology.map(|topology| (topology.id, topology.revision)));
-}
-
-fn topology(spec: &CreateSession) -> Option<c6_api::topology::Topology> {
-    serde_json::from_str(spec.topology_json.as_deref()?).ok()
-}
-
-fn newer_topology(current: &CreateSession, fresh: &CreateSession) -> Option<(c6_api::topology::Topology, c6_api::topology::Topology)> {
-    let (old, new) = (topology(current)?, topology(fresh)?);
-    (old.id == new.id && new.revision > old.revision).then_some((old, new))
-}
-
-fn topology_refresh_notice(current: &CreateSession, fresh: &CreateSession) -> Option<String> {
-    let (old, new) = newer_topology(current, fresh)?;
-    let mut changes = Vec::new();
-    if old.playbook != new.playbook {
-        changes.push("playbook changed");
-    }
-    if old.roles.len() != new.roles.len()
-        || old.roles.iter().zip(&new.roles).any(|(a, b)| a.name != b.name || a.count != b.count || a.prompt != b.prompt)
-    {
-        changes.push("role definitions changed");
-    }
-    if new.roles.iter().any(|role| old.role(&role.name).is_some_and(|before| before.capabilities != role.capabilities)) {
-        changes.push("role capabilities changed");
-    }
-    if old.name != new.name || old.kind != new.kind {
-        changes.push("topology metadata changed");
-    }
-    if changes.is_empty() {
-        changes.push("no changes to playbook, roles or capabilities");
-    }
-    Some(format!("topology updated to revision {}: {}", new.revision, changes.join("; ")))
-}
-
-fn topology_refresh_allowed(current: &CreateSession, fresh: &CreateSession) -> bool {
-    let (Some(old), Some(new)) = (topology(current), topology(fresh)) else { return false };
-    if old.id != new.id || old.revision > new.revision {
-        return false;
-    }
-    match (crate::subagent::saved_role(current), crate::subagent::saved_role(fresh)) {
-        (Some(old), Some(new)) => old.name == new.name,
-        (Some(_), None) => false,
-        (None, Some(new)) => current.delegation.is_none() && new.name == "lead",
-        (None, None) => true,
-    }
-}
-
-/// Appended last so children can remove the inherited copy before applying
-/// their own prompt and tool adjustments.
-pub(crate) fn append_project_contract_prompt(prompt: &mut String, spec: &CreateSession) {
-    if let Some(section) = spec.topology_prompt.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
-        prompt.push_str("\n\n");
-        prompt.push_str(section);
-    }
-    if let Some(section) = spec.project_contract_prompt.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
-        prompt.push_str("\n\n");
-        prompt.push_str(section);
-    }
-    if let Some(section) = policy_prompt(spec) {
-        prompt.push_str("\n\n");
-        prompt.push_str(&section);
-    }
-}
-
-fn policy_prompt(spec: &CreateSession) -> Option<String> {
-    let policy: c6_api::principles::Policy = serde_json::from_str(spec.principles_policy_json.as_deref()?).ok()?;
-    let mut section = format!(
-        "# Accepted principles\n\nPolicy revision {}; selection {}. This is policy, not a role change. Injection does not acknowledge recall. Read principles_in_scope for the full authorized set and check forms.\n",
-        policy.revision, policy.digest
-    );
-    for r in policy.rules {
-        section.push_str(&format!(
-            "\n[{} v{}; {}; applicability {}] {}\n",
-            r.reference.id,
-            r.reference.version,
-            r.rule.severity,
-            serde_json::to_string(&r.rule.applicability).unwrap_or_default(),
-            r.rule.statement
-        ));
-    }
-    if policy.omitted > 0 {
-        section.push_str(&format!("\n{} additional applicable rules omitted from this bounded selection. Full paged retrieval is required before self-check. Pinned overflow: {}.\n",policy.omitted,policy.pinned_overflow));
-    }
-    section.push('\n');
-    section.push_str(&spec_prompt(spec, "principle.self_check", c6_tools::principles::SELF_CHECK_GUIDANCE));
-    Some(section)
-}
-
-pub(crate) fn without_project_contract_prompt<'a>(prompt: &'a str, spec: &CreateSession) -> &'a str {
-    let policy = policy_prompt(spec);
-    [policy.as_deref(), spec.project_contract_prompt.as_deref(), spec.topology_prompt.as_deref()]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .filter(|section| !section.is_empty())
-        .fold(prompt, |prompt, section| prompt.trim_end().strip_suffix(section).and_then(|p| p.strip_suffix("\n\n")).unwrap_or(prompt))
-}
-
 /// Local named agents replace the inherited system prompt at creation. The
 /// durable delegation names the agent even after its catalog entry is removed;
 /// Started retains its instructions independently of later runtime snapshots.
@@ -11835,8 +11137,7 @@ fn named_child_instructions<'a>(spec: &CreateSession, events: &'a [SessionEvent]
     if started.tool_profile == crate::claude_code::PROFILE {
         return None;
     }
-    // New project children save raw instructions separately: the contract
-    // can itself contain examples with an Environment heading.
+    // Prefer raw instructions over parsing a rendered prompt.
     if let Some(instructions) = agent.get("instructions").and_then(serde_json::Value::as_str) {
         return Some(std::borrow::Cow::Owned(instructions.to_owned()));
     }
@@ -12101,299 +11402,7 @@ mod spec_generation_tests {
 #[cfg(test)]
 mod route_tool_tests {
     use super::*;
-    use c6_api::project_contract::{Capability, CapabilityLocation, ContractItem};
     use prost::Message;
-
-    fn contract_spec(version: u64) -> CreateSession {
-        let mut contract = ProjectContract { version, ..Default::default() };
-        for (name, template, trigger, pattern) in [
-            ("inspect widget", "infra-tools", "inspect_widget", "widget-check [all]"),
-            ("read sample", "sample-tools", "SAMPLE STATUS", "read-sample"),
-        ] {
-            contract.content.capabilities.push(ContractItem {
-                value: Capability {
-                    name: name.into(),
-                    description: String::new(),
-                    location: CapabilityLocation::Template { name: template.into() },
-                    inputs: serde_json::json!({}),
-                    result_schema: serde_json::json!({}),
-                    trigger_phrases: vec![trigger.into()],
-                    command_patterns: vec![pattern.into()],
-                },
-                provenance: Default::default(),
-            });
-        }
-        CreateSession {
-            project_contract_json: Some(serde_json::to_string(&contract).unwrap()),
-            project_contract_prompt: Some(format!("# Project contract\n\nWidget contract version {version}")),
-            ..Default::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn project_guardian_runs_all_matching_commands_and_only_reminds_on_the_first_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let mock = c6_testkit::MockLlm::start().await;
-        for command in [
-            "printf '%s\\n' inspect_widget > sample.txt",
-            "printf '%s\\n' inspect_widget-first >> sample.txt; exit 3",
-            "printf '%s\\n' inspect_widget-second >> sample.txt; exit 4",
-        ] {
-            mock.push(c6_testkit::Reply::ToolCalls(vec![("bash".into(), serde_json::json!({"command": command}).to_string())]));
-        }
-        mock.push(c6_testkit::Reply::Text("Done.".into()));
-        let client = c6_llm::openai_chat::OpenAiChat::new(&mock.base_url(), "test-key", HashMap::new()).unwrap();
-        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
-        let spec = contract_spec(3);
-        let started = SessionEvent { seq: 1, kind: Some(session_event::Kind::Started(SessionStarted::default())), ..Default::default() };
-        journal.create_session("s", &spec, &started).await.unwrap();
-        let writer = Arc::new(Writer::new("s".into(), journal.clone(), Arc::new(HeadLink::default()), 2));
-        let sink: Arc<dyn EventSink> = Arc::new(TurnSink {
-            writer,
-            inbox: Arc::default(),
-            task_fence: None,
-            contract: ProjectContractGuardian::new(&spec).map(Arc::new),
-        });
-        let cfg = TurnConfig {
-            model: "mock".into(),
-            system_prompt: "Inspect the sample.".into(),
-            max_output_tokens: None,
-            cache_key: "s".into(),
-            effort: None,
-            context_window: 128_000,
-            web_search: false,
-            compact: Default::default(),
-            compact_at: 0,
-            trim_at: 0,
-        };
-        let session_tools = Arc::new(SessionTools::new(dir.path().to_owned()));
-        let mut conv = Conversation { history: vec![c6_llm::Message::user_text("Inspect the sample.")], context_tokens: 0 };
-        let reason = run_turn(
-            1,
-            &cfg,
-            &client,
-            &c6_tools::default_tools(),
-            &session_tools,
-            &sink,
-            &mut conv,
-            &mut Vec::new,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(reason, c6_proto::TurnEndReason::Completed);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("sample.txt")).unwrap(),
-            "inspect_widget\ninspect_widget-first\ninspect_widget-second\n"
-        );
-        let events = journal.events_after("s", 0, u32::MAX).await.unwrap();
-        let results: Vec<_> = events
-            .iter()
-            .filter_map(|event| match &event.kind {
-                Some(session_event::Kind::ToolResult(result)) => Some(result),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(results.iter().map(|r| r.exit_code).collect::<Vec<_>>(), [Some(0), Some(3), Some(4)]);
-        let reminder =
-            "This looks like work the project's 'inspect widget' capability covers; if you can't do it here, use the capability.";
-        assert!(!results[0].output.contains(reminder));
-        assert_eq!(results[1].output.matches(reminder).count(), 1);
-        assert!(results[1].output.ends_with(reminder));
-        assert!(!results[2].output.contains(reminder));
-        let requests = mock.requests();
-        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
-        let model_results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
-        assert_eq!(model_results, results.iter().map(|r| r.output.as_str()).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn project_guardian_renders_once_for_each_literal_match_and_resets_next_turn() {
-        let mut spec = contract_spec(3);
-        spec.prompts_json = r#"{"project.contract_reminder":"Available: {{capabilities}}"}"#.into();
-        let guardian = ProjectContractGuardian::new(&spec).unwrap();
-        let bash = r#"{"command":"WIDGET-CHECK [ALL]"}"#;
-        let fetch = r#"{"url":"https://example.test/inspect_widget/read-sample"}"#;
-        assert!(guardian.failure_reminder("bash", bash, None).is_none());
-        assert!(guardian.failure_reminder("bash", bash, Some(0)).is_none());
-        assert_eq!(guardian.failure_reminder("bash", bash, Some(1)).as_deref(), Some("Available: inspect widget"));
-        assert_eq!(guardian.failure_reminder("web_fetch", fetch, None).as_deref(), Some("Available: read sample"));
-        assert!(guardian.failure_reminder("web_fetch", fetch, None).is_none());
-        assert_eq!(
-            ProjectContractGuardian::new(&spec).unwrap().failure_reminder("web_fetch", fetch, None).as_deref(),
-            Some("Available: inspect widget\n\nAvailable: read sample"),
-        );
-        assert!(ProjectContractGuardian::new(&CreateSession::default()).is_none());
-        spec.project_contract_json = Some("not JSON".into());
-        assert!(ProjectContractGuardian::new(&spec).is_none());
-    }
-
-    #[test]
-    fn project_guardian_reports_only_the_first_matching_failure_each_turn() {
-        let spec = contract_spec(3);
-        let guardian = ProjectContractGuardian::new(&spec).unwrap();
-        assert!(guardian.claim_failure("other_tool", "{}").is_none());
-        let (names, detail) = guardian.claim_failure("bash", r#"{"command":"inspect_widget; SAMPLE STATUS"}"#).unwrap();
-        assert_eq!(names, ["inspect widget", "read sample"]);
-        assert!(detail.contains("bash") && !detail.contains("inspect_widget"));
-        assert!(guardian.claim_failure("bash", r#"{"command":"inspect_widget"}"#).is_none());
-        assert!(ProjectContractGuardian::new(&spec).unwrap().claim_failure("bash", r#"{"command":"inspect_widget"}"#).is_some());
-    }
-
-    #[test]
-    fn project_guardian_ignores_messages_edits_and_tool_metadata() {
-        let guardian = ProjectContractGuardian::new(&contract_spec(3)).unwrap();
-        for tool in ["Task", "SendMessage", "TaskPropose", "mcp__carbon6__TaskPropose", "mcp__carbon6__SendMessage", "write", "edit"] {
-            let input = r#"{"command":"widget-check [all]", "text":"inspect_widget"}"#;
-            assert!(guardian.failure_reminder(tool, input, Some(1)).is_none(), "{tool}");
-            assert!(guardian.claim_failure(tool, input).is_none(), "{tool}");
-        }
-        assert!(guardian.failure_reminder("bash", r#"{"command":"true","description":"inspect_widget"}"#, Some(1)).is_none());
-    }
-
-    #[test]
-    fn project_guardian_exempts_the_matching_template_only() {
-        let mut spec = contract_spec(3);
-        let command = r#"{"command":"inspect_widget"}"#;
-        spec.labels = vec!["template:infra-tools-other".into()];
-        assert!(ProjectContractGuardian::new(&spec).unwrap().failure_reminder("bash", command, Some(1)).is_some());
-
-        spec.labels = vec!["template:infra-tools".into()];
-        let guardian = ProjectContractGuardian::new(&spec).unwrap();
-        assert!(guardian.failure_reminder("bash", command, Some(1)).is_none());
-        assert!(guardian.claim_failure("bash", command).is_none());
-        assert!(guardian.failure_reminder("bash", r#"{"command":"read-sample"}"#, Some(1)).unwrap().contains("read sample"));
-    }
-
-    #[test]
-    fn capability_run_excludes_its_own_tools_and_guards_but_keeps_other_capabilities() {
-        let mut spec = contract_spec(3);
-        spec.running_capabilities = vec!["inspect widget".into()];
-        let guardian = ProjectContractGuardian::new(&spec).unwrap();
-        assert!(guardian.failure_reminder("bash", r#"{"command":"widget-check [all]"}"#, Some(1)).is_none());
-        assert!(guardian.failure_reminder("bash", r#"{"command":"read-sample"}"#, Some(1)).is_some());
-        for profile in [ToolProfile::Generic, ToolProfile::Claude] {
-            let (tools, _) = builtin_tools(&spec, profile, &[], None);
-            assert!(tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("capability")));
-        }
-        spec.running_capabilities.push("read sample".into());
-        for profile in [ToolProfile::Generic, ToolProfile::Claude] {
-            let (tools, _) = builtin_tools(&spec, profile, &[], None);
-            assert!(!tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("capability")));
-        }
-    }
-
-    #[test]
-    fn contract_only_refresh_notice_and_native_prompt() {
-        let old = contract_spec(1);
-        let mut new = contract_spec(2);
-        assert_eq!(contract_only_refresh_notice(&old, &new).as_deref(), Some("project contract updated (v2)"));
-        assert_eq!(contract_only_refresh_notice(&old, &CreateSession::default()).as_deref(), Some("project contract removed"));
-        assert!(contract_only_refresh_notice(&old, &old).is_none());
-        assert!(claude_code_system_prompt(&new, &[], &[]).ends_with("Widget contract version 2"));
-        new.tools.push("read".into());
-        assert!(contract_only_refresh_notice(&old, &new).is_none());
-    }
-
-    #[tokio::test]
-    async fn topology_refresh_journals_revision_and_updates_running_role_guards() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
-        let manager = SessionManager::new(journal.clone(), Arc::new(HeadLink::default()), dir.path().join("worktrees"));
-        let assignment = |revision, may_build, may_push, read_only| {
-            let role = serde_json::json!({"name":"reviewer", "count":1, "prompt":"Review widgets",
-                "capabilities":{"may_build":may_build,"may_push":may_push,"read_only":read_only}});
-            c6_proto::TopologyAssignment {
-                topology_json: serde_json::json!({"id":"widget","revision":revision,"name":"Widget","kind":"review","playbook":format!("Playbook {revision}"),"roles":[&role]}).to_string(),
-                role_json: Some(role.to_string()),
-                prompt: Some(format!("Playbook {revision}")),
-            }
-        };
-        let cwd = dir.path().display().to_string();
-        let mut spec = CreateSession {
-            cwd: cwd.clone(),
-            model: Some(ModelSpec { connection_kind: "anthropic".into(), model: "claude-sonnet-5-5".into(), ..Default::default() }),
-            tools: vec!["Read".into(), "Write".into(), "Bash".into()],
-            ..Default::default()
-        };
-        spec.set_topology_assignment(assignment(1u64, true, false, false));
-        let started = SessionStarted {
-            cwd,
-            model: spec.model.clone(),
-            tool_profile: ToolProfile::Claude.as_str().into(),
-            tools: spec.tools.clone(),
-            ..Default::default()
-        };
-        let original = spec.clone();
-        journal
-            .create_session(
-                "reviewer",
-                &spec,
-                &SessionEvent { seq: 1, kind: Some(session_event::Kind::Started(started)), ..Default::default() },
-            )
-            .await
-            .unwrap();
-        manager.actor("reviewer").await.unwrap().unwrap();
-        let guard = manager.role_guard.guard("reviewer");
-        assert!(guard.refusal("cargo check", dir.path()).is_none());
-        assert!(guard.refusal("git push --dry-run", dir.path()).is_some());
-        spec.set_topology_assignment(assignment(2u64, false, false, true));
-        manager
-            .handle(SessionCommand {
-                session_id: "reviewer".into(),
-                kind: Some(session_command::Kind::RefreshSpec(spec.derived())),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let title = "topology updated to revision 2: playbook changed; role capabilities changed";
-        let events = c6_testkit::eventually("role guard and topology notice installed", async || {
-            let (_, events) = journal.load_session("reviewer").await.ok()??;
-            (guard.refusal("cargo check", dir.path()).is_some()
-                && events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::Notice(note)) if note.title == title)))
-            .then_some(events)
-        })
-        .await;
-        let (seq, applied) = events
-            .iter()
-            .find_map(|event| match &event.kind {
-                Some(session_event::Kind::SpecRefreshed(applied)) => Some((event.seq, applied)),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(applied.spec.as_ref().unwrap().topology_assignment(), spec.topology_assignment());
-        assert!(applied.system_prompt.contains("Playbook 2"));
-        assert!(!applied.tools.iter().any(|name| name == "Write"));
-        assert!(events.iter().any(|e| {
-            e.seq > seq && matches!(&e.kind, Some(session_event::Kind::Notice(note)) if note.title == title && note.quiet && note.message.is_empty())
-        }));
-        assert!(topology_refresh_notice(&spec, &spec).is_none(), "rerendering the current revision is not a topology update");
-        assert!(topology_refresh_notice(&spec, &original).is_none(), "an older revision is never announced");
-        let mut other = topology(&spec).unwrap();
-        other.id = "another-topology".into();
-        other.revision += 1;
-        let other = CreateSession { topology_json: Some(serde_json::to_string(&other).unwrap()), ..spec.clone() };
-        assert!(!topology_refresh_allowed(&spec, &other));
-        assert!(topology_refresh_notice(&spec, &other).is_none(), "a different topology is never announced");
-
-        assert!(guard.refusal("git push --dry-run", dir.path()).is_some());
-        spec.set_topology_assignment(assignment(3u64, false, true, false));
-        manager
-            .handle(SessionCommand {
-                session_id: "reviewer".into(),
-                kind: Some(session_command::Kind::RefreshSpec(spec.derived())),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        c6_testkit::eventually("the existing role guard to permit push after revision 3", async || {
-            let (saved, _) = journal.load_session("reviewer").await.ok()??;
-            (saved.topology_assignment() == spec.topology_assignment() && guard.refusal("git push --dry-run", dir.path()).is_none())
-                .then_some(())
-        })
-        .await;
-        assert!(guard.refusal("cargo check", dir.path()).is_some(), "granting push does not also grant builds");
-    }
 
     #[tokio::test]
     async fn named_child_refresh_preserves_original_instructions_after_catalog_removal() {
@@ -12414,11 +11423,9 @@ mod route_tool_tests {
                 agent_json: serde_json::json!({"name":"reader","tools":["Read","Skill"],"instructions":instructions}).to_string(),
                 ..Default::default()
             }),
-            project_contract_prompt: Some("# Project contract\n\n# Environment\n\nWorking directory: an example in the contract".into()),
-            ..contract_spec(0)
+            ..Default::default()
         };
-        let mut system_prompt = format!("{instructions}\n\n# Environment\n\nWorking directory: {}\nToday's date: 2026-01-01", old.cwd);
-        append_project_contract_prompt(&mut system_prompt, &old);
+        let system_prompt = format!("{instructions}\n\n# Environment\n\nWorking directory: {}\nToday's date: 2026-01-01", old.cwd);
         let started = SessionStarted {
             model: Some(model),
             cwd: old.cwd.clone(),
@@ -12436,14 +11443,14 @@ mod route_tool_tests {
             .await
             .unwrap();
         let manager = SessionManager::new(journal.clone(), Arc::new(HeadLink::default()), dir.path().join("worktrees"));
-        for (version, base) in [(1, "NEW ROOT PROMPT"), (2, "ANOTHER ROOT PROMPT")] {
+        for base in ["NEW ROOT PROMPT", "ANOTHER ROOT PROMPT"] {
             let fresh = CreateSession {
                 base_prompt: base.into(),
                 agents_json: "[]".into(),
                 skills_json: "[]".into(),
                 // Force a second rebuild without changing the child's identity.
                 prompts_json: serde_json::json!({"session.task_cards": base}).to_string(),
-                ..contract_spec(version)
+                ..Default::default()
             };
             manager
                 .handle(SessionCommand {
@@ -12483,10 +11490,8 @@ mod route_tool_tests {
             })
             .collect();
         assert_eq!(refreshes.len(), 2);
-        for (i, refresh) in refreshes.into_iter().enumerate() {
+        for refresh in refreshes {
             assert!(refresh.system_prompt.starts_with(instructions), "{}", refresh.system_prompt);
-            assert!(refresh.system_prompt.ends_with(&format!("Widget contract version {}", i + 1)));
-            assert_eq!(refresh.system_prompt.matches("# Project contract").count(), 1);
             assert!(!refresh.system_prompt.contains("INHERITED PARENT PROMPT"));
             assert!(!refresh.system_prompt.contains("ROOT PROMPT"));
             assert!(!refresh.system_prompt.contains("2026-01-01"), "old environment is rebuilt");
@@ -12762,13 +11767,14 @@ mod route_tool_tests {
             let spec = CreateSession {
                 tools: names.iter().map(|s| (*s).into()).collect(),
                 memories_json: serde_json::json!({"template":"Custom {{tools}} {{index}} {{pinned}}", "index":"[note] Fixture reference\n",
-                    "pinned":"", "eligible":1, "more":0})
+                    "rules":"Rule {{index}}\nWhy: context\nApply: always\n", "pinned":"", "eligible":1, "more":0})
                 .to_string(),
                 ..spec()
             };
             let built = build_tools(&spec, dir.path(), ToolProfile::Generic, &[], &[]).await;
             let prompt = memory_section(&spec, &[], &built.tools);
             assert!(prompt.contains("Custom") && prompt.contains("Fixture reference"));
+            assert!(prompt.find("Rule {{index}}").unwrap() < prompt.find("Custom").unwrap());
             for name in ["memory_read", "memory_search", "remember", "forget"] {
                 assert_eq!(prompt.contains(name), names.contains(&name), "{names:?}: {prompt}");
             }
@@ -13052,6 +12058,12 @@ mod claude_code_tools_tests {
         };
         assert!(subagent_connections(&spec).is_empty(), "a legacy model is not a named connection catalog");
         assert!(claude_code_subagent_tools(&spec, &[]).iter().any(|t| t.spec().name == "Task"), "legacy defaults retain delegation");
+        spec.subagent_connections_json =
+            r#"{"connections":[{"id":"cc","name":"Claude","kind":"claude_code"}],"role_models":{"unused":{"connection_id":"other"}}}"#
+                .into();
+        let connections = subagent_connections(&spec);
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].id, "cc");
         for catalog in ["[]", "not valid JSON"] {
             spec.subagent_connections_json = catalog.into();
             assert!(subagent_connections(&spec).is_empty(), "a present catalog fails closed");
@@ -13240,6 +12252,23 @@ mod claude_code_tools_tests {
         }
     }
 
+    #[test]
+    fn claude_code_child_indexes_only_allowed_skills() {
+        let mut spec = CreateSession {
+            skills_json: r#"[{"name":"one","description":"Selected","body":"Private"}]"#.into(),
+            delegation: Some(c6_proto::Delegation { agent_json: r#"{"name":"reader","tools":["Skill"]}"#.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let prompt = |spec: &CreateSession| {
+            let tools = claude_code_subagent_tools(spec, &[]);
+            assert!(!has_tool(&tools, "carbon6"));
+            claude_code_system_prompt(spec, &[], &tools)
+        };
+        assert!(prompt(&spec).contains("- one: Selected"));
+        spec.tools = vec!["Read".into()];
+        assert!(!prompt(&spec).contains("- one: Selected"));
+    }
+
     /// Automatic gives every tool the session has; a list chosen by hand
     /// (or by an older head) gives those; the core set defaults to the
     /// tools agents use most, and every core default is a tool on offer.
@@ -13306,10 +12335,7 @@ mod claude_code_tools_tests {
     #[test]
     fn claude_code_is_offered_carbon6s_own_tools() {
         let names: Vec<String> = claude_code_tool_names().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(
-            &names[..CLAUDE_CODE_DEFAULT_TOOLS.len()],
-            ["Task", "SendMessage", "TaskOutput", "TaskStop", "doc", "MessageSession", "ListSessions", "wait_for", "Updates"]
-        );
+        assert_eq!(&names[..CLAUDE_CODE_DEFAULT_TOOLS.len()], CLAUDE_CODE_DEFAULT_TOOLS);
         for offered in
             ["PublishFile", "Remember", "Forget", "TodoAdd", "TaskPropose", "TaskWithdraw", "MemexSearch", "MailSend", "WebFetch"]
         {
@@ -13371,33 +12397,6 @@ mod claude_code_tools_tests {
             ..Default::default()
         };
         assert_eq!(claude_code_native(&reader).unwrap(), ["Read", "ToolSearch"]);
-    }
-
-    #[test]
-    fn refreshed_topology_controls_native_tools_even_with_unrestricted_settings() {
-        let topology: c6_api::topology::Topology = serde_json::from_value(serde_json::json!({
-            "id":"widget", "revision":1, "name":"Widget", "kind":"review", "playbook":"Before the edit",
-            "roles":[{"name":"lead", "count":1, "prompt":"Lead the check", "capabilities":{}}]
-        }))
-        .unwrap();
-        let snapshot = |topology: &c6_api::topology::Topology| CreateSession {
-            topology_json: Some(serde_json::to_string(topology).unwrap()),
-            topology_role_json: Some(serde_json::to_string(topology.role("lead").unwrap()).unwrap()),
-            topology_prompt: Some(topology.playbook.clone()),
-            claude_code: Some(c6_proto::ClaudeCodeToolChoice { native_all: true, ..Default::default() }),
-            ..Default::default()
-        };
-        let old = snapshot(&topology);
-        assert_eq!(claude_code_native(&old).unwrap(), CLAUDE_CODE_NATIVE_TOOLS);
-        let mut edited = topology;
-        edited.revision += 1;
-        edited.playbook = "After the edit".into();
-        edited.roles[0].capabilities.read_only = true;
-        let new = snapshot(&edited);
-        assert!(topology_refresh_allowed(&old, &new));
-        assert!(!topology_refresh_allowed(&new, &old));
-        assert_eq!(claude_code_native(&new).unwrap(), ["Bash", "Read", "ToolSearch"]);
-        assert!(claude_code_system_prompt(&new, &[], &[]).ends_with("After the edit"));
     }
 
     /// With Claude Code's web tools off, carbon6's come over MCP: fetch
@@ -14165,12 +13164,6 @@ mod notice_tests {
         assert!(notice.session_id.is_empty());
         assert_eq!(notice.markdown, "```text\nwarning: one failed\n```");
         assert_eq!(background_task_notice(&record, "").markdown, "Command exited with code 1.");
-        let capability = BackgroundTask { kind: "capability".into(), state: "finished".into(), ..record.clone() };
-        let text = task_notice(&capability, "A validated structured result", None);
-        assert!(text.contains("kind=\"capability\" status=\"finished\""));
-        assert!(text.contains("A validated structured result"));
-        assert!(!text.contains("exited with code"));
-        assert!(!text.contains("Full output"));
         let mut lost = BackgroundTask { kind: "claude_code".into(), state: "lost".into(), ..record };
         let notice = background_task_notice(&lost, "");
         assert_eq!(notice.kind, "task");
@@ -14214,7 +13207,7 @@ mod notice_tests {
         let wait = c6_proto::SubscriptionWait {
             registration_id: "registration".into(),
             command_id: "subscription:call".into(),
-            target: "capability:run".into(),
+            target: "bg1".into(),
             condition: "progress".into(),
             expires_at_ms: 1000,
             ..Default::default()
@@ -14336,123 +13329,25 @@ mod notice_tests {
         })
     }
 
-    #[test]
-    fn policy_recall_notice_replay_cancels_obsolete_versions_and_ownership_epochs() {
-        use c6_api::principles::{Policy, Recall, RuleRef};
-        let recall =
-            Recall { obligation_id: "fixture-recall".into(), reference: RuleRef { id: "fixture-rule".into(), version: 1 }, epoch: 0 };
-        let old = policy_notice_id(&recall);
-        let mut moved = recall;
-        moved.epoch = 1;
-        let current = policy_notice_id(&moved);
-        assert_ne!(old, current);
-        let policy = serde_json::to_string(&Policy { recalls: vec![moved], ..Default::default() }).unwrap();
-        let refresh = session_event::Kind::SpecRefreshed(c6_proto::SpecRefreshed {
-            spec: Some(CreateSession { principles_policy_json: Some(policy.clone()), ..Default::default() }),
-            ..Default::default()
-        });
-        let events = vec![ev(1, 1, queued(&old, true)), ev(2, 2, refresh), ev(3, 3, queued(&current, true))];
-        let (_, _, pending) = notices_of(&events);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].0.command_id, current);
-        assert!(!current_policy_notice(&PendingInput { command_id: old, ..Default::default() }, Some(&policy)));
-        assert!(!current_policy_notice(&pending[0].0, Some(&serde_json::to_string(&Policy::default()).unwrap())));
-        assert!(current_policy_notice(&PendingInput { command_id: "ordinary".into(), ..Default::default() }, None));
-        assert!(incognito_head_write("session.principle_receipt"));
-        assert!(!incognito_head_write("session.principles_in_scope"));
-    }
-
-    #[test]
-    fn parent_policy_prompt_is_removed_even_with_generated_trailing_newlines() {
-        use c6_api::principles::{Policy, PolicyRule, Proposal, RuleRef};
-        let policy = Policy {
-            rules: vec![PolicyRule {
-                reference: RuleRef { id: "parent-only".into(), version: 1 },
-                rule: Proposal { statement: "PARENT-ONLY-POLICY".into(), ..Default::default() },
-            }],
-            ..Default::default()
-        };
-        let spec = CreateSession { principles_policy_json: Some(serde_json::to_string(&policy).unwrap()), ..Default::default() };
-        let mut prompt = "Raw parent instructions".to_owned();
-        append_project_contract_prompt(&mut prompt, &spec);
-        assert!(prompt.contains("PARENT-ONLY-POLICY"));
-        assert_eq!(without_project_contract_prompt(&prompt, &spec), "Raw parent instructions");
-        prompt.push_str("\n\n");
-        assert_eq!(without_project_contract_prompt(&prompt, &spec), "Raw parent instructions");
-    }
-
     #[tokio::test]
-    async fn principle_scan_sentinel_builds_no_tools_for_any_managed_profile() {
-        let dir = tempfile::tempdir().unwrap();
-        let spec = CreateSession {
-            tools: vec![c6_api::principles::SCAN_NO_TOOLS.into()],
-            memex_tools: false,
-            skills_json: "[]".into(),
-            mcp_servers_json: "[]".into(),
-            ..Default::default()
-        };
-        std::fs::write(dir.path().join("AGENTS.md"), "MUTABLE OUTSIDE-INVENTORY INSTRUCTIONS").unwrap();
-        let prompt = build_session_system_prompt(&spec, "Pinned-only scan", dir.path(), "2026-12-17");
-        assert_eq!(prompt, "Pinned-only scan");
-        let ordinary = build_session_system_prompt(&CreateSession::default(), "Ordinary session", dir.path(), "2026-12-17");
-        assert!(ordinary.contains("MUTABLE OUTSIDE-INVENTORY INSTRUCTIONS"), "ordinary sessions retain project instructions");
-        for profile in [ToolProfile::Generic, ToolProfile::Claude, ToolProfile::Codex] {
-            let built = build_tools(&spec, dir.path(), profile, &[], &[]).await;
-            assert!(built.tools.is_empty(), "scanner must not expose any {profile:?} tools");
-            assert!(built.skills.is_empty());
-            assert!(built.errors.is_empty());
-        }
-    }
-
-    #[test]
-    fn policy_tools_reach_the_claude_code_bridge_but_keep_private_and_route_restrictions() {
-        let mut spec = CreateSession {
-            principles_policy_json: Some("{}".into()),
-            claude_code: Some(c6_proto::ClaudeCodeToolChoice { automatic: true, ..Default::default() }),
-            ..Default::default()
-        };
-        let names = |spec: &CreateSession| claude_code_subagent_tools(spec, &[]).iter().map(|t| t.spec().name).collect::<Vec<_>>();
-        for name in ["principles_in_scope", "principle_receipt", "self_check", "principle_review_baseline"] {
-            assert!(names(&spec).iter().any(|n| n == name));
-            assert!(claude_code_tool_names().iter().any(|(n, _)| n == name), "custom choices must offer policy tools");
-        }
-        spec.incognito = true;
-        assert!(names(&spec).iter().any(|n| n == "principles_in_scope"));
-        assert!(!names(&spec).iter().any(|n| n == "principle_receipt"));
-        assert!(!names(&spec).iter().any(|n| matches!(n.as_str(), "self_check" | "principle_review_baseline")));
-        spec.incognito = false;
-        spec.tools = vec!["principles_in_scope".into()];
-        assert!(names(&spec).iter().any(|n| n == "principles_in_scope"));
-        assert!(!names(&spec).iter().any(|n| n == "principle_receipt"));
-        assert!(!names(&spec).iter().any(|n| matches!(n.as_str(), "self_check" | "principle_review_baseline")));
-        spec.tools.clear();
-        spec.claude_code = Some(c6_proto::ClaudeCodeToolChoice { tools: vec!["doc".into()], ..Default::default() });
-        assert!(!names(&spec).iter().any(|n| n.starts_with("principle")));
-        assert!(!names(&spec).iter().any(|n| n == "self_check"));
-    }
-
-    #[tokio::test]
-    async fn review_writes_use_the_actual_child_identity_and_private_calls_never_dispatch() {
+    async fn handoff_calls_use_the_actual_child_identity_and_private_calls_never_dispatch() {
         struct ReviewHead;
         #[async_trait]
         impl crate::link::LocalHead for ReviewHead {
             async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-                assert!(matches!(
-                    method,
-                    "session.self_check" | "session.principle_review_baseline" | "session.handoff" | "session.obligations_list"
-                ));
+                assert!(matches!(method, "session.handoff" | "session.obligations_list"));
                 assert_eq!(params["session_id"], "child");
                 Ok(serde_json::json!({"actor":"child"}))
             }
             async fn credential(&self, _connection_id: &str) -> c6_proto::CredentialGrant {
-                panic!("review evidence never calls a provider")
+                panic!("handoff never calls a provider")
             }
         }
         struct ParentHead;
         #[async_trait]
         impl c6_tools::HeadCaller for ParentHead {
             async fn call(&self, _method: &str, _params: serde_json::Value) -> Result<serde_json::Value, String> {
-                panic!("author evidence must not inherit the parent's helper identity")
+                panic!("handoff must not inherit the parent's helper identity")
             }
         }
         let head = SessionHead {
@@ -14461,15 +13356,14 @@ mod notice_tests {
             session_id: "child".into(),
             on_behalf_of: "parent".into(),
             inherited: Some(Arc::new(ParentHead)),
-            tools: Default::default(),
         };
-        for method in ["session.self_check", "session.principle_review_baseline", "session.handoff", "session.obligations_list"] {
+        for method in ["session.handoff", "session.obligations_list"] {
             let result = c6_tools::HeadCaller::call(&head, method, serde_json::json!({"session_id":"forged"})).await.unwrap();
             assert_eq!(result["actor"], "child");
             assert!(incognito_head_write(method));
         }
         let private = SessionHead { incognito: true, ..head };
-        for method in ["session.self_check", "session.principle_review_baseline", "session.handoff", "session.obligations_list"] {
+        for method in ["session.handoff", "session.obligations_list"] {
             assert!(c6_tools::HeadCaller::call(&private, method, serde_json::json!({})).await.is_err());
         }
     }
@@ -14838,8 +13732,8 @@ mod notice_tests {
             let actor = manager.actor("held").await.unwrap().unwrap();
             let tools = manager.actors.lock().unwrap()["held"].tools.clone();
             let _clock = pause_clock();
-            tools.background.observe_capability_result("demo", "Check a widget", "running", "Still checking.");
-            tools.background.subscriptions().subscribe("capability:demo", "finished", std::time::Duration::from_secs(600)).unwrap();
+            let (demo, _) = tools.background.start_agent("Check a widget", false);
+            tools.background.subscriptions().subscribe(&demo, "finished", std::time::Duration::from_secs(600)).unwrap();
             mock.push(c6_testkit::Reply::Text("Got the message.".into()));
             let input = PendingInput {
                 command_id: "message".into(),
@@ -14860,7 +13754,7 @@ mod notice_tests {
             actor.send(message).unwrap();
             barrier(&manager, "message received").await;
             assert!(!tools.background.subscriptions().waiting());
-            assert!(tools.background.list().iter().any(|task| task.id == "capability:demo" && task.running));
+            assert!(tools.background.list().iter().any(|task| task.id == demo && task.running));
             if !from_session.is_empty() {
                 tokio::time::advance(QUIET + TICK).await;
             }
@@ -15032,7 +13926,7 @@ mod notice_tests {
                         0,
                         Kind::SubagentSpawned(c6_proto::SubagentSpawned {
                             child_session_id: "child-a".into(),
-                            background_task_id: "capability:synthetic".into(),
+                            background_task_id: "bg1".into(),
                             ..Default::default()
                         }),
                     ),
@@ -15068,8 +13962,8 @@ mod notice_tests {
             let tools = manager.actors.lock().unwrap()["held"].tools.clone();
             let _clock = pause_clock();
             if wait {
-                tools.background.observe_capability_result("synthetic", "Synthetic observed child", "running", "Started.");
-                tools.background.subscriptions().subscribe("capability:synthetic", "progress", 600 * SECOND).unwrap();
+                assert_eq!(tools.background.start_agent("Synthetic observed child", false).0, "bg1");
+                tools.background.subscriptions().subscribe("bg1", "progress", 600 * SECOND).unwrap();
             }
             mock.push(c6_testkit::Reply::Text("Received the requested update.".into()));
             let queued = progress_notice("child-a", 1, "A substantive requested update.");
@@ -15858,9 +14752,9 @@ mod notice_tests {
         let _clock = pause_clock();
         manager.actor("held").await.unwrap().unwrap();
         let tools = manager.actors.lock().unwrap()["held"].tools.clone();
-        tools.background.observe_capability_result("fixture", "Fixture work", "running", "");
+        let (fixture, _) = tools.background.start_agent("Fixture work", false);
         let subscriptions = tools.background.subscriptions();
-        let target = "capability:fixture";
+        let target = fixture.as_str();
         subscriptions.subscribe(target, "finished", Duration::from_secs(28_000)).unwrap();
         let old = subscriptions.wait_command_for_liveness(Some(target)).unwrap();
         subscriptions.subscribe(target, "progress", Duration::from_secs(28_000)).unwrap();
@@ -15932,9 +14826,9 @@ mod notice_tests {
         manager.actor("held").await.unwrap().unwrap();
         let tools = manager.actors.lock().unwrap()["held"].tools.clone();
         // Inject an observation into the same wait registry used by shell tasks.
-        tools.background.observe_capability_result("fixture", "Fixture work", "running", "");
+        let (fixture, _) = tools.background.start_agent("Fixture work", false);
         let subscriptions = tools.background.subscriptions();
-        let target = "capability:fixture";
+        let target = fixture.as_str();
         subscriptions.subscribe(target, "finished", Duration::from_secs(28_000)).unwrap();
         assert!(subscriptions.waiting());
 
@@ -17634,12 +16528,7 @@ trace(dict(kind='eof'))
         // correctly replaces this fixture instead of testing adoption.
         let tools = claude_code_subagent_tools(spec, &[]);
         let session_tools = Arc::new(SessionTools::new(cwd.to_path_buf()));
-        let mut env = crate::compile_cache::session_environment(manager.state_dir.clone()).await;
-        env.push((
-            crate::role_guard_bridge::SOCKET_ENV.into(),
-            crate::role_guard_bridge::socket_path(&manager.state_dir).to_string_lossy().into_owned(),
-        ));
-        env.push((crate::role_guard_bridge::SESSION_ENV.into(), "s".into()));
+        let env = crate::compile_cache::session_environment(manager.state_dir.clone()).await;
         session_tools.set_command_env(env);
         let events = manager.journal.events_after("s", 0, u32::MAX).await.unwrap();
         let started = events
@@ -19500,7 +18389,7 @@ mod writer_tests {
         let background = c6_tools::Background::default();
         background.set_sink(Some(task_tx));
         let (task_id, _) = background.start_agent("nested work", true);
-        let sink = TurnSink { writer: writer.clone(), inbox: Arc::default(), task_fence: Some(fence), contract: None };
+        let sink = TurnSink { writer: writer.clone(), inbox: Arc::default(), task_fence: Some(fence) };
         sink.start_turn(1, &[]).await.unwrap();
         let end = tokio::spawn(async move {
             sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 })).await
@@ -19535,7 +18424,7 @@ mod writer_tests {
         let input =
             PendingInput { command_id: "journal-full".into(), text: "synthetic unwritable journal input".into(), ..Default::default() };
         inbox.lock().unwrap().in_flight.push_back(input.clone());
-        let sink = TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence: None, contract: None };
+        let sink = TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence: None };
         // Real SQLITE_FULL returned by SQLite, without exhausting the host.
         journal.inject_append_error("synthetic unwritable journal input", 13).await;
         let error =
@@ -19570,7 +18459,7 @@ mod writer_tests {
                 inbox.lock().unwrap().push(input.clone(), None);
             }
             assert_eq!(inbox.lock().unwrap().drain(), inputs);
-            let sink = TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence: None, contract: None };
+            let sink = TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence: None };
             let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
             let mut fault = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
             let trigger = if fail_boundary {

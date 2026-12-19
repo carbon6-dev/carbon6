@@ -29,13 +29,13 @@ pub struct WatcherDef {
     pub applies_to: Vec<String>,
     /// What wakes it: `turn_end`, `correction`, `commit`, `edits`,
     /// `tool_failures`, `loop`, `session_end`, `signals`, `hourly`,
-    /// `daily`, `weekly`, `batches` (topology throughput).
+    /// `daily`, `weekly`.
     #[serde(default)]
     pub wakes: Vec<String>,
     /// What it may do: `note` (to the watched agent), `mark` (on the
     /// watched session), `lesson` (memory notes), `card` (task cards),
     /// `directive` (here / audit / from now on), `change` (a proposed
-    /// change to a prompt, policy or routing rule), `ledger`, `doc`.
+    /// change to a prompt, policy or routing rule), `doc`.
     #[serde(default)]
     pub outputs: Vec<String>,
     /// Findings at least this severe go to the watched agent as a note
@@ -55,13 +55,9 @@ pub struct WatcherDef {
     /// run. The improvement watcher: how many times a signal must happen.
     #[serde(default)]
     pub pattern: String,
-    /// Improvement watcher signal count; throughput watcher completed batches
-    /// between looks (shipped default 5).
+    /// Improvement watcher signal count.
     #[serde(default)]
     pub threshold: u32,
-    /// Throughput: maximum real-execution contrast pairs per look (0 disables).
-    #[serde(default = "two")]
-    pub contrast_pairs: u32,
     #[serde(default)]
     pub enabled: bool,
 }
@@ -74,9 +70,6 @@ fn important() -> String {
 }
 fn three() -> u32 {
     3
-}
-fn two() -> u32 {
-    2
 }
 
 /// `GET /api/v1/watchers`: a watcher as it is, with how it's doing today.
@@ -118,7 +111,7 @@ pub struct Finding {
     pub kind: String,
     pub text: String,
     /// What happened: `sent` (a note to the agent), `marked`, `applied`,
-    /// `asked` (a decision), `carded` (a task card), `ledger`, `over limit`.
+    /// `asked` (a decision), `carded` (a task card), `over limit`.
     pub done: String,
     #[serde(default)]
     pub reference: String,
@@ -182,14 +175,13 @@ fn def(
         daily_tokens,
         pattern: String::new(),
         threshold: 0,
-        contrast_pairs: 2,
         enabled,
     }
 }
 
 /// The watchers carbon6 ships (docs/watchers.md §9): stuck detection,
 /// continuous retrospectives and review on; the weekly roll-up on; the
-/// consistency watcher, the guard and the carbon6 improvement watcher off.
+/// guard and the carbon6 improvement watcher off.
 pub fn preinstalled() -> Vec<WatcherDef> {
     let mut guard = def(
         "guard",
@@ -215,21 +207,7 @@ pub fn preinstalled() -> Vec<WatcherDef> {
         false,
     );
     improve.threshold = 3;
-    let mut throughput = def(
-        "throughput",
-        "Topology throughput",
-        "Checks active batch boards without a model; proposes playbook or role edits only when a bottleneck is measured. Threshold is completed batches between looks (default 5).",
-        "session",
-        &[],
-        &["batches", "daily"],
-        &["change"],
-        100_000,
-        true,
-    );
-    throughput.threshold = 5;
-    throughput.agenda = "topology.throughput".into();
     vec![
-        throughput,
         def(
             "stuck",
             "Stuck detection",
@@ -273,17 +251,6 @@ pub fn preinstalled() -> Vec<WatcherDef> {
             &["doc", "change"],
             200_000,
             true,
-        ),
-        def(
-            "consistency",
-            "Consistency across sessions",
-            "Keeps a decisions ledger per project or realm and tells sessions (and you) when one goes against it.",
-            "session",
-            &[],
-            &["turn_end"],
-            &["ledger", "note", "mark"],
-            300_000,
-            false,
         ),
         guard,
         improve,

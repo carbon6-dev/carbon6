@@ -8,7 +8,7 @@
 //! write to like any other. Its position and notes live in
 //! `watcher_state`, so compaction and restarts lose nothing. What it may do
 //! (a note to the watched agent, a mark, a memory note, a decision, a task
-//! card, a ledger line, a document) is code; what it looks for is its
+//! card, a document) is code; what it looks for is its
 //! agenda, an editable prompt; its definition is a setting.
 
 use std::collections::{HashMap, HashSet};
@@ -317,7 +317,6 @@ async fn state_for(st: &HeadState, d: &WatcherDef, key: &str, realm: &str, watch
         subagent_model: String::new(),
         subagent_connection_id: String::new(),
         subagent_effort: String::new(),
-        topology_models: "{}".into(),
         tools: "[]".into(),
         realm: realm.to_owned(),
         agent: String::new(),
@@ -676,12 +675,6 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     if watched.as_ref().is_some_and(|s| s.incognito) {
         return Ok(());
     }
-    if name == "throughput" {
-        if let Some(watched) = &watched {
-            crate::throughput::run(st, &d, watched, now_ms()).await?;
-        }
-        return Ok(());
-    }
     let realm = match &watched {
         Some(w) => w.realm.clone(),
         None => crate::realms::ROOT.to_owned(),
@@ -782,9 +775,6 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
                 standards.iter().map(|m| format!("- {}", m.text)).collect::<Vec<_>>().join("\n")
             },
         ));
-        if d.outputs.iter().any(|o| o == "ledger") {
-            values.push(("ledger", ledger_text(st, w).await));
-        }
         if matched.iter().any(|m| m == "commit" || m == "edits") {
             diff = changes(st, w).await;
             values.push(("diff", if diff.is_empty() { "(none, or not readable)".into() } else { diff.clone() }));
@@ -794,10 +784,6 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     let agenda = crate::prompts::get(st, &d.agenda, &realm).await;
     let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let mut prompt = api::prompts::fill(&agenda, &pairs);
-    if let Some((_, contract)) = crate::project_contract::for_session(st, &s.session_id).await? {
-        prompt.push_str("\n\n");
-        prompt.push_str(&crate::project_contract::render(st, &realm, &contract).await);
-    }
     if let Some(input) = message {
         prompt.push_str(&format!("\n\nMessage from {}: {}", input_source(input), input.text));
     }
@@ -1202,18 +1188,6 @@ async fn act(
             set_done(st, id, "asked", &format!("decision:{dec}")).await;
             Ok(Some(format!("Asked you about a change (decision {dec})")))
         }
-        "ledger" if may("ledger") => {
-            let entry = f["entry"].as_str().unwrap_or(&text).trim().to_owned();
-            if entry.is_empty() {
-                return Ok(None);
-            }
-            let Some(w) = watched else { return Ok(None) };
-            let doc = ledger_doc(st, w).await?;
-            let batch: api::docs::DocBatch = serde_json::from_value(json!({"ops": [{"op": "insert", "markdown": format!("- {entry}")}]}))?;
-            crate::docs::apply(st, &w.realm, &doc, &batch, &format!("watcher:{}", d.name), None).await?;
-            record(st, d, s, watched, seq, &json!({"severity": "info", "text": entry}), "ledger", "ledger", &format!("doc:{doc}")).await?;
-            Ok(Some(format!("Added to the decisions ledger: {entry}")))
-        }
         "doc" if may("doc") => {
             let markdown = f["doc"].as_str().unwrap_or("").trim().to_owned();
             if markdown.is_empty() {
@@ -1361,57 +1335,6 @@ impl ReviewCase {
     }
 }
 
-/// Propose a revision of an open legacy `watch:` card. No answers, writes or
-/// watcher actions occur here. Keep the source, context and original document;
-/// every bound option stays byte-for-byte intact; only its presentation is revised.
-pub(crate) fn backfill_card(d: &api::Decision) -> Option<api::DecisionIn> {
-    if d.kind != "approve" || d.state != "open" || d.answer.is_some() || d.answered_at.is_some() || d.presentation.is_some() {
-        return None;
-    }
-    // Historical watcher cards have neither a deadline nor a default. Do not
-    // implicitly move a default action to a new label if an odd row does.
-    if d.deadline.is_some() || d.default_answer.is_some() {
-        return None;
-    }
-    let c = &d.context;
-    let what = c["what"].as_str()?;
-    let scope = c["scope"].as_str().unwrap_or("");
-    let old = format!("**Original card title**\n\n{}\n\n**Original card document**\n\n{}", d.title, d.document);
-    let watched = c["watched"].is_string();
-    let case = match what {
-        "lesson" => lesson_case(scope, c["note"].as_str()?, old, "A watcher"),
-        "directive" => directive_case(scope, c["directive"].as_str()?, &old, watched, c["checkable"].as_bool() == Some(true)),
-        "change" => change_case(c["kind"].as_str().unwrap_or("setting"), c["change"].as_str()?, &old, "A watcher", c["retire"].is_string()),
-        _ => return None,
-    };
-    let display_options = d
-        .options
-        .iter()
-        .map(|o| {
-            let label = if what == "change" && o.label == "Allow" { case.recommendation.0 } else { o.label.as_str() };
-            let does = if what == "directive" && !watched && label == "Audit now" {
-                // Older cards offered this even without the source needed to
-                // create a task. Keep the historical action (no task) honest.
-                "No audit task can be proposed because this card has no source session."
-            } else {
-                case.options.iter().find_map(|&(offered, does)| (offered == label).then_some(does))?
-            };
-            Some(api::DecisionOption { label: o.label.clone(), does: does.into() })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let recommended = if what == "change" { "Allow" } else { case.recommendation.0 };
-    if !d.options.iter().any(|o| o.label == recommended) {
-        return None;
-    }
-    let mut presentation = case.presentation(&display_options);
-    presentation.recommendation.as_mut()?.option = Some(recommended.into());
-    presentation.rewritten = true;
-    let mut revised = crate::decision_clarity::legacy_input(d);
-    revised.title = case.title;
-    revised.presentation = Some(presentation);
-    Some(revised)
-}
-
 async fn memory_in_realm(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM records WHERE collection = ? AND realm = ? AND id = ?)")
         .bind(crate::lists::MEMORY)
@@ -1522,72 +1445,6 @@ pub async fn decided(st: &HeadState, d: &api::Decision, option: Option<&str>) ->
     }
     set_done(st, finding, &done, "").await;
     Ok(())
-}
-
-// --- The decisions ledger ------------------------------------------------------
-
-/// The ledger document for a session's project (else its realm).
-async fn ledger_doc(st: &HeadState, w: &SessionRow) -> anyhow::Result<String> {
-    let project = project_of(st, &w.id).await;
-    let key = format!("ledger:{}", project.clone().unwrap_or_else(|| w.realm.clone()));
-    if let Some(id) = sqlx::query_scalar::<_, String>("SELECT memory FROM watcher_state WHERE watcher = 'consistency' AND key = ?")
-        .bind(&key)
-        .fetch_optional(&st.store.pool)
-        .await?
-        && crate::docs::title_of(st, &w.realm, &id).await.is_some()
-    {
-        return Ok(id);
-    }
-    let title = match &project {
-        Some(p) => {
-            format!("Decisions ledger · {}", crate::projects::load(st, p).await.ok().flatten().map(|r| r.fields.title).unwrap_or_default())
-        }
-        None => "Decisions ledger".into(),
-    };
-    let n = api::docs::DocNew {
-        kind: "doc".into(),
-        title,
-        markdown: "Decisions sessions made (names, APIs, conventions, choices), kept by the consistency watcher (docs/watchers.md §5).\n"
-            .into(),
-        ..Default::default()
-    };
-    let (doc, _) = crate::docs::create(st, &w.realm, &n, "watcher:consistency").await?;
-    if let Some(p) = &project
-        && let Ok(Some(row)) = crate::projects::load(st, p).await
-    {
-        let _ = crate::projects::add_doc_in(
-            st,
-            &row,
-            &api::projects::ProjectDocIn { doc: doc.summary.id.clone(), role: "notes".into() },
-            "watcher:consistency",
-        )
-        .await;
-    }
-    sqlx::query("INSERT OR REPLACE INTO watcher_state (watcher, key, realm, session_id, memory) VALUES ('consistency', ?, ?, '', ?)")
-        .bind(&key)
-        .bind(&w.realm)
-        .bind(&doc.summary.id)
-        .execute(&st.store.pool)
-        .await?;
-    Ok(doc.summary.id)
-}
-
-async fn project_of(st: &HeadState, session_id: &str) -> Option<String> {
-    for w in crate::work::holding(st, &format!("session:{session_id}")).await.unwrap_or_default() {
-        if let Some(p) = crate::work::project_of(st, &w).await {
-            return Some(p);
-        }
-    }
-    crate::projects::of_session(st, session_id).await
-}
-
-async fn ledger_text(st: &HeadState, w: &SessionRow) -> String {
-    let Ok(doc) = ledger_doc(st, w).await else { return "(none yet)".into() };
-    let q: api::docs::DocRead = serde_json::from_value(json!({"view": "markdown"})).unwrap_or_default();
-    match crate::docs::read(st, &w.realm, &doc, &q).await {
-        Ok(v) => clip_end(v["markdown"].as_str().unwrap_or(""), 8000),
-        Err(_) => "(none yet)".into(),
-    }
 }
 
 // --- The weekly roll-up ------------------------------------------------------
@@ -2018,18 +1875,6 @@ pub fn spawn(st: std::sync::Arc<HeadState>) {
                 _ = tick.tick() => {}
             }
             take_logged(&st).await;
-            if def(&st, "throughput").await.is_some_and(|d| d.enabled) {
-                // Cadence and deterministic gates live in throughput::run. The
-                // ordinary watcher queue serializes a board's concurrent wakes.
-                let leads: Vec<String> =
-                    sqlx::query_scalar("SELECT DISTINCT b.lead FROM topology_batches b JOIN sessions s ON s.id=b.lead WHERE s.archived=0")
-                        .fetch_all(&st.store.pool)
-                        .await
-                        .unwrap_or_default();
-                for lead in leads {
-                    poke(&st, "throughput", &lead, vec!["batches".into()], None);
-                }
-            }
             for d in defs(&st).await {
                 if !d.enabled || d.scope != "all" {
                     continue;
@@ -2091,9 +1936,6 @@ mod tests {
         assert!(notes.iter().any(|m| m.text == "Document public APIs." && m.enforced_by == "review"));
         let cards: Vec<(String, String)> = sqlx::query_as("SELECT kind,title FROM decisions").fetch_all(&st.store.pool).await.unwrap();
         assert!(cards.iter().any(|(kind, title)| kind == "task" && title.contains("Add a check for:")));
-        assert!(!cards.iter().any(|(kind, _)| kind == "principle_proposal"));
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM principles").fetch_one(&st.store.pool).await.unwrap();
-        assert_eq!(count, 0);
         assert!(mock.requests().is_empty());
         head.shutdown().await.unwrap();
     }
@@ -2110,52 +1952,6 @@ mod tests {
             options: labels.iter().map(|&label| api::DecisionOption { label: label.into(), does: "Old wording.".into() }).collect(),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn legacy_watcher_distinguishes_agreement_from_a_real_change() {
-        let mut old = legacy_review(json!({"what": "change", "kind": "policy", "change": "Use the sample policy"}), &["Not this", "Allow"]);
-        let migrated = backfill_card(&old).unwrap();
-        let p = migrated.presentation.as_ref().unwrap();
-        assert_eq!(migrated.document, old.document);
-        assert_eq!(migrated.context, old.context);
-        assert_eq!(migrated.source, old.source);
-        assert!(p.rewritten && p.details.ends_with(&old.document));
-        assert_eq!(migrated.options, old.options);
-        assert_eq!(p.options[1].label, "Allow");
-        assert!(p.options[1].does.contains("agreement only"));
-        assert_eq!(p.recommendation.as_ref().unwrap().option.as_deref(), Some("Allow"));
-        assert_eq!(old.options[1].label, "Allow");
-
-        old.context = json!({"what": "change", "kind": "memory", "change": "Retire sample note", "retire": "example-note"});
-        let migrated = backfill_card(&old).unwrap();
-        assert_eq!(migrated.options, old.options);
-        assert_eq!(migrated.presentation.as_ref().unwrap().options[1].label, "Allow");
-        assert!(migrated.presentation.as_ref().unwrap().options[1].does.contains("Deletes"));
-
-        old.state = "answered".into();
-        assert!(backfill_card(&old).is_none());
-        old.state = "open".into();
-        old.default_answer = Some("Allow".into());
-        assert!(backfill_card(&old).is_none());
-    }
-
-    #[test]
-    fn legacy_watcher_uses_lesson_and_directive_recommendations() {
-        let lesson = legacy_review(json!({"what": "lesson", "scope": "repo:example", "note": "A sample lesson."}), &["Allow", "Not this"]);
-        let p = backfill_card(&lesson).unwrap().presentation.unwrap();
-        assert!(p.question.contains("repo:example"));
-        assert_eq!(p.recommendation.unwrap().option.as_deref(), Some("Allow"));
-
-        let directive = legacy_review(
-            json!({"what": "directive", "scope": "repo:example", "directive": "Keep sample records", "checkable": true}),
-            &["Here only", "Audit now", "From now on"],
-        );
-        let p = backfill_card(&directive).unwrap().presentation.unwrap();
-        assert_eq!(p.recommendation.unwrap().option.as_deref(), Some("Here only"));
-        assert!(p.details.contains("repo:example"));
-        assert!(p.options[1].does.contains("no source session"));
-        assert!(!p.options[2].does.contains("automatic check"));
     }
 
     #[tokio::test]

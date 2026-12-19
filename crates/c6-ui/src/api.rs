@@ -683,14 +683,6 @@ pub(crate) async fn session_if_present(id: &str) -> Result<Option<SessionDetail>
     json(reply).await.map(Some)
 }
 
-pub fn topology_pin(id: String) -> LocalBoxFuture<'static, Result<bool, String>> {
-    get_json(format!("/api/v1/sessions/{id}/topology-pin"))
-}
-
-pub async fn set_topology_pin(id: String, pinned: bool) -> Result<bool, String> {
-    send_json(Request::put(&format!("/api/v1/sessions/{id}/topology-pin")), &pinned).await
-}
-
 #[derive(Clone, Debug, serde::Deserialize)]
 pub(crate) struct Placement {
     pub seq: u64,
@@ -935,6 +927,46 @@ pub fn descendants(id: String) -> LocalBoxFuture<'static, Result<Vec<Session>, S
     get_json(format!("/api/v1/sessions/{id}/children?tree=1"))
 }
 
+#[derive(Clone, serde::Deserialize)]
+pub struct Skills {
+    pub skills: Vec<SkillInfo>,
+    pub pending: Vec<c6_api::Decision>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+pub struct SkillInfo {
+    pub skill: c6_api::SkillDef,
+    pub version: i64,
+    pub uses_30d: i64,
+    pub last_used: Option<i64>,
+    pub history: Vec<SkillRevision>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+pub struct SkillRevision {
+    pub version: i64,
+    pub skill: c6_api::SkillDef,
+    pub session: Option<String>,
+    pub reason: String,
+    pub at: i64,
+}
+
+pub fn skills() -> LocalBoxFuture<'static, Result<Skills, String>> {
+    get_json(format!("/api/v1/skills{}", in_realm('?')))
+}
+
+pub async fn propose_skill(body: serde_json::Value) -> Result<serde_json::Value, String> {
+    send_json(Request::post(&format!("/api/v1/skills/propose{}", in_realm('?'))), &body).await
+}
+
+pub async fn restore_skill(version: i64, expected_version: i64, reason: String) -> Result<serde_json::Value, String> {
+    send_json(
+        Request::post(&format!("/api/v1/skills/restore{}", in_realm('?'))),
+        &serde_json::json!({"version": version, "expected_version": expected_version, "reason": reason}),
+    )
+    .await
+}
+
 pub async fn get_setting(name: &'static str) -> Result<serde_json::Value, String> {
     get_json(format!("/api/v1/settings/{name}{}", in_realm('?'))).await
 }
@@ -1104,31 +1136,6 @@ pub fn hosts() -> LocalBoxFuture<'static, Result<Vec<c6_api::HostStatus>, String
 
 pub async fn check_host(name: String) -> Result<c6_api::HostCheck, String> {
     json(Request::post(&format!("/api/v1/hosts/{}/check", js_sys::encode_uri_component(&name))).send().await).await
-}
-
-pub fn workflows() -> LocalBoxFuture<'static, Result<Vec<c6_api::Workflow>, String>> {
-    get_json("/api/v1/settings/workflows")
-}
-
-pub fn workflow_runs() -> LocalBoxFuture<'static, Result<Vec<c6_api::WorkflowRun>, String>> {
-    get_json("/api/v1/workflows/runs?limit=15")
-}
-
-pub async fn run_workflow(name: String, input: String) -> Result<c6_api::WorkflowRun, String> {
-    let body = c6_api::RunWorkflow { input };
-    send_json(Request::post(&format!("/api/v1/workflows/{}/run", js_sys::encode_uri_component(&name))), &body).await
-}
-
-pub async fn decide_workflow_step(run: String, step: String, allow: bool) -> Result<(), String> {
-    let body = c6_api::ApprovalDecision { allow };
-    empty(
-        Request::post(&format!("/api/v1/workflows/runs/{run}/steps/{}/decide", js_sys::encode_uri_component(&step)))
-            .json(&body)
-            .map_err(|e| e.to_string())?
-            .send()
-            .await,
-    )
-    .await
 }
 
 pub fn push_key() -> LocalBoxFuture<'static, Result<c6_api::PushKey, String>> {
@@ -1598,6 +1605,19 @@ pub fn memories(archived: bool) -> LocalBoxFuture<'static, Result<Vec<c6_api::Me
     get_json(format!("/api/v1/memories?archived={archived}"))
 }
 
+pub type MemoryProposal = (String, String, c6_api::Memory);
+pub fn memory_proposals() -> LocalBoxFuture<'static, Result<Vec<MemoryProposal>, String>> {
+    get_json("/api/v1/memories/proposals")
+}
+pub async fn answer_memory(id: &str, note: Option<c6_api::Memory>) -> Result<(), String> {
+    resolve_memory(id, if note.is_some() { "confirm" } else { "reject" }, note).await
+}
+pub async fn resolve_memory(id: &str, action: &str, note: Option<c6_api::Memory>) -> Result<(), String> {
+    let payload = serde_json::json!({"action":action,"note":note});
+    let _: serde_json::Value = send_json(Request::post(&format!("/api/v1/memories/proposals/{id}")), &payload).await?;
+    Ok(())
+}
+
 pub async fn review_memory(id: &str, version: i64, action: &str, evidence: &str) -> Result<c6_api::Memory, String> {
     send_json(Request::post(&format!("/api/v1/memories/{id}/{action}")), &serde_json::json!({"version":version,"evidence":evidence})).await
 }
@@ -1660,27 +1680,6 @@ pub fn decision(id: i64) -> LocalBoxFuture<'static, Result<c6_api::Decision, Str
     get_json(format!("/api/v1/decisions/{id}"))
 }
 
-/// Whether the selected realm has the task-shift prerequisites configured.
-pub async fn task_shift_status() -> Result<c6_api::TaskShiftStatus, String> {
-    get_json(format!("/api/v1/settings/task-shift/status{}", in_realm('?'))).await
-}
-
-/// The current fresh-start offer, if any.
-pub async fn task_shift_offer(id: String) -> Result<Option<c6_api::TaskShiftOffer>, String> {
-    get_json(format!("/api/v1/sessions/{id}/task-shift")).await
-}
-
-pub async fn task_shift_choice(id: String, command_id: String, fresh: bool) -> Result<(), String> {
-    let req = Request::post(&format!("/api/v1/sessions/{id}/task-shift"))
-        .json(&c6_api::TaskShiftChoice { command_id, fresh })
-        .map_err(|e| e.to_string())?;
-    empty(req.send().await).await
-}
-
-pub async fn task_shift_handover(id: String, command_id: String) -> Result<c6_api::TaskShiftHandover, String> {
-    json(Request::post(&format!("/api/v1/sessions/{id}/task-shift/{command_id}/handover")).send().await).await
-}
-
 /// What you'd likely type next in a session (docs/suggestions.md); None when there's none.
 pub async fn session_suggestion(id: String) -> Result<Option<c6_api::Suggestion>, String> {
     let resp = check(Request::get(&format!("/api/v1/sessions/{id}/suggestion")).send().await).await?;
@@ -1696,21 +1695,6 @@ pub async fn suggestion_settings() -> Result<c6_api::SuggestionSettings, String>
 
 pub async fn set_suggestion_settings(s: c6_api::SuggestionSettings) -> Result<(), String> {
     empty(Request::put(&format!("/api/v1/settings/suggestions{}", in_realm('?'))).json(&s).map_err(|e| e.to_string())?.send().await).await
-}
-
-pub async fn decision_clarity() -> Result<bool, String> {
-    get_json(format!("/api/v1/settings/decision-clarity{}", in_realm('?'))).await
-}
-
-pub async fn set_decision_clarity(enabled: bool) -> Result<(), String> {
-    empty(
-        Request::put(&format!("/api/v1/settings/decision-clarity{}", in_realm('?')))
-            .json(&enabled)
-            .map_err(|e| e.to_string())?
-            .send()
-            .await,
-    )
-    .await
 }
 
 /// Whether a session shows a catch-up card, and folds its finished turns.
@@ -1823,43 +1807,6 @@ pub fn decision_stats() -> LocalBoxFuture<'static, Result<serde_json::Value, Str
     get_json("/api/v1/decisions/stats")
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct DecisionBackfillStatus {
-    pub enabled: bool,
-    pub route_available: bool,
-    pub pending_rewrite: u64,
-    pub model_calls: u64,
-    pub model_call_cap: u64,
-    pub batch_size: u64,
-    pub running: bool,
-}
-
-pub fn decision_backfill_status() -> LocalBoxFuture<'static, Result<DecisionBackfillStatus, String>> {
-    get_json(format!("/api/v1/decisions/backfill{}", in_realm('?')))
-}
-
-pub fn rewrite_open_decisions() -> LocalBoxFuture<'static, Result<DecisionBackfillStatus, String>> {
-    let url = format!("/api/v1/decisions/backfill{}", in_realm('?'));
-    Box::pin(async move { json(Request::post(&url).send().await).await })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-pub struct DecisionBackfillSettings {
-    pub enabled: bool,
-    pub batch_size: u64,
-    pub model_call_cap: u64,
-    pub stale_days: u64,
-}
-
-pub fn decision_backfill_settings() -> LocalBoxFuture<'static, Result<DecisionBackfillSettings, String>> {
-    get_json(format!("/api/v1/settings/decision-backfill{}", in_realm('?')))
-}
-
-pub fn set_decision_backfill_settings(settings: DecisionBackfillSettings) -> LocalBoxFuture<'static, Result<(), String>> {
-    let url = format!("/api/v1/settings/decision-backfill{}", in_realm('?'));
-    Box::pin(async move { empty(Request::put(&url).json(&settings).map_err(|e| e.to_string())?.send().await).await })
-}
-
 pub async fn decision_batch(stale: bool, cards: &[(i64, i64)]) -> Result<Vec<c6_api::Decision>, String> {
     let action = if stale { "close-stale" } else { "review-recommended" };
     let mut body = serde_json::json!({ "ids": cards.iter().map(|(id, _)| *id).collect::<Vec<_>>() });
@@ -1881,44 +1828,8 @@ pub fn browser_policy() -> LocalBoxFuture<'static, Result<c6_api::BrowserPolicy,
     get_json(format!("/api/v1/settings/browser{}", in_realm('?')))
 }
 
-pub fn authority_settings() -> LocalBoxFuture<'static, Result<crate::authority::Settings, String>> {
-    get_json(format!("/api/v1/settings/authority{}", in_realm('?')))
-}
-
-pub fn authority_grants(session: &str) -> LocalBoxFuture<'static, Result<crate::authority::Grants, String>> {
-    let query = if session.is_empty() { in_realm('?') } else { format!("?session_id={}{}", enc(session), in_realm('&')) };
-    get_json(format!("/api/v1/authority/grants{query}"))
-}
-
-pub fn session_authority(session: &str, realm: &str) -> LocalBoxFuture<'static, Result<crate::authority::Grants, String>> {
-    get_json(format!("/api/v1/authority/grants?session_id={}&realm={}", enc(session), enc(realm)))
-}
-
-pub fn set_session_authority(session: &str, realm: &str, enabled: bool) -> LocalBoxFuture<'static, Result<(), String>> {
-    let action = if enabled { "grants" } else { "revoke" };
-    let request =
-        Request::post(&format!("/api/v1/authority/{action}?realm={}", enc(realm))).json(&serde_json::json!({"session_id":session}));
-    Box::pin(async move { empty(request.map_err(|e| e.to_string())?.send().await).await })
-}
-
-pub fn authority_audit() -> LocalBoxFuture<'static, Result<crate::authority::Audit, String>> {
-    get_json(format!("/api/v1/authority/audit{}", in_realm('?')))
-}
-
-pub fn change_authority(change: crate::authority::Change) -> LocalBoxFuture<'static, Result<(), String>> {
-    use crate::authority::Change;
-    let post = |action: &str| Request::post(&format!("/api/v1/authority/{action}{}", in_realm('?')));
-    let request = match change {
-        Change::Save(settings) => Request::put(&format!("/api/v1/settings/authority{}", in_realm('?'))).json(&settings),
-        Change::SaveBrowser(policy) => Request::put(&format!("/api/v1/settings/browser{}", in_realm('?'))).json(&policy),
-        Change::GrantBrowser(session) => {
-            post("grants").json(&serde_json::json!({"session_id":session,"scopes":["browser"],"includes_descendants":false}))
-        }
-        Change::RevokeBrowser(session) => post("revoke").json(&serde_json::json!({"session_id":session,"scopes":["browser"]})),
-        Change::Grant(session) => post("grants").json(&serde_json::json!({"session_id": session})),
-        Change::Revoke(session) => post("revoke").json(&serde_json::json!({"session_id": session})),
-        Change::Reopen(id) => post("reopen").json(&serde_json::json!({"id": id})),
-    };
+pub fn save_browser_policy(policy: c6_api::BrowserPolicy) -> LocalBoxFuture<'static, Result<(), String>> {
+    let request = Request::put(&format!("/api/v1/settings/browser{}", in_realm('?'))).json(&policy);
     Box::pin(async move { empty(request.map_err(|e| e.to_string())?.send().await).await })
 }
 
@@ -2285,77 +2196,6 @@ pub async fn project_add(n: &ProjectNew) -> Result<ProjectItem, String> {
 
 pub async fn project_patch(id: String, p: &ProjectPatch) -> Result<ProjectItem, String> {
     send_json(Request::patch(&format!("/api/v1/projects/{}", enc(&id))), p).await
-}
-
-pub async fn project_contract_set(
-    id: String,
-    change: &c6_api::project_contract::ContractSet,
-) -> Result<c6_api::project_contract::ProjectContract, String> {
-    send_json(Request::put(&format!("/api/v1/projects/{}/contract", enc(&id))), change).await
-}
-
-pub fn project_lines(id: String) -> LocalBoxFuture<'static, Result<c6_api::lines::LineView, String>> {
-    get_json(format!("/api/v1/projects/{}/lines", enc(&id)))
-}
-
-pub fn project_principles(id: String) -> LocalBoxFuture<'static, Result<Vec<serde_json::Value>, String>> {
-    get_json(format!("/api/v1/projects/{}/principles", enc(&id)))
-}
-
-pub fn project_principle_reviews(id: String) -> LocalBoxFuture<'static, Result<serde_json::Value, String>> {
-    get_json(format!("/api/v1/projects/{}/principles/reviews", enc(&id)))
-}
-
-pub async fn propose_principle(proposal: &c6_api::principles::Proposal) -> Result<c6_api::Decision, String> {
-    send_json(Request::post("/api/v1/principles/propose"), proposal).await
-}
-
-pub async fn retry_principle_scan(id: &str) -> Result<serde_json::Value, String> {
-    send_json(Request::post(&format!("/api/v1/principles/scans/{}/retry", enc(id))), &serde_json::json!({})).await
-}
-
-use c6_api::topology::{Batch, Topology};
-
-fn topology_url(realm: &str, path: &str) -> String {
-    format!("/api/v1/topologies{path}?realm={}", enc(realm))
-}
-
-pub async fn topologies(realm: &str) -> Result<Vec<Topology>, String> {
-    get_json(topology_url(realm, "")).await
-}
-
-pub async fn topology(realm: &str, id: &str) -> Result<Topology, String> {
-    get_json(topology_url(realm, &format!("/{}", enc(id)))).await
-}
-
-pub async fn topology_proposals(realm: &str, id: &str) -> Result<Vec<c6_api::Decision>, String> {
-    get_json(topology_url(realm, &format!("/{}/proposals", enc(id)))).await
-}
-
-pub async fn topology_save(realm: &str, topology: &Topology) -> Result<Topology, String> {
-    let request = if topology.id.is_empty() {
-        Request::post(&topology_url(realm, ""))
-    } else {
-        Request::put(&topology_url(realm, &format!("/{}", enc(&topology.id))))
-    };
-    send_json(request, topology).await
-}
-
-pub async fn session_batches(id: &str) -> Result<Option<Vec<Batch>>, String> {
-    let response = Request::get(&format!("/api/v1/sessions/{}/batches", enc(id))).send().await;
-    // The head returns 403 when the session does not participate in a board.
-    if response.as_ref().is_ok_and(|r| r.status() == 403) {
-        return Ok(None);
-    }
-    json(response).await.map(Some)
-}
-
-pub async fn project_line_enroll(id: String, input: &c6_api::lines::Enroll) -> Result<c6_api::lines::LineView, String> {
-    send_json(Request::post(&format!("/api/v1/projects/{}/lines", enc(&id))), input).await
-}
-
-pub async fn project_line_assign(id: String, input: &c6_api::lines::AssignOwner) -> Result<c6_api::lines::LineView, String> {
-    send_json(Request::post(&format!("/api/v1/projects/{}/lines/owner", enc(&id))), input).await
 }
 
 pub async fn project_work(id: String, work: String, phase: String) -> Result<ProjectItem, String> {

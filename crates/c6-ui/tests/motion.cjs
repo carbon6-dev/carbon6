@@ -252,7 +252,6 @@ async function fixture(browser, origin, viewport, theme, motion, started, contex
     else if (p.endsWith('/settings/transcript')) json = { show_thinking: false };
     else if (p.endsWith('/settings/session_bar')) json = { colour: 'tinted' };
     else if (p.endsWith('/settings/facets')) json = {};
-    else if (p.endsWith('/settings/principles')) json = { enabled_projects: [], fallback: false };
     else if (p.endsWith('/attention')) json = { waiting: [], worth: [], elsewhere: [] };
     else if (p.endsWith('/sessions/parent')) json = { session: session('parent', state), worker_name: worker.name, worker_online: true, queued: [] };
     else if (p.endsWith('/sessions/parent/suggestion')) {

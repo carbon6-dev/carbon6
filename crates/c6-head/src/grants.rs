@@ -4,7 +4,7 @@
 //! some of its records), add to it, or take a copy once; read A's
 //! knowledge of some kinds; or call some of A's operations (drafting mail
 //! through home's accounts). Every use is logged with who made it; what
-//! crosses carries where it came from. Only you create grants: an agent
+//! crosses carries where it came from. Only you create grants: an app
 //! may request one, which comes to you as a decision.
 
 use c6_api as api;
@@ -85,7 +85,7 @@ async fn check(st: &HeadState, g: &api::GrantIn) -> anyhow::Result<()> {
     }
 }
 
-/// A grant you make (`state: active`), or an agent's request for one
+/// A grant you make (`state: active`), or an app's request for one
 /// (`requested`, then answered as a decision).
 pub async fn create(st: &HeadState, g: &api::GrantIn, by: &str, state: &str) -> anyhow::Result<api::Grant> {
     check(st, g).await?;
@@ -354,32 +354,15 @@ async fn snapshot(st: &HeadState, g: &api::Grant) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An agent asks for a grant: it waits as `requested`, and comes to you as
-/// a decision; allowing it puts it in force.
-pub async fn request(st: &HeadState, session_id: &str, realm: &str, p: &Value) -> anyhow::Result<Value> {
-    let g = api::GrantIn {
-        from_realm: p["from_realm"].as_str().unwrap_or_default().to_owned(),
-        to_realm: realm.to_owned(),
-        kind: p["kind"].as_str().unwrap_or_default().to_owned(),
-        scope: p["scope"].clone(),
-        mode: p["mode"].as_str().unwrap_or_default().to_owned(),
-        expires_at: None,
-        note: p["why"].as_str().unwrap_or_default().to_owned(),
-    };
-    ask(st, &g, &format!("session:{session_id}")).await
-}
-
-/// A grant asked for by `source` (a session, an app): requested, with a
-/// decision for you.
+/// An app's grant request waits for your decision.
 pub async fn ask(st: &HeadState, g: &api::GrantIn, source: &str) -> anyhow::Result<Value> {
     let grant = create(st, g, source, "requested").await?;
     let d = api::DecisionIn {
         kind: "approve".into(),
         title: format!("Let realm {} {} {}'s {}?", grant.to_realm, grant.mode, grant.from_realm, describe(&grant)),
         document: format!(
-            "{} in realm **{}** asks for a grant: **{}** of realm **{}**'s {}.\n\n{}\n\nAllowing it lets that data flow into {}; \
+            "The app in realm **{}** asks for a grant: **{}** of realm **{}**'s {}.\n\n{}\n\nAllowing it lets that data flow into {}; \
              every use is logged, and you can revoke it under Settings → System → Grants.",
-            if source.starts_with("app:") { "The app" } else { "A session" },
             grant.to_realm,
             grant.mode,
             grant.from_realm,
@@ -387,7 +370,7 @@ pub async fn ask(st: &HeadState, g: &api::GrantIn, source: &str) -> anyhow::Resu
             if grant.note.is_empty() { "(no reason given)".to_owned() } else { format!("Why: {}", grant.note) },
             grant.to_realm
         ),
-        context: json!({"grant": grant.id, "session": source.strip_prefix("session:")}),
+        context: json!({"grant": grant.id}),
         source: source.to_owned(),
         priority: "high".into(),
         options: vec![

@@ -18,12 +18,7 @@ use crate::realms::Caller;
 
 pub fn router(state: Arc<HeadState>) -> Router {
     Router::new()
-        .route("/api/v1/authority/grants", get(crate::authority::http).post(crate::authority::http))
-        .route("/api/v1/authority/revoke", post(crate::authority::http))
-        .route("/api/v1/authority/reopen", post(crate::authority::http))
-        .route("/api/v1/authority/audit", get(crate::authority::http))
-        .route("/api/v1/settings/authority", get(crate::authority::http).put(crate::authority::http))
-        .route("/api/v1/settings/browser", get(crate::authority::http).put(crate::authority::http))
+        .route("/api/v1/settings/browser", get(crate::browser::http).put(crate::browser::http))
         .route("/api/v1/transcribe", post(crate::voice::transcribe).layer(axum::extract::DefaultBodyLimit::max(crate::voice::MAX_AUDIO)))
         .route("/api/v1/voice/tidy", post(crate::voice::tidy))
         .route("/api/v1/machines", get(list_machines))
@@ -69,18 +64,22 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions", get(list_sessions).post(create_session).layer(axum::extract::DefaultBodyLimit::max(ATTACHED_BODY)))
         .route("/api/v1/sessions/{id}", get(get_session).patch(update_session))
         .route("/api/v1/sessions/{id}/erase", post(erase_session))
-        .route("/api/v1/sessions/{id}/topology-pin", get(get_topology_pin).put(put_topology_pin))
         .route("/api/v1/sessions/{id}/events", get(session_events))
         .route("/api/v1/sessions/{id}/children", get(session_children))
         .route("/api/v1/sessions/{id}/side-chats", post(create_side_chat))
         .route("/api/v1/settings/mcp-servers", get(get_mcp_servers).put(put_mcp_servers))
         .route("/api/v1/settings/skills", get(get_skills).put(put_skills))
+        .route("/api/v1/skills", get(skill_list))
+        .route("/api/v1/skills/propose", post(skill_propose))
+        .route("/api/v1/skills/restore", post(skill_restore))
         .route("/api/v1/settings/hooks", get(get_hooks).put(put_hooks))
         .route("/api/v1/settings/secrets", get(list_secrets))
         .route("/api/v1/settings/templates", get(get_templates).put(put_templates))
         .route("/api/v1/templates", get(all_templates))
         .route("/api/v1/templates/{name}/run", post(run_template))
         .route("/api/v1/memories", get(list_memories).post(create_memory))
+        .route("/api/v1/memories/proposals", get(crate::memory::rules::pending))
+        .route("/api/v1/memories/proposals/{id}", post(crate::memory::rules::answer))
         .route("/api/v1/memories/search", get(search_memory))
         .route("/api/v1/memories/cleanup", get(memory_reviews).post(propose_memory_review))
         .route("/api/v1/memories/cleanup/{batch}/undo", post(undo_memory_review))
@@ -104,8 +103,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/settings/web-search", get(get_web_search).put(put_web_search))
         .route("/api/v1/settings/brief", get(get_brief).put(put_brief))
         .route("/api/v1/settings/subagent-limits", get(get_subagent_limits).put(put_subagent_limits))
-        .route("/api/v1/settings/capability-dedupe-seconds", get(get_capability_dedupe_seconds).put(put_capability_dedupe_seconds))
-        .route("/api/v1/settings/principles", get(crate::corrections::get).put(crate::corrections::put))
+        .route("/api/v1/settings/corrections", get(crate::memory::corrections::get).put(crate::memory::corrections::put))
         .route("/api/v1/settings/incognito-idle-erase-minutes", get(get_incognito_idle_erase_minutes).put(put_incognito_idle_erase_minutes))
         .route("/api/v1/settings/claude-code-tools", get(get_claude_code_tools).put(put_claude_code_tools))
         .route("/api/v1/settings/secrets/{name}", put(put_secret).delete(delete_secret))
@@ -152,7 +150,6 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/settings/channels", get(get_channels).put(put_channels))
         .route("/api/v1/settings/prices", get(get_prices).put(put_prices))
         .route("/api/v1/settings/hosts", get(get_hosts_setting).put(put_hosts))
-        .route("/api/v1/settings/workflows", get(get_workflows).put(put_workflows))
         .route("/api/v1/settings/memex", get(get_memex_settings).put(put_memex_settings))
         .route("/api/v1/settings/memex_scopes", get(get_memex_scopes).put(put_memex_scopes))
         .route("/api/v1/settings/claim_policies", get(get_claim_policies).put(put_claim_policies))
@@ -178,10 +175,6 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/memex/trails/{id}", get(memex_trail).patch(memex_trail_update).delete(memex_trail_delete))
         .route("/api/v1/memex/trails/{id}/steps/{step}", delete(memex_trail_remove_step))
         .route("/api/v1/settings/memex_folders", get(get_memex_folders).put(put_memex_folders))
-        .route("/api/v1/workflows/runs", get(list_workflow_runs))
-        .route("/api/v1/workflows/runs/{id}", get(get_workflow_run))
-        .route("/api/v1/workflows/runs/{id}/steps/{step}/decide", post(decide_workflow_step))
-        .route("/api/v1/workflows/{name}/run", post(run_workflow))
         .route("/api/v1/hosts", get(list_hosts))
         .route("/api/v1/hosts/{name}/check", post(check_host))
         .route("/api/v1/settings/budgets", get(get_budgets).put(put_budgets))
@@ -220,17 +213,12 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/waiting", get(session_waiting))
         .route("/api/v1/sessions/{id}/suggestion", get(session_suggestion))
         .route("/api/v1/sessions/{id}/suggestion/seen", post(suggestion_seen))
-        .route("/api/v1/sessions/{id}/task-shift", get(task_shift_offer).post(task_shift_choice))
-        .route("/api/v1/sessions/{id}/task-shift/{command_id}/handover", post(task_shift_handover))
         .route("/api/v1/sessions/{id}/name/suggestion", get(session_name_suggestion))
         .route("/api/v1/sessions/{id}/catchup", get(session_catchup))
         .route("/api/v1/sessions/{id}/timeline", get(session_timeline))
         .route("/api/v1/sessions/{id}/prompts", get(session_prompts))
         .route("/api/v1/sessions/{id}/view", get(get_session_view).put(put_session_view))
         .route("/api/v1/settings/suggestions", get(get_suggestion_settings).put(put_suggestion_settings))
-        .route("/api/v1/settings/decision-clarity", get(get_decision_clarity).put(put_decision_clarity))
-        .route("/api/v1/settings/decision-backfill", get(get_decision_backfill_config).put(put_decision_backfill_config))
-        .route("/api/v1/settings/task-shift/status", get(task_shift_status))
         .route("/api/v1/settings/session_grouping", get(get_session_grouping).put(put_session_grouping))
         .route("/api/v1/settings/session_facets", get(get_session_facets).put(put_session_facets))
         .route("/api/v1/settings/transcript", get(get_transcript_settings).put(put_transcript_settings))
@@ -257,7 +245,6 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/decisions", get(list_decisions).post(add_decision))
         .route("/api/v1/decisions/count", get(count_decisions))
         .route("/api/v1/decisions/stats", get(decision_stats))
-        .route("/api/v1/decisions/backfill", get(decision_backfill_status).post(start_decision_backfill))
         .route("/api/v1/decisions/review-recommended", post(review_decisions))
         .route("/api/v1/decisions/close-stale", post(close_stale_decisions))
         .route("/api/v1/decisions/task-batch", post(task_batch))
@@ -358,15 +345,6 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .merge(crate::docs::http::routes())
         .merge(crate::docs::archive::routes())
         .merge(crate::projects::routes())
-        .route("/api/v1/principles/propose", post(crate::principles::post))
-        .route("/api/v1/principles/{id}", get(crate::principles::get))
-        .route("/api/v1/principles/scans/{id}/retry", post(crate::principles::scans::retry))
-        .route("/api/v1/projects/{id}/principles", get(crate::principles::project))
-        .route("/api/v1/projects/{id}/principles/reviews", get(crate::principles::review::project))
-        .route("/api/v1/principles/reviews/{id}", get(crate::principles::review::get))
-        .merge(crate::lines::routes())
-        .merge(crate::topologies::routes())
-        .merge(crate::batches::routes())
         .merge(crate::quotas::routes())
         .merge(crate::decks::routes())
         .fallback(static_asset)
@@ -806,20 +784,9 @@ async fn create_connection(
 ) -> ApiResult<Json<api::Connection>> {
     let context_window = checked_context_window(req.context_window)?;
     let kind = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()).unwrap_or("openai_compat");
-    let delegated = if crate::authority::acting("connections") {
-        let realm = caller.realm.as_deref().ok_or_else(|| crate::forbidden("a realm is required"))?;
-        if kind != "openai_compat"
-            || req.api_key.is_some()
-            || req.oauth_token.is_some()
-            || !req.members.is_empty()
-            || req.base_url.contains(['@', '?', '#', '\\'])
-        {
-            return Err(crate::forbidden("only credential-free OpenAI-compatible endpoints may be added").into());
-        }
-        Some(realm)
-    } else {
-        None
-    };
+    if caller.realm.is_some() || crate::agent_ops::actor().is_some() {
+        return Err(crate::forbidden("connection administration requires authorization").into());
+    }
     let oauth_token = claude_code_oauth_change(&st, kind, req.oauth_token.as_deref())?.flatten();
     if kind == crate::aliases::KIND {
         let target = req.alias_target_id.as_deref().ok_or_else(|| crate::bad_request("an alias needs a target connection"))?;
@@ -875,7 +842,7 @@ async fn create_connection(
     if api_key.is_none() && !matches!(kind, "openai_compat" | "claude_code") {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "an API key is required for this kind of connection".into()));
     }
-    let mut row = crate::store::ConnectionRow {
+    let row = crate::store::ConnectionRow {
         id: uuid::Uuid::now_v7().to_string(),
         name: name.to_owned(),
         kind: kind.to_owned(),
@@ -889,19 +856,7 @@ async fn create_connection(
         subagent_model: None,
         compact_at: None,
     };
-    if let Some(realm) = delegated {
-        // insert_connection_on defaults to shared. Never publish that intermediate state.
-        row.realms = serde_json::json!([realm]).to_string();
-        let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
-        crate::store::Store::insert_connection_on(&mut tx, &row).await?;
-        sqlx::query("UPDATE connections SET realms=? WHERE id=?")
-            .bind(&row.realms)
-            .bind(&row.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(anyhow::Error::from)?;
-        tx.commit().await.map_err(anyhow::Error::from)?;
-    } else if let Some(ciphertext) = &oauth_token {
+    if let Some(ciphertext) = &oauth_token {
         let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
         crate::store::Store::insert_connection_on(&mut tx, &row).await?;
         crate::store::Store::set_claude_code_oauth_token_on(&mut tx, &row.id, Some(ciphertext)).await?;
@@ -962,36 +917,10 @@ async fn update_connection(
     Path(id): Path<String>,
     Json(req): Json<api::UpdateConnection>,
 ) -> ApiResult<Json<api::Connection>> {
-    // A delegated edit must not change credentials, redirect a pool, or
-    // affect a shared connection. Keep the check and write in one snapshot.
-    let mut delegated = None;
-    let c = if crate::authority::acting("connections") {
-        let realm = caller.realm.as_deref().ok_or_else(|| crate::forbidden("a realm is required"))?;
-        if req.oauth_token.is_some() || req.members.is_some() {
-            return Err(crate::forbidden("credentials and pool membership are not delegated").into());
-        }
-        let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await.map_err(anyhow::Error::from)?;
-        let row = sqlx::query_as::<_, crate::store::ConnectionRow>(
-            "SELECT * FROM connections WHERE id=? AND kind<>? AND realms=json_array(?) \
-             AND NOT EXISTS (SELECT 1 FROM connection_aliases WHERE alias_id=? OR target_id=?)",
-        )
-        .bind(&id)
-        .bind(crate::pools::KIND)
-        .bind(realm)
-        .bind(&id)
-        .bind(&id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(anyhow::Error::from)?
-        .ok_or_else(|| crate::not_found("no editable connection in this realm"))?;
-        delegated = Some(tx);
-        row
-    } else {
-        if caller.realm.is_some() || crate::agent_ops::actor().is_some() {
-            return Err(crate::forbidden("connection administration requires authorization").into());
-        }
-        st.store.connection(&id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such connection".into()))?
-    };
+    if caller.realm.is_some() || crate::agent_ops::actor().is_some() {
+        return Err(crate::forbidden("connection administration requires authorization").into());
+    }
+    let c = st.store.connection(&id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such connection".into()))?;
     let oauth_change = claude_code_oauth_change(&st, &c.kind, req.oauth_token.as_deref())?;
     let name = req.name.as_deref().map(str::trim).unwrap_or(&c.name).to_owned();
     if name.is_empty() {
@@ -1028,11 +957,7 @@ async fn update_connection(
         None => c.compact_at,
     };
     let row = crate::store::ConnectionRow { name, members, context_window, subagent_model, compact_at, ..c };
-    let scoped = delegated.is_some();
-    if let Some(mut tx) = delegated {
-        crate::store::Store::update_connection_on(&mut tx, &row).await?;
-        tx.commit().await.map_err(anyhow::Error::from)?;
-    } else if let Some(ciphertext) = &oauth_change {
+    if let Some(ciphertext) = &oauth_change {
         let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
         crate::store::Store::update_connection_on(&mut tx, &row).await?;
         crate::store::Store::set_claude_code_oauth_token_on(&mut tx, &id, ciphertext.as_deref()).await?;
@@ -1054,12 +979,6 @@ async fn update_connection(
     st.models.clear();
     if let Some(link) = st.local_link.get() {
         link.forget_connection(&id);
-    }
-    if scoped {
-        // Don't reread a potentially reassigned connection or expose its endpoint.
-        let mut view = connection_view(row);
-        view.base_url.clear();
-        return Ok(Json(view));
     }
     let row = st.store.connection(&id).await?.ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such connection".into()))?;
     let mut view = connection_view(row);
@@ -1418,23 +1337,16 @@ struct SessionGroupSource {
     id: String,
     realm_title: Option<String>,
     connection_title: Option<String>,
-    create_spec: Option<Vec<u8>>,
-    started: Option<Vec<u8>>,
 }
 
 async fn session_group_sources(st: &HeadState, ids: &[&str]) -> anyhow::Result<HashMap<String, SessionGroupSource>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    // Fetch only the authorized list's rows, in one query. Use the creation
-    // command for sessions still starting and the initial journal event for
-    // imported sessions without a head-authored creation spec.
+    // Fetch only the authorized list's rows, in one query.
     let sources = sqlx::query_as::<_, SessionGroupSource>(
-        "SELECT s.id, r.name AS realm_title, c.name AS connection_title, \
-         (SELECT data FROM commands WHERE session_id = s.id ORDER BY seq LIMIT 1) AS create_spec, \
-         e.data AS started \
+        "SELECT s.id, r.name AS realm_title, c.name AS connection_title \
          FROM sessions s LEFT JOIN realms r ON r.id = s.realm LEFT JOIN connections c ON c.id = s.connection_id \
-         LEFT JOIN events e ON e.session_id = s.id AND e.seq = 1 \
          WHERE s.id IN (SELECT value FROM json_each(?))",
     )
     .bind(serde_json::to_string(ids)?)
@@ -1448,8 +1360,6 @@ fn session_groups(
     work: Option<&api::work::WorkTag>,
     source: SessionGroupSource,
 ) -> BTreeMap<String, api::SessionGroup> {
-    use prost::Message as _;
-
     let mut groups = BTreeMap::new();
     let mut add = |key: &str, value: &str, title: &str| {
         if !value.is_empty() {
@@ -1471,37 +1381,6 @@ fn session_groups(
         &row.remote_template
     };
     add("template", template, "");
-
-    let spec = source.create_spec.as_deref().and_then(|data| match c6_proto::decode_stored_command(data).ok()?.kind? {
-        c6_proto::session_command::Kind::Create(spec) => Some(spec),
-        _ => None,
-    });
-    let started = source.started.as_deref().and_then(|data| match c6_proto::SessionEvent::decode(data).ok()?.kind? {
-        c6_proto::session_event::Kind::Started(started) => Some(started),
-        _ => None,
-    });
-    let assignment = started
-        .as_ref()
-        .and_then(|s| s.topology_assignment.as_ref())
-        .map(|a| (a.topology_json.as_str(), a.role_json.as_deref()))
-        .or_else(|| spec.as_ref().and_then(|s| Some((s.topology_json.as_deref()?, s.topology_role_json.as_deref()))));
-    let role = started.as_ref().map(|s| s.topology_role.clone()).filter(|role| !role.is_empty()).or_else(|| {
-        let role: api::topology::Role = serde_json::from_str(assignment?.1?).ok()?;
-        (!role.name.is_empty()).then_some(role.name)
-    });
-    if let Some(role) = role.as_deref() {
-        add("role", role, "");
-    }
-    if let Some(topology) =
-        assignment.and_then(|(json, _)| serde_json::from_str::<api::topology::Topology>(json).ok()).filter(|t| !t.id.is_empty())
-    {
-        let name = if topology.name.is_empty() { &topology.id } else { &topology.name };
-        if let Some(role) = role.as_deref() {
-            add("topology", &format!("{}\u{1e}{role}", topology.id), &format!("{name} · {role}"));
-        } else {
-            add("topology", &topology.id, name);
-        }
-    }
     groups
 }
 
@@ -1631,11 +1510,6 @@ async fn create_session(
     let s = crate::sessions::create_from(&st, req, &caller).await?;
     // The work it belongs to (docs/work.md §4), and the to-do it's on.
     crate::work::on_new_session(&st, &s, work.as_deref(), &refs, &prompt, &todos).await;
-    if crate::project_contract::for_session(&st, &s.id).await?.is_some()
-        && let Err(error) = crate::sessions::refresh_specs(&st, None).await
-    {
-        tracing::warn!("refreshing project membership after session creation: {error:#}");
-    }
     // Its worktree may be its work's place (docs/dev-starts.md §4).
     crate::starts::record_place(&st, &s.id).await;
     Ok(Json(s))
@@ -1734,50 +1608,6 @@ async fn session_suggestion(
         Some(s) => Json(s).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     })
-}
-
-async fn task_shift_offer(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<Option<api::TaskShiftOffer>>> {
-    let row = visible_session(&st, &caller, &id).await?;
-    Ok(Json(crate::task_shift::get(&st, &row).await?))
-}
-
-async fn task_shift_status(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Query(target): Query<api::InRealm>,
-) -> ApiResult<Json<api::TaskShiftStatus>> {
-    let realm = realm_for(&st, &caller, &target).await?;
-    Ok(Json(crate::task_shift::status(&st, &realm).await?))
-}
-
-async fn task_shift_choice(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-    Json(choice): Json<api::TaskShiftChoice>,
-) -> ApiResult<StatusCode> {
-    let row = visible_session(&st, &caller, &id).await?;
-    if !caller.human_origin(st.auth.required) {
-        return Err(crate::forbidden("Only the browser can answer a fresh-start offer").into());
-    }
-    crate::task_shift::choose(&st, &row, choice).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn task_shift_handover(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path((id, command_id)): Path<(String, String)>,
-) -> ApiResult<Json<api::TaskShiftHandover>> {
-    let row = visible_session(&st, &caller, &id).await?;
-    if !caller.human_origin(st.auth.required) {
-        return Err(crate::forbidden("Only the browser can request a handover").into());
-    }
-    Ok(Json(crate::task_shift::handover(&st, &row, &command_id).await?))
 }
 
 /// A name for the session to start from (the Rename box's Suggest).
@@ -1879,59 +1709,18 @@ async fn put_suggestion_settings(State(st): State<Arc<HeadState>>, Json(s): Json
 
 const SESSION_GROUPING: &str = "session_grouping";
 
-async fn get_decision_clarity(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<bool>> {
-    let raw = match caller.realm {
-        Some(realm) => st.store.setting_for(crate::decision_clarity::SETTING, &realm).await?,
-        None => st.store.setting(crate::decision_clarity::SETTING).await?,
-    };
-    Ok(Json(crate::decision_clarity::enabled(raw.as_deref())))
-}
-
-async fn put_decision_clarity(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Json(enabled): Json<bool>,
-) -> ApiResult<StatusCode> {
-    let write = st.store.set_setting(crate::decision_clarity::SETTING, if enabled { "true" } else { "false" });
-    match caller.realm {
-        Some(realm) => crate::store::SETTINGS_REALM.scope(realm, write).await?,
-        None => write.await?,
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_decision_backfill_config(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-) -> ApiResult<Json<crate::decision_backfill::Config>> {
-    Ok(Json(crate::decision_backfill::get_config(&st, &caller).await?))
-}
-
-async fn put_decision_backfill_config(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Json(config): Json<crate::decision_backfill::Config>,
-) -> ApiResult<StatusCode> {
-    crate::decision_backfill::put_config(&st, &caller, config).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// The single per-realm setting behind a Settings page's name. Decision
-/// backfill uses grouped keys and does not have a page-wide inheritance toggle.
+/// The single per-realm setting behind a Settings page's name.
 fn per_realm_key(name: &str) -> ApiResult<&'static str> {
     match name {
         "suggestions" => Ok(crate::suggestions::KEY),
-        "decision-clarity" => Ok(crate::decision_clarity::SETTING),
         "web-search" => Ok(crate::sessions::WEB_SEARCH),
         "assistant" => Ok(crate::assistant::SETTING),
         "subagent-limits" => Ok(crate::sessions::SUBAGENT_LIMITS),
-        "capability-dedupe-seconds" => Ok(crate::project_contract::CAPABILITY_DEDUPE_SECONDS),
-        "principles" => Ok("principles"),
+        "corrections" => Ok("corrections"),
         "incognito-idle-erase-minutes" => Ok(crate::incognito::IDLE_ERASE_SETTING),
         "claude-code-tools" => Ok(crate::sessions::CLAUDE_CODE_TOOLS),
         "brief" => Ok(crate::memex::BRIEF),
         "work" => Ok(crate::work::SETTING),
-        "docs" => Ok(crate::docs::session::SETTING),
         _ => Err(ApiErr(StatusCode::NOT_FOUND, format!("{name:?} is not a setting a realm sets for itself"))),
     }
 }
@@ -2094,38 +1883,12 @@ async fn get_session(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -
     let mut session = crate::convert::session_with_activity(&row, working.get(&row.id), st.assistant.head_id());
     session.updates = crate::status_updates::get(&st, &id).await?;
     project_session_health(&st, std::slice::from_mut(&mut session)).await?;
-    let topology_roles = crate::sessions::topology_roles(&st, &row).await?;
-    let has_topology = !topology_roles.is_empty() || crate::sessions::session_requires_topology(&st, &id).await?;
     Ok(Json(api::SessionDetail {
         session,
         worker_name: worker.map(|w| w.name).unwrap_or_else(|| "(removed)".into()),
         worker_online: worker_id.is_some_and(|w| st.registry.get(w).is_some()),
         queued,
-        has_topology,
-        topology_roles,
     }))
-}
-
-async fn get_topology_pin(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<bool>> {
-    let session = visible_session(&st, &caller, &id).await?;
-    Ok(Json(crate::sessions::topology_pin(&st, &session.id).await?))
-}
-
-async fn put_topology_pin(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-    Json(pinned): Json<bool>,
-) -> ApiResult<Json<bool>> {
-    let session = visible_session(&st, &caller, &id).await?;
-    if !caller.human_origin(st.auth.required) && !crate::authority::acting("topologies") {
-        return Err(crate::forbidden("Only the user can pin or unpin a topology revision").into());
-    }
-    Ok(Json(crate::sessions::set_topology_pin(&st, &session.id, pinned).await?))
 }
 
 /// The longest name a session can be given.
@@ -2396,12 +2159,55 @@ async fn put_skills(State(st): State<Arc<HeadState>>, Json(skills): Json<Vec<api
 
 /// The editor and human-accepted proposals share validation and persistence.
 pub(crate) async fn write_skills(st: &HeadState, skills: Vec<api::SkillDef>) -> anyhow::Result<()> {
-    check_names("skill", skills.iter().map(|s| (s.name.as_str(), s.applies_to.as_slice())), plain_name)
-        .map_err(|e| crate::bad_request(e.1))?;
+    validate_skills(&skills)?;
+    st.store.set_setting(crate::sessions::SKILLS, &serde_json::to_string(&skills)?).await
+}
+
+pub(crate) fn validate_skills(skills: &[api::SkillDef]) -> anyhow::Result<()> {
+    check_names("skill", skills.iter().map(|s| (s.name.as_str(), s.applies_to.as_slice())), |n| {
+        !n.trim().is_empty() && plain_name(&n.replace(' ', "-"))
+    })
+    .map_err(|e| crate::bad_request(e.1))?;
     if let Some(s) = skills.iter().find(|s| s.body.trim().is_empty()) {
         return Err(crate::bad_request(format!("skill {:?} needs instructions", s.name)));
     }
-    st.store.set_setting(crate::sessions::SKILLS, &serde_json::to_string(&skills)?).await
+    Ok(())
+}
+
+async fn skill_list(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<api::InRealm>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let realm = realm_for(&st, &caller, &q).await?;
+    let skills = crate::skills::list(st.store.pool(), &realm).await?;
+    let mut pending = crate::decisions::list(&st, "open", &caller).await?;
+    pending.retain(|d| {
+        d.realm == realm && d.kind == "approve" && matches!(d.context["op"].as_str(), Some("skills.propose" | "skills.restore"))
+    });
+    Ok(Json(serde_json::json!({"skills":skills,"pending":pending})))
+}
+
+async fn skill_propose(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<api::InRealm>,
+    Json(p): Json<api::SkillProposal>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let realm = realm_for(&st, &caller, &q).await?;
+    let version = crate::skills::apply(st.store.pool(), &realm, &writer(&caller), &p).await?;
+    Ok(Json(serde_json::json!({"version":version})))
+}
+
+async fn skill_restore(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<api::InRealm>,
+    Json(p): Json<api::SkillRestore>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let realm = realm_for(&st, &caller, &q).await?;
+    let version = crate::skills::restore(st.store.pool(), &realm, &writer(&caller), &p).await?;
+    Ok(Json(serde_json::json!({"version":version})))
 }
 
 async fn get_commands_setting(State(st): State<Arc<HeadState>>) -> ApiResult<Json<serde_json::Value>> {
@@ -2588,17 +2394,6 @@ async fn put_claude_code_tools(State(st): State<Arc<HeadState>>, Json(t): Json<a
 
 async fn get_subagent_limits(State(st): State<Arc<HeadState>>) -> ApiResult<Json<api::SubagentLimits>> {
     Ok(Json(crate::sessions::subagent_limits(&st, None).await?))
-}
-
-async fn get_capability_dedupe_seconds(State(st): State<Arc<HeadState>>) -> ApiResult<Json<u32>> {
-    use crate::project_contract::{CAPABILITY_DEDUPE_SECONDS, DEFAULT_CAPABILITY_DEDUPE_SECONDS};
-    let raw = st.store.setting(CAPABILITY_DEDUPE_SECONDS).await?;
-    Ok(Json(raw.and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_CAPABILITY_DEDUPE_SECONDS)))
-}
-
-async fn put_capability_dedupe_seconds(State(st): State<Arc<HeadState>>, Json(seconds): Json<u32>) -> ApiResult<StatusCode> {
-    st.store.set_setting(crate::project_contract::CAPABILITY_DEDUPE_SECONDS, &seconds.to_string()).await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_incognito_idle_erase_minutes(State(st): State<Arc<HeadState>>) -> ApiResult<Json<u32>> {
@@ -2797,6 +2592,9 @@ async fn create_memory(
 ) -> ApiResult<Json<api::Memory>> {
     m.id = String::new();
     let realm = caller.realm_for_new(None)?;
+    if m.details.rule && !caller.human_origin(st.auth.required) {
+        return Err(crate::forbidden("propose a rule with remember").into());
+    }
     Ok(Json(crate::memory::put(&st, m, &realm).await?))
 }
 
@@ -2809,6 +2607,9 @@ async fn update_memory(
     m.id = id;
     // Admitted only if the note is in the caller's realm; it stays there.
     let realm = crate::memory::realm_of(&st, &m.id).await?.filter(|r| caller.sees(r)).ok_or_else(|| crate::not_found("no such note"))?;
+    if !caller.human_origin(st.auth.required) && (m.details.rule || crate::memory::is_rule(&st, &realm, &m.id).await?) {
+        return Err(crate::forbidden("propose a rule change with remember").into());
+    }
     if m.details.version <= 0 {
         return Err(crate::bad_request("read the note and provide its version").into());
     }
@@ -2823,6 +2624,9 @@ async fn delete_memory(
 ) -> ApiResult<StatusCode> {
     let realm = crate::memory::realm_of(&st, &id).await?.filter(|r| caller.sees(r)).ok_or_else(|| crate::not_found("no such note"))?;
     let version = q.get("version").and_then(|s| s.parse().ok()).ok_or_else(|| crate::bad_request("version required"))?;
+    if !caller.human_origin(st.auth.required) && crate::memory::is_rule(&st, &realm, &id).await? {
+        return Err(crate::forbidden("only the user may delete a rule here").into());
+    }
     crate::memory::delete_checked(&st, &id, &realm, Some(version)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3733,14 +3537,8 @@ async fn get_version() -> Json<serde_json::Value> {
     Json(serde_json::json!({"version": c6_core::build()}))
 }
 
-/// Updating carbon6 from GitHub releases (docs/updates.md).
-async fn get_activity(State(st): State<Arc<HeadState>>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
-    let mut activity = crate::activity::get(&st).await?;
-    if let Some(realm) = caller.listing_realm()
-        && let Some(runs) = activity["decision_backfill"].as_array_mut()
-    {
-        runs.retain(|run| run["realm"].as_str() == Some(realm));
-    }
+async fn get_activity(State(st): State<Arc<HeadState>>) -> ApiResult<Json<serde_json::Value>> {
+    let activity = crate::activity::get(&st).await?;
     Ok(Json(activity))
 }
 
@@ -4132,61 +3930,6 @@ async fn memex_delete(
 ) -> ApiResult<StatusCode> {
     let v = crate::memex::call_in(&st, caller.memex_realm(), "memex.delete", serde_json::json!({"id": id})).await?;
     if v["deleted"].as_bool() == Some(true) { Ok(StatusCode::NO_CONTENT) } else { Err(crate::not_found("no such item").into()) }
-}
-
-async fn get_workflows(State(st): State<Arc<HeadState>>) -> ApiResult<Json<Vec<api::Workflow>>> {
-    Ok(Json(crate::workflows::workflows(&st).await?))
-}
-
-async fn put_workflows(State(st): State<Arc<HeadState>>, Json(w): Json<Vec<api::Workflow>>) -> ApiResult<StatusCode> {
-    crate::workflows::check(&st, &w).await?;
-    st.store.set_setting(crate::workflows::WORKFLOWS, &serde_json::to_string(&w).map_err(anyhow::Error::from)?).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Runs a workflow of the caller's realm (yours: home's).
-async fn run_workflow(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(name): Path<String>,
-    Json(r): Json<api::RunWorkflow>,
-) -> ApiResult<Json<api::WorkflowRun>> {
-    let realm = caller.realm_for_new(None)?;
-    let trigger = if caller.console { crate::assistant::BY_CONSOLE } else { "manual" };
-    Ok(Json(crate::workflows::start(&st, &name, &r.input, trigger, &realm).await?))
-}
-
-#[derive(schemars::JsonSchema, serde::Deserialize)]
-pub(crate) struct WorkflowRunsQuery {
-    #[serde(default)]
-    workflow: Option<String>,
-    #[serde(default)]
-    limit: Option<u32>,
-}
-
-async fn list_workflow_runs(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Query(q): Query<WorkflowRunsQuery>,
-) -> ApiResult<Json<Vec<api::WorkflowRun>>> {
-    let workflow = q.workflow.as_deref().filter(|w| !w.is_empty());
-    Ok(Json(crate::workflows::runs(&st, workflow, caller.realm.as_deref(), q.limit.unwrap_or(20)).await?))
-}
-
-async fn get_workflow_run(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<Json<api::WorkflowRun>> {
-    Ok(Json(crate::workflows::get(&st, &id).await?))
-}
-
-async fn decide_workflow_step(
-    State(st): State<Arc<HeadState>>,
-    Path((id, step)): Path<(String, String)>,
-    Json(d): Json<api::ApprovalDecision>,
-) -> ApiResult<StatusCode> {
-    if crate::workflows::decide(&st, &id, &step, d.allow).await? {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiErr(StatusCode::CONFLICT, "that step is not waiting for an answer".into()))
-    }
 }
 
 #[derive(schemars::JsonSchema, serde::Deserialize)]
@@ -4969,13 +4712,7 @@ fn refreshes_session_specs(method: &axum::http::Method, path: &str) -> bool {
     {
         return false;
     }
-    if path.starts_with("/api/v1/settings/") {
-        return true;
-    }
-    if method == axum::http::Method::POST && path == "/api/v1/topologies"
-        || method == axum::http::Method::PUT
-            && path.strip_prefix("/api/v1/topologies/").is_some_and(|id| !id.is_empty() && !id.contains('/'))
-    {
+    if path.starts_with("/api/v1/settings/") || path.starts_with("/api/v1/skills/") {
         return true;
     }
     // Moving sessions or work between projects also changes inherited policy.
@@ -6366,20 +6103,6 @@ async fn decision_stats(State(st): State<Arc<HeadState>>, Extension(caller): Ext
     Ok(Json(crate::decisions::stats(&st, &caller).await?))
 }
 
-async fn decision_backfill_status(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-) -> ApiResult<Json<serde_json::Value>> {
-    Ok(Json(crate::decision_backfill::status(&st, &caller).await?))
-}
-
-async fn start_decision_backfill(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-) -> ApiResult<Json<serde_json::Value>> {
-    Ok(Json(crate::decision_backfill::start(st.clone(), &caller).await?))
-}
-
 async fn review_decisions(
     State(st): State<Arc<HeadState>>,
     Extension(caller): Extension<Caller>,
@@ -6423,15 +6146,6 @@ async fn answer_decision(
 ) -> ApiResult<Json<api::Decision>> {
     // Realm scope is not an auth origin: browsers can be in a realm,
     // while root API tokens have no realm. Auth supplies names, not secrets.
-    let is_contract: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM decisions WHERE id = ? AND (ref LIKE 'contract:%' OR ref LIKE 'line:%'))")
-            .bind(id)
-            .fetch_one(&st.store.pool)
-            .await
-            .map_err(anyhow::Error::from)?;
-    if is_contract && !caller.human_origin(st.auth.required) {
-        return Err(crate::forbidden("only the user may accept project policy or stage approvals").into());
-    }
     let via = match caller.api_token_name.as_deref() {
         Some(name) => {
             let name = name.trim();
@@ -6622,9 +6336,6 @@ mod tests {
 
     #[tokio::test]
     async fn session_list_groups_use_stable_values_and_readable_titles() {
-        use c6_proto::{CreateSession, SessionCommand, session_command};
-        use prost::Message as _;
-
         let (_dir, head, _mock, work) = crate::work::tests::routing_fixture().await;
         let st = &head.state;
         let pool = &st.store.pool;
@@ -6650,30 +6361,12 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        let lead = json!({"name": "lead", "count": 1, "prompt": "", "capabilities": {}});
-        let topology = json!({"id": "topology-id", "name": "Review", "kind": "", "playbook": "", "roles": [&lead]});
-        let create = SessionCommand {
-            session_id: "session".into(),
-            kind: Some(session_command::Kind::Create(CreateSession {
-                topology_json: Some(topology.to_string()),
-                topology_role_json: Some(lead.to_string()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        sqlx::query("INSERT INTO commands (id, session_id, worker_id, data, created_at, state) VALUES ('create-fixture', 'session', '', ?, 1, 'done')")
-            .bind(create.encode_to_vec())
-            .execute(pool)
-            .await
-            .unwrap();
 
         let list = sessions_snapshot(st, &Caller::in_realm("home")).await.unwrap();
         let groups = &list.iter().find(|s| s.id == "session").unwrap().grouping;
         for (key, value, title) in [
             ("work", work.as_str(), "Fix the pager"),
             ("project", "project-id", "Fixture project"),
-            ("topology", "topology-id\u{1e}lead", "Review · lead"),
-            ("role", "lead", "lead"),
             ("template", "review-kit", "review-kit"),
             ("connection", "cc", "Fixture connection"),
             ("model", "opus", "opus"),
@@ -6684,52 +6377,12 @@ mod tests {
         let quick = &list.iter().find(|s| s.id == "quick").unwrap().grouping;
         assert_eq!(quick["project"], groups["project"]);
         assert!(!quick.contains_key("work"));
-        assert!(!quick.contains_key("topology"));
 
         // Non-list/older responses omit grouping and still deserialize.
         let detail = crate::convert::session(&st.store.session("session").await.unwrap().unwrap(), None);
         let encoded = serde_json::to_value(detail).unwrap();
         assert!(encoded.get("grouping").is_none());
         assert!(serde_json::from_value::<api::Session>(encoded).unwrap().grouping.is_empty());
-    }
-
-    #[tokio::test]
-    async fn topology_pin_route_uses_json_booleans_and_only_accepts_human_writes() {
-        use axum::body::{Body, to_bytes};
-        use axum::http::Request;
-        use tower::ServiceExt;
-
-        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
-        let app = router(head.state.clone());
-        let request = |method, body| {
-            Request::builder()
-                .method(method)
-                .uri("/api/v1/sessions/session/topology-pin")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-c6-realm", "home")
-                .body(Body::from(body))
-                .unwrap()
-        };
-
-        let read = app.clone().oneshot(request("GET", "")).await.unwrap();
-        assert_eq!(read.status(), StatusCode::OK);
-        assert_eq!(to_bytes(read.into_body(), 10).await.unwrap().as_ref(), b"false");
-
-        let wrong_shape = app.clone().oneshot(request("PUT", r#"{"pinned":true}"#)).await.unwrap();
-        assert_eq!(wrong_shape.status(), StatusCode::UNPROCESSABLE_ENTITY);
-
-        let plain = app.clone().oneshot(request("PUT", "true")).await.unwrap();
-        assert_eq!(plain.status(), StatusCode::BAD_REQUEST, "a plain session has no revision to pin");
-
-        let mut agent = request("PUT", "true");
-        agent.extensions_mut().insert(crate::assistant::InternalCall { caller: Caller { console: true, ..Caller::in_realm("home") } });
-        let denied = app.clone().oneshot(agent).await.unwrap();
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-
-        let mut other_realm = request("GET", "");
-        other_realm.extensions_mut().insert(crate::assistant::InternalCall { caller: Caller::in_realm("other") });
-        let hidden = app.oneshot(other_realm).await.unwrap();
-        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

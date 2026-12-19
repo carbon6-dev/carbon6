@@ -1,7 +1,7 @@
 //! Durable head evidence. Writers take the source transaction's connection;
 //! callers must roll back on error. No network operations in these paths.
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 pub(crate) mod cards;
@@ -42,128 +42,6 @@ pub async fn open_for_session(pool: &SqlitePool, realm: &str, session: &str) -> 
     .bind(session)
     .fetch_all(pool)
     .await?)
-}
-
-#[derive(Debug, FromRow)]
-pub struct PrincipleRecall {
-    pub id: String,
-    pub owner_session_id: String,
-    pub owner_epoch: i64,
-    pub waiter_id: String,
-    pub state: String,
-    pub delivered_at: Option<i64>,
-    pub acknowledged_at: Option<i64>,
-    pub delivery_ref: Option<String>,
-    pub receipt_ref: Option<String>,
-}
-
-/// Version is the immutable, fully qualified principle-version ID, not
-/// the ordinal alone. A rerun observes the original waiter and receipt.
-pub async fn create_principle_recall(
-    tx: &mut SqliteConnection,
-    realm: &str,
-    version: &str,
-    session: &str,
-    run: &str,
-    now: i64,
-) -> Result<PrincipleRecall> {
-    ensure!(!version.is_empty() && !run.is_empty(), "missing recall identity");
-    sqlx::query(
-        "WITH policy(ms) AS (SELECT coalesce((SELECT CAST(value AS INTEGER) FROM settings \
-         WHERE key = 'obligations.receipt_ms@' || ?1 AND CAST(value AS INTEGER) > 0),120000)) \
-         INSERT INTO obligations(realm,kind,idempotency_key,owner_session_id,owner_role,owner_epoch,waiter_type,waiter_id,\
-         subject_refs,created_at,state_since,budget_basis,budget_ms,deadline_at) \
-         SELECT realm,'principle_recall',json_array(?2,id),id,agent,ownership_epoch,'recall_run',?4,\
-         json_object('principle_version',?2),?5,?5,'receipt',ms,?5+ms FROM sessions,policy WHERE realm=?1 AND id=?3 \
-         ON CONFLICT(realm,kind,idempotency_key) DO NOTHING",
-    )
-    .bind(realm)
-    .bind(version)
-    .bind(session)
-    .bind(run)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-    principle_recall(tx, realm, version, session).await?.ok_or_else(|| anyhow::anyhow!("no durable recall destination"))
-}
-
-pub async fn principle_recall(tx: &mut SqliteConnection, realm: &str, version: &str, session: &str) -> Result<Option<PrincipleRecall>> {
-    Ok(sqlx::query_as(
-        "SELECT o.id,owner_session_id,owner_epoch,waiter_id,state,delivered_at,acknowledged_at,\
-         d.evidence_ref AS delivery_ref,a.evidence_ref AS receipt_ref FROM obligations o \
-         LEFT JOIN obligation_events d ON d.obligation_id=o.id AND d.source_event='recall:delivered' \
-         LEFT JOIN obligation_events a ON a.obligation_id=o.id AND a.source_event='recall:acknowledged' \
-         WHERE realm=? AND kind='principle_recall' AND idempotency_key=json_array(?,?)",
-    )
-    .bind(realm)
-    .bind(version)
-    .bind(session)
-    .fetch_optional(tx)
-    .await?)
-}
-
-/// Only for trusted, committed destination evidence. The caller authenticates
-/// live connection and worker; here we fence session, realm and placement.
-/// Acknowledgment proves delivery too, but not an earlier execution start.
-#[allow(clippy::too_many_arguments)]
-pub async fn record_principle_recall(
-    tx: &mut SqliteConnection,
-    realm: &str,
-    id: &str,
-    session: &str,
-    epoch: i64,
-    receipt_ref: &str,
-    acknowledged: bool,
-    now: i64,
-) -> Result<()> {
-    ensure!(!receipt_ref.trim().is_empty(), "missing recall receipt");
-    let (state, revision): (String, i64) = sqlx::query_as(
-        "SELECT o.state,o.revision FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm \
-         WHERE o.realm=? AND o.id=? AND o.kind='principle_recall' AND s.id=? AND o.owner_epoch=? \
-         AND s.ownership_epoch=o.owner_epoch AND o.state!='abandoned'",
-    )
-    .bind(realm)
-    .bind(id)
-    .bind(session)
-    .bind(epoch)
-    .fetch_one(&mut *tx)
-    .await?;
-    if state == "acknowledged" || (!acknowledged && state == "delivered") {
-        let prior: String = sqlx::query_scalar("SELECT evidence_ref FROM obligation_events WHERE obligation_id=? AND source_event=?")
-            .bind(id)
-            .bind(if acknowledged { "recall:acknowledged" } else { "recall:delivered" })
-            .fetch_one(tx)
-            .await?;
-        ensure!(prior == receipt_ref, "conflicting recall receipt");
-        return Ok(());
-    }
-    let changed = sqlx::query(
-        "UPDATE obligations SET state=CASE WHEN ?1 THEN 'acknowledged' ELSE 'delivered' END, \
-         finished_at=coalesce(finished_at,?2),outcome='notice',delivered_at=coalesce(delivered_at,?2),\
-         acknowledged_at=CASE WHEN ?1 THEN ?2 END,state_since=?2,deadline_at=CASE WHEN NOT ?1 THEN ?2+budget_ms END,\
-         revision=revision+1,escalation_level=0,next_action_at=NULL WHERE id=?3 AND revision=?4",
-    )
-    .bind(acknowledged)
-    .bind(now)
-    .bind(id)
-    .bind(revision)
-    .execute(&mut *tx)
-    .await?;
-    ensure!(changed.rows_affected() == 1, "stale recall revision");
-    for stage in ["finished", "delivered", "acknowledged"] {
-        if (stage == "acknowledged" && !acknowledged) || (stage != "acknowledged" && state == "delivered") {
-            continue;
-        }
-        sqlx::query("INSERT INTO obligation_events VALUES(?, 'recall:' || ?, ?, ?, ?)")
-            .bind(id)
-            .bind(stage)
-            .bind(stage)
-            .bind(now)
-            .bind(receipt_ref)
-            .execute(&mut *tx)
-            .await?;
-    }
-    Ok(())
 }
 
 pub(crate) async fn command(tx: &mut SqliteConnection, id: &str, data: &[u8], imported: Option<i64>) -> Result<()> {

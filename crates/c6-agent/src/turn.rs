@@ -477,7 +477,7 @@ impl Turn<'_> {
                     .iter()
                     .map(|_| {
                         let output = ToolOutput::err("Not run: your response hit the output token limit, so this call may be incomplete. Do the work in smaller steps.");
-                        ToolRun { output, elapsed: 0, failure_output_len: None }
+                        ToolRun { output, elapsed: 0 }
                     })
                     .collect()
             } else {
@@ -485,13 +485,7 @@ impl Turn<'_> {
             };
             // Images tools return go after all the results, each labelled.
             let mut images: Vec<Block> = Vec::new();
-            for ((id, name, input), ToolRun { mut output, elapsed, failure_output_len }) in calls.into_iter().zip(results) {
-                if failure_output_len.is_some()
-                    && let Some(reminder) = self.sink.tool_failure_reminder(&name, &input, output.exit_code)
-                {
-                    output.content.push_str("\n\n");
-                    output.content.push_str(&reminder);
-                }
+            for ((id, name, _), ToolRun { output, elapsed }) in calls.into_iter().zip(results) {
                 images.extend(crate::history::tool_image_blocks(&name, &output.images));
                 self.sink
                     .append(session_event::Kind::ToolResult(ToolResult {
@@ -515,9 +509,6 @@ impl Turn<'_> {
                             .collect(),
                     }))
                     .await?;
-                if let Some(len) = failure_output_len {
-                    self.sink.tool_failed(&name, &input, &output.content[..len]);
-                }
                 user_blocks.push(Block::ToolResult { id, content: output.content, is_error: output.is_error });
             }
             user_blocks.extend(images);
@@ -956,9 +947,6 @@ async fn fail(sink: &dyn EventSink, message: String) -> anyhow::Result<TurnEndRe
 struct ToolRun {
     output: ToolOutput,
     elapsed: u64,
-    // The failed invocation's output, without appended PostToolUse feedback.
-    // Synthetic errors for calls that never ran do not have this marker.
-    failure_output_len: Option<usize>,
 }
 
 /// Runs calls in order: consecutive shared (read-only) calls concurrently,
@@ -977,7 +965,6 @@ async fn run_tools(
             out.extend(calls[i..].iter().map(|_| ToolRun {
                 output: ToolOutput::err("Not run: wait_for ended this turn. Continue after the subscription notice."),
                 elapsed: 0,
-                failure_output_len: None,
             }));
             break;
         }
@@ -1000,7 +987,6 @@ async fn run_one(
     cancel: &CancellationToken,
 ) -> ToolRun {
     let started = Instant::now();
-    let mut failure_output_len = None;
     let output = if cancel.is_cancelled() {
         ToolOutput::err("Not run: the turn was interrupted.")
     } else {
@@ -1025,11 +1011,6 @@ async fn run_one(
                     let stream_to = sink_output(sink, call_id);
                     let ctx = ToolCtx { session: session_tools.clone(), cancel: cancel.clone(), output: stream_to, call_id: id.to_owned() };
                     let mut output = tool.call(&ctx, value.clone()).await;
-                    // Shell tools expose nonzero exits as command results
-                    // rather than setting the tool-protocol error flag.
-                    if (output.is_error || output.exit_code.is_some_and(|code| code != 0)) && !cancel.is_cancelled() {
-                        failure_output_len = Some(output.content.len());
-                    }
                     if let Some(h) = &hooks
                         && let Some(feedback) = h.post_tool_use(name, &value, &output.content, output.is_error).await
                     {
@@ -1040,7 +1021,7 @@ async fn run_one(
             }
         }
     };
-    ToolRun { output, elapsed: started.elapsed().as_millis() as u64, failure_output_len }
+    ToolRun { output, elapsed: started.elapsed().as_millis() as u64 }
 }
 
 fn sink_output(sink: &Arc<dyn EventSink>, call_id: String) -> c6_tools::OutputSink {

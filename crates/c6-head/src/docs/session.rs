@@ -1,22 +1,12 @@
 //! The `doc` tool (docs/docs.md §9): sessions write documents the way you
 //! do, through the same operations and guards. A session reads any
-//! document of its realm. It writes the documents it made, and those of
-//! the work it belongs to, without asking; any other one needs your OK
-//! once (a decision per document), unless the realm's Settings → Docs
-//! says otherwise. How agents write is the editable prompt `docs.style`.
+//! document of its realm. Untrusted sessions ask for each edit outside
+//! their family. How agents write is the editable prompt `docs.style`.
 
-use c6_api::docs::{DocBatch, DocNew, DocQuery, DocRead, DocsSettings};
-use c6_core::now_ms;
+use c6_api::docs::{DocBatch, DocNew, DocQuery, DocRead};
 use serde_json::{Value, json};
 
-use crate::{HeadState, bad_request, forbidden};
-
-/// The per-realm setting (`DocsSettings`).
-pub const SETTING: &str = "docs";
-
-pub async fn settings(st: &HeadState, realm: &str) -> DocsSettings {
-    st.store.setting_for(SETTING, realm).await.ok().flatten().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
-}
+use crate::{HeadState, bad_request};
 
 /// The work items a session belongs to (through its root).
 async fn work_of(st: &HeadState, session: &str) -> Vec<String> {
@@ -30,94 +20,6 @@ async fn quick_project(st: &HeadState, session: &str) -> Option<String> {
         None => session.to_owned(),
     };
     crate::projects::of_session(st, &root).await
-}
-
-/// Whether `session` may write document `id` in `realm`, and if not why.
-pub async fn may_write(st: &HeadState, realm: &str, id: &str, session: &str) -> anyhow::Result<Result<(), String>> {
-    let by = format!("session:{session}");
-    let pool = super::pool(st, realm).await?;
-    let made: Option<String> =
-        sqlx::query_scalar("SELECT created_by FROM docs WHERE id = ? AND deleted_at IS NULL").bind(id).fetch_optional(&pool).await?;
-    let Some(made) = made else { return Ok(Err(format!("no document {id}"))) };
-    let s = settings(st, realm).await;
-    if made == by || s.write == "realm" {
-        return Ok(Ok(()));
-    }
-    if s.write != "own" {
-        // Its work's documents (and, with projects, its project's).
-        let reference = format!("doc:{id}");
-        for w in work_of(st, session).await {
-            if crate::work::holds(st, &w, &reference).await {
-                return Ok(Ok(()));
-            }
-            // Its project's documents too (docs/projects.md §3).
-            if let Some(p) = crate::work::project_of(st, &w).await
-                && crate::projects::holds_doc(st, &p, id).await
-            {
-                return Ok(Ok(()));
-            }
-        }
-        // A quick session's project's documents (docs/projects.md §3.1).
-        if let Some(p) = quick_project(st, session).await
-            && crate::projects::holds_doc(st, &p, id).await
-        {
-            return Ok(Ok(()));
-        }
-        let granted: i64 = sqlx::query_scalar("SELECT count(*) FROM doc_writers WHERE doc_id = ? AND writer = ?")
-            .bind(id)
-            .bind(&by)
-            .fetch_one(&pool)
-            .await?;
-        if granted > 0 {
-            return Ok(Ok(()));
-        }
-        // Your OK through the carbon6 tool (docs/agent-actions.md).
-        let allowed: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_writers WHERE realm = ? AND thing = ? AND writer = ?")
-            .bind(realm)
-            .bind(format!("doc:{id}"))
-            .bind(&by)
-            .fetch_one(&st.store.pool)
-            .await?;
-        if allowed > 0 {
-            return Ok(Ok(()));
-        }
-    }
-    Ok(Err(s.write))
-}
-
-/// Lets a session write a document (your answer to its decision).
-pub async fn grant(st: &HeadState, realm: &str, id: &str, session: &str) -> anyhow::Result<()> {
-    let pool = super::pool(st, realm).await?;
-    sqlx::query("INSERT OR IGNORE INTO doc_writers (doc_id, writer, granted_at) VALUES (?, ?, ?)")
-        .bind(id)
-        .bind(format!("session:{session}"))
-        .bind(now_ms())
-        .execute(&pool)
-        .await?;
-    Ok(())
-}
-
-/// Asks you, once per document, to let the session write it.
-async fn ask(st: &HeadState, realm: &str, id: &str, session: &str) -> anyhow::Result<i64> {
-    let title = super::title_of(st, realm, id).await.map(|t| t.0).unwrap_or_else(|| id.to_owned());
-    let who = st.store.session(session).await?.map(|s| s.title).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "A session".into());
-    let d = c6_api::DecisionIn {
-        kind: "approve".into(),
-        title: format!("Let {who} edit \"{title}\"?"),
-        document: format!(
-            "The session wants to change the document [{title}](/docs/{id}), which isn't its work's. Allowing it lets this session \
-             edit that document from now on; others still ask."
-        ),
-        context: json!({"session": session, "doc": id}),
-        source: "docs".into(),
-        options: vec![
-            c6_api::DecisionOption { label: "Allow".into(), ..Default::default() },
-            c6_api::DecisionOption { label: "Deny".into(), ..Default::default() },
-        ],
-        ..Default::default()
-    };
-    let d = crate::decisions::open(st, &d, realm, &format!("docwrite:{realm}/{id}:{session}")).await?;
-    Ok(d.id)
 }
 
 /// What a tool result says about a document.
@@ -260,19 +162,8 @@ pub async fn for_session(st: &HeadState, session: &str, p: &Value) -> anyhow::Re
                          are writing; other whole-block replaces add \"ifRev\" and \"ifHash\" from your read. ({e})"
                     ))
                 })?;
-            match may_write(st, &realm, &id, session).await? {
-                Ok(()) => {}
-                Err(why) if why.starts_with("no document") => return Err(bad_request(why)),
-                Err(why) if why == "own" => {
-                    return Err(forbidden("this realm lets sessions edit only the documents they made: make a new one, or tell the user"));
-                }
-                Err(_) => {
-                    let decision = ask(st, &realm, &id, session).await?;
-                    return Err(forbidden(format!(
-                        "this document isn't your work's: the user is asked to let you edit it (decision {decision}). Nothing changed. \
-                         Carry on with other things and try again once they allow it, or make a new document."
-                    )));
-                }
+            if !crate::agent_ops::may_edit_doc(st, &realm, session, &id).await? {
+                return Box::pin(crate::agent_ops::call_for(st, session, "docs.edit", json!({"id": id, "body": b}))).await;
             }
             let a = super::apply(st, &realm, &id, &b, &by, None).await?;
             let doc = super::get(st, &realm, &id).await?;
@@ -286,8 +177,8 @@ pub async fn for_session(st: &HeadState, session: &str, p: &Value) -> anyhow::Re
                 rev: p["rev"].as_i64().ok_or_else(|| bad_request("restore takes rev (the version), and block to bring back one block"))?,
                 block: p["block"].as_str().map(str::to_owned),
             };
-            if let Err(why) = may_write(st, &realm, &id, session).await? {
-                return Err(forbidden(format!("you may not change this document ({why}): ask the user, or edit with action edit to ask")));
+            if !crate::agent_ops::may_edit_doc(st, &realm, session, &id).await? {
+                return Box::pin(crate::agent_ops::call_for(st, session, "docs.restore", json!({"id": id, "body": r}))).await;
             }
             let a = super::restore(st, &realm, &id, &r, &by).await?;
             let doc = super::get(st, &realm, &id).await?;
@@ -336,16 +227,4 @@ pub async fn for_session(st: &HeadState, session: &str, p: &Value) -> anyhow::Re
             "doc's actions are guide, list, create, read, edit, comment, look, export, history and restore, not {other:?}"
         ))),
     }
-}
-
-/// The documents a decision lets a session write: answered Allow.
-pub async fn decided(st: &HeadState, reference: &str, option: Option<&str>) -> anyhow::Result<()> {
-    // docwrite:<realm>/<doc>:<session>
-    let rest = reference.strip_prefix("docwrite:").unwrap_or_default();
-    let (place, session) = rest.split_once(':').ok_or_else(|| bad_request("a bad reference"))?;
-    let (realm, id) = place.split_once('/').ok_or_else(|| bad_request("a bad reference"))?;
-    if option == Some("Allow") {
-        grant(st, realm, id, session).await?;
-    }
-    Ok(())
 }

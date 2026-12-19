@@ -27,7 +27,7 @@ pub(crate) async fn settle(tx: &mut SqliteConnection, session: Option<&str>, now
            AND o.kind IN ('subagent','report') AND (?1 IS NULL OR p.id=?1 OR s.id=?1)
            AND ((o.kind='subagent' AND d.state='reported' AND l.report_id IS NULL AND b.id IS NULL)
              OR l.acknowledged_seq IS NOT NULL OR b.state='acknowledged'
-             OR (c.ownership_epoch=p.ownership_epoch AND EXISTS(SELECT 1 FROM notice_holds n
+             OR (b.id IS NULL AND c.ownership_epoch=p.ownership_epoch AND EXISTS(SELECT 1 FROM notice_holds n
                WHERE n.session_id=p.id AND n.command_id IN (c.id,'subagent:'||c.id) AND n.consumed=1
                AND (n.event_seq IS NOT NULL OR EXISTS(SELECT 1 FROM obligation_events e
                  WHERE e.obligation_id=o.id AND e.source_event='legacy:turn_end')))))",

@@ -35,7 +35,7 @@ const ANSWERS: i64 = 500;
 /// Where what you've seen of a realm's answers and Brief is kept (`Seen`).
 pub const SEEN: &str = "attention_seen";
 /// What counts as waiting: open or due-snoozed, excluding housekeeping.
-const WAITING: &str = "delegate_session IS NULL AND (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?))";
+const WAITING: &str = "(state = 'open' OR (state = 'snoozed' AND snooze_until <= ?))";
 use crate::decisions::HOUSEKEEPING;
 
 /// Pings for the live feed: say `changed` as often as you like; the feed
@@ -203,7 +203,7 @@ const OF_SESSION_SQL: &str = "WITH RECURSIVE agents(id) AS (\
              UNION SELECT s.id FROM sessions s JOIN agents a ON s.parent_id = a.id WHERE s.parent_call_id IS NOT NULL \
                  AND +s.realm = (SELECT realm FROM sessions WHERE id = ?1)\
          ) SELECT id, kind, title, ref, context, sessions, realm, updated_at FROM decisions \
-         WHERE delegate_session IS NULL AND (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?2)) AND (?3 IS NULL OR realm = ?3) \
+         WHERE (state = 'open' OR (state = 'snoozed' AND snooze_until <= ?2)) AND (?3 IS NULL OR realm = ?3) \
          AND (json_extract(context, '$.session') = ?1 \
               OR EXISTS (SELECT 1 FROM json_each(decisions.sessions) WHERE value = ?1) \
               OR json_extract(context, '$.session') IN (SELECT id FROM agents)) \

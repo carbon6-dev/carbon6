@@ -23,7 +23,7 @@ An agent inside carbon6 that can do anything you can do in its UI, answer questi
 - **Each question starts a short session** of the kind `assistant`. It carries the page you're on as context, such as "viewing worker `build-1`" or "Settings → Memex".
   - Sessions are cheap and searchable, and run concurrently.
   - What should last across conversations goes to memory notes and the memex, not into an ever-growing transcript.
-- **Long-running work is delegated:** "every morning…" or "watch CI…" becomes an automation, workflow or ordinary session that the assistant creates through the same operations. The assistant does not stay running.
+- **Long-running work is delegated:** "every morning…" or "watch CI…" becomes an automation or ordinary session that the assistant creates through the same operations. The assistant does not stay running.
 - **Model:** a setting, `assistant_model` (a connection and model; default: the default session model). Model routing by label applies as usual. Any API connection works, including a ChatGPT plan, and a Claude Code connection when `claude` is on the head's machine (docs/ask.md §3). Each conversation can pick its own.
 
 ## 3. The operation catalog
@@ -151,9 +151,9 @@ Realms organise; they don't isolate. The following API admission and approval ch
   - **Allow:** the session starts in that realm as that realm's API token would start it, under the realm's policies, routes, connections and workers and none of root's. It is labelled `started-by:console`. The assistant gets the session back, with its id, and can follow it, since root reads every realm.
   - **Deny** (or no answer): nothing starts, and the assistant is told not to try another way.
   - In any other realm nothing changes: the assistant starts sessions only in its own realm, without asking.
-- **Whatever else it puts in a realm from root waits for your approval the same way.** Root reads every realm, so anything the assistant there writes into a realm could carry what that realm should not know (another realm's data, root's administration). Each such call asks first: the approval names the realm and what it acts on (the session's title, the template, the trigger, the decision, the work item…) and shows exactly what goes there, in full: a message's or side chat's text, a template's or workflow's input, else the operation and its whole input as JSON. It refuses what the approval could not show: files, attachments, a model switch with a message, a secret you gave the assistant, more than 4,000 characters.
+- **Whatever else it puts in a realm from root waits for your approval the same way.** Root reads every realm, so anything the assistant there writes into a realm could carry what that realm should not know (another realm's data, root's administration). Each such call asks first: the approval names the realm and what it acts on (the session's title, the template, the trigger, the decision, the work item…) and shows exactly what goes there, in full: a message's or side chat's text, a template's input, else the operation and its whole input as JSON. It refuses what the approval could not show: files, attachments, a model switch with a message, a secret you gave the assistant, more than 4,000 characters.
   - **Its realm:** an existing object's own (a session, trigger, decision, memory note, work item or project); for anything new, documents and knowledge, the realm the call names (`realm` in its input, or `body.realm`), else home, where root's new things have always gone. Into root itself nothing is asked: that is root's own.
-  - **Allow:** it runs as that realm's API token would, under the realm's rules and settings and none of root's, and is marked as the console's where carbon6 records who did something: a message reaches the session's agent as a message from “Ask in the console” (that conversation, like another session's, not yours); a side chat and a template's sessions are labelled `started-by:console`; a workflow run's trigger is `console`; documents, project changes and records are written by `console`.
+  - **Allow:** it runs as that realm's API token would, under the realm's rules and settings and none of root's, and is marked as the console's where carbon6 records who did something: a message reaches the session's agent as a message from “Ask in the console” (that conversation, like another session's, not yours); a side chat and a template's sessions are labelled `started-by:console`; documents, project changes and records are written by `console`.
   - **Deny** (or no answer): nothing happens, and the assistant is told not to try another way.
   - In any other realm nothing changes: its assistant acts in its own realm without asking, as before.
 - **What asks, and why.**
@@ -161,7 +161,7 @@ Realms organise; they don't isolate. The following API admission and approval ch
   | Operations | Why it asks |
   |---|---|
   | `sessions.create`, `sessions.send`, `sessions.side_chat`, `sessions.queue.edit` | text goes to a realm's agent, or a session starts there |
-  | `templates.run`, `workflows.run`, `triggers.run`, `decisions.session` | starts sessions or runs in the realm (a template's or workflow's input is text for its agents) |
+  | `templates.run`, `triggers.run`, `decisions.session` | starts sessions or runs in the realm (a template's input is text for its agents) |
   | `triggers.create`, `triggers.update` | a trigger acts in the realm later, with the input and action parameters you approved |
   | `decisions.add`, `decisions.answer` | a decision's text, or an answer's values and note, which go to the agent waiting on it |
   | `memories.create`, `memories.update` | memory notes are what the realm's sessions start with |
@@ -177,7 +177,7 @@ Realms organise; they don't isolate. The following API admission and approval ch
 
   | Operations | Why not |
   |---|---|
-  | `settings.*` (skills, prompts, agents, templates, workflows, policies, routes…), `realms.*`, `grants.*`, `connections.*`, `workers.*`, `apps.install`/`upgrade`/`remove`, `installs.*`, `packages.*`, `google.client.put`, `google.connect`, `google.install`, `slack.client.put`/`install`/`connect`/`sync`, `docs.google_connect`, `decks.themes.put`, `work.settings.put`, `docs.settings.put` | administration, root's own job (from root these write root's settings, which realms inherit); installs ask through their own decision |
+  | `settings.*`, `realms.*`, `grants.*`, `connections.*`, `workers.*`, `apps.install`/`upgrade`/`remove`, `installs.*`, `packages.*`, `google.client.put`, `google.connect`, `google.install`, `slack.client.put`/`install`/`connect`/`sync`, `docs.google_connect`, `decks.themes.put`, `work.settings.put` | administrative writes are for the user, not the assistant; individual skill changes use `skills.propose` and `skills.restore` |
   | Reads of every kind | root may read every realm |
   | `sessions.update`, `sessions.labels.set`, `sessions.colour.set`, `sessions.subagent_model.set`, `sessions.seen`, `sessions.viewed`, `sessions.suggestion.seen`, `marks.set`, `attention.seen`, `work.seen`, `decisions.edit` | housekeeping (a title, labels, a mark, seen, snooze or dismiss) that carries nothing to an agent |
   | `sessions.interrupt`, `sessions.resume`, `sessions.notices.deliver`, `sessions.queue.dismiss`, `sessions.queue.pull`, `work.refresh`, `projects.refresh` | steers a session or note with what is already in the realm (a resume uses the realm's own prompt) |
@@ -187,7 +187,7 @@ Realms organise; they don't isolate. The following API admission and approval ch
   | `workers.fs.mkdir`, `workers.terminals.open`, `notifications.test` | a machine's folder, a terminal you use yourself, a test notification |
   | Destructive operations (deletes, `sessions.rewind`, `mail.send`…) | ask already, as everywhere |
 
-- **Approvals are yours, in every realm.** The assistant never allows or denies a tool call, a workflow step or an approve decision (`sessions.approvals.decide`, `workflows.steps.decide`, `decisions.answer` on an approve decision); it says what waits and that you answer it in its card. So a policy that holds a call for you can't be passed by an agent (`assistant::yours_to_approve`).
+- **Approvals are yours, in every realm.** The assistant never allows or denies a tool call, or an approve decision (`sessions.approvals.decide`, `decisions.answer` on an approve decision); it says what waits and that you answer it in its card. So a policy that holds a call for you can't be passed by an agent (`assistant::yours_to_approve`).
 
 ## 9. Open questions
 

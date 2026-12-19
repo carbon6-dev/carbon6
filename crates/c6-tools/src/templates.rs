@@ -25,7 +25,7 @@ impl Tool for TemplateStart {
             description: "Starts a template: new sessions that do its work, in this realm or in another realm whose app offers the \
                           template to this one (an app this realm's app requires). Its sessions normally run on this session's worker. \
                           Other workers, hosts or SSH targets need the template's same-realm Agents may start it approval or the \
-                          user's workers/start grant (grant_request). Returns the started sessions' ids; they run on their own."
+                          user's workers/start grant. Returns the started sessions' ids; they run on their own."
                 .into(),
             parameters: json!({"type": "object", "properties": {
                 "template": {"type": "string"},

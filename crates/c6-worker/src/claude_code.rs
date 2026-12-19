@@ -392,6 +392,7 @@ fn locked_settings(hooks: Option<&str>, guard_cmd: &str) -> String {
     if !v.is_object() {
         v = serde_json::json!({});
     }
+    v["disableAllHooks"] = Value::Bool(false);
     let guard = serde_json::json!({"matcher": "*", "hooks": [{"type": "command", "command": guard_cmd, "timeout": 10}]});
     match v["hooks"]["PreToolUse"].as_array_mut() {
         Some(groups) => groups.insert(0, guard),
@@ -404,31 +405,11 @@ fn locked_settings(hooks: Option<&str>, guard_cmd: &str) -> String {
     v.to_string()
 }
 
-/// Check native Bash against topology roles without changing tool input.
-fn role_settings(settings: Option<&str>, socket: &str, session: &str) -> String {
-    let mut value: Value =
-        settings.and_then(|s| serde_json::from_str(s).ok()).filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("c6w"));
-    let exe = exe.to_string_lossy();
-    let command = format!(
-        "{} claude-role {} {}",
-        shell_quote(exe.strip_suffix(" (deleted)").unwrap_or(&exe)),
-        shell_quote(socket),
-        shell_quote(session)
-    );
-    let hook = serde_json::json!({"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]});
-    match value["hooks"]["PreToolUse"].as_array_mut() {
-        Some(groups) => groups.push(hook),
-        None => value["hooks"]["PreToolUse"] = serde_json::json!([hook]),
-    }
-    value["disableAllHooks"] = Value::Bool(false);
-    value.to_string()
-}
-
 /// Advisory polling feedback has its own matcher and verdict.
 fn polling_settings(settings: Option<&str>, command: &str) -> String {
     let mut v: Value =
         settings.and_then(|s| serde_json::from_str(s).ok()).filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    v["disableAllHooks"] = Value::Bool(false);
     let hook = serde_json::json!({"matcher":"Bash", "hooks":[{"type":"command", "command":command, "timeout":10}]});
     match v["hooks"]["PreToolUse"].as_array_mut() {
         Some(groups) => groups.push(hook),
@@ -2831,9 +2812,6 @@ impl Process {
             cmd.env("CLAUDE_CODE_TMPDIR", &root.0);
             // A separate command hook uses only the documented hook JSON.
             // This root survives held processes and is reclaimed with them.
-            if launch.settings.as_deref().is_some_and(|s| s.contains(" claude-capability ")) {
-                cmd.env(crate::claude_capability::STATE_ENV, root.0.join("capability-turn.json"));
-            }
         }
         cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
         cmd.args(["--replay-user-messages", "--dangerously-skip-permissions"]);
@@ -2845,11 +2823,7 @@ impl Process {
         if let Some(e) = &launch.effort {
             cmd.args(["--effort", e]);
         }
-        let default = |name: &str| defaults.iter().rev().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
-        let settings = match (default(crate::role_guard_bridge::SOCKET_ENV), default(crate::role_guard_bridge::SESSION_ENV)) {
-            (Some(socket), Some(session)) => Some(role_settings(launch.settings.as_deref(), socket, session)),
-            _ => launch.settings.clone(),
-        };
+        let settings = launch.settings.clone();
         let settings = match &launch.native {
             Some(native) => {
                 let settings = locked_settings(settings.as_deref(), &guard_command(native));
@@ -5603,6 +5577,17 @@ impl Mapper {
         Ok(())
     }
 
+    fn matched_result(&self, block: &Value, made_in: Option<&str>) -> ToolResult {
+        let mut result = tool_result(block);
+        if let Some((owner, name, _)) = self.calls.get(&result.call_id)
+            && owner.as_deref() == made_in
+            && name == "mcp__carbon6__load_skill"
+        {
+            result.tool.clone_from(name);
+        }
+        result
+    }
+
     /// A message of one of Claude Code's subagents, into its mirror.
     async fn handle_child(&mut self, call: &str, v: &Value, sink: &Arc<dyn EventSink>) -> anyhow::Result<()> {
         let Some((id, log)) = self.child(call, sink).await? else { return Ok(()) };
@@ -5637,7 +5622,7 @@ impl Mapper {
                     .await?;
                 }
                 for b in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
-                    let r = tool_result(b);
+                    let r = self.matched_result(b, Some(&id));
                     let (call_id, is_error) = (r.call_id.clone(), r.is_error);
                     log.append(session_event::Kind::ToolResult(r)).await?;
                     self.ended(&call_id, is_error).await?;
@@ -5703,7 +5688,7 @@ impl Mapper {
                     if b["type"] != "tool_result" {
                         continue;
                     }
-                    let r = tool_result(b);
+                    let r = self.matched_result(b, None);
                     let (call_id, is_error) = (r.call_id.clone(), r.is_error);
                     self.main_calls.remove(&call_id);
                     sink.append(session_event::Kind::ToolResult(r)).await?;
@@ -7263,108 +7248,6 @@ cat <<'EOF'
 EOF
 "#;
         script(dir, "claude", script_body)
-    }
-
-    #[tokio::test]
-    async fn native_capability_hooks_keep_other_guards_and_get_private_process_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = script(
-            dir.path(),
-            "claude",
-            r#"#!/bin/sh
-while IFS= read -r prompt; do
-    case "$prompt" in *'"type":"user"'*) break;; esac
-done
-printf '%s' "$prompt" > hook-input.json
-printf '%s' "$C6_CAPABILITY_HOOK_STATE" > hook-state.txt
-while [ $# -gt 0 ]; do [ "$1" = "--settings" ] && printf '%s' "$2" > hook-settings.txt; shift; done
-printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"},"parent_tool_use_id":null}'
-printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":1,"output_tokens":1}}'
-"#,
-        );
-        let contract = serde_json::json!({"version":1,"provenance":{"by":"you","at":1},"content":{
-            "capabilities":[{"value":{"name":"inspect widget","description":"inspect","location":{"kind":"template","name":"inspect"},
-                "inputs":{},"result_schema":{},"trigger_phrases":["widget status"],"command_patterns":["widget-check"]}}]}});
-        let spec = c6_proto::CreateSession { project_contract_json: Some(contract.to_string()), ..Default::default() };
-        let hooks = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"custom-check"}]}]}}"#;
-        let launch = Launch {
-            conversation: "widget-native".into(),
-            native: Some(vec!["Bash".into(), "WebFetch".into()]),
-            settings: Some(crate::session::claude_code_settings(&spec, Some(hooks))),
-            ..Default::default()
-        };
-        let sink: Arc<dyn EventSink> = Arc::new(VecSink::default());
-        let mut process = Process::spawn(&bin, launch, false, dir.path(), "widget-model", Arc::default(), None, None).unwrap();
-        assert_eq!(run(&mut process, 1, &[input("widget-input", "widget status")], &sink).await.reason, Some(TurnEndReason::Completed));
-        let prompt: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("hook-input.json")).unwrap()).unwrap();
-        assert_eq!(prompt["type"], "user", "a model-switch control request is not task input");
-        assert!(prompt.to_string().contains("widget status"));
-        let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("hook-settings.txt")).unwrap()).unwrap();
-        let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 3, "native allowlist, custom entry, polling feedback");
-        assert!(pre.iter().any(|group| group["hooks"][0]["command"] == "custom-check"));
-        assert!(!pre.iter().any(|group| group["hooks"][0]["command"].as_str().is_some_and(|s| s.contains(" claude-capability "))));
-        assert!(settings["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"].as_str().unwrap().contains(" claude-capability "));
-        assert!(pre.iter().any(|group| group["hooks"][0]["command"].as_str().is_some_and(|s| s.contains(" claude-polling "))));
-        assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
-        assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
-        let path = PathBuf::from(std::fs::read_to_string(dir.path().join("hook-state.txt")).unwrap());
-        assert!(path.is_absolute());
-        assert_ne!(path.parent(), Some(dir.path()), "state must not go in the project folder");
-        assert!(path.parent().unwrap().is_dir());
-    }
-
-    /// A native-all policy still checks topology roles without replacing Bash.
-    #[tokio::test]
-    async fn local_native_bash_keeps_the_role_check_beside_other_hooks() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = script(
-            dir.path(),
-            "claude",
-            r#"#!/bin/sh
-read -r prompt
-printf '%s' "$C6_CAPABILITY_HOOK_STATE" > capability-state.txt
-while [ $# -gt 0 ]; do [ "$1" = "--settings" ] && printf '%s' "$2" > settings.txt; shift; done
-cat <<'EOF'
-{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"},"parent_tool_use_id":null}
-{"type":"result","subtype":"success","is_error":false,"result":"Done.","usage":{"input_tokens":1,"output_tokens":1}}
-EOF
-"#,
-        );
-        let tools = Arc::new(c6_tools::SessionTools::new(dir.path().to_path_buf()));
-        tools.set_command_env(vec![
-            (crate::role_guard_bridge::SOCKET_ENV.into(), "/worker/role.sock".into()),
-            (crate::role_guard_bridge::SESSION_ENV.into(), "owner".into()),
-        ]);
-        let contract = serde_json::json!({"version":1,"provenance":{"by":"you","at":1},"content":{
-            "capabilities":[{"value":{"name":"compile widget","description":"compile","location":{"kind":"template","name":"compile"},
-                "inputs":{},"result_schema":{},"trigger_phrases":[],"command_patterns":["compile-widget"]}}]}});
-        let spec = c6_proto::CreateSession { project_contract_json: Some(contract.to_string()), ..Default::default() };
-        let existing = r#"{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"check"}]}]}}"#;
-        let launch = Launch {
-            conversation: "role-hook".into(),
-            settings: Some(crate::session::claude_code_settings(&spec, Some(existing))),
-            ..Default::default()
-        };
-        let mut process =
-            Process::spawn(&bin, launch, false, dir.path(), "opus", Arc::default(), None, Some(observer(dir.path(), tools).await)).unwrap();
-        let sink: Arc<dyn EventSink> = Arc::new(VecSink::default());
-        assert_eq!(run(&mut process, 1, &[input("c1", "hi")], &sink).await.reason, Some(TurnEndReason::Completed));
-        let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.txt")).unwrap()).unwrap();
-        let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(hooks.len(), 3, "existing, role and polling hooks coexist");
-        assert_eq!(hooks[0]["matcher"], "Read", "preserve existing hooks");
-        assert!(settings["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"].as_str().unwrap().contains(" claude-capability "));
-        assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
-        let state = PathBuf::from(std::fs::read_to_string(dir.path().join("capability-state.txt")).unwrap());
-        assert!(state.is_absolute());
-        assert_ne!(state.parent(), Some(dir.path()));
-        assert_eq!(hooks[1]["matcher"], "Bash");
-        let command = hooks[1]["hooks"][0]["command"].as_str().unwrap();
-        assert!(command.ends_with(" claude-role /worker/role.sock owner"));
-        assert!(hooks[2]["hooks"][0]["command"].as_str().unwrap().contains(" claude-polling "));
-        assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "mcp__carbon6__wait_for");
-        assert_eq!(settings["disableAllHooks"], false);
     }
 
     /// A restricted process keeps its guard beside the head's hooks.

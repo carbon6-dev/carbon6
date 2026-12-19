@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::api::{
     After, AnalyticsQuery, DecisionQuery, FindQuery, ForSession, IdQuery, MemexSearchQuery, RunsQuery, TestConnection, TrailEdit,
-    TrailStepIn, UpdateSession, UsageQuery, WorkflowRunsQuery,
+    TrailStepIn, UpdateSession, UsageQuery,
 };
 
 /// What an operation does to carbon6.
@@ -110,16 +110,12 @@ pub fn scope(name: &str) -> Option<Scope> {
     ];
     const ADMIN_AREAS: &[&str] = &["workers.", "connections.", "auth.", "system.", "installs.", "packages.", "grants.", "watchers."];
     const REALM_AREAS: &[&str] = &[
-        "authority.",
-        "settings.authority.",
         "sessions.",
         "obligations.",
         "decisions.",
         "attention.",
         "work.",
         "projects.",
-        "lines.",
-        "topologies.",
         "marks.",
         "docs.",
         "decks.",
@@ -146,6 +142,7 @@ pub fn scope(name: &str) -> Option<Scope> {
         "apps.operations",
         "settings.secrets.",
         "settings.skills.",
+        "skills.",
         "settings.commands.",
         "settings.agents.",
         "settings.hooks.",
@@ -159,22 +156,16 @@ pub fn scope(name: &str) -> Option<Scope> {
         "settings.claim_policies.",
         "settings.memex_scopes.",
         "settings.memex_folders.",
-        "settings.workflows.",
         "settings.prompts.",
         "settings.subagent_limits.",
-        "settings.capability_dedupe_seconds.",
-        "settings.principles.",
-        "principles.",
+        "settings.corrections.",
         "settings.incognito_idle_erase_minutes.",
         "settings.claude_code_tools.",
         "settings.web_search.",
-        "settings.decision_clarity.",
-        "settings.decision_backfill.",
         "settings.memory.",
         "settings.brief.",
         "settings.assistant.",
         "settings.own.",
-        "workflows.",
         "usage.",
     ];
     // A worker's files, git and terminals: for a realm the worker serves.
@@ -350,7 +341,7 @@ const AREAS: &[(&str, &str)] = &[
     ("routing", "Which model a session uses (routes by label), and policies (ask/deny for tools)."),
     (
         "automation",
-        "Triggers (schedules, webhooks, memex, record, decision, session and series events, with filters and actions), templates, workflows and their runs.",
+        "Triggers (schedules, webhooks, memex, record, decision, session and series events, with filters and actions), templates and their runs.",
     ),
     ("knowledge", "Memory notes, and the memex: search, notes, trails, documents, settings, folders, review, commitments, graph."),
     ("mail", "Mail, calendar and contacts through the memex's Google accounts."),
@@ -380,11 +371,11 @@ const AREAS: &[(&str, &str)] = &[
     ("system", "carbon6 itself: realms, upgrades of its databases, and the backups made before each."),
     (
         "watchers",
-        "Watchers: standing agents with their own agenda that follow sessions (stuck detection, retrospectives, review, consistency, the guard, improving carbon6), what they found, and their sessions.",
+        "Watchers: standing agents with their own agenda that follow sessions (stuck detection, retrospectives, review, the guard, improving carbon6), what they found, and their sessions.",
     ),
     (
         "decisions",
-        "Decisions: every time carbon6 needs the user — agents' questions, approvals of tool calls and workflow steps, the assistant's questions, facts to confirm, disputes.",
+        "Decisions: every time carbon6 needs the user — agents' questions, approvals of tool calls, the assistant's questions, facts to confirm, disputes.",
     ),
 ];
 
@@ -450,7 +441,7 @@ fn build() -> Vec<Op> {
         op!("sessions.get", "sessions", "GET" "/api/v1/sessions/{id}", Read, Input::None, "A session's details.", choices = &[("id", "sessions.list")]),
         op!("sessions.place.list", "sessions", "GET" "/api/v1/sessions/{id}/placement", Read, Input::None, "The session's current and earlier places, newest first. Rewinding the conversation does not move files.", choices = &[("id", "sessions.list")]),
         op!("sessions.place.candidates", "sessions", "GET" "/api/v1/sessions/{id}/placement/candidates", Read, Input::Query(any_object), "Matching repositories on the chosen worker (query worker). Includes known folders and bounded worker discovery; use a returned folder as the full target's cwd.", choices = &[("id", "sessions.list"), ("worker", "workers.list")]),
-        op!("sessions.place.change", "sessions", "POST" "/api/v1/sessions/{id}/placement", Write, Input::Body(schema::<crate::sessions::PlacementRequest>), "Moves an idle session in one request. Use kind target with worker, cwd, optional worktree options (branch), and clone only when explicitly authorized. Supply the current placement sequence from sessions.place.list. Agent requests always ask for one-time user consent showing the full destination.", choices = &[("id", "sessions.list")]),
+        op!("sessions.place.change", "sessions", "POST" "/api/v1/sessions/{id}/placement", Write, Input::Body(schema::<crate::sessions::PlacementRequest>), "Moves an idle session in one request. Use kind target with worker, cwd, optional worktree options (branch), and clone only when explicitly authorized. Supply the current placement sequence from sessions.place.list.", choices = &[("id", "sessions.list")]),
         op!("sessions.place.move", "sessions", "GET" "/api/v1/sessions/{id}/moves/{move_id}", Read, Input::None, "A cross-worker move's durable status and refusal reason. The move ID is the placement command ID.", choices = &[("id", "sessions.list")]),
         op!("sessions.update", "sessions", "PATCH" "/api/v1/sessions/{id}", Write, Input::Body(schema::<UpdateSession>), "Renames or archives (or unarchives) a session. Archiving an incognito session erases it rather than retaining it.", choices = &[("id", "sessions.list")]),
         op!("sessions.erase", "sessions", "POST" "/api/v1/sessions/{id}/erase", Destructive, Input::None, "Erases a top-level incognito session instead of archiving it. Retained sessions cannot be erased by this operation; absent sessions are already gone.", choices = &[("id", "sessions.list")]),
@@ -467,8 +458,7 @@ fn build() -> Vec<Op> {
         op!("sessions.resume", "sessions", "POST" "/api/v1/sessions/{id}/resume", Write, Input::Body(schema::<api::ResumeRequest>), "Continues a subagent whose last turn did not finish, with the resume prompt."),
         op!("sessions.rewind", "sessions", "POST" "/api/v1/sessions/{id}/rewind", Destructive, Input::Body(schema::<api::RewindRequest>), "Rewinds a session to before one of your messages (later events are discarded; files optionally restored).", choices = &[("id", "sessions.list")]),
         op!("sessions.subagent_connections", "sessions", "GET" "/api/v1/sessions/subagent-connections", Read, Input::Query(schema::<api::SubagentConnectionsQuery>), "Lists the Task connection choices available in the selected realm on the selected worker, optionally over SSH."),
-        op!("sessions.subagent_model.set", "sessions", "PUT" "/api/v1/sessions/{id}/subagent-model", Write, Input::Body(schema::<api::SetSubagentModel>), "Sets the connection, model and effort for future Tasks; with role, changes only that topology role's override. An empty choice clears the override.", choices = &[("id", "sessions.list")]),
-        op!("sessions.topology_pin.get", "sessions", "GET" "/api/v1/sessions/{id}/topology-pin", Read, Input::None, "Returns a JSON boolean indicating whether the session's topology revision is pinned, including an inherited pin.", choices = &[("id", "sessions.list")]),
+        op!("sessions.subagent_model.set", "sessions", "PUT" "/api/v1/sessions/{id}/subagent-model", Write, Input::Body(schema::<api::SetSubagentModel>), "Sets the connection, model and effort for future Tasks. An empty choice clears the override.", choices = &[("id", "sessions.list")]),
         op!("sessions.goal.get", "sessions", "GET" "/api/v1/sessions/{id}/goal", Read, Input::None, "A session's goal (docs/goals.md): what done looks like, its state (active, paused, achieved, needs_you, stopped), turns used of its most, and the last check's reason and what is left.", choices = &[("id", "sessions.list")]),
         op!("sessions.goal.set", "sessions", "PUT" "/api/v1/sessions/{id}/goal", Write, Input::Body(schema::<api::GoalSet>), "Sets a session's goal: text (what done looks like), max_turns (default 20), max_hours (default 8). After each turn a check decides whether it is reached, needs the user, or the session keeps going; an idle session starts at once.", choices = &[("id", "sessions.list")]),
         op!("sessions.goal.state", "sessions", "PATCH" "/api/v1/sessions/{id}/goal", Write, Input::Body(schema::<api::GoalPatch>), "Pauses, resumes (state active) or stops a session's goal.", choices = &[("id", "sessions.list")]),
@@ -480,7 +470,7 @@ fn build() -> Vec<Op> {
         op!("sessions.updates.set", "sessions", "PUT" "/api/v1/sessions/{id}/updates", Write, Input::Body(schema::<api::UpdatesSet>), "Sets periodic status updates for a top-level session, every 5–720 minutes.", choices = &[("id", "sessions.list")]),
         op!("sessions.updates.clear", "sessions", "DELETE" "/api/v1/sessions/{id}/updates", Destructive, Input::None, "Turns off periodic status updates.", choices = &[("id", "sessions.list")]),
         op!("sessions.keep_going.get", "sessions", "GET" "/api/v1/sessions/{id}/keep-going", Read, Input::None, "Reads whether Keep going is enabled for a session and the last idle check's state, reason and what is left.", choices = &[("id", "sessions.list")]),
-        op!("sessions.keep_going.set", "sessions", "PUT" "/api/v1/sessions/{id}/keep-going", Write, Input::Body(schema::<api::SessionIdleSet>), "Turns Keep going on or off for a session, overriding any topology default. Returns the effective setting and state.", choices = &[("id", "sessions.list")]),
+        op!("sessions.keep_going.set", "sessions", "PUT" "/api/v1/sessions/{id}/keep-going", Write, Input::Body(schema::<api::SessionIdleSet>), "Turns Keep going on or off for a session. Returns the effective setting and state.", choices = &[("id", "sessions.list")]),
         op!("sessions.todos.add", "sessions", "POST" "/api/v1/sessions/{id}/todos", Write, Input::Body(schema::<api::work::SessionTodo>), "Notes a to-do on the session's work (new work named after the session if it has none), optionally with a quote of its transcript (session, seq, text). The agent doesn't see it.", choices = &[("id", "sessions.list")]),
         op!("sessions.followups.list", "sessions", "GET" "/api/v1/sessions/{id}/followups", Read, Input::None, "Your follow-ups for a session: what you mean to ask or tell it once it's done, held until sent.", choices = &[("id", "sessions.list")]),
         op!("sessions.followups.add", "sessions", "POST" "/api/v1/sessions/{id}/followups", Write, Input::Body(schema::<api::work::FollowupNew>), "Holds a follow-up for a session (text, optionally a quote of its transcript), not sent until you send it.", choices = &[("id", "sessions.list")]),
@@ -503,11 +493,9 @@ fn build() -> Vec<Op> {
         op!("sessions.queue.cancel", "sessions", "DELETE" "/api/v1/sessions/{id}/queue/{command_id}", Destructive, Input::None, "Cancels a queued message before it is delivered (it is never sent); 409 once the message is on its way to the agent.", choices = &[("id", "sessions.list")]),
         op!("sessions.queue.now", "sessions", "POST" "/api/v1/sessions/{id}/queue/{command_id}/now", Write, Input::None, "Send now for a message already with the agent: it gets it at once rather than at its next step (Claude Code moves what holds its turn to the background, or stops only that turn, sparing its background agents; carbon6's own loop stops the turn and the message starts the next). 409 when the worker is not connected.", choices = &[("id", "sessions.list")]),
         op!("sessions.queue.pull", "sessions", "POST" "/api/v1/sessions/{id}/queue/{command_id}/pull", Write, Input::None, "Pulls a queued message and every message queued after it out of the queue, to be re-sent edited, reordered or dropped (each is canceled and returned, oldest first); 409 once the message is on its way to the agent.", choices = &[("id", "sessions.list")]),
-        op!("sessions.decisions", "sessions", "GET" "/api/v1/sessions/{id}/decisions", Read, Input::None, "A session's open decisions: what its agent raised or asked without stopping, grants it asked for, and what it was started to work on (its tool approvals and questions are in its log).", choices = &[("id", "sessions.list")]),
+        op!("sessions.decisions", "sessions", "GET" "/api/v1/sessions/{id}/decisions", Read, Input::None, "A session's open decisions: what its agent raised or asked without stopping, and what it was started to work on (its tool approvals and questions are in its log).", choices = &[("id", "sessions.list")]),
         op!("sessions.waiting", "sessions", "GET" "/api/v1/sessions/{id}/waiting", Read, Input::None, "What waits on the user in this session: its open decisions and task cards, and tool approvals and questions in it and its subagents at any depth. Returns AttentionItem rows; offered task cards have kind task. Snoozed decisions appear once due; side chats are independent.", choices = &[("id", "sessions.list")]),
         op!("sessions.suggestion", "sessions", "GET" "/api/v1/sessions/{id}/suggestion", Read, Input::None, "The message the user would likely send next, once a session's turn finished (made by a cheap model, at most once per turn; 204 when there is none).", choices = &[("id", "sessions.list")]),
-        op!("sessions.task_shift.get", "sessions", "GET" "/api/v1/sessions/{id}/task-shift", Read, Input::None, "The session's pending fresh-start offer, if any. Reading it does not classify a message, answer the offer or request a handover; those choices belong to the user.", choices = &[("id", "sessions.list")]),
-        op!("sessions.task_shift.status", "sessions", "GET" "/api/v1/settings/task-shift/status", Read, Input::Query(schema::<api::InRealm>), "Whether the realm has the embedding and model-routing prerequisites for opt-in task-shift detection. Does not enable detection or call a model."),
         op!("sessions.name.suggest", "sessions", "GET" "/api/v1/sessions/{id}/name/suggestion", Read, Input::None, "A short name for a session from how it started (its first message and reply), made now by a cheap model (a task:name routing rule's, else task:suggest's, else the session's own). It isn't applied: sessions.update renames.", choices = &[("id", "sessions.list")]),
         op!("sessions.suggestion.seen", "sessions", "POST" "/api/v1/sessions/{id}/suggestion/seen", Write, Input::Body(schema::<api::SuggestionSeen>), "Records that a suggestion was shown, and whether it was taken.", choices = &[("id", "sessions.list")]),
         op!("sessions.catchup", "sessions", "GET" "/api/v1/sessions/{id}/catchup", Read, Input::Query(schema::<api::CatchupQuery>), "What a session did since the user last looked (the later of the last finished turn they saw and looked_at, when their page last had it on screen; or their last message to it, if later): its steps, counted rows (waiting on you, finished, files changed and commits, commands, messages delivered), whether it's worth a card (5 steps or more, or something waiting), and with summary=true a paragraph from a small model (a task:catchup routing rule's, else task:suggest's, else the session's own). 204 while its catch-up is off.", choices = &[("id", "sessions.list")]),
@@ -516,7 +504,7 @@ fn build() -> Vec<Op> {
         op!("sessions.view.get", "sessions", "GET" "/api/v1/sessions/{id}/view", Read, Input::None, "Whether a session shows a catch-up card when the user comes back, and whether its transcript shows each finished turn as one row (fold).", choices = &[("id", "sessions.list")]),
         op!("sessions.view.set", "sessions", "PUT" "/api/v1/sessions/{id}/view", Write, Input::Body(schema::<api::SessionViewSettings>), "Turns a session's catch-up card and its folded finished turns on or off, on every device.", choices = &[("id", "sessions.list")]),
         op!("sessions.grouping.get", "sessions", "GET" "/api/v1/settings/session_grouping", Read, Input::None, "How the session list is grouped: session properties or label keys, outermost first."),
-        op!("sessions.grouping.put", "sessions", "PUT" "/api/v1/settings/session_grouping", Write, Input::Body(schema::<api::SessionGrouping>), "Sets how the session list is grouped: session properties (work, project, topology, role, template, connection, model, realm) or label keys such as repo, host or client, outermost first. Empty levels give a flat list."),
+        op!("sessions.grouping.put", "sessions", "PUT" "/api/v1/settings/session_grouping", Write, Input::Body(schema::<api::SessionGrouping>), "Sets how the session list is grouped: session properties (work, project, template, connection, model, realm) or label keys such as repo, host or client, outermost first. Empty levels give a flat list."),
         op!("sessions.facets.get", "sessions", "GET" "/api/v1/settings/session_facets", Read, Input::None, "The realm's shown session aspects (worker, work, project, realm, repo, model) and tile_bars opt-in (false by default). Rows and dock show aspects; only opted-in desktop tile bars add marks and resting-hover dimming."),
         op!("sessions.facets.put", "sessions", "PUT" "/api/v1/settings/session_facets", Write, Input::Body(schema::<api::marks::SessionFacets>), "Sets the realm's shown session aspects and tile_bars opt-in. tile_bars defaults to false; true adds desktop tile-bar shapes, resting-hover dimming and value cards. Phones are unchanged."),
         op!("settings.transcript.get", "settings", "GET" "/api/v1/settings/transcript", Read, Input::None, "The user's transcript display preference across realms and devices: show_thinking defaults to false (hidden); true shows thinking expanded. Display only, with no effect on stored events or model input."),
@@ -525,28 +513,20 @@ fn build() -> Vec<Op> {
         op!("settings.session_bar.put", "settings", "PUT" "/api/v1/settings/session_bar", Write, Input::Body(schema::<api::SessionBarSettings>), "Saves session bar colour: tinted (default) or dot_only. Display only, across realms and devices; aspect colours and hover/click behaviour are unchanged."),
         op!("marks.list", "sessions", "GET" "/api/v1/marks", Read, Input::None, "The marks given to the values of sessions' aspects, by key (worker:<id>, work:<id>, project:<id>, realm:<id>, repo:<name>, model:<name>): a value without one wears a colour worked out from its name."),
         op!("marks.set", "sessions", "PUT" "/api/v1/marks", Write, Input::Body(schema::<api::marks::SetMark>), "Gives a worker, piece of work, project, realm, repo or model its mark (a colour, or <colour>/<pattern>: hstripes, vstripes, diagonal, dots), the same everywhere it shows; an empty mark takes it away."),
+        op!("settings.browser.get", "settings", "GET" "/api/v1/settings/browser", Read, Input::Query(schema::<api::InRealm>), "Realm-local Chrome policy: enabled, deny, readOnly and eval."),
+        op!("settings.browser.put", "settings", "PUT" "/api/v1/settings/browser", Write, Input::Body(schema::<api::BrowserPolicy>), "Your signed-in browser enables Chrome access and edits hostname restrictions. Untrusted sessions remain ineligible."),
         op!("settings.own.get", "settings", "GET" "/api/v1/settings/own/{name}", Read, Input::None, "Whether this realm sets a setting itself (suggestions, web-search, assistant, subagent-limits) or follows root's."),
         op!("settings.own.reset", "settings", "DELETE" "/api/v1/settings/own/{name}", Write, Input::None, "This realm goes back to following root's value of a setting (suggestions, web-search, assistant, subagent-limits)."),
         op!("sessions.suggestions.settings.get", "sessions", "GET" "/api/v1/settings/suggestions", Read, Input::None, "Whether sessions suggest your next message and name themselves after their first turn, and whether new sessions start with the catch-up card and finished turns folded (per realm)."),
         op!("sessions.suggestions.settings.put", "sessions", "PUT" "/api/v1/settings/suggestions", Write, Input::Body(schema::<api::SuggestionSettings>), "Turns suggested next messages, and sessions naming themselves after their first turn, on or off, and sets whether new sessions start with the catch-up card and finished turns folded (per realm)."),
-        op!("settings.decision_clarity.get", "settings", "GET" "/api/v1/settings/decision-clarity", Read, Input::None, "Whether the realm permits a clarity pass on dense decision cards when task:decision is configured."),
-        op!("settings.decision_clarity.put", "settings", "PUT" "/api/v1/settings/decision-clarity", Write, Input::Body(schema::<bool>), "Whether to permit that clarity pass in this realm. A task:decision model route is also required."),
-        op!("authority.grants.list", "authority", "GET" "/api/v1/authority/grants", Read, Input::Query(any_object), "Session grants and revocations. Optional session_id includes effective authority."),
-        op!("authority.grants.grant", "authority", "POST" "/api/v1/authority/grants", Write, Input::Body(any_object), "Grant a session authority: session_id, optional scopes (all excludes browser), includes_descendants, expires_at (epoch ms). scopes:[\"browser\"] adds browser access to this session only without replacing its grant."),
-        op!("authority.grants.revoke", "authority", "POST" "/api/v1/authority/revoke", Write, Input::Body(any_object), "Revoke authority for session_id and its inheriting descendants. With scopes:[\"browser\"], remove only this session's browser access."),
-        op!("authority.audit.list", "authority", "GET" "/api/v1/authority/audit", Read, Input::None, "Recent delegated actions in the realm."),
-        op!("authority.reopen", "authority", "POST" "/api/v1/authority/reopen", Write, Input::Body(any_object), "Reopen a delegated decision by id."),
-        op!("settings.authority.get", "settings", "GET" "/api/v1/settings/authority", Read, Input::None, "The default grant policy, realm switch and escalation timeout."),
-        op!("settings.authority.browser.get", "settings", "GET" "/api/v1/settings/browser", Read, Input::None, "Browser hostname restrictions and script permission for this realm."),
-        op!("settings.authority.browser.put", "settings", "PUT" "/api/v1/settings/browser", Write, Input::Body(schema::<api::BrowserPolicy>), "Set deny and readOnly hostname globs and eval for delegated browser access."),
-        op!("settings.authority.put", "settings", "PUT" "/api/v1/settings/authority", Write, Input::Body(any_object), "Set enabled, realm_enabled and timeout_minutes."),
-        op!("settings.decision_backfill.get", "settings", "GET" "/api/v1/settings/decision-backfill", Read, Input::None, "The realm's decision backfill and staleness settings."),
-        op!("settings.decision_backfill.put", "settings", "PUT" "/api/v1/settings/decision-backfill", Write, Input::Body(schema::<crate::decision_backfill::Config>), "Set the realm's decision backfill and staleness settings."),
         op!("sessions.find", "sessions", "GET" "/api/v1/sessions/{id}/matches", Read, Input::Query(schema::<FindQuery>), "Finds text in one session (and its side chats).", choices = &[("id", "sessions.list")]),
         op!("sessions.search", "sessions", "GET" "/api/v1/search", Read, Input::Query(schema::<api::SearchQuery>), "Searches every session's messages, tool calls and outputs."),
         op!("commands.list", "settings", "GET" "/api/v1/commands", Read, Input::Query(schema::<ForSession>), "Slash commands available (for a session, by its labels)."),
 
         // Settings that shape sessions.
+        op!("skills.list", "settings", "GET" "/api/v1/skills", Read, Input::Query(schema::<api::InRealm>), "Realm-local skills, versions, load counts and pending proposals."),
+        op!("skills.propose", "settings", "POST" "/api/v1/skills/propose", Write, Input::BodyQuery(schema::<api::SkillProposal>, schema::<api::InRealm>), "Create (expected_version 0), edit or remove one skill by version. Scope: skill.applies_to labels, project:<id>, template:<name>; empty for the realm."),
+        op!("skills.restore", "settings", "POST" "/api/v1/skills/restore", Write, Input::BodyQuery(schema::<api::SkillRestore>, schema::<api::InRealm>), "Copy a previous version of one skill over its current expected_version."),
         op!("settings.mcp_servers.get", "settings", "GET" "/api/v1/settings/mcp-servers", Read, Input::Query(schema::<api::InRealm>), "MCP servers given to sessions (by label)."),
         op!("settings.mcp_servers.put", "settings", "PUT" "/api/v1/settings/mcp-servers", Write, Input::BodyQuery(mcp_servers, schema::<api::InRealm>), "Replaces the MCP server list. Read it first in the same realm and send every entry you want to keep. Optional realm selects that realm's own list; omitted keeps the endpoint's default.", replaces = "settings.mcp_servers.get"),
     ];
@@ -593,14 +573,13 @@ fn build() -> Vec<Op> {
         op!("apps.accounts.remove", "apps", "DELETE" "/api/v1/apps/{realm}/{instance}/accounts/{id}", Destructive, Input::None, "Disconnects an account from an app.", choices = &[("realm", "realms.list")]),
         op!("apps.list", "apps", "GET" "/api/v1/apps", Read, Input::None, "Installed apps: each an instance of a package in a realm, with its version and state."),
         op!("apps.plan", "apps", "POST" "/api/v1/apps/plan", Read, Input::Body(schema::<api::AppPackage>), "What installing a package would create, what it needs, and why it could not go ahead."),
-        op!("apps.install", "apps", "POST" "/api/v1/apps", Write, Input::Body(schema::<api::AppPackage>), "Asks to install a package (JSON: package, version, description, reads {items {kinds}, collections}, settings (a JSON Schema), permissions {secrets, workers, grants}, contents {collections, series, triggers, memory, records, and settings lists by key: views, skills, agents, commands, hooks, mcp_servers, templates, workflows, policies, routes, prices, budgets}) in ?realm= (default: the realm it suggests if it exists, else home). The user decides; then what it owns is created there."),
+        op!("apps.install", "apps", "POST" "/api/v1/apps", Write, Input::Body(schema::<api::AppPackage>), "Asks to install a package (JSON: package, version, description, reads {items {kinds}, collections}, settings (a JSON Schema), permissions {secrets, workers, grants}, contents {collections, series, triggers, memory, records, and settings lists by key: views, skills, agents, commands, hooks, mcp_servers, templates, policies, routes, prices, budgets}) in ?realm= (default: the realm it suggests if it exists, else home). The user decides; then what it owns is created there."),
         op!("apps.upgrade", "apps", "POST" "/api/v1/apps/{realm}/upgrade", Write, Input::Body(schema::<api::AppPackage>), "Asks to upgrade the app of that package in a realm to a new version: its code becomes the new version's; its settings and data stay.", choices = &[("realm", "apps.list")]),
         op!("apps.export", "apps", "GET" "/api/v1/apps/export", Read, Input::Query(schema::<crate::api::ExportQuery>), "A realm's own configuration as a package, or (instance) an app instance's package, or (instance, fork) a fork of it to change and install; data: the records too. Without secret values."),
         op!("apps.remove", "apps", "DELETE" "/api/v1/apps/{realm}", Destructive, Input::None, "Asks to remove an app from a realm: what it owns there is deleted once the user decides; the realm stays.", choices = &[("realm", "apps.list")]),
     ]);
     v.extend(list_setting!("settings.views.get", "settings.views.put", "views", "/api/v1/settings/views", api::View, "A realm's views (?realm=), its configured screens: name, title, kind (table, board, record, chart, feed, page), source ({collection, where?, sort?, limit?} for table, board and record; {series, agg?, minutes?, bucket?, group_by?} for chart; {decisions: \"open\"} or {sessions: {labels}} for feed), fields, group_by (a board's column field), columns, body (a page's Markdown; {{view:name}} embeds another view), actions ({label, start: template, set: {field: value}}), menu."));
     v.extend(list_setting!("settings.hosts.get", "settings.hosts.put", "hosts", "/api/v1/settings/hosts", api::Host, "The SSH host inventory: name, target, worker to reach it through, labels."));
-    v.extend(list_setting!("settings.workflows.get", "settings.workflows.put", "automation", "/api/v1/settings/workflows", api::Workflow, "Workflows: steps of sessions, approvals and conditions."));
     v.extend(list_setting!("settings.claim_policies.get", "settings.claim_policies.put", "knowledge", "/api/v1/settings/claim_policies", api::ClaimPolicy, "Reader policies: per label, whose claims the realm's readers (search, the graph, agents) believe, in order: you, app:<name>, realm, a program, app:*, or * for everyone else. Without one: yours first, then everyone's."));
     v.extend(list_setting!("settings.vocabulary.get", "settings.vocabulary.put", "knowledge", "/api/v1/settings/vocabulary", api::VocabularyEntry, "The shared vocabulary (in root, for every realm): labels and item kinds, and what each means."));
     v.extend(list_setting!("settings.memex_scopes.get", "settings.memex_scopes.put", "knowledge", "/api/v1/settings/memex_scopes", api::MemexScope, "Memex scope rules: which kinds of items (email, photo…) sessions with given labels may see."));
@@ -617,10 +596,8 @@ fn build() -> Vec<Op> {
         op!("settings.claude_code_tools.put", "settings", "PUT" "/api/v1/settings/claude-code-tools", Write, Input::Body(schema::<api::ClaudeCodeTools>), "Sets which of carbon6's tools Claude Code sessions get (a routing rule's tool list narrows them further), and whether they keep all of Claude Code's own tools (native_all) or only its coding tools."),
         op!("settings.subagent_limits.get", "settings", "GET" "/api/v1/settings/subagent-limits", Read, Input::None, "Subagent depth (default 5), concurrency (0 means no count cap), adaptive notice guard and optional hourly token cap (0 means off), Claude Code idle time, liveness, Keep going limits (12 turns and a 90 second check timeout), and session-message ceilings (50 hops by default; deprecated hourly message cap off by default)."),
         op!("settings.subagent_limits.put", "settings", "PUT" "/api/v1/settings/subagent-limits", Write, Input::Body(schema::<api::SubagentLimits>), "Sets subagent depth and concurrency, notice batching and adaptive loop warning and backoff settings, optional hourly token cap, Claude Code idle time, liveness, Keep going limits, and session-message ceilings. The hop count increases per send and resets on direct user input; longer chains are refused. Set notice_tokens_per_hour or the deprecated messages_per_hour to 0 to disable that cap."),
-        op!("settings.principles.get", "settings", "GET" "/api/v1/settings/principles", Read, Input::None, "Read correction matchers and project opt-ins."),
-        op!("settings.principles.put", "settings", "PUT" "/api/v1/settings/principles", Write, Input::Body(schema::<crate::corrections::Settings>), "Set correction phrases and opt in named projects; others count only."),
-        op!("settings.capability_dedupe_seconds.get", "settings", "GET" "/api/v1/settings/capability-dedupe-seconds", Read, Input::None, "Capability invocation reuse window in seconds (default 600; 0 disables reuse)."),
-        op!("settings.capability_dedupe_seconds.put", "settings", "PUT" "/api/v1/settings/capability-dedupe-seconds", Write, Input::Body(schema::<u32>), "Sets the capability invocation reuse window in seconds. Matching calls from the same session reuse a recent active or completed run; 0 disables reuse and rerun bypasses it."),
+        op!("settings.corrections.get", "settings", "GET" "/api/v1/settings/corrections", Read, Input::None, "Read correction matchers and project opt-ins."),
+        op!("settings.corrections.put", "settings", "PUT" "/api/v1/settings/corrections", Write, Input::Body(schema::<crate::memory::corrections::Settings>), "Set correction phrases and opt in named projects; others count only."),
         op!("settings.incognito_idle_erase_minutes.get", "settings", "GET" "/api/v1/settings/incognito-idle-erase-minutes", Read, Input::None, "Minutes of inactivity before an incognito session is erased (default 120)."),
         op!("settings.incognito_idle_erase_minutes.put", "settings", "PUT" "/api/v1/settings/incognito-idle-erase-minutes", Write, Input::Body(schema::<u32>), "Sets how many idle minutes to wait before erasing an incognito session. Must be at least one minute."),
         op!("settings.public_url.get", "notifications", "GET" "/api/v1/settings/public_url", Read, Input::None, "The address links in notifications point to."),
@@ -647,7 +624,7 @@ fn build() -> Vec<Op> {
         op!("memories.delete", "knowledge", "DELETE" "/api/v1/memories/{id}", Destructive, Input::Query(any_object), "Deletes a memory note; version required.", choices = &[("id", "memories.list")]),
 
         // Automation.
-        op!("triggers.list", "automation", "GET" "/api/v1/triggers", Read, Input::None, "Triggers: each an event (schedule, webhook, memex event, record created/updated/deleted, decision opened/answered/expired, session finished/failed/needs_approval), a filter on it (JSONPath conditions), and an action (start a template or workflow, write a record, ask a decision, notify), with how its last runs went."),
+        op!("triggers.list", "automation", "GET" "/api/v1/triggers", Read, Input::None, "Triggers: each an event (schedule, webhook, memex event, record created/updated/deleted, decision opened/answered/expired, session finished/failed/needs_approval), a filter on it (JSONPath conditions), and an action (start a template, write a record, ask a decision, notify), with how its last runs went."),
         op!("triggers.create", "automation", "POST" "/api/v1/triggers", Write, Input::Body(schema::<api::AutomationEdit>), "Creates a trigger. trigger: the event; cron: a schedule, or a memex event filter (mail.received from:…); event_params: {collection, ops} for records, {ops} for decisions, {ops, labels} for sessions; filter: {\"$.path\": value or {$gt: …}}; action and action_params, whose \"$.path\" strings and {{$.path}} take the event's values (write: {collection, fields, id?}; ask: {title, document, options}; notify: {title, message}; start: template, and input). per_hour limits its runs. A schedule's event has open_decisions {count, high, text}, for digests."),
         op!("triggers.update", "automation", "PATCH" "/api/v1/triggers/{id}", Write, Input::Body(schema::<api::AutomationEdit>), "Changes a trigger (or turns it on or off); its event kind stays.", choices = &[("id", "triggers.list")]),
         op!("triggers.delete", "automation", "DELETE" "/api/v1/triggers/{id}", Destructive, Input::None, "Deletes a trigger.", choices = &[("id", "triggers.list")]),
@@ -656,10 +633,6 @@ fn build() -> Vec<Op> {
         op!("triggers.rotate", "automation", "POST" "/api/v1/triggers/{id}/rotate", Secret, Input::None, "Gives a webhook trigger a new URL (the old one stops working).", secret = &["url", "token"], choices = &[("id", "triggers.list")]),
         op!("templates.list", "automation", "GET" "/api/v1/templates", Read, Input::None, "Every template you can run, with the realm it is in (an app's templates are in its realm)."),
         op!("templates.run", "automation", "POST" "/api/v1/templates/{name}/run", Write, Input::Body(schema::<api::RunTemplate>), "Starts sessions from a template (on each matching worker, for a fleet run); realm: the template's realm (default: the one that has it).", choices = &[("name", "templates.list")]),
-        op!("workflows.run", "automation", "POST" "/api/v1/workflows/{name}/run", Write, Input::Body(schema::<api::RunWorkflow>), "Runs a workflow.", choices = &[("name", "settings.workflows.get")]),
-        op!("workflows.runs", "automation", "GET" "/api/v1/workflows/runs", Read, Input::Query(schema::<WorkflowRunsQuery>), "Workflow runs, newest first."),
-        op!("workflows.runs.get", "automation", "GET" "/api/v1/workflows/runs/{id}", Read, Input::None, "A workflow run with its steps.", choices = &[("id", "workflows.runs")]),
-        op!("workflows.steps.decide", "automation", "POST" "/api/v1/workflows/runs/{id}/steps/{step}/decide", Write, Input::Body(schema::<api::ApprovalDecision>), "Approves or rejects a workflow step waiting for you.", choices = &[("id", "workflows.runs")]),
 
         // Action items.
         op!("work.list", "work", "GET" "/api/v1/work", Read, Input::Query(schema::<crate::api::WorkQuery>), "Work you mean to finish (open by default), what needs you first: each with what's attached, its state and why, and its \"where was I\" note."),
@@ -693,25 +666,6 @@ fn build() -> Vec<Op> {
         op!("projects.docs", "projects", "POST" "/api/v1/projects/{id}/docs", Write, Input::Body(schema::<api::projects::ProjectDocIn>), "Puts a document on a project with a role (plan, spec, notes, review, or none; one plan), or changes its role.", choices = &[("id", "projects.list")]),
         op!("projects.links", "projects", "POST" "/api/v1/projects/{id}/links", Write, Input::Body(schema::<api::projects::ProjectLinkIn>), "Links a record (record:<collection>:<id>), decision, session or URL to a project.", choices = &[("id", "projects.list")]),
         op!("projects.refresh", "projects", "POST" "/api/v1/projects/{id}/refresh", Write, Input::None, "Brings a project's \"where we are\" note up to date now.", choices = &[("id", "projects.list")]),
-        op!("principles.propose", "projects", "POST" "/api/v1/principles/propose", Write, Input::Body(schema::<api::principles::Proposal>), "Propose a rule or revision for explicit human acceptance."),
-        op!("principles.get", "projects", "GET" "/api/v1/principles/{id}", Read, Input::None, "Read versions of a principle."),
-        op!("projects.principles.list", "projects", "GET" "/api/v1/projects/{id}/principles", Read, Input::None, "Read active and historical project principles.", choices = &[("id", "projects.list")]),
-        op!("projects.principles.reviews", "projects", "GET" "/api/v1/projects/{id}/principles/reviews", Read, Input::None, "Read frozen review baselines and author self-checks, including missing/stale typed plan checks. No integration gate.", choices = &[("id", "projects.list")]),
-        op!("principles.review_baseline.get", "projects", "GET" "/api/v1/principles/reviews/{id}", Read, Input::None, "Read one immutable full-policy review baseline, including its original contract and scope inputs."),
-        op!("projects.contract.get", "projects", "GET" "/api/v1/projects/{id}/contract", Read, Input::None, "Reads the project's current accepted contract, or null.", choices = &[("id", "projects.list")]),
-        op!("topologies.list", "projects", "GET" "/api/v1/topologies", Read, Input::Query(schema::<api::topology::TopologyQuery>), "Lists the realm's editable playbooks and roles; seeds the starter without overwriting edits."),
-        op!("topologies.get", "projects", "GET" "/api/v1/topologies/{id}", Read, Input::Query(schema::<api::topology::TopologyQuery>), "Reads a topology playbook.", choices = &[("id", "topologies.list")]),
-        op!("topologies.proposals", "projects", "GET" "/api/v1/topologies/{id}/proposals", Read, Input::Query(schema::<api::topology::TopologyQuery>), "Lists open and past throughput decision cards, with their measured results.", choices = &[("id", "topologies.list")]),
-        op!("topologies.create", "projects", "POST" "/api/v1/topologies", Write, Input::BodyQuery(schema::<api::topology::Topology>, schema::<api::topology::TopologyQuery>), "User-only: creates a playbook and roles in the existing settings record store. Autonomous defaults to true and enables Keep going for the lead by default."),
-        op!("topologies.edit", "projects", "PUT" "/api/v1/topologies/{id}", Write, Input::BodyQuery(schema::<api::topology::Topology>, schema::<api::topology::TopologyQuery>), "User-only: edits a playbook, roles and its autonomous (Keep going) default; generic record history retains previous content.", choices = &[("id", "topologies.list")]),
-        op!("sessions.batches.get", "sessions", "GET" "/api/v1/sessions/{id}/batches", Read, Input::None, "Reads the compact durable batch board for a topology lead or role session. Changes and findings use the session-scoped batches tool.", choices = &[("id", "sessions.list")]),
-        op!("sessions.batches.detail", "sessions", "GET" "/api/v1/sessions/{id}/batches/{batch}", Read, Input::None, "Reads a batch on this session's topology board, with state durations, review rounds and findings count.", choices = &[("id", "sessions.list")]),
-        op!("topologies.stats", "projects", "GET" "/api/v1/topologies/{id}/revisions/{revision}/stats", Read, Input::Query(schema::<api::topology::TopologyQuery>), "Reads board-derived batch metrics for a topology record revision: state durations, first-pass green, review rounds and accepted wait without active integration.", choices = &[("id", "topologies.list")]),
-        op!("lines.starter", "projects", "GET" "/api/v1/lines/starter", Read, Input::None, "Reads a copyable starter line. Does not adopt it or activate any policy."),
-        op!("projects.lines", "projects", "GET" "/api/v1/projects/{id}/lines", Read, Input::None, "Reads stage columns and the evidence ledger. Agents cannot write evidence, enroll items or advance stages.", choices = &[("id", "projects.list")]),
-        op!("projects.contract.set", "projects", "PUT" "/api/v1/projects/{id}/contract", Write, Input::Body(schema::<api::project_contract::ContractSet>), "User-only: replaces the project contract with a version-checked revision. Agents propose instead.", choices = &[("id", "projects.list")]),
-        op!("projects.contract.history", "projects", "GET" "/api/v1/projects/{id}/contract/history", Read, Input::None, "Reads accepted contract revisions and their provenance.", choices = &[("id", "projects.list")]),
-        op!("projects.contract.propose", "projects", "POST" "/api/v1/projects/{id}/contract/propose", Write, Input::Body(schema::<api::project_contract::ContractSet>), "Proposes a contract revision as a decision card. Only accepting the card changes policy.", choices = &[("id", "projects.list")]),
         op!("projects.phases", "projects", "POST" "/api/v1/projects/{id}/phases", Write, Input::Body(schema::<api::projects::PhaseIn>), "Changes a project's phases, one change at a time: action add (title, done_when, target YYYY-MM-DD; the first phase starts current), edit (phase and what changes), remove (its work stays in the project, in no phase), move (phase, to), start (makes it current), advance (the current phase is done, the next current: accepts \"phase looks done\"), dismiss (not done after all).", choices = &[("id", "projects.list")]),
         op!("projects.plan", "projects", "POST" "/api/v1/projects/{id}/plan", Write, Input::Body(schema::<api::projects::ProjectPlanIn>), "Makes a work item for planning in the project and returns the first message of a session on it (project.plan_phase for a phase: phase, default the next upcoming; project.plan_update with update: true, after a phase is done), with the session to start like (seed). Start the session with work set to the returned work.", choices = &[("id", "projects.list")]),
         op!("projects.proposed", "projects", "POST" "/api/v1/projects/{id}/proposed", Write, Input::Body(schema::<api::projects::ProposedIn>), "Accepts a piece of work a session proposed for the project (it becomes a work item in the project, in its phase) or dismisses it (accept: false).", choices = &[("id", "projects.list")]),
@@ -730,8 +684,8 @@ fn build() -> Vec<Op> {
         op!("docs.read", "docs", "GET" "/api/v1/docs/{id}/read", Read, Input::Query(schema::<api::docs::DocRead>), "Reads part of a document: view=outline (ids, headings, first words, hashes), block or slide (id: its Markdown and hash), search (q), since (rev: what changed since that version), markdown (a tab or all), full; at= an older version.", choices = &[("id", "docs.list")]),
         op!("docs.edit", "docs", "POST" "/api/v1/docs/{id}/ops", Write, Input::Body(schema::<api::docs::DocBatch>), "Changes a document with a batch of operations, all or nothing: insert Markdown (before/after a block, at a section's or tab's end, into a slide's region), replace (a block's Markdown with ifRev and ifHash from a read; find/with words; a table cell; a slide's layout, notes, hidden), delete (guarded), move, table rows and columns, set (title, theme, tab title, tab order, a chip), add_tab, delete_tab. A guard that no longer holds refuses the batch: read again; their edit wins.", choices = &[("id", "docs.list")]),
         op!("docs.edit_markdown", "docs", "POST" "/api/v1/docs/{id}/markdown", Write, Input::Body(schema::<api::docs::DocMarkdownEdit>), "Atomically replaces a document tab's Markdown with minimal block edits. Requires the tab id and if_rev from a Markdown read. A stale revision refuses the edit; read again and preserve the local draft.", choices = &[("id", "docs.list")]),
-        op!("docs.rename", "docs", "PATCH" "/api/v1/docs/{id}", Write, Input::Body(schema::<api::docs::DocPatch>), "Renames a document, changes its labels, or archives/unarchives it (archived: true/false). Agents ask once per other's document for archive state, including their work's or project's documents.", choices = &[("id", "docs.list")]),
-        op!("docs.archive_many", "docs", "POST" "/api/v1/docs/archive", Write, Input::Body(schema::<api::docs_archive::ArchiveDocsIn>), "Archives exactly the listed document ids, with an agent reason. For cleanup, use archive_many instead of one archive call per document. Own documents are free; a selection containing others asks once for this exact list, without granting future changes. Gone or already archived documents and per-document failures are skipped and reported."),
+        op!("docs.rename", "docs", "PATCH" "/api/v1/docs/{id}", Write, Input::Body(schema::<api::docs::DocPatch>), "Renames a document, changes its labels, or archives/unarchives it (archived: true/false).", choices = &[("id", "docs.list")]),
+        op!("docs.archive_many", "docs", "POST" "/api/v1/docs/archive", Write, Input::Body(schema::<api::docs_archive::ArchiveDocsIn>), "Archives exactly the listed document ids, with an agent reason. For cleanup, use archive_many instead of one archive call per document. Gone or already archived documents and per-document failures are skipped and reported."),
         op!("sessions.archive_docs", "sessions", "GET" "/api/v1/sessions/{id}/archive-docs", Read, Input::None, "Live documents created by this session and its subagents, with safety reasons: open work or project references, outside writers and open comment threads. Empty reasons means safe to preselect.", choices = &[("id", "sessions.list")]),
         op!("docs.delete", "docs", "DELETE" "/api/v1/docs/{id}", Destructive, Input::Query(schema::<api::InRealm>), "Deletes a document.", choices = &[("id", "docs.list")]),
         op!("docs.history", "docs", "GET" "/api/v1/docs/{id}/history", Read, Input::Query(schema::<crate::docs::http::HistoryQuery>), "A document's versions, newest first: who made each (you, session:<id>), when, and the blocks it added, changed and removed.", choices = &[("id", "docs.list")]),
@@ -753,13 +707,9 @@ fn build() -> Vec<Op> {
         op!("docs.comments.delete", "docs", "DELETE" "/api/v1/docs/{id}/threads/{thread}/comments/{comment}", Destructive, Input::Query(schema::<api::InRealm>), "Deletes a comment you wrote while no agent has received it (editable in docs.threads) and its thread is open; a thread's only comment takes the thread with it.", choices = &[("id", "docs.list")]),
         op!("docs.comments.send", "docs", "POST" "/api/v1/docs/{id}/threads/send", Write, Input::Body(schema::<api::docs::ThreadsSend>), "Sends comment threads to agents together: each goes to the session that already answered it, else the one that last wrote its part, else the latest session of the document's work or project (queued if it's busy, never a new session); the threads going to one session go in one message, which answers each in its thread. threads empty: every open thread you began that hasn't been sent.", choices = &[("id", "docs.list")]),
         op!("docs.resolve", "docs", "POST" "/api/v1/docs/{id}/threads/{thread}/resolve", Write, Input::None, "Resolves a comment thread.", choices = &[("id", "docs.list")]),
-        op!("docs.settings.get", "docs", "GET" "/api/v1/settings/docs", Read, Input::None, "How documents behave in the realm: which documents sessions may write without asking (write: work, realm or own)."),
-        op!("docs.settings.put", "docs", "PUT" "/api/v1/settings/docs", Write, Input::Body(schema::<api::docs::DocsSettings>), "Changes which documents sessions may write without asking: work (those they made and their work's; others once you allow each), realm (any) or own (only those they made)."),
         op!("decisions.list", "decisions", "GET" "/api/v1/decisions", Read, Input::Query(schema::<DecisionQuery>), "Decisions (open by default): what waits first, then by priority."),
         op!("decisions.count", "decisions", "GET" "/api/v1/decisions/count", Read, Input::None, "How many actionable decisions are open, excluding housekeeping."),
         op!("decisions.stats", "decisions", "GET" "/api/v1/decisions/stats", Read, Input::None, "Decision counts, median time to answer, and lifecycle and review metrics in your realm."),
-        op!("decisions.backfill.status", "decisions", "GET" "/api/v1/decisions/backfill", Read, Input::None, "Read decision backfill status in your realm without starting a model run."),
-        op!("decisions.backfill.start", "decisions", "POST" "/api/v1/decisions/backfill", Write, Input::None, "Browser-user only: start a bounded decision backfill in your realm."),
         op!("decisions.review_recommended", "decisions", "POST" "/api/v1/decisions/review-recommended", Write, Input::Body(schema::<crate::decisions::ReviewBatch>), "Browser-user only: answer selected Review cards with their exact stored recommendations; include the displayed updated_at for each card."),
         op!("decisions.close_stale", "decisions", "POST" "/api/v1/decisions/close-stale", Write, Input::Body(schema::<crate::decisions::DecisionBatch>), "Browser-user only: close selected stale requests without answering them."),
         op!("decisions.get", "decisions", "GET" "/api/v1/decisions/{id}", Read, Input::None, "A decision: its case, options or form, context, and answer.", choices = &[("id", "decisions.list")]),
@@ -914,7 +864,6 @@ fn build() -> Vec<Op> {
         op!(memex "memex.merge", "knowledge", "memex.merge", Destructive, r#"{"type":"object","required":["from","into"],"properties":{"from":{"type":"string"},"into":{"type":"string"}}}"#, "Merges one thing into another (the first is gone)."),
         op!(memex "knowledge.list", "knowledge", "memex.knowledge.list", Read, r#"{"type":"object","properties":{"about":{"type":"array","items":{"type":"string"},"description":"thing keys, e.g. ci:argo or repo:github.com/you/app; empty: all"},"status":{"type":"string","enum":["reviewed","verified","observed","inferred","disputed","retired"]},"due":{"type":"boolean","description":"only facts due for a re-check"},"include_retired":{"type":"boolean"}}}"#, "Environment knowledge: facts about systems, with how each is known, where it applies, its check and evidence."),
         op!(memex "knowledge.get", "knowledge", "memex.knowledge.get", Read, r#"{"type":"object","required":["ids"],"properties":{"ids":{"type":"array","items":{"type":"string"}}}}"#, "Facts by id."),
-        op!(memex "knowledge.page", "knowledge", "memex.knowledge.page", Read, r#"{"type":"object","required":["key"],"properties":{"key":{"type":"string","description":"a system's key, e.g. ci:argo"}}}"#, "A system's page: its summary, facts and procedures."),
         op!(memex "knowledge.record", "knowledge", "memex.knowledge.record", Write, r#"{"type":"object","required":["claim","about"],"properties":{"claim":{"type":"string"},"about":{"type":"array","items":{"type":"string"}},"status":{"type":"string","enum":["observed","inferred"]},"volatility":{"type":"string","enum":["stable","slow"]},"labels":{"type":"array","items":{"type":"string"}},"conditions":{"type":"string"},"negative":{"type":"boolean"},"check":{"type":"object","properties":{"command":{"type":"string"},"on":{"type":"string"},"worker":{"type":"string"}}},"evidence":{"type":"object","properties":{"command":{"type":"string"},"excerpt":{"type":"string"},"source":{"type":"string"},"where":{"type":"string"}}},"supports":{"type":"array","items":{"type":"string"}},"replaces":{"type":"string"},"contradicts":{"type":"string"}}}"#, "Records a fact about the environment (the same claim again adds evidence)."),
         op!(memex "knowledge.set", "knowledge", "memex.knowledge.set", Write, r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"status":{"type":"string","enum":["reviewed","observed","inferred","disputed","retired"]},"claim":{"type":"string","description":"a corrected claim (replaces the fact, reviewed)"},"labels":{"type":"array","items":{"type":"string"}},"conditions":{"type":"string"}}}"#, "Settles a fact: confirm (reviewed), correct, retire, or narrow where it applies."),
         op!(memex "google.status", "mail", "memex.google", Read, r#"{"type":"object"}"#, "Google sync state per account (mail, calendars, contacts)."),
@@ -998,7 +947,6 @@ fn build() -> Vec<Op> {
 pub fn list_schema(key: &str) -> Option<Value> {
     Some(match key {
         "memory" => schema::<api::Memory>(),
-        "topologies" => schema::<api::topology::Topology>(),
         "skills" => schema::<api::SkillDef>(),
         "agents" => schema::<api::AgentDef>(),
         "commands" => schema::<api::CommandDef>(),
@@ -1007,7 +955,6 @@ pub fn list_schema(key: &str) -> Option<Value> {
             json!({"type": "object", "required": ["name"], "additionalProperties": true, "properties": {"name": {"type": "string"}}})
         }
         "templates" => schema::<api::Template>(),
-        "workflows" => schema::<api::Workflow>(),
         "policies" => schema::<api::Policy>(),
         "routes" => schema::<api::Route>(),
         "prices" => schema::<api::Price>(),
@@ -1032,9 +979,6 @@ pub fn list_schema(key: &str) -> Option<Value> {
 /// Routes the assistant does not call, and why (the parity test allows
 /// these).
 pub const NOT_OPERATIONS: &[(&str, &str, &str, Scope)] = &[
-    ("POST", "/api/v1/projects/{id}/lines", "human-only line enrollment; agents read the ledger", Scope::Realm),
-    ("POST", "/api/v1/principles/scans/{id}/retry", "human-only bounded retry of failed or skipped pinned scan artifacts", Scope::Realm),
-    ("POST", "/api/v1/projects/{id}/lines/owner", "human-only stage owner assignment", Scope::Realm),
     ("GET", "/api/v1/live", "a live WebSocket for the UI", Scope::Realm),
     ("POST", "/api/v1/ui/error", "the web UI reporting that it broke, for the head's log", Scope::Device),
     ("GET", "/api/v1/docs/{id}/exports/{export}/file", "an export's file, to download (docs.exports gives its address)", Scope::Realm),
@@ -1050,7 +994,6 @@ pub const NOT_OPERATIONS: &[(&str, &str, &str, Scope)] = &[
     ("GET", "/api/v1/automations/{id}/runs", "the old name of /api/v1/triggers", Scope::Realm),
     ("POST", "/api/v1/automations/{id}/rotate", "the old name of /api/v1/triggers", Scope::Realm),
     ("GET", "/api/v1/sessions/{id}/stream", "a live WebSocket for the UI", Scope::Realm),
-    ("PUT", "/api/v1/sessions/{id}/topology-pin", "human-only topology pin or opt-out, with a JSON boolean body", Scope::Realm),
     ("GET", "/api/v1/workers/{id}/terminals/{tid}/attach", "a terminal WebSocket", Scope::Realm),
     ("GET", "/api/v1/sessions/{id}/attachments/{seq}/{index}", "a file download", Scope::Realm),
     ("GET", "/api/v1/sessions/{id}/outputs/{seq}", "a file download", Scope::Realm),
@@ -1084,13 +1027,6 @@ pub const NOT_OPERATIONS: &[(&str, &str, &str, Scope)] = &[
     ("GET", "/api/v1/openapi.json", "this catalog, as OpenAPI", Scope::Shared),
     ("POST", "/api/v1/catalog/call", "this catalog", Scope::Admin),
     ("POST", "/api/v1/sessions/{id}/answers/{call_id}", "answers the assistant's questions (the UI's forms)", Scope::Realm),
-    ("POST", "/api/v1/sessions/{id}/task-shift", "only the human browser may answer a fresh-start offer", Scope::Realm),
-    (
-        "POST",
-        "/api/v1/sessions/{id}/task-shift/{command_id}/handover",
-        "only the human browser may request a fresh-start handover",
-        Scope::Realm,
-    ),
 ];
 
 /// An operation's input schema: path parameters, then the body (under
@@ -1568,34 +1504,6 @@ mod tests {
     }
 
     #[test]
-    fn task_shift_reads_are_realm_scoped_and_human_choices_are_not_operations() {
-        for name in ["sessions.task_shift.get", "sessions.task_shift.status"] {
-            let op = find(name).unwrap();
-            assert_eq!(op.effect, Effect::Read);
-            assert_eq!(scope(name), Some(Scope::Realm));
-        }
-        for path in ["/api/v1/sessions/{id}/task-shift", "/api/v1/sessions/{id}/task-shift/{command_id}/handover"] {
-            assert_eq!(route_scope("POST", &path.replace("{id}", "session").replace("{command_id}", "command")), Scope::Realm);
-            assert!(NOT_OPERATIONS.iter().any(|(method, route, _, scope)| *method == "POST" && *route == path && *scope == Scope::Realm));
-            assert!(!ops().iter().any(|op| matches!(op.via, Via::Http { method: "POST", path: route } if route == path)));
-        }
-    }
-
-    #[test]
-    fn line_reads_are_realm_scoped_and_human_assignments_are_not_operations() {
-        for (name, path) in [("lines.starter", "/api/v1/lines/starter"), ("projects.lines", "/api/v1/projects/widget/lines")] {
-            assert_eq!(find(name).unwrap().effect, Effect::Read);
-            assert_eq!(scope(name), Some(Scope::Realm));
-            assert_eq!(route_scope("GET", path), Scope::Realm);
-        }
-        for path in ["/api/v1/projects/{id}/lines", "/api/v1/projects/{id}/lines/owner"] {
-            assert_eq!(route_scope("POST", &path.replace("{id}", "widget")), Scope::Realm);
-            assert!(NOT_OPERATIONS.iter().any(|(method, route, _, scope)| *method == "POST" && *route == path && *scope == Scope::Realm));
-            assert!(!ops().iter().any(|op| matches!(op.via, Via::Http { method: "POST", path: route } if route == path)));
-        }
-    }
-
-    #[test]
     fn card_discussion_effects_and_scopes() {
         for (name, effect) in
             [("decisions.discussion", Effect::Read), ("decisions.discuss", Effect::Write), ("decisions.discussion_session", Effect::Write)]
@@ -1605,24 +1513,6 @@ mod tests {
             assert_eq!(scope(name), Some(Scope::Realm), "{name}");
             let Via::Http { method, path } = op.via else { panic!("{name} must be an HTTP operation") };
             assert_eq!(route_scope(method, &path.replace("{id}", "42")), Scope::Realm, "{name}");
-        }
-    }
-
-    #[test]
-    fn decision_backfill_effects_and_scopes() {
-        let backfill = "/api/v1/decisions/backfill";
-        let settings = "/api/v1/settings/decision-backfill";
-        for (name, method, path, effect) in [
-            ("decisions.backfill.status", "GET", backfill, Effect::Read),
-            ("decisions.backfill.start", "POST", backfill, Effect::Write),
-            ("settings.decision_backfill.get", "GET", settings, Effect::Read),
-            ("settings.decision_backfill.put", "PUT", settings, Effect::Write),
-        ] {
-            let op = find(name).unwrap();
-            assert_eq!(op.effect, effect, "{name}");
-            assert_eq!(op.via, Via::Http { method, path }, "{name}");
-            assert_eq!(scope(name), Some(Scope::Realm), "{name}");
-            assert_eq!(route_scope(method, path), Scope::Realm, "{name}");
         }
     }
 
@@ -1652,9 +1542,6 @@ mod tests {
             include_str!("docs/http.rs"),
             include_str!("docs/archive.rs"),
             include_str!("projects.rs"),
-            include_str!("lines.rs"),
-            include_str!("topologies.rs"),
-            include_str!("batches.rs"),
             include_str!("decks.rs"),
             include_str!("quotas.rs"),
         ] {
@@ -1686,9 +1573,6 @@ mod tests {
         // Every operation has a scope (docs/realms-ux.md §3).
         let unplaced: Vec<&str> = ops().iter().map(|o| o.name).filter(|n| scope(n).is_none()).collect();
         assert!(unplaced.is_empty(), "operations without a scope (place them in catalog::scope): {unplaced:?}");
-        for method in ["GET", "PUT"] {
-            assert_eq!(route_scope(method, "/api/v1/settings/capability-dedupe-seconds"), Scope::Realm);
-        }
         // The memex methods the UI calls.
         let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../c6-ui/src");
         let ui: Vec<String> = std::fs::read_dir(&ui_dir)

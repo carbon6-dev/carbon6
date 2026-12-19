@@ -75,21 +75,10 @@ pub(crate) async fn start(
     source: WorkerId,
     target: WorkerId,
     expected_place_seq: u64,
-    mut request: Value,
+    request: Value,
 ) -> anyhow::Result<String> {
     if source == target {
         return Err(crate::bad_request("choose another worker"));
-    }
-    if crate::sessions::session_requires_topology(st, session_id).await? {
-        if !crate::sessions::worker_supports_topology(st, source) || !crate::sessions::worker_supports_topology(st, target) {
-            return Err(conflict("both workers must support topology sessions; update the worker before moving"));
-        }
-        if let Some(session) = st.store.session(session_id).await?
-            && !serde_json::from_str::<c6_api::topology::RoleModels>(&session.topology_models)?.is_empty()
-        {
-            crate::sessions::check_role_models_worker(st, target)?;
-        }
-        request.as_object_mut().ok_or_else(|| crate::bad_request("invalid move request"))?.insert("requires_topology".into(), json!(true));
     }
     let request = request.to_string();
     if request.len() > 64 * 1024 {
@@ -331,9 +320,6 @@ impl Move<'_> {
             "source_epoch": self.row.source_epoch, "target_epoch": self.row.target_epoch,
         });
         args.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
-        if self.request["requires_topology"] == true && !matches!(method, "move.abort" | "move.retire") {
-            args["requires_topology"] = json!(true);
-        }
         if matches!(method, "move.inspect" | "move.preflight" | "move.freeze" | "move.export" | "move.read" | "move.write" | "move.prepare")
         {
             args["request"] = self.request.clone();
@@ -773,11 +759,6 @@ mod tests {
         for method in ["move.preflight", "move.write", "move.prepare"] {
             let error = explicit.rpc(target, method, json!({})).await.unwrap_err();
             assert!(error.is::<Refused>(), "a downgraded destination must refuse before any side effects: {error}");
-        }
-        let topology = Move { st, row: &retry, source, target, request: json!({"requires_topology": true}), progress: Progress::default() };
-        for method in ["move.preflight", "move.prepare", "move.activate"] {
-            let error = topology.rpc(target, method, json!({})).await.unwrap_err();
-            assert!(error.is::<Refused>() && error.to_string().contains("topology session"), "{error:#}");
         }
 
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();

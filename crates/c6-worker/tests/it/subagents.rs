@@ -1247,9 +1247,6 @@ async fn a_lost_subagent_is_restored_from_the_head() {
         !tools.iter().any(|t| t.eq_ignore_ascii_case("handoff")),
         "a local child must not inherit the parent's persistent hand-off identity"
     );
-    for name in ["self_check", "principle_review_baseline"] {
-        assert!(tools.iter().any(|t| t == name), "the child's own review evidence tools survive restoration: {tools:?}");
-    }
     stop.cancel();
     drop(worker);
     tokio::time::sleep(Duration::from_millis(200)).await;

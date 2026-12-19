@@ -52,7 +52,6 @@ mod operations;
 mod outputs;
 mod packages;
 mod policies;
-mod project_contracts;
 mod projects;
 mod prompts;
 mod providers;
@@ -92,7 +91,6 @@ mod websearch;
 mod work;
 mod work_claude_code;
 mod worker_access;
-mod workflows;
 
 /// Opens the worker in `state`. A worker just stopped there may still be
 /// letting go of the state directory's lock (its tasks drop their handles as

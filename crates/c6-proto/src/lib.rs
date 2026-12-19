@@ -19,10 +19,6 @@ pub const SESSION_MOVE_TARGET_CAPABILITY: &str = "session_move_target_v1";
 pub const SESSION_SPEC_REFRESH_CAPABILITY: &str = "session_spec_refresh_v1";
 /// The worker supports memory-only private sessions and their explicit close command.
 pub const INCOGNITO_CAPABILITY: &str = "incognito";
-/// This worker retains topology snapshots and enforces their role capabilities.
-pub const TOPOLOGY_CAPABILITY: &str = "topology_v1";
-/// The worker accepts structured capability observations for one-shot waits.
-pub const BACKGROUND_SUBSCRIPTIONS_CAPABILITY: &str = "background_subscriptions_v1";
 /// A second connection for control messages only (docs/control-plane.md §3).
 pub const CONTROL_PLANE_CAPABILITY: &str = "control_plane_v1";
 /// The data stream is chunked and credit-controlled (docs/control-plane.md §4).
@@ -53,10 +49,6 @@ impl CreateSession {
         }
         copy!(
             base_prompt,
-            project_contract_json,
-            project_contract_prompt,
-            principles_policy_json,
-            running_capabilities,
             mcp_servers_json,
             skills_json,
             hooks_json,
@@ -104,13 +96,6 @@ impl CreateSession {
         if !self.subagent_target_explicit && self.subagent_model.is_empty() {
             self.subagent_target.clone_from(&fresh.subagent_target);
         }
-        // A missing topology is not a revocation: older and partial
-        // refreshes must not remove a session's role restrictions.
-        if fresh.topology_json.is_some() {
-            self.topology_json.clone_from(&fresh.topology_json);
-            self.topology_role_json.clone_from(&fresh.topology_role_json);
-            self.topology_prompt.clone_from(&fresh.topology_prompt);
-        }
     }
 
     /// A configuration-only wire snapshot, also used for no-op detection.
@@ -118,20 +103,6 @@ impl CreateSession {
         let mut derived = Self::default();
         derived.apply_derived(self);
         derived
-    }
-
-    pub fn topology_assignment(&self) -> Option<TopologyAssignment> {
-        Some(TopologyAssignment {
-            topology_json: self.topology_json.clone()?,
-            role_json: self.topology_role_json.clone(),
-            prompt: self.topology_prompt.clone(),
-        })
-    }
-
-    pub fn set_topology_assignment(&mut self, assignment: TopologyAssignment) {
-        self.topology_json = Some(assignment.topology_json);
-        self.topology_role_json = assignment.role_json;
-        self.topology_prompt = assignment.prompt;
     }
 }
 
@@ -157,39 +128,6 @@ mod tests {
     use prost::Message;
 
     #[test]
-    fn capability_scope_is_additive_for_older_worker_codecs() {
-        // Frozen subset of the pre-tag-64 worker schema. Its contract still
-        // carries the head's filtering even when the new ancestry hint is lost.
-        #[derive(Clone, PartialEq, Message)]
-        struct OlderCreateSession {
-            #[prost(string, tag = "2")]
-            cwd: String,
-            #[prost(string, optional, tag = "54")]
-            project_contract_json: Option<String>,
-            #[prost(string, optional, tag = "55")]
-            project_contract_prompt: Option<String>,
-        }
-        let current = CreateSession {
-            cwd: "/fixture".into(),
-            project_contract_json: Some(r#"{"content":{"capabilities":[]}}"#.into()),
-            project_contract_prompt: Some("Perform the declared procedure directly.".into()),
-            running_capabilities: vec!["inspect widget".into(), "check CI".into()],
-            ..Default::default()
-        };
-        let encoded = current.encode_to_vec();
-        let older = OlderCreateSession::decode(encoded.as_slice()).unwrap();
-        assert_eq!(older.cwd, current.cwd);
-        assert_eq!(older.project_contract_json, current.project_contract_json);
-        assert_eq!(older.project_contract_prompt, current.project_contract_prompt);
-        let older_bytes = older.encode_to_vec();
-        let upgraded = CreateSession::decode(older_bytes.as_slice()).unwrap();
-        assert!(upgraded.running_capabilities.is_empty());
-        assert_eq!(upgraded.project_contract_json, current.project_contract_json);
-        assert_eq!(upgraded.project_contract_prompt, current.project_contract_prompt);
-        assert_eq!(CreateSession::decode(encoded.as_slice()).unwrap().running_capabilities, current.running_capabilities);
-    }
-
-    #[test]
     fn derived_refresh_cannot_replace_session_state() {
         let model = ModelSpec { connection_id: "own".into(), model: "chosen".into(), ..Default::default() };
         let mut spec = CreateSession {
@@ -203,9 +141,6 @@ mod tests {
             seed: vec![SessionEvent { seq: 7, ..Default::default() }],
             memex_brief: "conversation context".into(),
             keep_warm_snapshot_json: Some("prefix".into()),
-            topology_json: Some(r#"{"id":"widget","name":"Widget","kind":"review","playbook":"Original","roles":[]}"#.into()),
-            topology_role_json: Some(r#"{"name":"reviewer","count":1,"prompt":"Review","capabilities":{}}"#.into()),
-            topology_prompt: Some("Original role instructions".into()),
             subagent_model: "legacy choice".into(),
             subagent_target: Some(model.clone()),
             subagent_target_explicit: true,
@@ -215,12 +150,6 @@ mod tests {
         let state = spec.clone();
         let fresh = CreateSession {
             base_prompt: "today's prompt".into(),
-            project_contract_json: Some(r#"{"version":1}"#.into()),
-            project_contract_prompt: Some("Widget contract".into()),
-            running_capabilities: vec!["check CI".into()],
-            topology_json: Some(r#"{"id":"widget","name":"Widget","kind":"review","playbook":"Edited","roles":[]}"#.into()),
-            topology_role_json: Some(r#"{"name":"reviewer","count":1,"prompt":"Edit","capabilities":{"may_build":true}}"#.into()),
-            topology_prompt: Some("Edited role instructions".into()),
             tools: vec!["Task".into(), "SendMessage".into()],
             subagent_connections_json: "[]".into(),
             subagent_target: Some(ModelSpec::default()),
@@ -229,12 +158,8 @@ mod tests {
         spec.apply_derived(&fresh);
         let mut expected = state;
         expected.base_prompt.clone_from(&fresh.base_prompt);
-        expected.project_contract_json.clone_from(&fresh.project_contract_json);
-        expected.project_contract_prompt.clone_from(&fresh.project_contract_prompt);
-        expected.running_capabilities.clone_from(&fresh.running_capabilities);
         expected.tools.clone_from(&fresh.tools);
         expected.subagent_connections_json.clone_from(&fresh.subagent_connections_json);
-        expected.set_topology_assignment(fresh.topology_assignment().unwrap());
         assert_eq!(spec, expected);
         assert_eq!(spec.subagent_target, Some(model));
         let snapshot = spec.derived();
@@ -244,14 +169,6 @@ mod tests {
         assert!(!snapshot.subagent_target_explicit);
         assert!(spec.incognito);
         assert!(!snapshot.incognito);
-        assert_eq!(snapshot.topology_assignment(), fresh.topology_assignment());
-        assert_eq!(snapshot.project_contract_json, fresh.project_contract_json);
-        assert_eq!(snapshot.project_contract_prompt, fresh.project_contract_prompt);
-        assert_eq!(snapshot.running_capabilities, fresh.running_capabilities);
-        spec.apply_derived(&CreateSession::default());
-        assert!(spec.project_contract_json.is_none());
-        assert!(spec.project_contract_prompt.is_none());
-        assert_eq!(spec.topology_assignment(), fresh.topology_assignment(), "older snapshots cannot remove a role");
     }
 
     #[test]

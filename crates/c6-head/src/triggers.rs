@@ -5,7 +5,7 @@
 //!   call, a memex event, a record created, updated or deleted, a decision
 //!   opened, answered or expired, a session's turn finished or failed, or a
 //!   session needing approval.
-//! - **Actions:** start a template or workflow (its sessions are labelled
+//! - **Actions:** start a template (its sessions are labelled
 //!   automation:<name> and run:<id>), write a record, ask (open a
 //!   decision), or notify. Parameters take the event's values by JSONPath.
 //! - **Loop protection:** an action carries the chain of triggers that led
@@ -171,10 +171,8 @@ async fn check(st: &HeadState, a: &api::Automation, realm: &str) -> anyhow::Resu
     let p = &a.action_params;
     match a.action.as_str() {
         "start" => {
-            if !crate::templates::templates_for(st, realm).await?.iter().any(|t| t.name == a.template)
-                && !crate::workflows::workflows_for(st, realm).await?.iter().any(|w| w.name == a.template)
-            {
-                return Err(bad_request(format!("no template or workflow named {:?}", a.template)));
+            if !crate::templates::templates_for(st, realm).await?.iter().any(|t| t.name == a.template) {
+                return Err(bad_request(format!("no template named {:?}", a.template)));
             }
         }
         "write" => {
@@ -1017,25 +1015,12 @@ fn automation_labels(a: &api::Automation) -> Vec<String> {
     l
 }
 
-/// The start action: runs the trigger's template (or workflow) now,
+/// The start action: runs the trigger's template now,
 /// recording the run. `trigger`: what fired it.
 pub async fn fire(st: &HeadState, a: &api::Automation, input: &str, trigger: &str, cause: &[String]) -> anyhow::Result<api::TemplateRun> {
-    // A workflow, when no template has the name: the run is the workflow's,
-    // and its outcome arrives when it finishes (`workflow_finished`).
-    // Its sessions run in the trigger's realm, with the realm's templates.
     let realm = realm_of(st, &a.id).await;
     let instance = Some(a.owner.as_str()).filter(|o| !o.is_empty());
-    let is_template = crate::templates::templates_in(st, &realm, instance).await?.iter().any(|(t, _)| t.name == a.template);
-    let workflow = !is_template && crate::workflows::workflows_for(st, &realm).await?.iter().any(|w| w.name == a.template);
-    let result = if workflow {
-        crate::workflows::start(st, &a.template, input, trigger, &realm).await.map(|r| api::TemplateRun {
-            run_id: r.id,
-            sessions: Vec::new(),
-            errors: Vec::new(),
-        })
-    } else {
-        crate::templates::run_as(st, &a.template, input, &[format!("automation:{}", label_safe(&a.name))], &realm, instance).await
-    };
+    let result = crate::templates::run_as(st, &a.template, input, &[format!("automation:{}", label_safe(&a.name))], &realm, instance).await;
     let (run_id, error) = match &result {
         Ok(r) => (Some(r.run_id.clone()), (!r.errors.is_empty()).then(|| r.errors.join("; "))),
         Err(e) => (None, Some(format!("{e:#}"))),
@@ -1065,7 +1050,7 @@ pub async fn fire(st: &HeadState, a: &api::Automation, input: &str, trigger: &st
     let started = now_ms();
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
     let (run_id, running) = match &result {
-        Ok(r) => (r.run_id.clone(), workflow || !r.sessions.is_empty()),
+        Ok(r) => (r.run_id.clone(), !r.sessions.is_empty()),
         Err(_) => (uuid::Uuid::now_v7().simple().to_string()[24..].to_owned(), false),
     };
     sqlx::query(
@@ -1158,23 +1143,6 @@ async fn end_session(st: &HeadState, session_id: &str, outcome: &str) -> anyhow:
         after_failure(st, &trigger_id).await;
     }
     Ok(())
-}
-
-/// A workflow a trigger started has finished: `outcome` is "ok", "failed"
-/// or "stopped".
-pub async fn workflow_finished(st: &HeadState, run_id: &str, outcome: &str) {
-    let r =
-        sqlx::query("UPDATE trigger_runs SET outcome = ?, finished_at = ? WHERE run_id = ? AND outcome = 'running' RETURNING trigger_id")
-            .bind(outcome)
-            .bind(now_ms())
-            .bind(run_id)
-            .fetch_optional(&st.store.pool)
-            .await;
-    match r {
-        Ok(Some(row)) if outcome == "failed" => after_failure(st, &row.get::<String, _>("trigger_id")).await,
-        Ok(_) => {}
-        Err(e) => warn!("recording a trigger's workflow run: {e:#}"),
-    }
 }
 
 /// After a failed run: switches the trigger off once its last

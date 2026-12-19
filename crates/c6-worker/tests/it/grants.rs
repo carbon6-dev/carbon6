@@ -1,9 +1,8 @@
 //! Grants (docs/os.md §3.7): a realm reaches another's collection only
 //! through a grant, for exactly what it allows (read, some records, add,
-//! a copy once); every use is logged; revoking ends it; an agent's request
-//! for one is a decision whose answer it hears.
+//! a copy once); every use is logged; revoking ends it.
 
-use c6_api::{Connection, Decision, Session, SessionDetail, SessionStatus};
+use c6_api::{Connection, Decision, Session};
 use c6_head::HeadConfig;
 use c6_testkit::eventually;
 use c6_testkit::{MockLlm, Reply};
@@ -181,17 +180,17 @@ async fn grants_let_data_cross_realms() {
     let r = as_f(M::GET, "collections/clients/records?realm=crm", None).await.unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
-    // An agent in factory asks; you allow it as a decision; it hears the
-    // answer and reads through the grant.
-    mock.push(Reply::ToolCalls(vec![(
-        "grant_request".into(),
-        json!({"from_realm": "crm", "kind": "collection", "mode": "read", "scope": {"collection": "clients"}, "why": "to find upsells"})
-            .to_string(),
-    )]));
-    mock.push(Reply::Text("Asked for the clients.".into()));
+    // An agent in factory can read through a grant the user created.
+    let grant = send(
+        M::POST,
+        "grants",
+        json!({"from_realm": "crm", "to_realm": "factory", "kind": "collection", "mode": "read", "scope": {"collection": "clients"}}),
+    )
+    .await;
+    assert!(grant.status().is_success(), "{}", grant.text().await.unwrap());
     mock.push(Reply::ToolCalls(vec![("records_query".into(), json!({"collection": "clients", "realm": "crm"}).to_string())]));
     mock.push(Reply::Text("Read them.".into()));
-    let s: Session = send(
+    let _: Session = send(
         M::POST,
         "sessions",
         json!({"worker_id": wid, "cwd": "", "connection_id": conn.id, "model": "m", "prompt": "find upsells", "realm": "factory"}),
@@ -200,27 +199,10 @@ async fn grants_let_data_cross_realms() {
     .json()
     .await
     .unwrap();
-    let d = eventually("the grant decision", async || {
-        let open: Vec<Decision> = http.get(format!("{api}/decisions?realm=factory")).send().await.ok()?.json().await.ok()?;
-        open.into_iter().find(|d| d.title.contains("collection clients"))
-    })
-    .await;
-    assert!(d.document.contains("to find upsells") && d.source == format!("session:{}", s.id), "{d:?}");
-    let pending: Value = send(M::GET, "grants?realm=factory", json!({})).await.json().await.unwrap();
-    assert!(pending.as_array().unwrap().iter().any(|g| g["state"] == "requested"), "{pending}");
-    // The answer starts a turn of its own once the asking turn has ended;
-    // answered sooner, it would reach the model inside that turn instead.
-    eventually("the asking turn's end", async || {
-        let d: SessionDetail = http.get(format!("{api}/sessions/{}", s.id)).send().await.ok()?.json().await.ok()?;
-        (d.session.status == SessionStatus::Idle && mock.requests().len() >= 2).then_some(())
-    })
-    .await;
-    let r = send(M::POST, &format!("decisions/{}/answer", d.id), json!({"option": "Allow"})).await;
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     let seen = eventually("the agent read through the grant", async || {
         let reqs = mock.requests();
         let last = reqs.last()?["messages"].to_string();
-        (last.contains("Your grant request was allowed") && last.contains("Initech")).then_some(last)
+        last.contains("Initech").then_some(last)
     })
     .await;
     assert!(seen.contains("Acme"), "{seen}");

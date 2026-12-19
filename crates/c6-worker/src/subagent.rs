@@ -127,7 +127,7 @@ impl SubagentDefault {
 /// Shared by a session's actor and its turn's runner, so a change applies
 /// to the next `Task` call, also in a running turn.
 pub type SharedDefault = Arc<std::sync::Mutex<SubagentDefault>>;
-pub(crate) type SharedCatalog = Arc<std::sync::Mutex<(Vec<SubagentConnection>, c6_api::topology::RoleModels)>>;
+pub(crate) type SharedCatalog = Arc<std::sync::Mutex<Vec<SubagentConnection>>>;
 
 /// The session a subagent is started from.
 pub struct Parent {
@@ -150,27 +150,15 @@ fn message_has_report_waiter(reply: &serde_json::Value) -> bool {
 
 /// The connection, model and effort a subagent runs on. In order, each
 /// overriding the one before: its parent's model, the session's default
-/// for subagents, the topology role's choices, a named agent's model, and
+/// for subagents, a named agent's model, and
 /// what the `Task` call asks for.
 /// Only `connections` (those the session's realm may use), the head-authorized
 /// default target or the parent's own may be used. Credentials still require
 /// the head's current realm authorization. One on Claude Code runs as a Claude Code session of its
 /// own; any other in carbon6's own loop.
-#[cfg(test)]
 pub(crate) fn resolve_model(
     parent: &ModelSpec,
     default: &SubagentDefault,
-    agent_model: &str,
-    choice: &ModelChoice,
-    connections: &[SubagentConnection],
-) -> Result<ModelSpec, String> {
-    resolve_role_model(parent, default, None, agent_model, choice, connections)
-}
-
-fn resolve_role_model(
-    parent: &ModelSpec,
-    default: &SubagentDefault,
-    role: Option<&c6_api::SubagentModelChoice>,
     agent_model: &str,
     choice: &ModelChoice,
     connections: &[SubagentConnection],
@@ -213,33 +201,6 @@ fn resolve_role_model(
     } else if !default.model.is_empty() {
         m.model = default.model.clone();
     }
-    if let Some(role) = role {
-        // Stored choices are field overrides, not a Task model shorthand.
-        // In particular, slashes in a saved model are part of that model ID.
-        // A fully explicit higher-priority choice need not resolve an old
-        // role connection that has since been removed from the catalog.
-        let role_connection = connections.iter().find(|c| c.id == role.connection_id);
-        if !role.connection_id.is_empty()
-            && role.connection_id != m.connection_id
-            && role_connection.is_none()
-            && choice.connection.is_empty()
-            && split(&choice.model).is_none()
-        {
-            return Err(format!("the configured role connection {:?} is no longer available", role.connection_id));
-        }
-        if let Some(c) = role_connection.filter(|c| c.id != m.connection_id) {
-            let model = if role.model.is_empty() { c.default_model.clone() } else { role.model.clone() };
-            if model.is_empty() && choice.model.is_empty() && choice.connection.is_empty() && agent_model.is_empty() {
-                return Err(format!("the connection {} has no default model: name the model to run on it", c.name));
-            }
-            m = on(&m, c, model);
-        } else if !role.model.is_empty() {
-            m.model.clone_from(&role.model);
-        }
-        if !role.effort.is_empty() {
-            m.effort.clone_from(&role.effort);
-        }
-    }
     let wanted = agent_model.trim();
     if !wanted.is_empty() && wanted != "inherit" {
         if let Some((c, model)) = split(wanted) {
@@ -255,7 +216,6 @@ fn resolve_role_model(
             Some((named, model)) if named.id == c.id => model,
             _ if !choice.model.is_empty() => choice.model.clone(),
             _ if c.id == m.connection_id => m.model.clone(),
-            _ if role.is_some_and(|r| !r.model.is_empty()) && (wanted.is_empty() || wanted == "inherit") => m.model.clone(),
             _ if !c.default_model.is_empty() => c.default_model.clone(),
             _ => return Err(format!("the connection {} has no default model: name the model to run on it", c.name)),
         };
@@ -271,8 +231,6 @@ fn resolve_role_model(
             return Err(format!("effort must be one of {}", EFFORTS.join(", ")));
         }
         m.effort = choice.effort.clone();
-    } else if let Some(role) = role.filter(|r| !r.effort.is_empty()) {
-        m.effort.clone_from(&role.effort);
     }
     match connections.iter().find(|c| c.id == m.connection_id) {
         Some(c) => m.connection_kind = c.kind.clone(),
@@ -344,107 +302,6 @@ fn filter_tools(tools: Vec<Arc<dyn Tool>>, parent: Option<(&[Arc<dyn Tool>], boo
         .collect()
 }
 
-pub(crate) fn saved_role(spec: &CreateSession) -> Option<c6_api::topology::Role> {
-    spec.topology_role_json.as_deref().map(|json| {
-        serde_json::from_str(json).unwrap_or_else(|_| c6_api::topology::Role {
-            name: "unreadable role".into(),
-            count: 1,
-            prompt: String::new(),
-            capabilities: c6_api::topology::RoleCapabilities { read_only: true, ..Default::default() },
-        })
-    })
-}
-
-pub(crate) fn role_allows_tool(role: Option<&c6_api::topology::Role>, tool: &str) -> bool {
-    let name = tool.to_ascii_lowercase();
-    if role.is_some() && matches!(name.as_str(), "template_start" | "templatestart") {
-        return false;
-    }
-    if !role.is_some_and(|r| r.capabilities.read_only) {
-        return true;
-    }
-    !matches!(
-        name.as_str(),
-        "write"
-            | "edit"
-            | "apply_patch"
-            | "applypatch"
-            | "multiedit"
-            | "notebookedit"
-            | "mail_send"
-            | "mail_draft"
-            | "chat_post"
-            | "chat_edit"
-            | "chat_delete"
-            | "calendar_create"
-            | "calendar_rsvp"
-            | "mailsend"
-            | "maildraft"
-            | "chatpost"
-            | "chatedit"
-            | "chatdelete"
-            | "calendarcreate"
-            | "calendarrsvp"
-            | "kit_run"
-            | "kit_shell"
-            | "kitrun"
-            | "kitshell"
-    )
-}
-
-/// Role selection never rereads a live topology. An unlabelled descendant
-/// keeps its parent's restrictions; only the lead can delegate wider ones.
-fn task_role(parent: &CreateSession, choice: &str) -> Result<Option<c6_api::topology::Role>, String> {
-    let inherited = saved_role(parent);
-    if choice.is_empty() {
-        return Ok(inherited);
-    }
-    let topology: c6_api::topology::Topology = parent
-        .topology_json
-        .as_deref()
-        .and_then(|snapshot| serde_json::from_str(snapshot).ok())
-        .ok_or("this session has no usable topology snapshot")?;
-    if choice == "lead" {
-        return Err("the topology's lead is the parent session, not a Task role".into());
-    }
-    let role = topology.role(choice).cloned().ok_or_else(|| format!("no topology role named {choice:?}"))?;
-    if let Some(inherited) = inherited.filter(|r| r.name != "lead" || parent.delegation.is_some()) {
-        let before = &inherited.capabilities;
-        let after = &role.capabilities;
-        if (!before.may_build && after.may_build) || (!before.may_push && after.may_push) || (before.read_only && !after.read_only) {
-            return Err(format!("Topology role {:?} cannot delegate to more privileged role {:?}.", inherited.name, role.name));
-        }
-    }
-    Ok(Some(role))
-}
-
-fn install_task_role(spec: &mut CreateSession, choice: &str, role: Option<&c6_api::topology::Role>) -> Result<(), String> {
-    spec.worktree = !choice.is_empty() && role.is_some_and(|r| r.capabilities.own_worktree);
-    spec.worktree_spec = None;
-    if let Some(role) = role {
-        let caps = &role.capabilities;
-        let instructions =
-            crate::session::spec_prompt(spec, "topology.role", "# Topology role: {{role}}\n\n{{prompt}}\n\nPermissions: {{capabilities}}");
-        let permissions = format!(
-            "may_build={}, may_push={}, read_only={}, own_worktree={}",
-            caps.may_build, caps.may_push, caps.read_only, caps.own_worktree
-        );
-        spec.topology_role_json = Some(serde_json::to_string(role).map_err(|e| e.to_string())?);
-        let mut prompt =
-            instructions.replace("{{role}}", &role.name).replace("{{capabilities}}", &permissions).replace("{{prompt}}", &role.prompt);
-        if let Some(topology) = spec.topology_json.as_deref().and_then(|json| serde_json::from_str::<c6_api::topology::Topology>(json).ok())
-        {
-            prompt.push_str("\n\n# Topology playbook\n\n");
-            prompt.push_str(&topology.playbook);
-        }
-        spec.topology_prompt = Some(prompt);
-    } else {
-        spec.topology_role_json = None;
-        spec.topology_prompt = None;
-    }
-    Ok(())
-}
-
 /// The tools a subagent's named agent may use (`None`: any), from its
 /// delegation. A Claude Code session narrows its own tools and carbon6's
 /// by it, as `filter_tools` does in carbon6's own loop.
@@ -456,9 +313,6 @@ pub(crate) fn agent_tools(spec: &CreateSession) -> Option<Vec<String>> {
 /// Augment Started.tools only with tools the child was authorized to use at
 /// creation. Old journals recorded no hidden tools; keep those conservative.
 pub(crate) fn saved_tools(spec: &CreateSession, started: &SessionStarted) -> Vec<String> {
-    if !started.topology_role_tools.is_empty() {
-        return started.topology_role_tools.clone();
-    }
     let mut tools = started.tools.clone();
     if let Some(agent) = spec.delegation.as_ref().and_then(|d| serde_json::from_str::<AgentJson>(&d.agent_json).ok()) {
         tools.extend(agent.hidden_delegation_tools.into_iter().filter(|name| delegation_tool(name)));
@@ -501,16 +355,13 @@ impl Subagents for Runner {
     ) -> Result<String, String> {
         let child_id = uuid::Uuid::now_v7().to_string();
         let p = &self.parent;
-        let role = task_role(&p.spec, &choice.role)?;
         self.check_depth()?;
         let depth = depth_of(&p.spec) + 1;
         let root = p.spec.delegation.as_ref().map_or(p.session_id.as_str(), |d| d.root_session_id.as_str()).to_owned();
         let default = p.default.lock().unwrap().clone();
         let parent_model = p.spec.model.clone().unwrap_or_default();
-        let (connections, role_models) = p.catalog.lock().unwrap().clone();
-        let role_model = role.as_ref().and_then(|role| role_models.get(&role.name));
-        let model_spec =
-            resolve_role_model(&parent_model, &default, role_model, agent.map_or("", |a| a.model.as_str()), choice, &connections)?;
+        let connections = p.catalog.lock().unwrap().clone();
+        let model_spec = resolve_model(&parent_model, &default, agent.map_or("", |a| a.model.as_str()), choice, &connections)?;
         if !p.spec.subagent_connections_json.is_empty() && !connections.iter().any(|c| c.id == model_spec.connection_id) {
             return Err("that connection is no longer available to this session's subagents".into());
         }
@@ -557,14 +408,12 @@ impl Subagents for Runner {
         // own subagents get the same default.
         let mut spec = CreateSession {
             seed: Vec::new(),
-            // Session scope and receipts never inherit from a parent. The
-            // child's own head-authorized refresh resolves its saved identity.
-            principles_policy_json: None,
             model: Some(model_spec.clone()),
             delegation: Some(delegation),
             subagent_target: default.target.clone(),
             subagent_model: default.model.clone(),
-            // The choices are for the spawning session, not its children.
+            worktree: false,
+            worktree_spec: None,
             subagent_connections_json: if p.spec.subagent_connections_json.is_empty() {
                 String::new()
             } else {
@@ -572,23 +421,7 @@ impl Subagents for Runner {
             },
             ..p.spec.clone()
         };
-        install_task_role(&mut spec, &choice.role, role.as_ref())?;
-        let mut place = p.started.clone();
-        if spec.worktree {
-            if spec.incognito {
-                return Err("incognito subagents cannot create a worktree".into());
-            }
-            if !place.ssh_target.is_empty() {
-                return Err(format!("Topology role {:?} requires its own worktree, which is unavailable over SSH.", choice.role));
-            }
-            let made =
-                crate::worktree::create(&p.manager.worktrees, &child_id, std::path::Path::new(&place.cwd), &Default::default()).await?;
-            place.cwd = made.cwd.display().to_string();
-            place.worktree_branch = made.branch;
-            place.repo_root = made.root;
-            spec.cwd = place.cwd.clone();
-        }
-        let from_lead = !choice.role.is_empty() && p.spec.delegation.is_none() && saved_role(&p.spec).is_some_and(|r| r.name == "lead");
+        let place = p.started.clone();
         let claude_code_parent = p.started.tool_profile == crate::claude_code::PROFILE;
         let search_allowed = web_search_allowed(&p.spec, &p.started, agent);
         if on_claude_code {
@@ -598,7 +431,7 @@ impl Subagents for Runner {
             // `filter_tools` keeps a child to them. No hosted search where
             // the parent has none.
             let mut parent: Vec<String> = Vec::new();
-            if !claude_code_parent && !from_lead {
+            if !claude_code_parent {
                 parent = self.tools.iter().map(|t| t.spec().name).collect();
                 if search_allowed {
                     parent.push("web_search".into());
@@ -614,76 +447,70 @@ impl Subagents for Runner {
         // The parent's tools where its model takes the same profile; else
         // (another model family, or a Claude Code parent, whose tools
         // carbon6 does not run) tools of its own in its model's profile.
-        let (mut tools, skills) = if on_claude_code {
-            (Vec::new(), None)
-        } else if !spec.worktree && !from_lead && p.started.tool_profile == profile.as_str() {
-            (filter_tools(self.tools.clone(), None, agent), None)
+        let labels =
+            crate::session::session_labels(&spec.labels, &place.repo, &place.cwd, &place.home, &model_spec.model, &place.ssh_target);
+        let (tools, skills) = if on_claude_code {
+            (Vec::new(), Vec::new())
+        } else if p.started.tool_profile == profile.as_str() {
+            let mut tools = filter_tools(self.tools.clone(), None, agent);
+            // Even a same-profile child can have a different model label.
+            // Replace only an inherited loader, never widen its tool list.
+            let mut skills = Vec::new();
+            if let Some(i) = tools.iter().position(|t| t.spec().name == SkillTool::tool_name(profile == ToolProfile::Claude)) {
+                skills = crate::session::applicable_skills(&spec, &labels);
+                if skills.is_empty() {
+                    tools.remove(i);
+                } else {
+                    tools[i] = Arc::new(SkillTool::new(profile == ToolProfile::Claude, Arc::new(skills.clone())));
+                }
+            }
+            (tools, skills)
         } else {
-            // Save the pre-role delegation inventory. A later edit may lift
-            // read-only, but it must never add tools beyond this inventory.
-            let mut tool_spec = spec.clone();
-            tool_spec.topology_role_json = None;
-            let built = p.manager.session_tool_set(&child_id, &tool_spec, &place, profile).await;
+            let built = p.manager.session_tool_set(&child_id, &spec, &place, profile).await;
             for e in &built.errors {
                 tracing::warn!(child = %child_id, "subagent setup: {e}");
             }
             // A named parent may already have narrowed its tools.
             // Changing profiles must not give its descendants those tools back.
-            let parent = (!claude_code_parent && !from_lead).then_some((self.tools.as_slice(), search_allowed));
-            (filter_tools(built.tools, parent, agent), Some(built.skills))
+            let parent = (!claude_code_parent).then_some((self.tools.as_slice(), search_allowed));
+            (filter_tools(built.tools, parent, agent), built.skills)
         };
-        let topology_role_tools = if role.is_some() { tools.iter().map(|tool| tool.spec().name).collect() } else { Vec::new() };
-        tools.retain(|tool| role_allows_tool(role.as_ref(), &tool.spec().name));
-        let inherited_prompt = crate::session::without_project_contract_prompt(&p.started.system_prompt, &p.spec);
-        let mut system_prompt = match &skills {
-            None => crate::session::without_task_cards(inherited_prompt),
-            Some(skills) => {
-                let base = if claude_code_parent || spec.worktree {
-                    // Claude Code's prompt is its own: write the one a
-                    // carbon6 session would have.
-                    let labels = crate::session::session_labels(
-                        &spec.labels,
-                        &place.repo,
-                        &place.cwd,
-                        &place.home,
-                        &model_spec.model,
-                        &place.ssh_target,
-                    );
-                    let date = time::OffsetDateTime::now_utc().date().to_string();
-                    let mut prompt = c6_agent::build_system_prompt(&p.spec.base_prompt, std::path::Path::new(&place.cwd), &date);
-                    prompt.push_str(&crate::session::context_sections(&spec, &labels, &tools));
-                    prompt
-                } else {
-                    crate::session::without_skills(&crate::session::without_task_cards(inherited_prompt))
-                };
-                if skills.is_empty() || !tools.iter().any(|t| t.spec().name == SkillTool::tool_name(profile == ToolProfile::Claude)) {
-                    base
-                } else {
-                    format!("{base}\n\n{}", Skill::index(skills, SkillTool::tool_name(profile == ToolProfile::Claude)))
-                }
-            }
-        };
-        if let Some(a) = agent {
+        let inherited_prompt = &p.started.system_prompt;
+        let mut system_prompt = if on_claude_code {
+            crate::claude_code::SYSTEM_PROMPT.to_owned()
+        } else if let Some(a) = agent {
             // The agent's instructions are its system prompt.
-            system_prompt = format!(
+            format!(
                 "{}\n\n# Environment\n\nWorking directory: {}\nToday's date: {}",
                 a.prompt,
                 place.cwd,
                 time::OffsetDateTime::now_utc().date()
-            );
-        }
-        if on_claude_code {
-            system_prompt = crate::claude_code::SYSTEM_PROMPT.to_owned();
+            )
+        } else if claude_code_parent {
+            let date = time::OffsetDateTime::now_utc().date().to_string();
+            let mut prompt = c6_agent::build_system_prompt(&p.spec.base_prompt, std::path::Path::new(&place.cwd), &date);
+            prompt.push_str(&crate::session::context_sections(&spec, &labels, &tools));
+            prompt
         } else {
+            let inherited = crate::session::without_skills(&crate::session::without_task_cards(inherited_prompt));
+            let guidance = crate::session::carbon6_guidance(&p.spec, &self.tools);
+            inherited.replacen(&guidance, "", 1)
+        };
+        if !on_claude_code {
             system_prompt = crate::session::prompt_for_tools(&spec, &system_prompt, &tools, profile);
-            crate::session::append_project_contract_prompt(&mut system_prompt, &spec);
+            system_prompt.push_str(&crate::session::carbon6_guidance(&spec, &tools));
+            let loader = SkillTool::tool_name(profile == ToolProfile::Claude);
+            if !skills.is_empty() && crate::session::has_tool(&tools, loader) {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(&Skill::index(&skills, loader));
+            }
         }
         // The parent's log links to the child before the child's exists.
         p.log
             .append(session_event::Kind::SubagentSpawned(SubagentSpawned {
                 call_id: parent_call_id.to_owned(),
                 child_session_id: child_id.clone(),
-                agent: role.as_ref().map(|r| r.name.clone()).or_else(|| agent.map(|a| a.name.clone())).unwrap_or_default(),
+                agent: agent.map(|a| a.name.clone()).unwrap_or_default(),
                 description: description.to_owned(),
                 background_task_id: background.unwrap_or_default().to_owned(),
                 model: Some(model_spec.clone()),
@@ -704,7 +531,7 @@ impl Subagents for Runner {
                 name: agent.map(|a| a.name.clone()).unwrap_or_default(),
                 tools: agent.map(|a| a.tools.clone()).unwrap_or_default(),
                 hidden_delegation_tools,
-                instructions: agent.filter(|_| !on_claude_code && spec.project_contract_prompt.is_some()).map(|a| a.prompt.clone()),
+                instructions: agent.filter(|_| !on_claude_code).map(|a| a.prompt.clone()),
             };
             spec.delegation.as_mut().unwrap().agent_json = serde_json::to_string(&metadata).unwrap_or_default();
         }
@@ -723,9 +550,6 @@ impl Subagents for Runner {
             context_window,
             agent: agent.map(|a| a.name.clone()).unwrap_or_default(),
             depth,
-            topology_role: role.as_ref().map(|r| r.name.clone()).unwrap_or_default(),
-            topology_assignment: spec.topology_assignment(),
-            topology_role_tools,
             ..place
         };
 
@@ -733,13 +557,6 @@ impl Subagents for Runner {
         info!(parent = %p.session_id, child = %child_id, %description, "subagent started");
 
         let note = crate::session::spec_prompt(&p.spec, "session.subagent", c6_agent::SUBAGENT_NOTE);
-        // Local tasks bypass head input commands. Ask at dispatch rather than
-        // caching authority in a session spec that outlives grant changes.
-        let grant = if p.spec.incognito {
-            None
-        } else {
-            self.head("session.subagent_authority", serde_json::json!({"to": child_id})).await.ok().and_then(|v| v["parent_grant"].as_i64())
-        };
         // A named agent's instructions: its system prompt in carbon6's own
         // loop; on Claude Code (whose prompt is its own), ahead of the task.
         let instructions = match agent {
@@ -751,7 +568,6 @@ impl Subagents for Runner {
             text: prompt.to_owned(),
             prompt: format!("{instructions}{prompt}\n\n---\n{note}"),
             delegated_by: parent_call_id.to_owned(),
-            parent_grant: Some(grant.unwrap_or_default()),
             ..Default::default()
         };
         self.delegate(&child_id, &child, input, cancel).await
@@ -895,7 +711,7 @@ impl Subagents for Runner {
             }
             self.head("session.subagent_continue", serde_json::json!({"to": child_id})).await
         };
-        let authorization = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("subagent continuation cancelled".into()),
             result = authorize => result?,
@@ -909,7 +725,6 @@ impl Subagents for Runner {
             command_id: delegation_command_id(Some(background)),
             text: message.to_owned(),
             delegated_by: call_id.to_owned(),
-            parent_grant: Some(authorization["parent_grant"].as_i64().unwrap_or_default()),
             ..Default::default()
         };
         if p.manager.is_running(child_id) {
@@ -2055,74 +1870,7 @@ mod tests {
     }
 
     fn choice(connection: &str, model: &str, effort: &str) -> ModelChoice {
-        ModelChoice { connection: connection.into(), model: model.into(), effort: effort.into(), ..Default::default() }
-    }
-
-    #[test]
-    fn role_tool_guards_block_template_escape_and_writable_kits() {
-        let mut role =
-            c6_api::topology::Role { name: "writer".into(), count: 1, prompt: "Write the widget".into(), capabilities: Default::default() };
-        for name in ["template_start", "TemplateStart"] {
-            assert!(!role_allows_tool(Some(&role), name));
-            assert!(role_allows_tool(None, name));
-        }
-        role.capabilities.read_only = true;
-        for name in ["kit_run", "kit_shell", "KitRun", "KitShell", "Write", "apply_patch"] {
-            assert!(!role_allows_tool(Some(&role), name), "{name}");
-        }
-        assert!(role_allows_tool(Some(&role), "Read"));
-    }
-
-    #[test]
-    fn task_optional_evidence_reviewer_installs_read_only_capabilities() {
-        let topology: c6_api::topology::Topology =
-            serde_json::from_str(include_str!("../../c6-head/src/topologies/supervised.json")).unwrap();
-        topology.validate().unwrap();
-        let parent = CreateSession {
-            topology_json: Some(serde_json::to_string(&topology).unwrap()),
-            topology_role_json: Some(serde_json::to_string(topology.role("lead").unwrap()).unwrap()),
-            ..Default::default()
-        };
-        let role = task_role(&parent, "evidence_reviewer").unwrap().unwrap();
-        assert_eq!(role.count, 0);
-        let mut child = parent.clone();
-        install_task_role(&mut child, "evidence_reviewer", Some(&role)).unwrap();
-        let installed = saved_role(&child).unwrap();
-        assert_eq!(installed, role);
-        assert!(installed.capabilities.read_only);
-        assert!(!installed.capabilities.may_build && !installed.capabilities.may_push);
-        assert!(!role_allows_tool(Some(&installed), "apply_patch"));
-        assert!(role_allows_tool(Some(&installed), "Read"));
-    }
-
-    #[test]
-    fn task_role_uses_applied_topology_and_cannot_widen_a_nonlead_parent() {
-        let topology: c6_api::topology::Topology = serde_json::from_value(serde_json::json!({
-            "id": "widget", "name": "Widget", "kind": "development", "playbook": "Review every change.",
-            "roles": [{"name":"lead", "count":1, "prompt":"Plan", "capabilities":{}},
-                      {"name":"writer", "count":2, "prompt":"Write widgets", "capabilities":{"own_worktree":true}},
-                      {"name":"integrator", "count":1, "prompt":"Check widgets", "capabilities":{"may_build":true,"may_push":true}}]
-        }))
-        .unwrap();
-        let parent = CreateSession {
-            topology_json: Some(serde_json::to_string(&topology).unwrap()),
-            topology_role_json: Some(serde_json::to_string(topology.role("lead").unwrap()).unwrap()),
-            topology_prompt: Some("Review every change.".into()),
-            ..Default::default()
-        };
-        assert!(task_role(&parent, "unknown").is_err());
-        assert!(task_role(&parent, "lead").is_err());
-        let role = task_role(&parent, "writer").unwrap().unwrap();
-        let mut child = parent.clone();
-        install_task_role(&mut child, "writer", Some(&role)).unwrap();
-        assert_eq!(child.topology_json, parent.topology_json);
-        assert_eq!(saved_role(&child), Some(role));
-        assert!(child.worktree);
-        let prompt = child.topology_prompt.as_deref().unwrap();
-        assert!(prompt.contains("Write widgets") && prompt.contains("Review every change"));
-        assert!(task_role(&parent, "integrator").unwrap().unwrap().capabilities.may_build);
-        assert!(task_role(&child, "integrator").unwrap_err().contains("cannot delegate"));
-        assert_eq!(task_role(&child, "").unwrap(), saved_role(&child));
+        ModelChoice { connection: connection.into(), model: model.into(), effort: effort.into() }
     }
 
     /// Tool lists combine as both allow, and a combination that allows
@@ -2294,45 +2042,6 @@ mod tests {
         assert!(!crate::session::has_tool(&filtered, "web_search"));
         let filtered = filter_tools(child_tools.clone(), Some((&child_tools, false)), None);
         assert!(crate::session::has_tool(&filtered, "web_search"), "a parent's function search also passes the cap");
-    }
-
-    #[test]
-    fn role_model_choices_overlay_the_session_and_preserve_task_and_named_agent_precedence() {
-        let parent = spec("lead", "openai_compat", "lead-model", "low");
-        let routed = SubagentDefault { target: Some(spec("lead", "openai_compat", "routed", "low")), ..Default::default() };
-        let picked = SubagentDefault { target: Some(spec("shared", "openai_compat", "picked", "medium")), ..Default::default() };
-        let connections = [
-            SubagentConnection {
-                id: "lead".into(),
-                name: "lead".into(),
-                kind: "openai_compat".into(),
-                default_model: "lead-default".into(),
-            },
-            SubagentConnection {
-                id: "shared".into(),
-                name: "shared".into(),
-                kind: "openai_compat".into(),
-                default_model: "shared-default".into(),
-            },
-        ];
-        let before = c6_api::SubagentModelChoice { model: "role/before".into(), effort: "high".into(), ..Default::default() };
-        let after = c6_api::SubagentModelChoice { model: "role/after".into(), ..before.clone() };
-        let run = |default: &SubagentDefault, role: Option<&c6_api::SubagentModelChoice>, agent: &str, task: ModelChoice| {
-            resolve_role_model(&parent, default, role, agent, &task, &connections).unwrap()
-        };
-        assert_eq!(run(&routed, None, "", ModelChoice::default()).model, "routed");
-        assert_eq!(run(&picked, None, "", ModelChoice::default()).model, "picked");
-        let first_launch = run(&picked, Some(&before), "", ModelChoice::default());
-        assert_eq!(first_launch, spec("shared", "openai_compat", "role/before", "high"));
-        let next_launch = run(&picked, Some(&after), "", ModelChoice::default());
-        assert_eq!(next_launch.model, "role/after");
-        assert_eq!(first_launch.model, "role/before");
-        assert_eq!(run(&picked, Some(&after), "lead/named", ModelChoice::default()).model, "named");
-        assert_eq!(
-            run(&picked, Some(&after), "lead/named", choice("lead", "explicit", "max")),
-            spec("lead", "openai_compat", "explicit", "max"),
-        );
-        assert_eq!(run(&picked, Some(&after), "", choice("lead", "", "")), spec("lead", "openai_compat", "role/after", "high"),);
     }
 
     #[test]

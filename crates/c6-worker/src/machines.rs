@@ -1289,7 +1289,6 @@ mod tests {
             assert_eq!(params["group"], params["episode"]["id"]);
             assert_eq!(params["episode"]["mount"], "/");
         }
-        assert!(worker.sessions.role_guard.guard("ordinary").refusal("cargo build", &repository).is_none());
         worker.link.on_call_reply(c6_proto::HeadCallReply { id: card.id, result_json: b"null".to_vec(), ..Default::default() });
         stop.cancel();
         c6_testkit::within("the telemetry task to stop", sampling).await.unwrap();

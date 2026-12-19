@@ -168,8 +168,7 @@ records_tool!(
      earlier ones), and todo_remove takes one off that is no longer wanted (id), rather than ticking it. action propose (work in a project only, when planning a phase): a piece of work for the \
      project, for the user to accept: title and done_when. action create makes a new work item: title, done_when, and project (its \
      name or id) to put it in a project; it returns the new work's id. With work (a work item's id), get, todo, todo_done, \
-     todo_edit, todo_remove, attach and edit (title, done_when, status) act on that work item instead of this session's: free on work this session made, else the \
-     user is asked once.",
+     todo_edit, todo_remove, attach and edit (title, done_when, status) act on that work item instead of this session's.",
     json!({"type": "object", "properties": {
         "action": {"type": "string", "enum": ["get", "attach", "todo", "todo_done", "todo_edit", "todo_remove", "propose", "create", "edit"]},
         "work": {"type": "string", "description": "Another work item's id (default: this session's work)"},
@@ -197,12 +196,10 @@ records_tool!(
     "Does in carbon6 what the user can do from its pages, in this session's realm (docs/agent-actions.md): work and its to-dos, \
      projects, documents, collections and records, series, triggers, decisions, memory notes, knowledge. find (words, e.g. \
      \"new work in a project\" or \"add a to-do\") lists the operations that match, the first in full, with what each may do. \
-     op and input run one: path parameters at the top of input, the body under \"body\" (describe: true shows one in full). Making \
-     things is free, even inside the user's (new work in their project, a to-do on their work item). Changing or deleting what this \
-     session made is free. Changing the user's things normally asks once per thing; deleting asks each time. A current grant can \
-     allow covered changes, including placement and selected settings or connection updates, to run immediately in this realm. \
-     If the call asks for approval, nothing changed yet; wait for the answer. A grant does not authorize secrets, sign-in or \
-     changing grants. Prefer work and doc for this session's own work and documents.",
+     op and input run one: path parameters at the top of input, the body under \"body\" (describe: true shows one in full). \
+     User-started sessions and their descendants can write in their realm. Externally started sessions and their descendants \
+     need approval for each change or deletion of things they didn't create. No admin operations. Stop only descendants. \
+     If approval is pending, wait for the answer. Prefer work and doc for this session's own work and documents.",
     json!({"type": "object", "properties": {
         "find": {"type": "string", "description": "Words for what you want to do"},
         "op": {"type": "string", "description": "An operation's name, e.g. projects.work"},
@@ -222,34 +219,6 @@ async fn agent_op(ctx: &ToolCtx, input: Value) -> ToolOutput {
 }
 
 records_tool!(
-    DecisionAnswer,
-    "decision_answer",
-    "DecisionAnswer",
-    Concurrency::Exclusive,
-    "Answers a decision delegated to this session. Give the exact option label for a choice or text for a freeform answer. \
-     If the decision exceeds your authority, escalate it instead.",
-    json!({"type": "object", "properties": {
-        "id": {"type": "integer", "minimum": 1},
-        "option": {"type": "string", "minLength": 1},
-        "text": {"type": "string", "minLength": 1}
-    }, "required": ["id"], "oneOf": [{"required": ["option"]}, {"required": ["text"]}], "additionalProperties": false}),
-    |ctx, input| { agent_op(ctx, json!({"op": "decisions.answer", "input": input})).await }
-);
-
-records_tool!(
-    DecisionEscalate,
-    "decision_escalate",
-    "DecisionEscalate",
-    Concurrency::Exclusive,
-    "Passes a delegated decision up for review without answering it. Explain why you cannot decide.",
-    json!({"type": "object", "properties": {
-        "id": {"type": "integer", "minimum": 1},
-        "reason": {"type": "string", "minLength": 1}
-    }, "required": ["id", "reason"], "additionalProperties": false}),
-    |ctx, input| { agent_op(ctx, json!({"op": "decisions.escalate", "input": input})).await }
-);
-
-records_tool!(
     Doc,
     "doc",
     "Doc",
@@ -261,8 +230,7 @@ records_tool!(
      each with one edit. action read: id, view (outline, block with block=<id>, slide, search with q, since with rev, markdown). \
      action edit: id, ops [{op: insert|replace|delete|move|table|set|add_tab|delete_tab, ...}]; replace a whole block (markdown) or \
      delete one with ifRev and ifHash from your read; replace words with find and with. A refused guard means someone else changed it: \
-     read again. action comment: op list, create, reply or resolve threads (a thread sent to you says what to do). action look: pictures of slides (first, last; a doc's pages) to check them by eye. action export: a file (format md, html, pdf, docx, odt, pptx, odp, png), kept with the document; format google: to Google Docs or Slides, updating its Google file (new: true for another). action list: documents of your work first (q, kind; archived: true includes archived docs). action history and restore (id, rev, block). action archive or unarchive: id; your own docs are free, others ask once per document, even your work's. action archive_many: ids and reason; one approval for that exact selection if any isn't yours, no future permission. For cleanup, use archive_many instead of one archive call per doc. Skips gone/already archived docs and reports per-document failures. The documents \
-     you made and your work's you edit freely; others need the user's OK once.",
+     read again. action comment: op list, create, reply or resolve threads (a thread sent to you says what to do). action look: pictures of slides (first, last; a doc's pages) to check them by eye. action export: a file (format md, html, pdf, docx, odt, pptx, odp, png), kept with the document; format google: to Google Docs or Slides, updating its Google file (new: true for another). action list: documents of your work first (q, kind; archived: true includes archived docs). action history and restore (id, rev, block). action archive or unarchive: id. action archive_many: ids and reason. For cleanup, use archive_many instead of one archive call per doc. Skips gone/already archived docs and reports per-document failures.",
     json!({"type": "object", "properties": {
         "action": {"type": "string", "enum": ["guide", "list", "create", "read", "edit", "comment", "look", "export", "history", "restore", "archive", "unarchive", "archive_many"]},
         "op": {"type": "string", "description": "comment: list, create (block, quote, text), reply (thread, text), resolve (thread; only threads you began)"},

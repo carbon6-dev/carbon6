@@ -13,7 +13,7 @@ You set a goal on a session: what done looks like ("the parser handles empty inp
 
 Every turn ends when the agent thinks it's done or needs you. A goal decides what happens next.
 
-Without a goal, a topology lead or a session with **Keep going** on can
+Without a goal, a session with **Keep going** on can
 [check for idle time with work left](liveness.md#idle-with-work-left).
 To get progress reports without telling the session to continue, use
 [periodic updates](status-updates.md).

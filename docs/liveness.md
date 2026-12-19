@@ -7,11 +7,10 @@ Every wait must either have live work behind it or produce a visible reason.
 
 ## Idle with work left
 
-Topology leads keep going by default. Turn **Keep going** on for another
-top-level session, or off to override a topology's default. Subagent turns
+Turn **Keep going** on for a top-level session. Subagent turns
 are reports to their parent, not independent objectives. A work item's
-**done when** is the objective; otherwise the check uses the first message
-or the topology lead's brief. An active [goal](goals.md) still uses its own
+**done when** is the objective; otherwise the check uses the first message.
+An active [goal](goals.md) still uses its own
 checks and limits.
 
 [Periodic status updates](status-updates.md) report progress without resolving
@@ -35,7 +34,6 @@ also checks an already-idle session with a completed turn.
 `system.liveness` reports recent idle intervals and each session's miss
 count. A miss is a new message from you while unfinished work is idle with
 no work or decision pending. Time waiting on a decision is shown separately.
-The throughput watcher receives these measurements for the lead it checks.
 
 ## Evidence and bounds
 

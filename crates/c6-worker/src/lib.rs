@@ -6,7 +6,6 @@ pub mod browser_bridge;
 mod browser_tools;
 pub mod checkpoint;
 mod checkpoint_process;
-pub mod claude_capability;
 pub mod claude_code;
 mod claude_trim;
 pub mod codex_limits;
@@ -35,8 +34,6 @@ pub mod policy;
 pub mod pty;
 mod resource_guardian;
 mod resource_pressure;
-mod role_guard;
-pub mod role_guard_bridge;
 pub use resource_pressure::Measurement as ResourceMeasurement;
 mod process_liveness;
 pub mod rpc;
@@ -100,7 +97,6 @@ pub struct Overrides {
 
 /// Everything a running worker shares between its connection and sessions.
 pub struct Worker {
-    _role_guard_server: role_guard_bridge::Server,
     resource_guardian: Mutex<resource_guardian::Guardians>,
     machine_sampler: Arc<Mutex<machines::SampleFn>>,
     machine_sampling: Arc<tokio::sync::Semaphore>,
@@ -168,8 +164,6 @@ impl Worker {
         let link = Arc::new(link::HeadLink::default());
         let mut sessions = session::SessionManager::new(journal.clone(), link.clone(), state_dir.join("worktrees"));
         sessions.browser_bridge = Some((browser_bridge::Bridge::start(state_dir), identity.meta.worker_id.to_string()));
-        let role_guard_server = role_guard_bridge::start(sessions.role_guard.clone(), &role_guard_bridge::socket_path(state_dir))
-            .context("opening worker role guard socket (Unix socket path limits require a short worker state directory)")?;
         sessions.launch_pressure = Arc::new(gate);
         sessions.await_initial_specs();
         sessions.recover().await?;
@@ -189,7 +183,6 @@ impl Worker {
         let guardian_state = journal.guardian_episodes().await?;
         let resource_guardian = resource_guardian::Guardians::open(state_dir, guardian_state.as_deref())?;
         let worker = Arc::new(Self {
-            _role_guard_server: role_guard_server,
             resource_guardian: Mutex::new(resource_guardian),
             machine_sampler: Arc::new(Mutex::new(machines::sampler())),
             machine_sampling: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -280,8 +273,6 @@ pub(crate) fn capabilities(worker: &Worker, claude_code: bool, runtime: bool) ->
     c.push("same_worker_placement_v1".into());
     c.push("quiet_notice_v1".into());
     c.push(c6_proto::INCOGNITO_CAPABILITY.into());
-    c.push(c6_api::principles::POLICY_CAPABILITY.into());
-    c.push(c6_api::principles::SCAN_CAPABILITY.into());
     if runtime && worker.runs_kit_jobs() {
         c.push("kits".into());
     }

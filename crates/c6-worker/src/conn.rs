@@ -196,10 +196,7 @@ async fn attach_once(
     capabilities.push(c6_proto::SESSION_MOVE_TARGET_CAPABILITY.into());
     capabilities.push("notice_settings_v1".into());
     capabilities.push(c6_proto::SESSION_SPEC_REFRESH_CAPABILITY.into());
-    capabilities.push(c6_proto::TOPOLOGY_CAPABILITY.into());
     capabilities.push("memory_index_v1".into());
-    capabilities.push(c6_api::topology::ROLE_MODELS_CAPABILITY.into());
-    capabilities.push(c6_proto::BACKGROUND_SUBSCRIPTIONS_CAPABILITY.into());
     // docs/control-plane.md: control connection, scheduled data, lazy configuration.
     for capability in LINK_CAPABILITIES {
         capabilities.push((*capability).into());

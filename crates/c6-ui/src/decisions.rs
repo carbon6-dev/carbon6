@@ -1,5 +1,5 @@
 //! Decisions (docs/os.md §4.2): every time carbon6 needs you, in one list —
-//! agents' questions, approvals of tool calls and workflow steps, the
+//! agents' questions, approvals of tool calls, the
 //! assistant's questions, facts to confirm, disputes. Answer one here
 //! (an option, a form, a note), snooze or dismiss it, or start a session
 //! that helps you settle it.
@@ -134,19 +134,10 @@ fn Cards(shown: Signal<DecisionResult>, refresh: Callback<()>, #[prop(optional)]
     let review_busy = RwSignal::new(false);
     // In order, each group's decisions together under its name.
     let groups = Memo::new(move |_| {
-        card_groups(
-            shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| in_session || !housekeeping(d)),
-            !in_session,
-        )
+        card_groups(shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| in_session || !housekeeping(d)))
     });
     let review = Memo::new(move |_| {
         shown.get().and_then(Result::ok).unwrap_or_default().into_iter().filter(|d| !in_session && housekeeping(d)).collect::<Vec<_>>()
-    });
-    let replacements = Memo::new(move |_| {
-        shown.with(|result| match result {
-            Some(Ok(cards)) if !in_session => replacement_pairs(cards),
-            _ => Vec::new(),
-        })
     });
     // Which of loading, an error, none, or some: what changes the frame.
     let state = Memo::new(move |_| match shown.get() {
@@ -167,12 +158,12 @@ fn Cards(shown: Signal<DecisionResult>, refresh: Callback<()>, #[prop(optional)]
                         <h2 class="text-base font-semibold">"Decisions and requests"</h2>
                     </Show>
                     <CardGroups groups refresh in_session discussions discussion_errors />
-                    <Show when=move || !in_session && (!replacements.with(Vec::is_empty) || shown.with(|r| r.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|ds|
-                        ds.iter().any(|d| housekeeping(d) || d.context["stale_reason"].is_string()))))>
+                    <Show when=move || !in_session && shown.with(|r| r.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|ds|
+                        ds.iter().any(|d| housekeeping(d) || d.context["stale_reason"].is_string())))>
                         <section aria-label="Review" class="space-y-3 border-t border-zinc-200 pt-4 dark:border-zinc-800">
                             <h2 class="text-base font-semibold">"Review"</h2>
                             <p class="text-sm text-muted">"Housekeeping does not keep agents waiting. Changed selections are skipped by Apply all recommended; apply them on their own rows."</p>
-                            <ReviewActions shown refresh overrides busy=review_busy replacements />
+                            <ReviewActions shown refresh overrides busy=review_busy />
                             <ul class="space-y-2">
                                 <For each=move || review.get() key=review_key let:d>
                                     <ReviewRow d refresh overrides busy=review_busy discussions discussion_errors />
@@ -187,9 +178,7 @@ fn Cards(shown: Signal<DecisionResult>, refresh: Callback<()>, #[prop(optional)]
     }
 }
 
-// Root ID (scoped by realm), with the real batch group kept separate.
-type GroupKey = (Option<(String, String)>, String);
-type Groups = Vec<(GroupKey, Vec<Decision>)>;
+type Groups = Vec<(String, Vec<Decision>)>;
 
 fn housekeeping(d: &Decision) -> bool {
     // Task offers have their own grouping and Start together workflow.
@@ -212,27 +201,12 @@ fn decision_source(d: &Decision) -> Option<&str> {
     d.context["session"].as_str().or_else(|| d.context["watcher_session"].as_str()).or_else(|| d.source.strip_prefix("session:"))
 }
 
-fn decision_root(d: &Decision) -> Option<&str> {
-    d.context["root_session"].as_str().filter(|id| !id.is_empty())
-}
-
-fn descendant_root(d: &Decision) -> Option<&str> {
-    decision_root(d).filter(|root| decision_source(d).is_some_and(|source| source != *root))
-}
-
-fn card_groups(decisions: impl Iterator<Item = Decision>, by_root: bool) -> Groups {
+fn card_groups(decisions: impl Iterator<Item = Decision>) -> Groups {
     let mut groups: Groups = Vec::new();
     let mut decisions: Vec<_> = decisions.collect();
     decisions.sort_by_key(|d| !d.waiting);
-    let roots = if by_root {
-        decisions.iter().filter_map(|d| Some((d.realm.clone(), descendant_root(d)?.to_owned()))).collect::<std::collections::BTreeSet<_>>()
-    } else {
-        Default::default()
-    };
     for d in decisions {
-        let root =
-            decision_root(&d).or_else(|| decision_source(&d)).map(|id| (d.realm.clone(), id.to_owned())).filter(|r| roots.contains(r));
-        let key = (root, d.group.clone());
+        let key = d.group.clone();
         match groups.iter_mut().find(|(g, _)| *g == key) {
             Some((_, ds)) => ds.push(d),
             None => groups.push((key, vec![d])),
@@ -252,26 +226,11 @@ fn CardGroups(
     view! {
                 <For each=move || groups.get() key=|(g, _)| g.clone() let:group>
                     <div class="space-y-2">
-                        {(group.0.0.is_some() || !group.0.1.is_empty()).then(|| {
+                        {(!group.0.is_empty()).then(|| {
                             let g = group.0.clone();
-                            let root = g.0.clone().map(|(_, id)| {
-                                let g = g.clone();
-                                let fallback = id.clone();
-                                let title = move || groups.with(|gs| {
-                                    gs.iter().filter(|(key, _)| key.0 == g.0).flat_map(|(_, ds)| ds).find_map(|d| {
-                                        d.context["root_session_title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned)
-                                    }).unwrap_or_else(|| fallback.clone())
-                                });
-                                view! { <Go to=View::session(id) class="underline">{title}</Go> }
-                            });
                             let label = move || groups.with(|gs| {
                                 let ds = gs.iter().find(|(x, _)| *x == g).map(|(_, ds)| ds.as_slice()).unwrap_or_default();
-                                let name = match (g.0.is_some(), g.1.is_empty()) {
-                                    (true, false) => format!(" · {}", g.1),
-                                    (_, true) => String::new(),
-                                    (false, false) => g.1.clone(),
-                                };
-                                format!("{name} ({})", ds.len())
+                                format!("{g} ({})", ds.len())
                             });
                             // Task cards can start several together (docs/batch-starts.md).
                             let g2 = group.0.clone();
@@ -280,7 +239,7 @@ fn CardGroups(
                             });
                             view! {
                                 <div class="flex items-baseline gap-3">
-                                    <h2 class="min-w-0 break-words text-xs font-medium uppercase tracking-wide text-muted">{root}{label}</h2>
+                                    <h2 class="min-w-0 break-words text-xs font-medium uppercase tracking-wide text-muted">{label}</h2>
                                     <crate::capture::CardsTogether cards=tasks refresh />
                                 </div>
                             }
@@ -305,34 +264,6 @@ fn recommended_option(d: &Decision) -> Option<&str> {
 
 fn card_question(d: &Decision) -> &str {
     d.presentation.as_ref().map(|p| p.question.as_str()).filter(|q| !q.trim().is_empty()).unwrap_or(&d.title)
-}
-
-type ReplacementPairs = Vec<(i64, String, i64, String, String)>;
-
-fn replacement_pairs(cards: &[Decision]) -> ReplacementPairs {
-    let open = cards
-        .iter()
-        .filter(|d| d.state == "open" && d.source.starts_with("session:"))
-        .map(|d| (d.id, d))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    open.values()
-        .flat_map(|newer| {
-            let open = &open;
-            newer.context["supersede_candidates"].as_array().into_iter().flatten().filter_map(move |candidate| {
-                let older = open.get(&candidate["id"].as_i64()?)?;
-                if older.id >= newer.id || older.realm != newer.realm || older.source != newer.source {
-                    return None;
-                }
-                Some((
-                    newer.id,
-                    card_question(newer).to_owned(),
-                    older.id,
-                    card_question(older).to_owned(),
-                    candidate["reason"].as_str()?.to_owned(),
-                ))
-            })
-        })
-        .collect()
 }
 
 type ReviewOverrides = std::collections::BTreeMap<i64, (i64, String)>;
@@ -449,7 +380,6 @@ fn ReviewActions(
     refresh: Callback<()>,
     overrides: RwSignal<ReviewOverrides>,
     busy: RwSignal<bool>,
-    replacements: Memo<ReplacementPairs>,
 ) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let recommended = Memo::new(move |_| {
@@ -518,19 +448,6 @@ fn ReviewActions(
                 <button class=format!("{BUTTON} pointer-coarse:min-h-11") disabled=move || busy.get() on:click=move |_| run(true)>"Close stale without answering"</button>
             </details>
         </Show>
-        <Show when=move || !replacements.with(Vec::is_empty)>
-            <details class="space-y-2 rounded border border-zinc-200 p-3 text-sm dark:border-zinc-800">
-                <summary class="cursor-pointer font-medium">{move || format!("Possible replacements ({})", replacements.with(Vec::len))}</summary>
-                <p class="text-muted">"Compare the requests before deciding what to keep. These suggestions do not close or answer either card and aren't part of Apply all recommended."</p>
-                <ul class="list-disc space-y-2 pl-5">{move || replacements.get().into_iter().map(|(newer, newer_title, older, older_title, reason)| view! {
-                    <li class="[overflow-wrap:anywhere]">
-                        <div>"Older: "<Go to={View::Decision { id: older }} class="underline">{older_title}</Go></div>
-                        <div>"Newer: "<Go to={View::Decision { id: newer }} class="underline">{newer_title}</Go></div>
-                        <p class="text-muted">{reason}</p>
-                    </li>
-                }).collect_view()}</ul>
-            </details>
-        </Show>
         {move || error.get().map(|message| view! { <ErrorBox message /> })}
     }
 }
@@ -561,8 +478,6 @@ pub fn DecisionsPage() -> impl IntoView {
     });
     reload_quietly(tick);
     let refresh = Callback::new(move |()| tick.update(|t| *t += 1));
-    let due = StoredValue::new(false);
-    let refresh_after_backfill = Callback::new(move |()| tick_quietly(tick, due));
     view! {
         <main class="mx-auto max-w-3xl space-y-4 px-4 py-6">
             <div class="flex flex-wrap items-center gap-2">
@@ -579,9 +494,6 @@ pub fn DecisionsPage() -> impl IntoView {
                     <option value="superseded">"Superseded"</option>
                 </select>
             </div>
-            <Show when=move || state.with(|s| s == "open")>
-                <DecisionBackfill refresh=refresh_after_backfill />
-            </Show>
             <details class="text-sm text-muted">
                 <summary class="cursor-pointer font-medium">"Decision statistics"</summary>
                 <p class="mt-2">"For the current realm."</p>
@@ -592,106 +504,6 @@ pub fn DecisionsPage() -> impl IntoView {
             </details>
             <Cards shown=retained_decisions(list) refresh />
         </main>
-    }
-}
-
-#[component]
-fn DecisionBackfill(refresh: Callback<()>) -> impl IntoView {
-    let realm = api::realm();
-    let shown = RwSignal::new(None::<(String, api::DecisionBackfillStatus)>);
-    let submitting = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let poll = RwSignal::new(0u32);
-    let idle_tick = ticking();
-    let loaded = LocalResource::new(move || {
-        let name = realm.get();
-        poll.track();
-        idle_tick.track();
-        let request = api::decision_backfill_status();
-        async move { (name, request.await) }
-    });
-    Effect::new(move || {
-        let Some((name, Ok(status))) = loaded.get() else { return };
-        if realm.get_untracked() != name || submitting.get_untracked() {
-            return;
-        }
-        let finished = !status.running
-            && shown.with_untracked(|current| current.as_ref().is_some_and(|(old_name, old)| *old_name == name && old.running));
-        shown.set(Some((name, status)));
-        if finished {
-            refresh.run(());
-        }
-    });
-    let handle = set_interval_with_handle(
-        move || {
-            if shown.with_untracked(|current| current.as_ref().is_some_and(|(_, status)| status.running)) && !submitting.get_untracked() {
-                poll.update(|n| *n += 1);
-            }
-        },
-        std::time::Duration::from_secs(2),
-    )
-    .ok();
-    on_cleanup(move || {
-        if let Some(handle) = handle {
-            handle.clear();
-        }
-    });
-    let start = move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
-        submitting.set(true);
-        error.set(None);
-        let name = realm.get_untracked();
-        let request = api::rewrite_open_decisions();
-        spawn_local(async move {
-            let result = request.await;
-            if realm.try_get_untracked().as_ref() == Some(&name) {
-                match result {
-                    Ok(status) => {
-                        if !status.running {
-                            refresh.try_run(());
-                        }
-                        shown.try_set(Some((name, status)));
-                    }
-                    Err(message) => {
-                        error.try_set(Some(message));
-                    }
-                }
-            }
-            submitting.try_set(false);
-            poll.try_update(|n| *n += 1);
-        });
-    };
-    view! {
-        {move || {
-            let name = realm.get();
-            let (shown_realm, status) = shown.get()?;
-            if shown_realm != name || (!status.running && (!status.enabled || !status.route_available || status.pending_rewrite == 0)) {
-                return None;
-            }
-            let remaining = status.model_call_cap.saturating_sub(status.model_calls);
-            let count = status.pending_rewrite.min(status.batch_size).min(remaining);
-            let pending = status.pending_rewrite;
-            let running = status.running;
-            Some(view! {
-                <section aria-label="Rewrite open cards" class="space-y-2 rounded border border-zinc-200 p-3 text-sm dark:border-zinc-800">
-                    <p class="text-muted">{format!("{pending} open {} still eligible for a clarity rewrite.", if pending == 1 { "card is" } else { "cards are" })}
-                        " Rewriting changes wording only. It does not answer or close cards."
-                    </p>
-                    <p class="text-xs text-muted">{format!("Backfill model calls in this realm: {} of {} used.", status.model_calls, status.model_call_cap)}</p>
-                    {if running {
-                        view! { <p role="status">"Rewriting open cards…"</p> }.into_any()
-                    } else if count > 0 {
-                        let label = format!("Rewrite {count} open {}", if count == 1 { "card" } else { "cards" });
-                        view! { <button class=format!("{BUTTON} pointer-coarse:min-h-11") disabled=move || submitting.get() on:click=start>{label}</button> }.into_any()
-                    } else {
-                        view! { <p>"The backfill model-call limit has been reached. You can change it in Settings → Decision clarity."</p> }.into_any()
-                    }}
-                </section>
-            })
-        }}
-        {move || error.get().map(|message| view! { <ErrorBox message /> })}
     }
 }
 
@@ -706,7 +518,6 @@ fn decision_stats_view(stats: serde_json::Value) -> impl IntoView {
         ("Closed as stale", count("closed_stale")),
         ("Superseded", count("superseded")),
         ("Withdrawn", count("withdrawn")),
-        ("Rewritten for clarity", count("rewritten")),
         ("Later reversed", count("reversed")),
         ("Median time to answer", median),
     ];
@@ -745,19 +556,8 @@ pub fn DecisionPage(id: i64) -> impl IntoView {
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionDecisionList {
-    descendants: Signal<DecisionResult>,
     own: Signal<DecisionResult>,
     refresh: Callback<()>,
-}
-
-impl SessionDecisionList {
-    pub(crate) fn has_descendants(self) -> bool {
-        self.descendants.with(|result| matches!(result, Some(Ok(ds)) if !ds.is_empty()))
-    }
-
-    pub(crate) fn is_pinned(self, id: i64) -> bool {
-        self.descendants.with_untracked(|result| matches!(result, Some(Ok(ds)) if ds.iter().any(|d| d.id == id)))
-    }
 }
 
 /// A session's open decisions, answered where you are (Decisions lists
@@ -796,27 +596,13 @@ pub(crate) fn session_decision_list(session: String) -> SessionDecisionList {
     reload_quietly(tick);
     let refresh = Callback::new(move |()| tick.update(|t| *t += 1));
     let shown = retained_decisions(list);
-    let partition = |pinned| {
-        Signal::derive(move || {
-            shown.get().map(|result| {
-                result.map(|mut ds| {
-                    session.with_value(|id| ds.retain(|d| (descendant_root(d) == Some(id.as_str())) == pinned));
-                    ds
-                })
-            })
-        })
-    };
-    SessionDecisionList { own: partition(false), descendants: partition(true), refresh }
+    SessionDecisionList { own: shown, refresh }
 }
 
 #[component]
-pub(crate) fn SessionDecisions(
-    session: String,
-    #[prop(optional)] list: Option<SessionDecisionList>,
-    #[prop(optional)] pinned: bool,
-) -> impl IntoView {
+pub(crate) fn SessionDecisions(session: String, #[prop(optional)] list: Option<SessionDecisionList>) -> impl IntoView {
     let list = list.unwrap_or_else(|| session_decision_list(session));
-    let shown = if pinned { list.descendants } else { list.own };
+    let shown = list.own;
     view! { <Cards shown refresh=list.refresh in_session=true /> }
 }
 
@@ -911,8 +697,6 @@ pub(crate) fn DecisionCard(
             busy.set(false);
         });
     };
-    let facts: Vec<String> =
-        d.context["facts"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
     let things: Vec<String> =
         d.context["things"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
     let session = decision_source(&d).map(str::to_owned);
@@ -921,14 +705,6 @@ pub(crate) fn DecisionCard(
     let session_status = d.context["source_session_status"].as_str().map(str::to_owned);
     let titled_source = d.context["source_session_title"].as_str().filter(|title| !title.trim().is_empty());
     let source_title = titled_source.unwrap_or("raising session").to_owned();
-    let subagent = descendant_root(&d).is_some();
-    let origin = session.as_ref().map(|id| {
-        let to = View::Session {
-            id: id.clone(),
-            target: session_event.map(|at| Target { at: Some(at), anchor: Some(format!("{id}-e{at}")), ..Default::default() }),
-        };
-        (to, format!("from subagent {}", titled_source.unwrap_or(id)))
-    });
     let open = matches!(d.state.as_str(), "open" | "snoozed");
     let source_activity = session_status.as_deref().map(|status| match status {
         "archived" | "failed" | "cancelled" | "stopped" | "ended" => "Ended",
@@ -943,7 +719,6 @@ pub(crate) fn DecisionCard(
     };
     let has_form = !d.form.is_empty();
     let free_text = !has_form && d.options.is_empty();
-    let delegated = d.state == "answered" && d.answered_via.starts_with("delegated:");
     let deadline = d.deadline.filter(|_| open).map(|t| {
         let left = t - now_ms();
         let default = d.default_answer.clone().map(|a| format!(" (then: {a})")).unwrap_or_else(|| " (then: no)".into());
@@ -980,7 +755,6 @@ pub(crate) fn DecisionCard(
                 <span class="rounded bg-zinc-100 px-1.5 text-[11px] dark:bg-zinc-800">{d.kind.clone()}</span>
                 {(d.waiting && open).then(|| view! { <span class="rounded bg-sky-100 px-1.5 text-[11px] text-sky-800 dark:bg-sky-950 dark:text-sky-300">"waiting"</span> })}
                 <h2 class="min-w-0 flex-1 basis-full font-medium @sm/view:basis-0">{question}</h2>
-                {presentation.is_some_and(|p| p.rewritten).then(|| view! { <span class="text-xs text-muted">"Rewritten for clarity"</span> })}
                 {(d.count > 1).then(|| view! { <span class="text-xs text-muted">{format!("raised {}×", d.count)}</span> })}
                 <span class="text-xs text-muted">{ago(now_ms() - d.updated_at)}</span>
             </div>
@@ -1008,12 +782,9 @@ pub(crate) fn DecisionCard(
                 </details>
             })}
             <div class="flex flex-wrap items-center gap-2 text-xs text-muted">
-                {origin.filter(|_| subagent).map(|(to, name)| view! {
-                    <Go to class="text-sky-700 hover:underline dark:text-sky-400">{name} " " {icon(Icon::ArrowUpRight, Size::S14)}</Go>
-                })}
                 {(!in_session && session.is_none()).then(|| view! { <span>{format!("from {}", d.source)}</span> })}
-                {session.as_ref().filter(|_| !in_session && !subagent).map(|s| view! { <Go to=View::session(s.clone()) class="text-sky-700 hover:underline dark:text-sky-400">"Source session "{icon(Icon::ArrowUpRight, Size::S14)}</Go> })}
-                {session.zip(session_event).filter(|_| !subagent).map(|(id, at)| {
+                {session.as_ref().filter(|_| !in_session).map(|s| view! { <Go to=View::session(s.clone()) class="text-sky-700 hover:underline dark:text-sky-400">"Source session "{icon(Icon::ArrowUpRight, Size::S14)}</Go> })}
+                {session.zip(session_event).map(|(id, at)| {
                     let anchor = Some(format!("{id}-e{at}"));
                     view! { <Go to={View::Session { id, target: Some(Target { at: Some(at), anchor, ..Default::default() }) }}
                         class="text-sky-700 hover:underline dark:text-sky-400">"Where it was asked "{icon(Icon::ArrowUpRight, Size::S14)}</Go> }
@@ -1027,26 +798,12 @@ pub(crate) fn DecisionCard(
                 {d.sessions.iter().map(|s| view! { <Go to=View::session(s.clone()) class="text-sky-700 hover:underline dark:text-sky-400">"working session "{icon(Icon::ArrowUpRight, Size::S14)}</Go> }).collect_view()}
                 {deadline.filter(|_| !structured).map(|t| view! { <span class="text-amber-700 dark:text-amber-400">{t}</span> })}
             </div>
-            {(!facts.is_empty()).then(|| view! { <FactList ids=facts on_change=refresh /> })}
             {open.then(|| d.context["stale_reason"].as_str().map(|reason| view! { <p class="text-sm text-amber-800 dark:text-amber-300">{format!("May be stale: {reason}")}</p> })).flatten()}
             {closure.map(|reason| view! { <p class="text-sm text-muted">{format!("Closed without an answer: {reason}")}</p> })}
             {d.context["superseded_by"].as_i64().map(|replacement| view! {
                 <p class="text-xs text-muted">"Replaced by "<Go to={View::Decision { id: replacement }} class="underline">{format!("decision #{replacement}")}</Go></p>
             })}
             {answered.map(|a| view! { <p class="text-sm text-emerald-700 dark:text-emerald-400">{format!("Answered: {a}")}</p> })}
-            {delegated.then(|| view! {
-                <button class=BUTTON_QUIET disabled=move || busy.get() on:click=move |_| {
-                    busy.set(true);
-                    error.set(None);
-                    spawn_local(async move {
-                        match api::change_authority(crate::authority::Change::Reopen(id)).await {
-                            Ok(()) => { refresh.try_run(()); }
-                            Err(e) => { error.try_set(Some(e)); }
-                        };
-                        busy.try_set(false);
-                    });
-                }>"Reopen delegated decision"</button>
-            })}
             {(!has_closure && !d.note.is_empty()).then(|| view! { <p class="text-sm text-zinc-600 dark:text-zinc-400">{format!("Note: {}", d.note)}</p> })}
             {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
             {open.then(|| if d.kind == "task" {
@@ -1371,7 +1128,7 @@ fn revision_fields(before: &serde_json::Value, after: &serde_json::Value) -> Vec
             changed(format!("Option {} {label}", i + 1), &format!("/options/{i}/{field}"), long);
         }
     }
-    // Backfill records the structured presentation alongside the original
+    // Older revisions can store the structured presentation alongside the original
     // case. Show readable fields, not the entire context or bound action data.
     for (label, path, long) in [
         ("Question", "/presentation/question", false),
@@ -1748,100 +1505,6 @@ fn task_work_choices(
     }
 }
 
-/// Facts (by id) with what to do about each: confirm, retire, correct.
-#[component]
-pub fn FactList(ids: Vec<String>, #[prop(optional)] on_change: Option<Callback<()>>) -> impl IntoView {
-    let ids = StoredValue::new(ids);
-    let tick = RwSignal::new(0u32);
-    let facts = LocalResource::new(move || {
-        tick.track();
-        api::rpc_as::<Vec<c6_api::Fact>>("memex.knowledge.get", json!({"ids": ids.get_value()}))
-    });
-    let changed = move || {
-        tick.update(|t| *t += 1);
-        if let Some(c) = on_change {
-            c.run(());
-        }
-    };
-    view! {
-        <Suspense fallback=|| ()>
-            {move || facts.get().map(|r| match r {
-                Err(e) => view! { <ErrorBox message=e /> }.into_any(),
-                Ok(fs) => view! {
-                    <ul class="space-y-2">{fs.into_iter().map(|f| view! { <FactRow f on_change=Callback::new(move |()| changed()) /> }).collect_view()}</ul>
-                }.into_any(),
-            })}
-        </Suspense>
-    }
-}
-
-pub fn status_tone(status: &str) -> &'static str {
-    match status {
-        "reviewed" => "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300",
-        "verified" => "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300",
-        "observed" => "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
-        "inferred" => "bg-violet-100 text-violet-800 dark:bg-violet-950 dark:text-violet-300",
-        "disputed" => "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200",
-        _ => "bg-zinc-100 text-muted line-through dark:bg-zinc-900",
-    }
-}
-
-#[component]
-pub fn FactRow(f: c6_api::Fact, on_change: Callback<()>) -> impl IntoView {
-    let id = StoredValue::new(f.id.clone());
-    let fixing = RwSignal::new(false);
-    let text = RwSignal::new(f.claim.clone());
-    let error = RwSignal::new(None::<String>);
-    let send = move |body: serde_json::Value| {
-        spawn_local(async move {
-            let mut b = body;
-            b["id"] = json!(id.get_value());
-            match api::rpc("memex.knowledge.set", b).await {
-                Ok(_) => on_change.run(()),
-                Err(e) => error.set(Some(e)),
-            }
-        });
-    };
-    let current = f.valid_to.is_none();
-    let last = f.evidence.last().cloned().unwrap_or_default();
-    view! {
-        <li class="space-y-1 rounded-md bg-zinc-50 p-2 text-sm dark:bg-zinc-900">
-            <div class="flex flex-wrap items-center gap-2">
-                <span class=format!("rounded px-1.5 text-[11px] {}", status_tone(&f.status))>{f.status.clone()}</span>
-                <span class="text-[11px] text-muted">{f.volatility.clone()}{f.due.then_some(" · due")}</span>
-                {(!f.labels.is_empty()).then(|| view! { <span class="text-[11px] text-muted">{format!("only {}", f.labels.join(", "))}</span> })}
-            </div>
-            <p>{f.negative.then_some("NOT: ")}{f.claim.clone()}</p>
-            {(!f.conditions.is_empty()).then(|| view! { <p class="text-xs text-muted">{format!("when: {}", f.conditions)}</p> })}
-            {f.check.clone().map(|c| view! { <p class="font-mono text-[11px] text-muted">{format!("check: {}", c.command)}</p> })}
-            {(!last.is_null()).then(|| {
-                let what = [last["command"].as_str(), last["source"].as_str()].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                view! {
-                    <details class="text-xs text-muted">
-                        <summary class="cursor-pointer">{format!("evidence ({}) {}", f.evidence.len(), last["by"].as_str().unwrap_or(""))}</summary>
-                        <p class="font-mono">{what}</p>
-                        <pre class="max-h-40 overflow-auto whitespace-pre-wrap">{last["excerpt"].as_str().unwrap_or("").to_owned()}</pre>
-                    </details>
-                }
-            })}
-            {move || error.get().map(|e| view! { <p class="text-xs text-red-600">{e}</p> })}
-            {current.then(|| view! {
-                <div class="flex flex-wrap gap-2 text-xs">
-                    {(f.status != "reviewed").then(|| view! { <button class="text-emerald-700 hover:underline dark:text-emerald-400" on:click=move |_| send(json!({"status": "reviewed"}))>"Confirm"</button> })}
-                    <button class="text-sky-700 hover:underline dark:text-sky-400" on:click=move |_| fixing.update(|x| *x = !*x)>"Correct"</button>
-                    <button class="text-red-600 hover:underline" on:click=move |_| send(json!({"status": "retired"}))>"No longer true"</button>
-                </div>
-            })}
-            {move || fixing.get().then(|| view! {
-                <div class="flex gap-2">
-                    <input class=format!("{INPUT} min-w-0 flex-1 py-1 text-sm") prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev)) />
-                    <button class=BUTTON on:click=move |_| send(json!({"claim": text.get_untracked()}))>"Save"</button>
-                </div>
-            })}
-        </li>
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1956,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn backfill_revision_shows_option_and_presentation_changes_without_action_context() {
+    fn legacy_revision_shows_option_and_presentation_changes_without_action_context() {
         let before = json!({
             "options": [
                 {"label":"Allow", "does":"Record an agreement", "action":"internal-action-1"},
@@ -2207,37 +1870,13 @@ mod tests {
     }
 
     #[test]
-    fn delegation_groups_by_root_identity_without_mixing_batch_groups_or_realms() {
-        let card = |id, realm: &str, session: &str, root: Option<&str>, group: &str| Decision {
-            id,
-            realm: realm.into(),
-            context: json!({ "session": session, "root_session": root }),
-            group: group.into(),
-            ..Default::default()
-        };
-        let cards = [
-            card(1, "home", "root", None, ""),
-            card(2, "home", "grandchild", Some("root"), ""),
-            card(3, "home", "child", Some("root"), "Batch"),
-            card(4, "other", "root", None, ""),
-        ];
-        assert_eq!(descendant_root(&cards[0]), None);
-        assert_eq!(descendant_root(&cards[1]), Some("root"));
-        let groups = card_groups(cards.into_iter(), true);
-        assert_eq!(
-            groups.iter().map(|(_, ds)| ds.iter().map(|d| d.id).collect::<Vec<_>>()).collect::<Vec<_>>(),
-            [vec![1, 2], vec![3], vec![4]]
-        );
-    }
-
-    #[test]
     fn waiting_heading_requires_a_non_task_decision_in_the_session() {
         let html = |in_session: bool, kinds: &[&str]| {
             let owner = Owner::new();
             owner.with(|| {
                 untrack(|| {
                     let decisions: Vec<Decision> = kinds.iter().map(|k| Decision { kind: (*k).into(), ..Default::default() }).collect();
-                    let groups = Memo::new(move |_| vec![((None, "Suggested tasks".into()), decisions.clone())]);
+                    let groups = Memo::new(move |_| vec![("Suggested tasks".into(), decisions.clone())]);
                     waiting_heading(in_session, groups).to_html()
                 })
             })

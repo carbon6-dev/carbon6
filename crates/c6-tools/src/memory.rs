@@ -95,6 +95,7 @@ impl Tool for Remember {
                 "name":{"type":"string","maxLength":60,"description":"Required on create"},
                 "description":{"type":"string","maxLength":150,"description":"Required on create: when to retrieve it"},
                 "type":{"type":"string","enum":["reference","user","project","feedback"]},
+                "rule":{"type":"boolean","description":"Must-follow feedback with Why: and Apply: lines; pending user confirmation unless delegated"},
                 "version":{"type":"integer","description":"Required with replaces"},
                 "allow_status_like":{"type":"boolean","description":"Explicit exception for durable facts containing revisions or versions"},
                 "distinct_reason":{"type":"string","description":"Why a possible duplicate is a separate fact"},

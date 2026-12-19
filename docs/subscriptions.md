@@ -16,7 +16,7 @@ Continue independent work before waiting. Then call, for example:
 {"task":"bg1","until":"finished","timeout":900}
 ```
 
-`wait_for` accepts exactly one of `task` or `capability_run`, an `until` of
+`wait_for` accepts a `task` ID, an `until` of
 `finished`, `failure`, `progress`, or `phase:<name>`, and a timeout in **seconds** (1–86400).
 For a subagent, `progress` opts in to its next substantive progress update;
 use its observed background-task ID. Earlier progress does not satisfy a new
@@ -48,7 +48,7 @@ A user message, decision answer sent as a message, session message, or
 delegation (`SendMessage`, local or remote) also clears the wait. The agent
 receives the message and a result explaining what woke the wait; the observed
 task continues. This applies to a wait on a running or queued background
-command as well as to a capability run. The message supplies the wake, so the
+command. The message supplies the wake, so the
 wait result does not trigger an extra turn. Task progress and stop-hook
 notifications are not messages for this purpose. To keep waiting after reading
 the message, register a fresh wait.
@@ -96,26 +96,6 @@ observation and timers do not call a model. Settings refresh on running sessions
 and are inherited by local subagents. Keep-warm continues to classify an active
 subscription as a background wait even if its condition outlives the process.
 
-## Capability observers
-
-The generic adapter is `Background::observe_capability`. A capability runner
-supplies its run ID, description, structured lifecycle, optional phase, exit
-code and summary **on state changes**. The adapter namespaces IDs separately
-from shell tasks and uses the same one-shot registry, notices and keep-warm
-liveness. `wait_for {"capability_run":"run-a", ...}` uses the unprefixed run ID.
-No project-specific status command, service, endpoint or capability name is
-built in. The project capability executor wires queued tool responses and the
-head's durable child start/end transitions into this adapter. Structured
-statuses (including `running`, `succeeded` and `product-failed`) are phases;
-terminal results are validated against the accepted capability result schema.
-The head forwards changes to the current parent owner, without polling or a
-model call. These live observations are advisory; after recovery an unrestored
-wait reports observer unavailable. The adapter is not a remote status scraper.
-Mirrored capability lifecycle events are non-waking: the capability's existing
-child-report path remains responsible for ordinary completion, while an
-explicit subscription owns its one-shot condition notice. Registering a
-queued run does not start an unsolicited model turn.
-
 ## Polling feedback and editable prompts
 
 `session.background_wait` provides the subscription guidance and tool
@@ -157,7 +137,7 @@ An already queued or consumed result is never replaced by this recovery note.
 ## Verification
 
 Deterministic tests cover phase text, split patterns, silence episodes, continued
-output, already-finished targets, structured capability phases, exactly-once
+output, already-finished targets, exactly-once
 condition/timeout resolution, idempotent and replacing waits, message wakes,
 loop and repeated-status feedback, native hook composition/reset, notice batching
 and recovery. Mock-model tests check that

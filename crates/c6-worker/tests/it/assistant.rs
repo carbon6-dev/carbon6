@@ -400,7 +400,6 @@ async fn head_records_old_worker_origins_without_rewriting_legacy_and_limits_rew
         subagent_model: String::new(),
         subagent_connection_id: String::new(),
         subagent_effort: String::new(),
-        topology_models: "{}".into(),
         tools: "[]".into(),
         realm: "admin".into(),
         agent: String::new(),
@@ -1378,8 +1377,8 @@ async fn assistant_in_root_puts_things_in_a_realm_only_as_you_approve() {
     head.shutdown().await.unwrap();
 }
 
-/// Approvals are yours: the assistant never allows or denies a tool call, a
-/// workflow step or an approve decision, in any realm, and says to answer it
+/// Approvals are yours: the assistant never allows or denies a tool call
+/// or an approve decision, in any realm, and says to answer it
 /// in its card (docs/assistant.md §Realms).
 #[tokio::test]
 async fn assistant_never_answers_an_approval_for_you() {

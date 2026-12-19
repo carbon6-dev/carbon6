@@ -35,27 +35,8 @@ Each level does the one above it the same way: a to-do starts a session for its 
 | status | active, paused, done or dropped. You set it |
 | realm, labels | as for work |
 | opened, last moved, closed | times |
-| **project contract** | optional accepted operating instructions, versioned with per-item provenance; the project page has its editor and history |
 
-### Project contract
-
-An optional contract carries the user's build policy, declared capabilities, integration rules, architecture rules and decision ledger. All values live in the head's store, not in application defaults or repository fixtures. Every new or changed item records who accepted it and when, with the suggesting agent recorded separately when applicable. Existing projects need no contract.
-
-The project page's **Project contract** section edits structured JSON and displays accepted revisions. Save uses optimistic concurrency (`expected_version`, initially zero); a stale editor must reload rather than overwrite another accepted change. Item provenance is assigned by the head; client-supplied provenance cannot impersonate an acceptance. Environment entries should reference credentials rather than contain secrets.
-
-Catalog operations: `projects.contract.get` reads the current revision or null; `projects.contract.history` reads the ledger; `projects.contract.set` is user-only; `projects.contract.propose` makes a decision card. Accepting the card applies its version-checked change. Agents cannot write the contract directly or accept their own proposal through the agent catalog. Contract writes and card acceptance reject token-origin requests, including root tokens.
-
-Capabilities use the project's own names and describe input and result-detail object schemas, a template or worker/folder placement, and optional literal `trigger_phrases` / `command_patterns`. The `capability` tool (`Capability` in the external-agent bridge) lists procedures, starts a linked subagent, and reads its run's structured status: queued, running, infrastructure-failed, product-failed, skipped, unknown or succeeded. A terminal reply is a JSON object with a terminal `status`; result fields can appear in `details`, at the top level, or both. All result fields, including any extras, move into `details`, with nested values taking precedence on duplicate keys. The merged object must satisfy the result schema. An invalid result is reported as `unknown`, with the original reply in `details.reply` in the status result and in the completion observation. The built-in guardian matches literal triggers without a model call and can propose clarifications after actual covered failures. It never blocks, rewrites, or defers a call; it does not schedule builds or enforce a stage gate.
-
-The runner's first message includes the capability name, declared location, contract version, input values, result schema and statuses, and the verbatim procedure from the description. The runner performs the procedure directly in the declared location and cannot restart its own template through the template or Task tools.
-
-The caller's worker captures the working folder, normalized Git `origin` (for example, `github.com/example-org/product`), current branch and full HEAD SHA at invocation. The head adds the session ID and title, worker, session repository label, and project ID and name. The context is saved with the run, returned alongside its status and result, and included in the child's first message through the editable `project.capability_caller_context` prompt. `repository` prefers the captured origin and falls back to the session's repository label. Unavailable Git facts are left unknown. The context identifies the repository, not the runner's own checkout. Explicit `branch`, `sha`, or `pr` inputs take precedence over the context's branch and SHA. A mismatch is not a reason to refuse the run.
-
-Every capability accepts two optional fields in `input` without declaring them: `notes` (up to 2,000 characters, delivered separately as caller notes) and `rerun` (boolean, consumed by carbon6). Other inputs still follow the declared schema. A matching call by the same session reuses the existing run instead of launching a duplicate: input object key order doesn't matter, but notes, repository, branch and caller SHA do. Reuse returns the same `run_id`, `reused: true` and `age_ms`; if the run is active, use `wait_for` on that ID, otherwise the stored result is returned immediately. The realm setting `capability_dedupe_seconds` defaults to 600; set it with `PUT /api/v1/settings/capability-dedupe-seconds` (a JSON integer, 0 disables reuse). An intentional fresh attempt can pass `rerun: true`; leave it unset when acting on a trigger reminder.
-
-The contract is rendered through editable prompts for project sessions and descendants, including per-session watchers. A capability run and its descendants exclude the capability being run from their available procedures and reminders, so its own commands do not send them back to the same capability. The head refuses an explicit invocation of that same capability before starting a session. Other capabilities remain available unless already being run in that lineage. Runner instructions bound direct attempts to two and prohibit delegating a retry of the capability; the caller receives only one automatic child report per run, including inconclusive or infrastructure-failed outcomes and replayed ends. Explicit follow-up message calls still receive their own replies. Session-spec refresh updates idle sessions before the next turn and gives active turns the new policy at their next safe boundary.
-
-Tool reminders check only command text or a fetch URL. Matching calls run unchanged under normal tool and permission policies. Success is silent. After a nonzero command exit or a fetch error, the built-in agent appends the editable reminder to the result, at most once per capability per turn. This applies to `Bash` / `bash` (`command`), `shell` (`command` argv), and `WebFetch` / `web_fetch` (`url`). In Claude Code, `PostToolUseFailure` adds context alongside the error for `Bash`, `WebFetch`, and `mcp__carbon6__WebFetch`. It never returns a permission verdict. These tool reminders do not inspect messages, task proposals, edits, writes, other MCP tools, or tool metadata. The separate native `UserPromptSubmit` hook adds nonblocking context when the submitted message matches a trigger phrase. A capability's reminders are suppressed in its runner and in sessions started from its declared template, including `Task` template sessions: for example, `check CI` at `infra-tools` does not remind sessions labeled `template:infra-tools` to call it. Other capabilities' reminders still apply there. These hooks do not use native transcript formats or CLI internals. No contract means no added prompt section, capability tool or capability hook. See docs/factory.md §2.1 for the implementation boundary, including remaining memory-note matching work.
+Use skills for repeatable procedures such as validation and release checks. Keep project facts and preferences in scoped [memory](memory.md). Neither grants permission to run a command.
 
 **Projects are flat.** A project doesn't contain projects, and work items don't depend on each other.
 
@@ -106,15 +87,6 @@ The note answers "where does this stand?": the current phase and its progress, w
 - A project without phases skips all of this. Its "looks done" comes from its purpose: the agent offers it when the work is closed and the evidence matches what success means.
 
 ## 8. Context for sessions
-
-The accepted project contract may also hold a `default_topology` id for new
-development sessions (docs/topologies.md). The project page shows this choice
-next to the contract. Changes use the contract's expected-version flow and
-preserve its other fields; only the user accepts them. New-session forms
-preselect the default but also offer any topology or a plain session. The
-session keeps its chosen topology and assigned role. Changing the project
-default affects only new sessions. Editing the chosen topology reaches its
-running lead and Tasks at their next quiet settings refresh.
 
 The most useful thing a project gives is **context**. A session started in a work item that is in a project gets, in its first message, the project's purpose, the current phase, the "where we are" note and a list of its docs and decks with their roles. It reads the ones it needs with the `doc` tool (docs/docs.md §9), instead of being told the background again by you. The text is the editable prompt `project.context`, and a realm can turn it off.
 

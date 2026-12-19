@@ -323,11 +323,6 @@ mod tests {
         );
         assert!(archived(st, &ours).await && archived(st, &theirs).await && archived(st, &stale).await);
         assert!(!archived(st, &later).await, "approval never expands to newer documents");
-        let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_writers").fetch_one(&st.store.pool).await.unwrap();
-        assert_eq!(grants, 0, "one-shot approval grants no future change permission");
-        let pool = super::super::pool(st, "home").await.unwrap();
-        let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM doc_writers").fetch_one(&pool).await.unwrap();
-        assert_eq!(grants, 0);
         let reports: Vec<String> = sqlx::query_scalar("SELECT text FROM commands WHERE session_id = 'cleanup' AND text IS NOT NULL")
             .fetch_all(&st.store.pool)
             .await
@@ -367,7 +362,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!work.id.is_empty());
-        assert!(super::super::session::may_write(st, "home", &id, "cleanup").await.unwrap().is_ok());
+        assert!(!crate::agent_ops::may_edit_doc(st, "home", "cleanup", &id).await.unwrap());
         let project_doc = doc(st, "Project doc by you", "you").await;
         let project = crate::projects::create(
             st,
@@ -392,7 +387,7 @@ mod tests {
             .execute(&st.store.pool)
             .await
             .unwrap();
-        assert!(super::super::session::may_write(st, "home", &project_doc, "cleanup").await.unwrap().is_ok());
+        assert!(!crate::agent_ops::may_edit_doc(st, "home", "cleanup", &project_doc).await.unwrap());
         let project_asked = for_session(st, "cleanup", &json!({"action": "archive", "id": project_doc})).await.unwrap();
         assert!(project_asked.get("asked").is_some(), "project doc still asks: {project_asked}");
         answer(st, &project_asked, "Deny").await;
@@ -401,16 +396,46 @@ mod tests {
         assert!(asked.get("asked").is_some(), "work doc still asks: {asked}");
         assert!(!archived(st, &id).await);
         answer(st, &asked, "Allow").await;
-        assert!(!archived(st, &id).await, "existing patch model grants, then agent retries");
-        let done = for_session(st, "child", &json!({"action": "archive", "id": id})).await.unwrap();
-        assert!(done.get("asked").is_none(), "explicit consent covers family: {done}");
         assert!(archived(st, &id).await);
-        let done = for_session(st, "cleanup", &json!({"action": "unarchive", "id": id})).await.unwrap();
-        assert!(done.get("asked").is_none());
+        let again = for_session(st, "child", &json!({"action": "unarchive", "id": id})).await.unwrap();
+        assert!(again.get("asked").is_some());
+        answer(st, &again, "Allow").await;
         assert!(!archived(st, &id).await);
-        // Persistent consent for single-document patches must not become
-        // permission for a later cleanup call.
         assert!(batch(st, std::slice::from_ref(&id)).await.get("asked").is_some());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn trusted_child_changes_and_deletes_user_docs_but_trigger_asks_each_time() {
+        use crate::agent_ops::call_for;
+        let (_dir, head) = head().await;
+        let st = &head.state;
+        sqlx::query("UPDATE sessions SET trusted=1 WHERE id='cleanup'").execute(&st.store.pool).await.unwrap();
+        sqlx::query("UPDATE sessions SET labels='[\"trigger:cleanup\"]' WHERE id='unrelated'").execute(&st.store.pool).await.unwrap();
+        let id = doc(st, "Original", "you").await;
+        let rename = json!({"id":id,"body":{"title":"Changed"}});
+        for session in ["child", "unrelated"] {
+            for op in ["connections.create", "settings.prompts.put", "realms.create", "apps.install", "google.connect", "decisions.answer"]
+            {
+                let error = call_for(st, session, op, json!({})).await.unwrap_err();
+                assert!(error.to_string().contains("user's alone"), "{session}: {op}: {error}");
+            }
+        }
+        call_for(st, "child", "docs.rename", rename).await.unwrap();
+        assert_eq!(super::super::get(st, "home", &id).await.unwrap().summary.title, "Changed");
+        call_for(st, "child", "docs.delete", json!({"id":id})).await.unwrap();
+        assert!(super::super::get(st, "home", &id).await.is_err());
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM decisions WHERE ref LIKE 'agentop:%'").fetch_one(&st.store.pool).await.unwrap();
+        assert_eq!(n, 0);
+        let id = doc(st, "Trigger target", "you").await;
+        let args = json!({"id":id,"body":{"title":"Approved"}});
+        let asked = call_for(st, "unrelated", "docs.rename", args.clone()).await.unwrap();
+        answer(st, &asked, "Allow").await;
+        assert_eq!(super::super::get(st, "home", &id).await.unwrap().summary.title, "Approved");
+        let next = call_for(st, "unrelated", "docs.rename", args).await.unwrap();
+        assert!(next["asked"].is_number() && next["asked"] != asked["asked"]);
+        assert!(call_for(st, "unrelated", "docs.delete", json!({"id":id})).await.unwrap()["asked"].is_number());
         head.shutdown().await.unwrap();
     }
 
@@ -581,10 +606,8 @@ mod tests {
             let e = super::super::session::for_session(st, "cleanup", &p).await.unwrap_err();
             assert!(e.to_string().contains("Unarchive it first"), "{e:#}");
         }
-        let cards: i64 = sqlx::query_scalar("SELECT count(*) FROM decisions WHERE ref LIKE 'agentop:%' OR ref LIKE 'docwrite:%'")
-            .fetch_one(&st.store.pool)
-            .await
-            .unwrap();
+        let cards: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM decisions WHERE ref LIKE 'agentop:%'").fetch_one(&st.store.pool).await.unwrap();
         assert_eq!(cards, 0, "state refusal never opens permission cards");
         let unarchive = for_session(st, "cleanup", &json!({"action": "unarchive", "id": id})).await.unwrap();
         assert!(unarchive.get("asked").is_some(), "pure archive state patch still asks: {unarchive}");

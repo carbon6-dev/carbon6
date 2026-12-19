@@ -51,54 +51,77 @@ pub(super) struct Context {
     pub(super) realm: String,
     instance: String,
     labels: Vec<String>,
+    lineage: BTreeSet<String>,
     project: Option<String>,
-    topology: Option<String>,
     terms: BTreeSet<String>,
     management: bool,
 }
 
 impl Context {
-    fn new(row: &SessionRow, project: Option<&str>, topology: Option<&str>) -> Self {
+    pub(super) async fn new(st: &HeadState, row: &SessionRow, project: Option<&str>) -> anyhow::Result<Self> {
+        // Session and work rules follow real ancestry, not user-assigned labels.
+        // A newly starting child may not have its own database row yet.
+        let lineage = sqlx::query_scalar::<_, String>(
+            "WITH RECURSIVE ancestors(id,parent_id) AS (
+                SELECT ?1,?2 UNION SELECT s.id,s.parent_id FROM sessions s JOIN ancestors a ON s.id=a.parent_id WHERE s.realm=?3
+             ) SELECT 'session:'||id FROM ancestors UNION
+             SELECT 'work:'||r.id FROM records r,json_each(r.fields,'$.attached') a
+             WHERE r.realm=?3 AND r.collection='work' AND json_extract(a.value,'$.ref') IN (SELECT 'session:'||id FROM ancestors)",
+        )
+        .bind(&row.id)
+        .bind(&row.parent_id)
+        .bind(&row.realm)
+        .fetch_all(&st.store.pool)
+        .await?
+        .into_iter()
+        .collect();
         let labels = row.all_labels();
         let terms = words(&format!("{} {} {}", labels.join(" "), row.title, row.agent));
-        Self {
+        Ok(Self {
             realm: row.realm.clone(),
+            lineage,
             instance: row.instance.clone(),
             labels,
             project: project.map(str::to_owned),
-            topology: topology.map(str::to_owned),
             terms,
             management: false,
-        }
+        })
     }
     pub(super) fn allowed(&self, scope: &str) -> bool {
         if self.management || scope.is_empty() {
             return true;
         }
         match scope.trim().split_once(':') {
+            Some(("session" | "work", _)) => self.lineage.contains(scope.trim()),
             Some(("project", id)) => !id.is_empty() && self.project.as_deref() == Some(id),
-            Some(("topology", id)) => !id.is_empty() && self.topology.as_deref() == Some(id),
             _ => api::labels::label_matches(scope, &self.labels),
         }
+    }
+    pub(super) fn allows_note(&self, m: &api::Memory) -> bool {
+        self.allowed(&m.scope)
+            && (self.management || m.details.fact.as_ref().is_none_or(|f| f.labels.iter().all(|label| self.allowed(label))))
     }
     fn rank(&self, m: &api::Memory) -> Rank {
         (m.details.pinned != Some(true), m.scope.is_empty(), Reverse(score(m, &self.terms, false)), Reverse(m.updated_at), m.id.clone())
     }
     async fn scan(&self, st: &HeadState, mut visit: impl FnMut(api::Memory)) -> anyhow::Result<()> {
         let mut shipped = package(st, &self.realm, &self.instance).await?;
+        let commons = !self.management && crate::grants::reads_commons(st, &self.realm).await;
         let mut tx = st.store.pool.begin().await?;
         let mut last = String::new();
         loop {
-            let page = sqlx::query("SELECT * FROM records WHERE collection=? AND realm=? AND id>? ORDER BY id LIMIT 128")
+            let page = sqlx::query("SELECT * FROM records WHERE collection=? AND (realm=? OR (? AND realm=? AND json_type(fields,'$.fact')='object')) AND id>? ORDER BY id LIMIT 128")
                 .bind(MEMORY)
                 .bind(&self.realm)
+                .bind(commons)
+                .bind(crate::realms::COMMONS)
                 .bind(&last)
                 .fetch_all(&mut *tx)
                 .await?;
             for r in &page {
                 let m = row(r);
                 last.clone_from(&m.id);
-                if active(&m) && self.allowed(&m.scope) {
+                if active(&m) && self.allows_note(&m) {
                     shipped.retain(|s| s.text != m.text);
                     visit(m);
                 }
@@ -119,11 +142,18 @@ impl Context {
 
 #[derive(Default)]
 struct Index {
+    rules: String,
+    rule_count: usize,
     eligible: usize,
     best: BinaryHeap<(Rank, String, String)>,
 }
 impl Index {
     fn add(&mut self, ctx: &Context, m: api::Memory, s: &Settings) {
+        if m.details.rule {
+            self.rule_count += 1;
+            self.rules.push_str(&format!("[{}] {}\n{}\n\n", m.id, m.details.name, m.text));
+            return;
+        }
         self.eligible += 1;
         let key = ctx.rank(&m);
         if self.best.len() >= s.max_candidates {
@@ -164,17 +194,26 @@ impl Index {
                 pinned.push_str(&body);
             }
         }
-        json!({"index":index,"pinned":pinned,"more":more,"eligible":self.eligible})
+        json!({"rules":self.rules,"index":index,"pinned":pinned,"more":more,"eligible":self.eligible+self.rule_count})
     }
 }
 
-pub(crate) async fn index(st: &HeadState, row: &SessionRow, project: Option<&str>, topology: Option<&str>) -> String {
-    let ctx = Context::new(row, project, topology);
+pub(crate) async fn index(st: &HeadState, row: &SessionRow, project: Option<&str>) -> String {
+    let Ok(ctx) = Context::new(st, row, project).await else { return String::new() };
     if let Some(live) = row.worker_id.parse().ok().and_then(|worker| st.registry.get(worker))
         && !live.capabilities.iter().any(|c| c == "memory_index_v1")
     {
         let mut legacy = Vec::new();
-        if ctx.scan(st, |m| legacy.push(json!({"id":m.id,"scope":m.scope,"text":m.text,"updated_at":m.updated_at}))).await.is_ok() {
+        let heading = crate::prompts::get(st, "session.memory.rules", &ctx.realm).await;
+        if ctx
+            .scan(st, |m| {
+                let text = if m.details.rule { format!("{heading}\n{}", m.text) } else { m.text };
+                legacy.push(json!({"id":m.id,"scope":m.scope,"text":text,"updated_at":m.updated_at,"rule":m.details.rule}));
+            })
+            .await
+            .is_ok()
+        {
+            legacy.sort_by_key(|m| m["rule"] != true);
             return Value::Array(legacy).to_string();
         }
     }
@@ -186,28 +225,19 @@ pub(crate) async fn index(st: &HeadState, row: &SessionRow, project: Option<&str
     }
     .await
     .unwrap_or_else(|_| json!({"unavailable":true}));
+    if let Some(rules) = value["rules"].as_str().filter(|s| !s.is_empty()) {
+        let heading = crate::prompts::get(st, "session.memory.rules", &ctx.realm).await;
+        value["rules"] = json!(format!("{heading}\n{rules}"));
+    }
     value["template"] = json!(crate::prompts::get(st, "session.memory", &ctx.realm).await);
     value.to_string()
 }
 
 fn summary(m: &api::Memory) -> Value {
-    json!({"id":m.id,"version":m.details.version,"name":m.details.name,"description":m.details.description,"type":m.details.kind,"scope":m.scope,"pinned":m.details.pinned,"stale":m.details.stale})
+    json!({"id":m.id,"version":m.details.version,"name":m.details.name,"description":m.details.description,"type":m.details.kind,"scope":m.scope,"rule":m.details.rule,"pinned":m.details.pinned,"stale":m.details.stale})
 }
 
 async fn retrieve(st: &HeadState, ctx: Context, op: &str, p: &Value) -> anyhow::Result<Value> {
-    // TODO(principles): also permit the pointer in session reads once the
-    // principle store can check the session's visibility. Never follow it here.
-    if op == "read"
-        && ctx.management
-        && let Some(id) = p["id"].as_str()
-    {
-        let mut conn = st.store.pool.acquire().await?;
-        if let Some(m) = get(&mut conn, id, &ctx.realm).await?
-            && let Some(pointer) = m.details.principle_id
-        {
-            return Ok(json!({"id":m.id,"version":m.details.version,"principle_id":pointer}));
-        }
-    }
     let mut notes = Vec::new();
     ctx.scan(st, |m| notes.push(m)).await?;
     let visible: BTreeSet<_> = notes.iter().map(|m| m.id.clone()).collect();
@@ -264,9 +294,8 @@ pub(crate) async fn query(st: &HeadState, realm: String, op: &str, p: &Value) ->
 }
 
 pub(crate) async fn session_call(st: &HeadState, row: &SessionRow, op: &str, p: &Value) -> anyhow::Result<Value> {
-    let (project, _) = crate::sessions::session_project(st, row, None).await?;
-    let topology = crate::sessions::memory_topology(st, row).await?;
-    let ctx = Context::new(row, project.as_deref(), topology.as_deref());
+    let project = crate::sessions::session_project(st, row, None).await?;
+    let ctx = Context::new(st, row, project.as_deref()).await?;
     match op {
         "list" | "read" | "search" => retrieve(st, ctx, op, p).await,
         "remember" | "forget" if !row.incognito => super::write(st, row, &ctx, op, p).await,
@@ -277,6 +306,22 @@ pub(crate) async fn session_call(st: &HeadState, row: &SessionRow, op: &str, p: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_bypass_all_three_index_limits() {
+        let mut idx = Index::default();
+        let settings = Settings { max_candidates: 1, pinned_bytes: 0, index_bytes: 1, ..Default::default() };
+        for name in ["first", "second"] {
+            let mut note = api::Memory { text: "Read it.\nWhy: Important.\nApply: Always.".into(), ..Default::default() };
+            note.details.rule = true;
+            note.details.name = name.into();
+            idx.add(&Context::default(), note, &settings);
+        }
+        let result = idx.finish(&settings);
+        assert_eq!(result["rules"].as_str().unwrap().matches("Apply: Always.").count(), 2);
+        assert_eq!(result["more"], 0);
+        assert_eq!(result["eligible"], 2);
+    }
 
     #[tokio::test]
     async fn index_caps_do_not_hide_eligible_notes_from_paginated_retrieval() {
@@ -298,7 +343,7 @@ mod tests {
             .await
             .unwrap();
         crate::prompts::set(st, "session.memory", "Custom memory {{index}} {{tools}}").await.unwrap();
-        let index: Value = serde_json::from_str(&index(st, &session, None, None).await).unwrap();
+        let index: Value = serde_json::from_str(&index(st, &session, None).await).unwrap();
         assert_eq!(index["eligible"], 31);
         assert_eq!(index["more"], 29);
         assert_eq!(index["template"], "Custom memory {{index}} {{tools}}");

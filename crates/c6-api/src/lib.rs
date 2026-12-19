@@ -5,17 +5,13 @@ pub mod citations;
 pub mod docs;
 pub mod docs_archive;
 pub mod labels;
-pub mod lines;
 pub mod machines;
 pub mod marks;
 pub mod obligations;
-pub mod principles;
-pub mod project_contract;
 pub mod projects;
 pub mod prompts;
 pub mod slides;
 pub mod starts;
-pub mod topology;
 pub mod watchers;
 pub mod work;
 use serde::{Deserialize, Serialize};
@@ -711,9 +707,8 @@ pub struct Session {
     /// side chats), in the live list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<work::WorkTag>,
-    /// Head-computed list grouping: work, project, topology, role, template,
-    /// connection, model and realm, when known. The topology value is its ID,
-    /// followed by U+001E and the role name when a role is known.
+    /// Head-computed list grouping: work, project, template, connection,
+    /// model and realm, when known.
     /// Omitted outside the live list.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub grouping: std::collections::BTreeMap<String, SessionGroup>,
@@ -725,9 +720,6 @@ pub struct Session {
     pub subagent_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subagent_effort: String,
-    /// Session-local defaults for Tasks in each topology role.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub topology_models: topology::RoleModels,
     /// Your follow-ups for it not sent yet (docs/capture.md §4).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub followups: u32,
@@ -802,7 +794,7 @@ pub struct GoalPatch {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionIdle {
-    /// Effective setting, including any topology default or session override.
+    /// Effective setting for this session.
     pub enabled: bool,
     pub state: String,
     pub why: String,
@@ -1000,9 +992,6 @@ mod session_tests {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SetSubagentModel {
-    /// Omitted: the session default. Otherwise, update only this Task role.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
     /// A connection id; empty: the session's.
     #[serde(default)]
     pub connection_id: String,
@@ -1012,7 +1001,7 @@ pub struct SetSubagentModel {
     pub effort: String,
 }
 
-/// Overrides for a subagent target. An empty choice removes a role override.
+/// Overrides for a subagent target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
@@ -1049,27 +1038,6 @@ pub struct SubagentConnection {
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_model: String,
-}
-
-/// Head-to-worker Task catalog. The plain list is the legacy wire format.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SubagentCatalog {
-    WithRoleModels { connections: Vec<SubagentConnection>, role_models: topology::RoleModels },
-    Connections(Vec<SubagentConnection>),
-}
-
-impl SubagentCatalog {
-    pub fn new(connections: Vec<SubagentConnection>, role_models: topology::RoleModels) -> Self {
-        if role_models.is_empty() { Self::Connections(connections) } else { Self::WithRoleModels { connections, role_models } }
-    }
-
-    pub fn into_parts(self) -> (Vec<SubagentConnection>, topology::RoleModels) {
-        match self {
-            Self::WithRoleModels { connections, role_models } => (connections, role_models),
-            Self::Connections(connections) => (connections, topology::RoleModels::new()),
-        }
-    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -1896,7 +1864,7 @@ pub struct AppGrant {
 }
 
 /// An app's contents. Besides these, any settings list by its key (views,
-/// skills, agents, commands, hooks, mcp_servers, templates, workflows,
+/// skills, agents, commands, hooks, mcp_servers, templates,
 /// policies, routes, prices, budgets), as its entries.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -2334,9 +2302,6 @@ pub struct CreateSession {
     pub subagent_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_effort: Option<String>,
-    /// Session-local defaults for Tasks in non-lead topology roles.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub topology_models: topology::RoleModels,
     pub title: Option<String>,
     /// First message, sent right after creation.
     pub prompt: Option<String>,
@@ -2381,10 +2346,6 @@ pub struct CreateSession {
     /// Or several of its to-dos, started together (docs/batch-starts.md).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<String>,
-    /// Explicit topology ID. Omitted: the project's default, if one is set.
-    /// An empty string explicitly starts a plain session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topology: Option<String>,
 }
 
 #[cfg(test)]
@@ -2403,7 +2364,6 @@ mod create_session_tests {
         assert!(!request.worktree);
         assert!(!request.incognito);
         assert!(request.ssh.is_none());
-        assert!(request.topology.is_none());
     }
 
     #[test]
@@ -2484,8 +2444,6 @@ pub struct KeepWarmSettings {
     pub enabled: bool,
     /// Compact at an idle user boundary before cache expiry. Unmeasured; opt-in.
     pub idle_compact_enabled: bool,
-    /// Compare incoming user messages with recent context using configured models.
-    pub task_shift_enabled: bool,
     /// Minimum context size before keeping a cache warm is worthwhile.
     pub threshold_tokens: u64,
     /// Maximum lead time before expiry; the scheduler also caps this at 20% of the lifetime.
@@ -2501,7 +2459,6 @@ impl Default for KeepWarmSettings {
         Self {
             enabled: true,
             idle_compact_enabled: false,
-            task_shift_enabled: false,
             threshold_tokens: 50_000,
             margin_seconds: 300,
             cap_seconds: 43_200,
@@ -2860,7 +2817,6 @@ mod notice_settings_tests {
         let defaults = KeepWarmSettings::default();
         assert!(defaults.enabled);
         assert!(!defaults.idle_compact_enabled, "idle compaction is unmeasured and must remain opt-in");
-        assert!(!defaults.task_shift_enabled, "task-shift classification is opt-in");
         assert_eq!((defaults.threshold_tokens, defaults.margin_seconds, defaults.cap_seconds), (50_000, 300, 43_200));
         assert_eq!(serde_json::from_str::<SubagentLimits>("{}").unwrap().keep_warm, defaults);
         let settings: SubagentLimits = serde_json::from_str(r#"{"keep_warm":{"enabled":false,"disabled_connections":["local"]}}"#).unwrap();
@@ -3143,12 +3099,6 @@ pub struct SessionDetail {
     pub worker_name: String,
     pub worker_online: bool,
     pub queued: Vec<QueuedInput>,
-    /// This session has a topology, even if it only has a lead role.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub has_topology: bool,
-    /// Non-lead Task roles, including those without a saved model override.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub topology_roles: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3659,7 +3609,7 @@ pub struct Fact {
 }
 
 /// A decision: any time carbon6 needs you (docs/os.md §4.2) — an agent's
-/// question, an approval of a tool call or a workflow step, something to
+/// question, an approval of a tool call, something to
 /// confirm or provide, a dispute to settle.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -3679,7 +3629,7 @@ pub struct Decision {
     /// What it is about: facts, things, sessions, links (JSON).
     #[serde(default)]
     pub context: serde_json::Value,
-    /// Who asked: session:<id>, memex, workflow:<run>, you.
+    /// Who asked: session:<id>, memex, you.
     pub source: String,
     /// high, normal or low.
     pub priority: String,
@@ -3712,7 +3662,7 @@ pub struct Decision {
     pub answered_via: String,
     #[serde(default)]
     pub answered_at: Option<UnixMs>,
-    /// Something waits on the answer (an agent, a tool call, a workflow).
+    /// Something waits on the answer (an agent or a tool call).
     #[serde(default)]
     pub waiting: bool,
     /// Sessions started to settle it.
@@ -3784,8 +3734,6 @@ pub struct DecisionPresentation {
     pub default_if_unanswered: String,
     /// Supporting evidence and technical specifics (Markdown).
     pub details: String,
-    /// The tool moved some original front-of-card wording to details.
-    pub rewritten: bool,
     /// Earlier decision IDs that this card replaces.
     pub supersedes: Vec<i64>,
 }
@@ -4369,6 +4317,27 @@ pub struct SkillDef {
     pub applies_to: Vec<String>,
 }
 
+/// Compare-and-set of one realm-local skill. A version of zero creates a new skill.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SkillProposal {
+    pub skill: SkillDef,
+    pub reason: String,
+    pub expected_version: i64,
+    #[serde(default)]
+    pub previous: Option<SkillDef>,
+    #[serde(default)]
+    pub remove: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SkillRestore {
+    pub version: i64,
+    pub expected_version: i64,
+    pub reason: String,
+}
+
 /// A secret: an environment variable for sessions' commands. Its value is
 /// write-only (`PUT /api/v1/settings/secrets/{name}`); lists never show it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4571,7 +4540,7 @@ pub struct TemplateRun {
 pub struct Automation {
     pub id: String,
     pub name: String,
-    /// The start action's template or workflow.
+    /// The start action's template.
     #[serde(default)]
     pub template: String,
     /// The event: "schedule", "webhook", "memex", "record", "decision" or
@@ -4590,7 +4559,7 @@ pub struct Automation {
     /// "won", "$.open_decisions.count": {"$gt": 0}}; all must hold.
     #[serde(default)]
     pub filter: serde_json::Value,
-    /// "start" (the template or workflow), "write" (a record), "ask" (a
+    /// "start" (the template), "write" (a record), "ask" (a
     /// decision) or "notify".
     #[serde(default = "start_action")]
     pub action: String,
@@ -4633,114 +4602,6 @@ pub struct Automation {
     /// "failed" or "stopped".
     #[serde(default)]
     pub recent: Vec<String>,
-}
-
-/// A workflow (`/api/v1/settings/workflows`): steps that run templates,
-/// wait for your approval or notify you, in order, each one able to use
-/// earlier steps' results and to run only when they say so.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct Workflow {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    pub steps: Vec<WorkflowStep>,
-    #[serde(default = "enabled_default")]
-    pub enabled: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct WorkflowStep {
-    /// How later steps refer to it ({{steps.<id>.output}}); default: step1,
-    /// step2, ….
-    #[serde(default)]
-    pub id: String,
-    /// "run" (a template), "approve" (wait for your yes) or "notify".
-    pub kind: String,
-    /// run: the template.
-    #[serde(default)]
-    pub template: String,
-    /// run: the template's {{input}}. With {{input}} (the workflow's) and
-    /// {{steps.<id>.output}}.
-    #[serde(default)]
-    pub input: String,
-    /// approve, notify: what to tell you (same placeholders).
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub message: String,
-    /// Run this step only if this holds; otherwise skip it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub when: Option<StepCondition>,
-    /// run: go on even if its sessions fail.
-    #[serde(default)]
-    pub continue_on_failure: bool,
-}
-
-/// A condition on an earlier step's output. For `changed`, the output's
-/// last line starting with `RESULT:` is compared (else all of it), so ask
-/// for one.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct StepCondition {
-    pub step: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contains: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_contains: Option<String>,
-    /// Different from that step's in the workflow's last finished run.
-    #[serde(default)]
-    pub changed: bool,
-}
-
-/// A run of a workflow (`GET /api/v1/workflows/runs`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct WorkflowRun {
-    pub id: String,
-    pub workflow: String,
-    #[serde(default)]
-    pub input: String,
-    pub started_at: UnixMs,
-    #[serde(default)]
-    pub finished_at: Option<UnixMs>,
-    /// "manual", "schedule", "webhook".
-    pub trigger: String,
-    /// "running", "waiting" (for your approval), "ok", "failed", "denied".
-    pub status: String,
-    #[serde(default)]
-    pub error: Option<String>,
-    pub steps: Vec<WorkflowStepRun>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct WorkflowStepRun {
-    pub id: String,
-    pub kind: String,
-    /// "pending", "running", "waiting", "ok", "failed", "skipped",
-    /// "denied".
-    pub status: String,
-    #[serde(default)]
-    pub output: String,
-    /// run: its sessions.
-    #[serde(default)]
-    pub sessions: Vec<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-    #[serde(default)]
-    pub started_at: Option<UnixMs>,
-    #[serde(default)]
-    pub finished_at: Option<UnixMs>,
-}
-
-/// `POST /api/v1/workflows/{name}/run`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct RunWorkflow {
-    #[serde(default)]
-    pub input: String,
 }
 
 /// One run of an automation (`GET /api/v1/automations/{id}/runs`).
@@ -4849,6 +4710,11 @@ pub struct Memory {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct MemoryDetails {
+    /// Evidence and applicability of an environment reference note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact: Option<Fact>,
+    #[serde(default)]
+    pub rule: bool,
     pub version: i64,
     pub name: String,
     pub description: String,
@@ -4865,7 +4731,6 @@ pub struct MemoryDetails {
     pub stale: Option<String>,
     pub archived_at: Option<UnixMs>,
     pub merged_into: Option<String>,
-    pub principle_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_status_like: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6371,6 +6236,8 @@ pub struct SuggestionSeen {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BrowserPolicy {
+    #[serde(default)]
+    pub enabled: bool,
     pub deny: Vec<String>,
     pub read_only: Vec<String>,
     pub eval: bool,
@@ -6379,6 +6246,7 @@ pub struct BrowserPolicy {
 impl Default for BrowserPolicy {
     fn default() -> Self {
         Self {
+            enabled: false,
             deny: ["*bank*", "*creditunion*", "*password*", "*bitwarden*", "*lastpass*", "*dashlane*", "*vault*", "*admin*"]
                 .map(String::from)
                 .into(),
@@ -7270,33 +7138,4 @@ pub struct ContactCandidate {
     /// Messages you sent them, and they sent you.
     pub sent: u32,
     pub received: u32,
-}
-
-/// A quiet offer to start a new session without dropping the old one.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct TaskShiftOffer {
-    pub command_id: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct TaskShiftChoice {
-    pub command_id: String,
-    /// True after starting fresh; false for Keep context.
-    pub fresh: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct TaskShiftHandover {
-    pub prompt: String,
-    pub attachments: Vec<AttachmentUpload>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct TaskShiftStatus {
-    pub embedding_configured: bool,
-    pub routing_configured: bool,
 }

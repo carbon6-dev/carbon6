@@ -110,7 +110,7 @@ What a package lets you configure, it declares as a JSON Schema:
 
 ### 5.5 Code is immutable
 
-- **The head refuses writes** to an instance's code: its skills, agents, commands, templates, workflows, hooks, triggers, views, operations and collection schemas, whoever asks (Settings, the assistant, agents, tokens).
+- **The head refuses writes** to an instance's code: its skills, agents, commands, templates, hooks, triggers, views, operations and collection schemas, whoever asks (Settings, the assistant, agents, tokens).
 - **Settings shows an instance's code read-only,** with the ways to change it: its settings (5.4), an upgrade (12), or a fork (5.6).
 - **The digest is checked.** An instance keeps its package's digest; the head compares the code it holds with it at start and before an upgrade, and reports any difference.
 - **What an instance offers the realm** (skills, templates) can be overridden in the realm, for the realm's own sessions: a skill with the same name and labels in the realm wins there, as realms override what they inherit (os.md §3.3). The instance's own sessions keep using its own.

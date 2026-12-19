@@ -248,10 +248,7 @@ superseded waits and deliver user, decision, peer and parent messages with their
 wait result in one turn. Deadline and notice-window assertions advance a paused
 clock; the mailbox tests use a mock model and journal acknowledgements.
 
-The starter topology tests in `topologies.rs` cover seeding and migration without
-overwriting user edits.
-`role_guard.rs` covers build, push and read-only restrictions, live role refresh,
-and best-effort removal of obsolete build state. Shell and native-hook tests
+Shell and native-hook tests
 cover direct build execution without command rewriting or an admission queue.
 Guardian tests retain advisory forecasts, cleanup notices and cards without
 holding commands. Machine telemetry and line timing tests accept old peer JSON
@@ -699,7 +696,7 @@ result and compaction, plus surviving original/replacement turns. It checks
 nested side-chat seeds with overlapping sequence numbers; the shared text and
 handoff renderers; catch-up windows whose rewind marker is outside the requested
 window; naming that stops after its opening replies; cached timeline turns;
-suggestion/work-note evidence; work grouping; workflow replies; watcher digest
+suggestion/work-note evidence; work grouping; watcher digest
 windows; and exported memex digests. These are projections of the full effective
 log **before** any prefix/window/budget is selected. Raw event evidence remains
 available and tests assert that projection does not rewrite it. Previously

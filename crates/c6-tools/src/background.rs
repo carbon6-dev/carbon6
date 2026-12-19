@@ -39,7 +39,6 @@ const TAIL_BYTES: usize = 4000;
 pub enum TaskKind {
     Shell,
     Agent,
-    Capability,
     /// Observed, not executed or individually stoppable by carbon6.
     ClaudeCode,
 }
@@ -49,7 +48,6 @@ impl TaskKind {
         match self {
             TaskKind::Shell => "shell",
             TaskKind::Agent => "agent",
-            TaskKind::Capability => "capability",
             TaskKind::ClaudeCode => "claude_code",
         }
     }
@@ -105,13 +103,6 @@ pub struct TaskEvent {
 }
 
 pub type TaskSink = tokio::sync::mpsc::UnboundedSender<TaskEvent>;
-
-/// Worker-supplied policy. Tools do not hard-code any build commands or paths.
-pub trait CommandGuard: Send + Sync {
-    fn refusal(&self, _command: &str, _cwd: &std::path::Path) -> Option<String> {
-        None
-    }
-}
 
 /// Worker-local writer ownership, independent of asynchronous task notices.
 /// Reserve before creating a process; unknown ownership survives cancellation.
@@ -326,7 +317,6 @@ pub struct Background {
     next: std::sync::atomic::AtomicU64,
     sink: Arc<crate::subscriptions::Subscriptions>,
     shell_owner: Mutex<Option<Arc<dyn ShellOwner>>>,
-    guard: Mutex<Option<Arc<dyn CommandGuard>>>,
     shell_contexts: Mutex<Vec<CancellationToken>>,
     secrets: crate::Secrets,
     /// Non-secret local defaults, shared with the session's foreground tools.
@@ -637,63 +627,8 @@ impl Background {
         }
     }
 
-    /// Generic adapter for a structured capability observer. The capability
-    /// runner owns observation and calls this only on changes, never on polls.
-    pub fn observe_capability_result(&self, run: &str, description: &str, status: &str, summary: &str) {
-        let (state, exit_code) = match status {
-            "queued" | "running" => (TaskState::Started, None),
-            "succeeded" => (TaskState::Finished, None),
-            "product-failed" | "infrastructure-failed" => (TaskState::Failed, None),
-            "skipped" | "unknown" => (TaskState::Finished, None),
-            _ => return,
-        };
-        self.observe_capability(run, description, state, Some(status), exit_code, &format!("Status: {status}\n{summary}"));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn observe_capability(
-        &self,
-        run: &str,
-        description: &str,
-        state: TaskState,
-        phase: Option<&str>,
-        exit_code: Option<i32>,
-        summary: &str,
-    ) {
-        let id = format!("capability:{run}");
-        self.sink.send_observed(
-            TaskEvent {
-                subscription: None,
-                settled_agent: None,
-                id: id.clone(),
-                kind: TaskKind::Capability,
-                description: self.secrets.redact(description),
-                state,
-                // A project run already has a child-report path. Mirroring
-                // its lifecycle must not create extra turns; an explicit
-                // subscription owns the waking condition result.
-                notify: false,
-                exit_code,
-                elapsed: Duration::ZERO,
-                output: crate::util::truncate_middle(&self.secrets.redact(summary), crate::MAX_OUTPUT_CHARS).0,
-                pgid: None,
-                native_type: String::new(),
-                foreground: false,
-            },
-            phase.map(|phase| self.secrets.redact(phase)).as_deref(),
-        );
-    }
-
     pub fn set_shell_owner(&self, owner: Arc<dyn ShellOwner>) {
         *self.shell_owner.lock().unwrap() = Some(owner);
-    }
-
-    pub fn set_command_guard(&self, guard: Arc<dyn CommandGuard>) {
-        *self.guard.lock().unwrap() = Some(guard);
-    }
-
-    pub(crate) fn command_guard(&self) -> Option<Arc<dyn CommandGuard>> {
-        self.guard.lock().unwrap().clone()
     }
 
     /// Register before exposing a worker turn's tools, including MCP calls.
@@ -1385,7 +1320,7 @@ impl Background {
                 "Completed subagent report; not process stdout.",
                 "Subagent errors; not process stderr.",
             ),
-            TaskKind::ClaudeCode | TaskKind::Capability => unreachable!("observed tasks are stored separately"),
+            TaskKind::ClaudeCode => unreachable!("observed tasks are stored separately"),
         };
         Some(TaskSnapshot {
             task_id: id.to_owned(),
@@ -1502,7 +1437,6 @@ impl Background {
             running: t.state == TaskState::Started && !t.foreground,
             notify: true,
         }));
-        v.extend(self.sink.capabilities());
         v
     }
 
