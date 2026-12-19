@@ -194,44 +194,80 @@ fn native_identity(id: &str) -> Option<String> {
     Some(format!("claude:{}", serde_json::to_string(parts.get(..2)?).ok()?))
 }
 
-pub(crate) fn jobs(events: &[Event], children: &[Session]) -> Vec<Job> {
-    let mut progress = crate::session::latest_subagent_progress(events);
+/// Index once per log update, not once per transcript line. Continuations
+/// have their own spawn links, including remote/template delegations.
+#[derive(Default, PartialEq)]
+pub(crate) struct TaskLinks {
+    spawns: HashMap<String, (String, bool)>,
+    task_children: HashMap<String, String>,
+    native_children: HashMap<String, (u64, String)>,
+}
+
+pub(crate) fn task_links(events: &[Event]) -> TaskLinks {
     // A log can straddle the worker upgrade that began linking native
     // mirrors. Resolve all explicit scope/task aliases before grouping so
     // unlinked runs share the linked child's identity in either order.
     // If runs have different mirrors, the latest explicit link by event
     // sequence chooses their representative child, even for exact links.
-    let mut spawns: HashMap<&str, (&str, bool)> = HashMap::new();
-    let mut task_children: HashMap<&str, &str> = HashMap::new();
-    let mut native_children: HashMap<String, (u64, &str)> = HashMap::new();
+    let mut links = TaskLinks::default();
     for e in events {
         if let EventKind::SubagentSpawned { child_session_id, background_task_id, description, .. } = &e.kind {
             // Description and exact task links keep their first log match;
             // any foreground-only spawn excludes a child-only fallback.
-            let spawn = spawns.entry(child_session_id).or_insert((description, false));
+            let spawn = links.spawns.entry(child_session_id.clone()).or_insert_with(|| (description.clone(), false));
             spawn.1 |= background_task_id.is_empty();
-            task_children.entry(background_task_id).or_insert(child_session_id);
+            if background_task_id.is_empty() {
+                continue;
+            }
+            links.task_children.entry(background_task_id.clone()).or_insert_with(|| child_session_id.clone());
             if let Some(id) = native_identity(background_task_id) {
-                let linked = native_children.entry(id).or_insert((e.seq, child_session_id));
+                let linked = links.native_children.entry(id).or_insert_with(|| (e.seq, child_session_id.clone()));
                 if e.seq > linked.0 {
-                    *linked = (e.seq, child_session_id);
+                    *linked = (e.seq, child_session_id.clone());
                 }
             }
         }
     }
+    links
+}
+
+impl TaskLinks {
+    pub(crate) fn child(&self, task: &str) -> Option<&str> {
+        native_identity(task)
+            .and_then(|id| self.native_children.get(&id).map(|(_, child)| child.as_str()))
+            .or_else(|| self.task_children.get(task).map(String::as_str))
+    }
+}
+
+pub(crate) fn title_for_task(task_id: &str, links: &TaskLinks, children: &HashMap<String, Session>) -> Option<String> {
+    let id = links.child(task_id).unwrap_or(task_id);
+    let child = children.get(id);
+    let spawn = links.spawns.get(id);
+    if child.is_none() && spawn.is_none() {
+        return None;
+    }
+    Some(
+        child
+            .map(|s| &s.title)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| spawn.map(|(s, _)| s).filter(|s| !s.trim().is_empty()))
+            .cloned()
+            .unwrap_or_else(|| "Background agent".into()),
+    )
+}
+
+pub(crate) fn jobs(events: &[Event], children: &[Session]) -> Vec<Job> {
+    let mut progress = crate::session::latest_subagent_progress(events);
+    let links = task_links(events);
     let mut children_by_id = HashMap::new();
     for child in children {
-        children_by_id.entry(child.id.as_str()).or_insert(child);
+        children_by_id.entry(child.id.clone()).or_insert_with(|| child.clone());
     }
     let mut out: Vec<Job> = Vec::new();
     let mut job_indices: HashMap<String, usize> = HashMap::new();
     for task in lifecycle(events).into_iter().filter(|t| !t.foreground) {
-        let native = native_identity(&task.id);
-        let child_id = native
-            .as_ref()
-            .and_then(|id| native_children.get(id).map(|(_, child)| *child))
-            .or_else(|| task_children.get(task.id.as_str()).copied());
-        let id = child_id.map(str::to_owned).or(native).unwrap_or_else(|| task.id.clone());
+        let child_id = links.child(&task.id);
+        let id = child_id.map(str::to_owned).or_else(|| native_identity(&task.id)).unwrap_or_else(|| task.id.clone());
         if let Some(&index) = job_indices.get(&id) {
             let job = &mut out[index];
             job.task_ids.push(task.id.clone());
@@ -239,7 +275,7 @@ pub(crate) fn jobs(events: &[Event], children: &[Session]) -> Vec<Job> {
                 job.task = task;
             }
         } else {
-            let child = child_id.and_then(|id| children_by_id.get(id)).copied().cloned();
+            let child = child_id.and_then(|id| children_by_id.get(id)).cloned();
             job_indices.insert(id.clone(), out.len());
             let progress = child_id.and_then(|child| progress.remove(child));
             out.push(Job { id, task_ids: vec![task.id.clone()], task, child, progress });
@@ -250,7 +286,7 @@ pub(crate) fn jobs(events: &[Event], children: &[Session]) -> Vec<Job> {
             continue;
         }
         // A known foreground-only spawn belongs to the transcript, not here.
-        let foreground = spawns.get(child.id.as_str()).is_some_and(|(_, foreground)| *foreground);
+        let foreground = links.spawns.get(child.id.as_str()).is_some_and(|(_, foreground)| *foreground);
         if foreground {
             continue;
         }
@@ -288,18 +324,11 @@ pub(crate) fn jobs(events: &[Event], children: &[Session]) -> Vec<Job> {
         });
     }
     for job in &mut out {
-        let original = spawns.get(job.id.as_str()).map(|(description, _)| (*description).to_owned());
-        if job.child.is_some() || original.is_some() {
+        if let Some(title) = title_for_task(&job.task.id, &links, &children_by_id) {
             if job.task.kind != "claude_code" {
                 job.task.kind = "agent".into();
             }
-            job.task.description = job
-                .child
-                .as_ref()
-                .map(|s| s.title.clone())
-                .filter(|t| !t.trim().is_empty())
-                .or(original.filter(|t| !t.trim().is_empty()))
-                .unwrap_or_else(|| "Background agent".into());
+            job.task.description = title;
         } else if job.task.description.trim().is_empty() {
             job.task.description = if job.task.native_type == "local_agent" { "Background agent" } else { "Background command" }.into();
         }
@@ -818,7 +847,7 @@ pub fn ended_line(task_id: &str, kind: &str, description: &str, state: &str, exi
         "stopped" if native => ("stopped by Claude Code".to_owned(), "text-muted"),
         "stopped" => ("stopped by the agent".to_owned(), "text-muted"),
         "stopped_by_user" => ("stopped by you".to_owned(), "text-muted"),
-        "lost" => ("lost (worker restarted or CLI exited)".to_owned(), "text-amber-700 dark:text-amber-400"),
+        "lost" => ("lost (worker restarted or CLI exited)".to_owned(), "text-red-600 dark:text-red-400"),
         other => (other.to_owned(), "text-muted"),
     };
     let label = if agent { format!("agent: {description}") } else { description.to_owned() };
@@ -1151,6 +1180,33 @@ mod tests {
         ];
         let failed: Vec<String> = lifecycle(&evs).into_iter().filter(Task::failed).map(|t| t.id).collect();
         assert_eq!(failed, ["tests", "agent", "gone", "broke"]);
+    }
+
+    #[test]
+    fn transcript_titles_follow_continuation_links_not_their_descriptions() {
+        let mut remote = spawn_event(8, "remote", "bg5", "Check deployment");
+        if let EventKind::SubagentSpawned { remote, .. } = &mut remote.kind {
+            *remote = Some(Box::new(c6_api::RemoteSubagent { template: "ops".into(), ..Default::default() }));
+        }
+        let events = [
+            spawn_event(1, "child", "bg1", "Original work"),
+            agent(2, "bg2", "started", "continue bg1"),
+            spawn_event(3, "child", "bg2", "continue bg1"),
+            agent(4, "bg3", "started", "continue bg2"),
+            spawn_event(5, "child", "bg3", "continue bg2"),
+            agent(6, "bg4", "started", "continue child"),
+            spawn_event(7, "child", "bg4", "continue child"),
+            remote,
+            event(9, "shell", "started"),
+        ];
+        let links = task_links(&events);
+        let children = HashMap::from([("child".into(), child_session("child", "Review changes", "running", false))]);
+        for id in ["bg1", "bg2", "bg3", "bg4", "child"] {
+            assert_eq!(title_for_task(id, &links, &children).as_deref(), Some("Review changes"));
+        }
+        assert_eq!(title_for_task("bg3", &links, &HashMap::new()).as_deref(), Some("Original work"));
+        assert_eq!(title_for_task("bg5", &links, &children).as_deref(), Some("Check deployment"));
+        assert_eq!(title_for_task("shell", &links, &children), None);
     }
 
     #[test]

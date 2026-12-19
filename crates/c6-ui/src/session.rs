@@ -5964,8 +5964,60 @@ fn task_notice_label(notice: Option<&c6_api::TaskNotice>) -> (String, String) {
     }
 }
 
+/// Transcript entries are keyed by sequence, so the child list (or its
+/// spawn link) can arrive after this row has already been mounted.
+fn background_row(event: &EventKind) -> AnyView {
+    let subagents = use_context::<Subagents>();
+    let task = match event {
+        EventKind::BackgroundTask { task_id, .. } => task_id.clone(),
+        EventKind::User { command_id, task_notice, .. } => command_id
+            .strip_prefix("task:")
+            .and_then(|s| s.rsplit_once(':'))
+            .map(|(id, _)| id.to_owned())
+            .or_else(|| task_notice.as_deref().map(|n| n.session_id.clone()))
+            .unwrap_or_default(),
+        _ => return ().into_any(),
+    };
+    let event = event.clone();
+    let target = Memo::new(move |_| {
+        let agents = subagents?;
+        agents.links.with(|links| {
+            agents.rows.with(|rows| {
+                let title = crate::tasks::title_for_task(&task, links, rows)?;
+                Some((links.child(&task).unwrap_or(&task).to_owned(), title))
+            })
+        })
+    });
+    (move || {
+        let linked = target.get();
+        match &event {
+            EventKind::BackgroundTask { task_id, kind, description, state, exit_code, elapsed_ms, .. } => {
+                let label = linked.as_ref().map_or(description, |(_, title)| title);
+                let line = crate::tasks::ended_line(task_id, kind, label, state, *exit_code, *elapsed_ms).unwrap_or_else(|| ().into_any());
+                if let Some((child, _)) = linked {
+                    view! { <a class="block hover:underline" href=format!("/sessions/{child}")>{line}</a> }.into_any()
+                } else {
+                    line
+                }
+            }
+            EventKind::User { text, task_notice: notice, .. } => {
+                let mut metadata = notice.as_deref().cloned();
+                if let Some((child, title)) = linked {
+                    let n = metadata.get_or_insert_with(Default::default);
+                    n.title = title;
+                    n.session_id = child;
+                }
+                task_notice(text, metadata.as_ref())
+            }
+            _ => ().into_any(),
+        }
+    })
+    .into_any()
+}
+
 fn task_notice(text: &str, notice: Option<&c6_api::TaskNotice>) -> AnyView {
     let (label, status) = task_notice_label(notice);
+    let tone = if notice.is_some_and(|n| matches!(n.status.as_str(), "failed" | "lost")) { "text-red-600 dark:text-red-400" } else { "" };
     let full = if status.is_empty() { label.clone() } else { format!("{label} · {status}") };
     let content = notice.map(|n| n.markdown.clone()).filter(|s| !s.trim().is_empty());
     let source = notice.filter(|n| !n.session_id.is_empty()).map(|n| {
@@ -5974,7 +6026,7 @@ fn task_notice(text: &str, notice: Option<&c6_api::TaskNotice>) -> AnyView {
     });
     view! {
         <details class="c6-task-notice min-w-0 text-xs text-muted">
-            <summary class="flex cursor-pointer select-none items-center gap-1" title=full>
+            <summary class=format!("flex cursor-pointer select-none items-center gap-1 {tone}") title=full>
                 <span class="shrink-0">{crate::icons::corner_down_right()}</span>
                 <span class="min-w-0 truncate">{label}</span>
                 {(!status.is_empty()).then(|| view! { <span class="shrink-0">" · "{status}</span> })}
@@ -6199,10 +6251,9 @@ fn render_event(
             </div> }.into_any()
         },
         EventKind::Memory { op, id, scope, text } => memory_line(op, id, scope, text),
-        EventKind::BackgroundTask { task_id, kind, description, state, exit_code, elapsed_ms, .. } => {
-            crate::tasks::ended_line(task_id, kind, description, state, *exit_code, *elapsed_ms).unwrap_or_else(|| ().into_any())
-        }
-        EventKind::User { text, command, task_notice: notice, .. } if command == "task-notification" => task_notice(text, notice.as_deref()),
+        EventKind::BackgroundTask { state, .. } if state == "started" => ().into_any(),
+        EventKind::BackgroundTask { .. } => background_row(&e.kind),
+        EventKind::User { command, .. } if command == "task-notification" => background_row(&e.kind),
         EventKind::User { command_id, .. } if command_id.starts_with("idle-compact:") => notice_line("Compacting while idle", "", "low"),
         EventKind::User { text, command, .. } if command == "stop-hook" => view! {
             <p class="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-400"><span>{crate::icons::rotate()}</span><span class="whitespace-pre-wrap">{text.clone()}</span></p>
@@ -6349,7 +6400,7 @@ fn thinking_view(text: Signal<String>, show: Signal<bool>, open: RwSignal<bool>)
 #[derive(Clone, Copy)]
 struct Subagents {
     by_call: Memo<HashMap<String, String>>,
-    by_task: Memo<HashMap<String, String>>,
+    links: Memo<crate::tasks::TaskLinks>,
     rows: Memo<HashMap<String, Session>>,
     progress: Memo<HashMap<String, String>>,
 }
@@ -6399,14 +6450,10 @@ impl Subagents {
             spawned.with(|sp| m.extend(sp.iter().map(|(call, child, _)| (call.clone(), child.clone()))));
             m
         });
-        let by_task = Memo::new(move |_| {
-            spawned.with(|sp| sp.iter().filter(|(_, _, t)| !t.is_empty()).map(|(_, child, t)| (t.clone(), child.clone())).collect())
-        });
-        let rows = Memo::new(move |_| {
-            children.with(|cs| cs.iter().filter(|c| c.parent_call_id.is_some()).map(|c| (c.id.clone(), c.clone())).collect())
-        });
+        let links = Memo::new(move |_| events.with(|evs| crate::tasks::task_links(evs)));
+        let rows = Memo::new(move |_| children.with(|cs| cs.iter().map(|c| (c.id.clone(), c.clone())).collect()));
         let progress = Memo::new(move |_| events.with(|evs| latest_subagent_progress(evs)));
-        Self { by_call, by_task, rows, progress }
+        Self { by_call, links, rows, progress }
     }
 
     /// A subagent named as a SendMessage call names it: its session id or
@@ -6415,7 +6462,7 @@ impl Subagents {
         if self.by_call.with(|m| m.values().any(|c| c == to)) {
             return Some(to.to_owned());
         }
-        self.by_task.with(|m| m.get(to).cloned())
+        self.links.with(|links| links.child(to).map(str::to_owned))
     }
 }
 
@@ -6599,7 +6646,8 @@ fn subagent_background_wait(running: bool, tasks_running: u32, events: &[Event])
             && (*notify || kind == "claude_code")
             && !description.trim().is_empty()
         {
-            return Some(format!("Waiting on {description}"));
+            let title = crate::tasks::title_for_task(task_id, &crate::tasks::task_links(events), &HashMap::new());
+            return Some(format!("Waiting on {}", title.as_deref().unwrap_or(description)));
         }
     }
     (tasks_running > 0).then(|| "Waiting on background work".to_owned())
@@ -8882,6 +8930,44 @@ mod tests {
         assert!(source.contains("crate::util::modal(actions_open, actions_panel)"));
         assert!(source.contains("node_ref=panel data-pop=pop role=\"dialog\" aria-modal=\"true\" aria-label=label tabindex=tabindex"));
         assert!(source.contains("let tabindex = panel.map(|_| \"-1\")"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn continuation_rows_use_the_linked_child_title() {
+        Owner::new().with(|| {
+            let events = RwSignal::new(vec![logged(
+                1,
+                serde_json::json!({
+                    "type": "subagent_spawned", "call_id": "call", "child_session_id": "s",
+                    "background_task_id": "bg10", "description": "Original delegation"
+                }),
+            )]);
+            let mut child = session("worker", false);
+            child.title = "Review deployment".into();
+            provide_context(Subagents::new(events, Memo::new(move |_| vec![child.clone()])));
+            let end = logged(
+                2,
+                serde_json::json!({
+                    "type": "background_task", "task_id": "bg10", "kind": "agent", "description": "continue bg9", "state": "finished"
+                }),
+            );
+            let notice = logged(
+                3,
+                serde_json::json!({
+                    "type": "user", "command_id": "task:bg10:lost", "command": "task-notification", "text": "raw",
+                    "task_notice": {"kind":"task", "title":"continue bg9", "status":"lost"}
+                }),
+            );
+            for (event, status) in [(end, "finished"), (notice, "lost")] {
+                let html = background_row(&event.kind).to_html();
+                assert!(html.contains("Review deployment") && html.contains(status) && html.contains("/sessions/s"), "{html}");
+                assert!(!html.contains("continue bg9"), "{html}");
+                if status == "lost" {
+                    assert!(html.contains("text-red-600"));
+                }
+            }
+        });
     }
 
     #[test]
