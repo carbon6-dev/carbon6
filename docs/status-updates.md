@@ -15,8 +15,7 @@ independent of when work finishes or when the session starts waiting.
 If the session is already in a turn, the update waits for the turn to end. An
 update does not interrupt that turn, cancel a `wait_for` subscription, or stop
 the underlying work. A subscribed result still arrives when its condition is
-met. Updates are for reporting; [goals](goals.md) and [Keep going](liveness.md#idle-with-work-left)
-are separate controls for continuing work. The report prompt is editable as
+met. Updates are for reporting; [goals](goals.md) separately check whether to continue work. The report prompt is editable as
 `session.status_update`.
 
 ## API

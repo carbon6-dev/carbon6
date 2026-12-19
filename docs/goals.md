@@ -11,10 +11,7 @@ You set a goal on a session: what done looks like ("the parser handles empty inp
 - it stops making progress;
 - you pause or stop it.
 
-Every turn ends when the agent thinks it's done or needs you. A goal decides what happens next.
-
-Without a goal, a session with **Keep going** on can
-[check for idle time with work left](liveness.md#idle-with-work-left).
+Without a goal, the session follows its [stopping instructions](liveness.md#idle-with-work-left) without a separate check.
 To get progress reports without telling the session to continue, use
 [periodic updates](status-updates.md).
 

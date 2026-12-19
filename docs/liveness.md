@@ -7,33 +7,18 @@ Every wait must either have live work behind it or produce a visible reason.
 
 ## Idle with work left
 
-Turn **Keep going** on for a top-level session. Subagent turns
-are reports to their parent, not independent objectives. A work item's
-**done when** is the objective; otherwise the check uses the first message.
-An active [goal](goals.md) still uses its own
-checks and limits.
+The editable `session.stopping` prompt tells top-level agents to work until
+the objective is met, a decision or review is needed, or a registered wait
+will wake them. A subagent ends its turn to report to its parent.
+[Periodic updates](status-updates.md) report progress. Only an explicit
+[goal](goals.md) adds a model check for whether the objective is met.
 
-[Periodic status updates](status-updates.md) report progress without resolving
-registered waits or replacing these checks.
-
-At turn end, queued messages, running subagents, counted tasks and registered
-waits go first. A pending decision from anywhere in the tree also lets the
-session wait. When none of these is present, a short check decides whether
-the objective is done, needs a person, or should continue. If it needs a
-person, the head asks the session to open a decision card with a deadline
-and safe default rather than leave the question in chat. The prompts are
-editable. The head rechecks a wait when work settles, including on its
-regular sweep if nothing started another turn.
-
-The head notifies you when the objective is done or it stops: two checks
-with the same work left, a failed check, or the realm's continuation limit.
-Stop also takes precedence over continuation. A new message can start
-another turn. Keep going is evaluated at new turn ends; enabling it explicitly
-also checks an already-idle session with a completed turn.
-
-`system.liveness` reports recent idle intervals and each session's miss
-count. A miss is a new message from you while unfinished work is idle with
-no work or decision pending. Time waiting on a decision is shown separately.
+`system.liveness` reports recent idle intervals and a miss count per session.
+A miss means you sent a message during an attached work item's open period
+after a normally completed turn, with no queued input, running subagents,
+counted tasks, waits or pending decisions in the session tree. This is a
+proxy for unfinished work, not a judgment about the answer. Measurement
+neither calls a model nor starts a turn.
 
 ## Evidence and bounds
 

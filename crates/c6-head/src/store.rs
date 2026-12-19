@@ -95,6 +95,18 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 pub const UPGRADES: c6_core::upgrade::Plan = c6_core::upgrade::Plan {
     checks: &[
         c6_core::upgrade::Check {
+            version: 125,
+            name: "passive liveness keeps every historical miss count",
+            before: "SELECT count(*) || ':' || coalesce(group_concat(json_array(session_id, misses)), '') FROM (SELECT session_id, misses FROM before.session_idle ORDER BY session_id)",
+            after: "SELECT count(*) || ':' || coalesce(group_concat(json_array(session_id, misses)), '') FROM (SELECT session_id, misses FROM liveness_misses ORDER BY session_id)",
+        },
+        c6_core::upgrade::Check {
+            version: 125,
+            name: "passive liveness keeps every historical interval",
+            before: "SELECT count(*) || ':' || coalesce(group_concat(json_array(id, session_id, started_at, ended_at, reason)), '') FROM (SELECT * FROM before.session_idle_intervals ORDER BY id)",
+            after: "SELECT count(*) || ':' || coalesce(group_concat(json_array(id, session_id, started_at, ended_at, reason)), '') FROM (SELECT * FROM liveness_intervals ORDER BY id)",
+        },
+        c6_core::upgrade::Check {
             version: 45,
             name: "every secret keeps its name and value",
             before: "SELECT count(*) || ':' || coalesce(group_concat(name || '=' || hex(value), '|'), '') \
@@ -230,6 +242,11 @@ pub const UPGRADES: c6_core::upgrade::Plan = c6_core::upgrade::Plan {
         },
     ],
     allow: &[
+        // Historical measurements are checked above; continuation state and
+        // its retired prompt records are deliberately removed.
+        c6_core::upgrade::Allow { version: 125, table: "session_idle" },
+        c6_core::upgrade::Allow { version: 125, table: "session_idle_intervals" },
+        c6_core::upgrade::Allow { version: 125, table: "records" },
         // Explicitly retired or renamed by the simplification migrations.
         // Runtime guidance conversions retain their own source-keyed import records.
         c6_core::upgrade::Allow { version: 117, table: "principle_turns" },
@@ -3110,9 +3127,9 @@ pub(crate) mod tests {
             )
         };
         let mut conn = store.pool().acquire().await.unwrap();
-        assert!(crate::idle::subscription_wait(&mut conn, "s", &[legacy(2, "call")]).await.unwrap());
-        assert!(crate::idle::subscription_wait(&mut conn, "s", &[]).await.unwrap(), "rewind does not erase the typed promise");
-        assert!(!crate::idle::subscription_wait(&mut conn, "other", &[]).await.unwrap());
+        assert!(crate::idle_metrics::subscription_wait(&mut conn, "s", &[legacy(2, "call")]).await.unwrap());
+        assert!(crate::idle_metrics::subscription_wait(&mut conn, "s", &[]).await.unwrap(), "rewind does not erase the typed promise");
+        assert!(!crate::idle_metrics::subscription_wait(&mut conn, "other", &[]).await.unwrap());
         drop(conn);
         let result = |wait: SubscriptionWait| {
             Kind::NoticeQueued(NoticeQueued {
@@ -3143,13 +3160,13 @@ pub(crate) mod tests {
         assert_eq!(row, ("finished".into(), "matched".into(), None, None));
         let mut conn = store.pool().acquire().await.unwrap();
         assert!(
-            !crate::idle::subscription_wait(&mut conn, "s", &[legacy(2, "call")]).await.unwrap(),
+            !crate::idle_metrics::subscription_wait(&mut conn, "s", &[legacy(2, "call")]).await.unwrap(),
             "typed result and legacy queued-result semantics agree"
         );
-        assert!(crate::idle::subscription_wait(&mut conn, "s", &[legacy(20, "after-downgrade")]).await.unwrap());
+        assert!(crate::idle_metrics::subscription_wait(&mut conn, "s", &[legacy(20, "after-downgrade")]).await.unwrap());
         let legacy_result =
             event(21, Kind::NoticeQueued(NoticeQueued { command_id: "subscription:after-downgrade".into(), ..Default::default() }));
-        assert!(!crate::idle::subscription_wait(&mut conn, "s", &[legacy(20, "after-downgrade"), legacy_result]).await.unwrap());
+        assert!(!crate::idle_metrics::subscription_wait(&mut conn, "s", &[legacy(20, "after-downgrade"), legacy_result]).await.unwrap());
         drop(conn);
         store
             .ingest(

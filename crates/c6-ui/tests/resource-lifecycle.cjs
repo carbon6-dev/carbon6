@@ -191,7 +191,6 @@ async function reportDelivery(f) {
   await panel.getByText('Report delivery is blocked', { exact: true }).waitFor();
   await panel.scrollIntoViewIfNeeded();
   assert.equal(await panel.getByRole('button').count(), 0, 'status cannot retry an ambiguous effect');
-  assert.equal(await page.getByText(/invalid length .*SessionIdle/).count(), 0, 'keep-going fixture must satisfy its DTO');
   await page.screenshot({ path: path.join(output, `${f.theme}-report-delivery-blocked.png`), fullPage: true });
   await f.setState('idle', { pending_report: { ...pending, state: 'delivered', attempts: 2 } });
   await panel.getByText('Destination delivery is recorded. A bound consumption receipt is still missing; delivery does not prove the model read it.', { exact: true }).waitFor();
@@ -215,7 +214,6 @@ async function observer(f) {
     await panel.getByText(`Wait outcome: ${outcome}. This settles only the registration, not the observed task. A queued notice is not consumption proof.`, { exact: true }).waitFor();
   }
   assert.equal(await panel.getByRole('button').count(), 0, 'evidence cannot poll, retry or abandon');
-  assert.equal(await page.getByText(/invalid length .*SessionIdle/).count(), 0);
   await panel.scrollIntoViewIfNeeded();
   await page.screenshot({ path: path.join(output, `${f.theme}-observer-unavailable.png`), fullPage: true });
   await f.setState('idle', { pending_observer: null });
@@ -320,10 +318,6 @@ async function check(browser, origin, engine, theme, kind) {
                 state.abandons.push(route.request().postDataJSON());
                 await route.fulfill({ json: { abandoned: true, underlying_work_cancelled: false } });
               });
-              await context.route('**/api/v1/sessions/parent/keep-going', async route => {
-                assert.equal(route.request().method(), 'GET');
-                await route.fulfill({ json: { enabled: false, state: '', why: '', left: '' } });
-              });
             }
             await context.route('**/api/v1/memex/rpc**', async route => {
               const request = route.request();
@@ -367,7 +361,6 @@ async function check(browser, origin, engine, theme, kind) {
       else if (kind === 'obligations') await obligations(f, state);
       else if (isStart) {
         await commandStart(f);
-        assert.equal(await f.page.getByText(/invalid length .*SessionIdle/).count(), 0, 'no rendered keep-going decode error');
       }
       else await closed(f, state, kind);
       assert.deepEqual(f.errors, [], 'no external traffic, UI crashes or runtime errors');

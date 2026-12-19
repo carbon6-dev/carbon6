@@ -133,7 +133,6 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/obligations", get(get_session_obligations))
         .route("/api/v1/projects/{id}/obligations", get(get_project_obligations))
         .route("/api/v1/obligations/{id}/abandon", post(abandon_obligation))
-        .route("/api/v1/sessions/{id}/keep-going", get(get_keep_going).put(set_keep_going))
         .route("/api/v1/sessions/{id}/followups", get(list_followups).post(add_followup))
         .route("/api/v1/sessions/{id}/followups/send", post(send_followups))
         .route("/api/v1/sessions/{id}/followups/{followup}", axum::routing::patch(edit_followup).delete(remove_followup))
@@ -2452,16 +2451,12 @@ async fn put_subagent_limits(State(st): State<Arc<HeadState>>, Json(l): Json<api
         (l.liveness_process_sample_seconds, "the background process observation interval", 3600),
         (l.liveness_process_stall_seconds, "the minimum background wait budget", 86400),
         (l.liveness_escalate_seconds, "the background incident escalation interval", 86400),
-        (l.idle_check_timeout_seconds, "the Keep going idle check timeout", 3600),
         (l.placement_wait_seconds, "the approved place change wait", 86400),
         (l.remote_quiescence_timeout_seconds, "the remote subagent quiescence timeout", 55),
     ] {
         if !(1..=max).contains(&seconds) {
             return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{label} is 1 to {max} seconds")));
         }
-    }
-    if !(1..=1000).contains(&l.idle_check_max_turns) {
-        return Err(ApiErr(StatusCode::BAD_REQUEST, "the Keep going turn limit is 1 to 1000 turns".into()));
     }
     if !(1..=1000).contains(&l.max_message_hops) {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "a chain of session messages is 1 to 1000 long".into()));
@@ -5956,25 +5951,6 @@ async fn clear_session_updates(
     visible_session(&st, &caller, &id).await?;
     crate::status_updates::clear(&st, &id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_keep_going(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<api::SessionIdle>> {
-    visible_session(&st, &caller, &id).await?;
-    Ok(Json(crate::idle::get(&st, &id).await?))
-}
-
-async fn set_keep_going(
-    State(st): State<Arc<HeadState>>,
-    Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-    Json(req): Json<api::SessionIdleSet>,
-) -> ApiResult<Json<api::SessionIdle>> {
-    visible_session(&st, &caller, &id).await?;
-    Ok(Json(crate::idle::set(&st, &id, req.enabled).await?))
 }
 
 async fn list_followups(

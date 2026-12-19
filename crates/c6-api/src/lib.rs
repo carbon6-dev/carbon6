@@ -790,25 +790,6 @@ pub struct GoalPatch {
     pub state: String,
 }
 
-/// A session's Keep going setting and the last idle check's status.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct SessionIdle {
-    /// Effective setting for this session.
-    pub enabled: bool,
-    pub state: String,
-    pub why: String,
-    pub left: String,
-}
-
-/// `PUT /api/v1/sessions/{id}/keep-going`: overrides the session's default.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct SessionIdleSet {
-    pub enabled: bool,
-}
-
 impl Session {
     /// Only roots appear in user-facing session lists and counts. Children
     /// (subagents and side chats) remain reachable through their parent.
@@ -2554,12 +2535,6 @@ pub struct SubagentLimits {
     pub liveness_process_stall_seconds: u32,
     #[serde(default = "default_liveness_escalate_seconds")]
     pub liveness_escalate_seconds: u32,
-    /// Maximum number of automatic continuation turns for Keep going.
-    #[serde(default = "default_idle_check_max_turns")]
-    pub idle_check_max_turns: u32,
-    /// How long to wait for a Keep going idle check, in seconds.
-    #[serde(default = "default_idle_check_timeout_seconds")]
-    pub idle_check_timeout_seconds: u32,
     #[serde(default = "default_placement_wait_seconds")]
     pub placement_wait_seconds: u32,
     /// Deadline for a delegated tree stop or quiescence check, in seconds.
@@ -2593,8 +2568,6 @@ pub const DEFAULT_LIVENESS_TREE_SILENCE_SECONDS: u32 = 1800;
 pub const DEFAULT_LIVENESS_PROCESS_SAMPLE_SECONDS: u32 = 30;
 pub const DEFAULT_LIVENESS_PROCESS_STALL_SECONDS: u32 = 600;
 pub const DEFAULT_LIVENESS_ESCALATE_SECONDS: u32 = 900;
-pub const DEFAULT_IDLE_CHECK_MAX_TURNS: u32 = 12;
-pub const DEFAULT_IDLE_CHECK_TIMEOUT_SECONDS: u32 = 90;
 pub const DEFAULT_MAX_MESSAGE_HOPS: u32 = 50;
 pub const DEFAULT_MESSAGES_PER_HOUR: u32 = 0;
 
@@ -2729,15 +2702,8 @@ fn default_liveness_escalate_seconds() -> u32 {
     DEFAULT_LIVENESS_ESCALATE_SECONDS
 }
 
-fn default_idle_check_max_turns() -> u32 {
-    DEFAULT_IDLE_CHECK_MAX_TURNS
-}
-
 fn default_placement_wait_seconds() -> u32 {
     30 * 60
-}
-fn default_idle_check_timeout_seconds() -> u32 {
-    DEFAULT_IDLE_CHECK_TIMEOUT_SECONDS
 }
 
 fn default_remote_quiescence_timeout_seconds() -> u32 {
@@ -2781,8 +2747,6 @@ impl Default for SubagentLimits {
             liveness_process_sample_seconds: DEFAULT_LIVENESS_PROCESS_SAMPLE_SECONDS,
             liveness_process_stall_seconds: DEFAULT_LIVENESS_PROCESS_STALL_SECONDS,
             liveness_escalate_seconds: DEFAULT_LIVENESS_ESCALATE_SECONDS,
-            idle_check_max_turns: DEFAULT_IDLE_CHECK_MAX_TURNS,
-            idle_check_timeout_seconds: DEFAULT_IDLE_CHECK_TIMEOUT_SECONDS,
             placement_wait_seconds: default_placement_wait_seconds(),
             remote_quiescence_timeout_seconds: default_remote_quiescence_timeout_seconds(),
             max_message_hops: DEFAULT_MAX_MESSAGE_HOPS,

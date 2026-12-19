@@ -1966,7 +1966,7 @@ pub(crate) async fn send_input_with(
     let data = input_command(&id, session_id, input);
     let command = NewCommand { id: &id, session_id, worker_id, data, text: Some(&shown) };
     if user_input {
-        crate::idle::enqueue_user(st, &command).await?;
+        crate::idle_metrics::enqueue_user(st, &command).await?;
     } else {
         st.store.enqueue_command(&command).await?;
     }
@@ -3682,7 +3682,7 @@ async fn ingest_batch(
     {
         tracing::warn!(%error, "resuming approved place change");
     }
-    crate::idle::on_activity(st, &batch.session_id, &ing.events).await;
+    crate::idle_metrics::on_activity(st, &batch.session_id, &ing.events).await;
     crate::goals::on_events(st, &batch.session_id, &ing.events).await;
     crate::naming::on_events(st, &batch.session_id, &ing.events).await;
     crate::starts::on_events(st, &batch.session_id, &ing.events).await;

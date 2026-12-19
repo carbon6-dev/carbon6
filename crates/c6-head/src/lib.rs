@@ -39,7 +39,7 @@ pub mod grants;
 pub mod guard;
 pub mod hosts;
 pub mod hub;
-pub mod idle;
+mod idle_metrics;
 pub mod imports;
 mod incognito;
 pub mod instances;

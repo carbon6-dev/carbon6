@@ -2065,14 +2065,6 @@ pub async fn goal_clear(id: String) -> Result<(), String> {
     empty(Request::delete(&format!("/api/v1/sessions/{id}/goal")).send().await).await
 }
 
-pub async fn keep_going(id: String) -> Result<c6_api::SessionIdle, String> {
-    get_json(format!("/api/v1/sessions/{id}/keep-going")).await
-}
-
-pub async fn set_keep_going(id: String, enabled: bool) -> Result<c6_api::SessionIdle, String> {
-    send_json(Request::put(&format!("/api/v1/sessions/{id}/keep-going")), &c6_api::SessionIdleSet { enabled }).await
-}
-
 pub async fn set_session_updates(id: String, request: c6_api::UpdatesSet) -> Result<c6_api::SessionUpdates, String> {
     send_json(Request::put(&format!("/api/v1/sessions/{id}/updates")), &request).await
 }

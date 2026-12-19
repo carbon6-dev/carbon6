@@ -6,58 +6,6 @@ const playwright = require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const { serve, fixture, within, launchBrowser, session } = require('./motion.cjs');
 const motion = { choice: 'off', effective: 'off', os: 'no-preference' };
 
-async function strip(browser, origin, width) {
-  const writes = [];
-  let current = { enabled: false, state: 'ready', why: '', left: '' };
-  let release, arrived, reject = false;
-  const pending = () => new Promise(resolve => { arrived = resolve; });
-  const f = await fixture(browser, origin, { width, height: 1000 }, 'light', motion, () => {}, {}, {
-    ready: '[data-keep-going] button', instrumentation: false,
-    setup: async ({ context }) => {
-      await context.route('**/api/v1/sessions/parent/keep-going', async route => {
-        if (route.request().method() === 'GET') return route.fulfill({ json: current });
-        const body = route.request().postDataJSON();
-        writes.push(body);
-        if (reject) return route.fulfill({ status: 400, json: { error: 'Fixture toggle rejected' } });
-        await new Promise(resolve => { release = resolve; arrived(); });
-        current = { enabled: body.enabled, state: 'waiting_on_person', why: 'Approval is needed', left: 'Finish the synthetic task' };
-        return route.fulfill({ json: current });
-      });
-    },
-  });
-  try {
-    const box = f.page.locator('[data-keep-going]');
-    await box.getByRole('status').getByText('Off', { exact: true }).waitFor();
-    let request = pending();
-    await box.getByRole('button', { name: 'Turn on', exact: true }).click();
-    await request;
-    await f.page.waitForFunction(() => document.querySelector('[data-keep-going] button').disabled);
-    assert.deepEqual(writes, [{ enabled: true }]);
-    release();
-    await box.getByText('waiting on person', { exact: true }).waitFor();
-    await box.getByText('Approval is needed', { exact: true }).waitFor();
-    await box.getByText('Left: Finish the synthetic task', { exact: true }).waitFor();
-    reject = true;
-    await box.getByRole('button', { name: 'Turn off', exact: true }).click();
-    await box.getByText('Fixture toggle rejected', { exact: false }).waitFor();
-    assert.equal(await box.getByRole('button', { name: 'Turn off', exact: true }).isEnabled(), true);
-    assert.deepEqual(writes, [{ enabled: true }, { enabled: false }]);
-    reject = false;
-    request = pending();
-    await box.getByRole('button', { name: 'Turn off', exact: true }).click();
-    await request;
-    await f.page.waitForFunction(() => document.querySelector('[data-keep-going] button').disabled);
-    release();
-    await box.getByText('Off', { exact: true }).waitFor();
-    assert.equal(await box.getByText('Approval is needed', { exact: true }).count(), 0);
-    assert.equal(await box.getByText('Fixture toggle rejected', { exact: false }).count(), 0);
-    const bounds = await box.boundingBox();
-    assert(bounds.x >= 0 && bounds.x + bounds.width <= width + 1, 'strip fits the viewport');
-    assert(!f.requests.some(request => /^POST .*\/(messages|interrupt)$/.test(request)), 'toggles do not inject session input');
-    assert.deepEqual(f.errors, []);
-  } finally { if (release) release(); await f.context.close(); }
-}
-
 async function childStrip(browser, origin, width) {
   const f = await fixture(browser, origin, { width, height: 1000 }, 'light', motion, () => {}, {}, {
     ready: 'textarea', instrumentation: false,
@@ -69,7 +17,6 @@ async function childStrip(browser, origin, width) {
     },
   });
   try {
-    assert.equal(await f.page.locator('[data-keep-going]').count(), 0, 'subagents do not offer a top-level-only toggle');
     assert.equal(await f.page.locator('[data-session-updates]').count(), 0, 'subagents do not offer scheduled updates');
     assert.deepEqual(f.errors, []);
   } finally { await f.context.close(); }
@@ -88,9 +35,6 @@ async function updates(browser, origin, width) {
       await context.route('**/api/v1/sessions/parent', route => route.fulfill({ json: {
         session: { ...session(), goal, updates: schedule }, worker_name: 'Fixture', worker_online: true, queued: [],
       } }));
-      await context.route('**/api/v1/sessions/parent/keep-going', route => route.fulfill({
-        json: { enabled: false, state: 'ready', why: '', left: '' },
-      }));
       await context.route('**/api/v1/sessions/parent/updates', async route => {
         const method = route.request().method();
         if (method === 'GET') return route.fulfill({ json: schedule });
@@ -150,12 +94,13 @@ async function updates(browser, origin, width) {
 }
 
 async function settings(browser, origin, width) {
-  const saved = { idle_check_max_turns: 17, idle_check_timeout_seconds: 83,
+  const saved = {
+    liveness_tree_silence_seconds: 83,
     liveness_process_sample_seconds: 37, liveness_process_stall_seconds: 617, liveness_escalate_seconds: 923,
     claude_code_trim_at: 123456 };
   const writes = [];
   const f = await fixture(browser, origin, { width, height: 1000 }, 'light', motion, () => {}, {}, {
-    path: '/settings/agents', ready: 'label:has-text("Keep going turn limit") input', instrumentation: false,
+    path: '/settings/agents', ready: 'label:has-text("Tree silence before reporting pending work (seconds)") input', instrumentation: false,
     layout: { tiles: [{ key: 2, columns: [{ key: 3, view: { view: 'settings', section: 'agents' } }],
       cursor: 0, active: 3, used: 3, back: [], forward: [], stack: 0, minimized: false }], focus: 0, next: 4, full: false },
     setup: async ({ context }) => {
@@ -168,21 +113,15 @@ async function settings(browser, origin, width) {
   });
   try {
     const limits = f.page.getByRole('heading', { name: 'Limits', exact: true }).locator('xpath=../..');
-    const turns = limits.getByLabel('Keep going turn limit', { exact: true });
-    const timeout = limits.getByLabel('Keep going idle check timeout (seconds)', { exact: true });
-    await f.page.waitForFunction(el => el.value === '17', await turns.elementHandle());
-    assert.equal(await timeout.inputValue(), '83');
-    assert.equal(await turns.getAttribute('min'), '1');
-    assert.equal(await turns.getAttribute('max'), '1000');
-    assert.equal(await timeout.getAttribute('max'), '3600');
-    await turns.fill('19');
-    await timeout.fill('97');
+    const silence = limits.getByLabel('Tree silence before reporting pending work (seconds)', { exact: true });
+    await f.page.waitForFunction(el => el.value === '83', await silence.elementHandle());
+    await silence.fill('97');
     await limits.getByRole('button', { name: 'Save', exact: true }).click();
     await limits.getByText('Saved. Running sessions take up the new agent limits and context-economy settings.', { exact: true }).waitFor();
     assert.equal(writes.length, 1);
     assert.equal(writes[0].realm, 'home');
     assert.deepEqual(Object.fromEntries(Object.keys(saved).map(key => [key, writes[0].body[key]])),
-      { ...saved, idle_check_max_turns: 19, idle_check_timeout_seconds: 97 });
+      { ...saved, liveness_tree_silence_seconds: 97 });
     assert.deepEqual(f.errors, []);
   } finally { await f.context.close(); }
 }
@@ -194,10 +133,9 @@ async function settings(browser, origin, width) {
     const browser = await launchBrowser(playwright, engine);
     try {
       for (const width of [1440, 390]) {
-        await within(`${engine} keep going ${width}`, () => strip(browser, origin, width));
         await within(`${engine} subagent controls ${width}`, () => childStrip(browser, origin, width));
         await within(`${engine} periodic updates and goal ${width}`, () => updates(browser, origin, width));
-        await within(`${engine} idle settings ${width}`, () => settings(browser, origin, width));
+        await within(`${engine} liveness settings ${width}`, () => settings(browser, origin, width));
       }
     } finally { await browser.close(); }
   } finally { await new Promise(resolve => server.close(resolve)); }

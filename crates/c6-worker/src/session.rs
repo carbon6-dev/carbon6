@@ -10631,6 +10631,7 @@ fn claude_code_guidance(spec: &CreateSession, labels: &[String], tools: &[Arc<dy
         out.push_str(&Skill::index(&applicable_skills(spec, labels), "mcp__carbon6__load_skill"));
     }
     out.push_str(&decision_guidance(spec, tools));
+    out.push_str(&stopping_guidance(spec));
     if (has_tool(tools, "memex_search") || has_tool(tools, "memex_get")) && !spec.memex_brief.trim().is_empty() {
         out.push_str("\n\n# Memex\n\n");
         out.push_str(spec.memex_brief.trim());
@@ -11218,6 +11219,17 @@ pub(crate) fn carbon6_guidance(spec: &CreateSession, tools: &[Arc<dyn Tool>]) ->
     if has_tool(tools, "carbon6") && !guidance.trim().is_empty() { format!("{CARBON6_HEADING}{}", guidance.trim()) } else { String::new() }
 }
 
+const STOPPING_HEADING: &str = "\n\n# When to end a turn\n\n";
+const STOPPING_END: &str = "\n\n<!-- end stopping guidance -->";
+
+fn stopping_guidance(spec: &CreateSession) -> String {
+    if spec.delegation.is_some() {
+        return String::new();
+    }
+    let guidance = spec_prompt(spec, "session.stopping", c6_api::prompts::STOPPING);
+    format!("{STOPPING_HEADING}{}{STOPPING_END}", guidance.trim())
+}
+
 const DECISION_GUIDANCE_HEADING: &str = "\n\n# Asking for decisions\n\n";
 // A child may inherit its parent's system prompt but have a narrower tool
 // set. Mark the end so an edited prompt can safely contain its own headings.
@@ -11299,10 +11311,17 @@ fn hosted_web_search(provider: Provider, started: &SessionStarted) -> bool {
 /// decision guidance for the actual tools, not the tools a parent had.
 pub(crate) fn prompt_for_tools(spec: &CreateSession, prompt: &str, tools: &[Arc<dyn Tool>], profile: ToolProfile) -> String {
     let mut prompt = without_decision_guidance(prompt);
+    // Local children inherit the assembled parent prompt, including overrides.
+    if let Some((before, section)) = prompt.split_once(STOPPING_HEADING)
+        && let Some((_, after)) = section.split_once(STOPPING_END)
+    {
+        prompt = format!("{before}{after}");
+    }
     if !spec.tools.is_empty() {
         prompt = c6_agent::base_prompt_for_tools(&prompt, &tools.iter().map(|t| t.spec().name).collect::<Vec<_>>(), profile);
     }
     prompt.push_str(&decision_guidance(spec, tools));
+    prompt.push_str(&stopping_guidance(spec));
     prompt
 }
 
@@ -11897,7 +11916,11 @@ mod route_tool_tests {
         let dir = tempfile::tempdir().unwrap();
         let spec = spec();
         let system = build_system_prompt(&spec.base_prompt, dir.path(), "2026-10-30");
-        let guidance = format!("{DECISION_GUIDANCE_HEADING}{}{DECISION_GUIDANCE_END}", c6_api::prompts::DECISION_GUIDANCE.trim());
+        let guidance = format!(
+            "{DECISION_GUIDANCE_HEADING}{}{DECISION_GUIDANCE_END}{}",
+            c6_api::prompts::DECISION_GUIDANCE.trim(),
+            stopping_guidance(&spec)
+        );
         let expected = format!(
             "{system}{guidance}\n\n# Memory\n\nNotes kept across sessions. They may be out of date: trust what you observe, and keep them current. When you learn \
              something durable (how a machine or project is set up, where things are, the user's preferences), save it with the remember \
@@ -12147,6 +12170,20 @@ mod label_tests {
     }
 
     #[test]
+    fn stopping_instructions_are_only_for_root_sessions() {
+        let root = CreateSession::default();
+        let child = CreateSession { delegation: Some(Default::default()), ..Default::default() };
+        let text = c6_api::prompts::STOPPING;
+        for profile in [ToolProfile::Generic, ToolProfile::Claude] {
+            let parent = prompt_for_tools(&root, "Base.", &[], profile);
+            assert!(parent.contains(text));
+            assert_eq!(prompt_for_tools(&child, &parent, &[], profile), "Base.");
+        }
+        assert!(claude_code_system_prompt(&root, &[], &[]).contains(text));
+        assert!(!claude_code_system_prompt(&child, &[], &[]).contains(text));
+    }
+
+    #[test]
     fn native_decision_guidance_follows_the_actual_tools() {
         let spec = CreateSession {
             prompts_json: serde_json::json!({"decision.guidance": "Ask plainly.\n\n# Example\n\nWould Friday work?"}).to_string(),
@@ -12156,6 +12193,7 @@ mod label_tests {
         let profile = ToolProfile::Generic;
         let parent = prompt_for_tools(&spec, "Base.", &tools, profile);
         assert!(parent.contains("Ask plainly.\n\n# Example\n\nWould Friday work?"));
+        let spec = CreateSession { delegation: Some(Default::default()), ..spec };
         let inherited = format!("{parent}\n\n# Notes\n\nUseful note.");
         assert_eq!(prompt_for_tools(&spec, &inherited, &[], profile), "Base.\n\n# Notes\n\nUseful note.");
         let child = prompt_for_tools(&spec, &inherited, &tools, profile);

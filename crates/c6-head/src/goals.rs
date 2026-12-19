@@ -200,7 +200,6 @@ pub async fn on_events(st: &HeadState, session_id: &str, events: &[SessionEvent]
         .map(|r| r.rows_affected() == 1)
         .unwrap_or(false);
     if !claimed {
-        crate::idle::on_turn_end(st, session_id).await;
         return;
     }
     let Some(arc) = st.arc() else { return };
