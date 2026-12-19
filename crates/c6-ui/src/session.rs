@@ -3592,6 +3592,7 @@ fn Transcript(
     });
 
     let stream_text = Memo::new(move |_| streaming.with(|s| s.text.clone()));
+    const REPLY_SPACE: &str = "min-h-11 pr-12 md:min-h-0 md:pr-0 md:pb-7";
     let stream_thinking = Memo::new(move |_| streaming.with(|s| s.thinking.clone()));
     let stream_status = Memo::new(move |_| streaming.with(|s| s.status.clone()));
     let show_thinking = crate::settings::show_thinking();
@@ -3727,7 +3728,7 @@ fn Transcript(
                                     if anchorable {
                                         if is_user { "" }
                                         else if task_notification { "min-h-11 pr-12 md:min-h-0 md:pr-0" }
-                                        else { "min-h-11 pr-12 md:min-h-0 md:pr-0 md:pb-7" }
+                                        else { REPLY_SPACE }
                                     } else { "" },
                                     if hidden() || (only_thinking && !show_thinking.get()) { "hidden" } else { "" },
                                     if by().is_some() { "opacity-50" } else { "" })
@@ -3848,6 +3849,20 @@ fn Transcript(
                     }>"Latest "{icon(Icon::ArrowDownToLine, Size::S14)}</button>
                 </div>
             })}
+            // The next Assistant event replaces this row before the cards.
+            <Show when=move || to.get().is_none() && (has_thinking.get() || has_text.get())>
+                <div class=format!("c6-transcript-row group relative {}", if can_branch { REPLY_SPACE } else { "" })>
+                    <div class="space-y-2">
+                        {move || has_thinking.get().then(|| view! { <Thinking text=stream_thinking show=show_thinking /> })}
+                        {move || has_text.get().then(|| reply_body(stream_text.into(), view! {
+                            <div class="md" on:click=crate::mentions::link_clicks() inner_html=move || stream_text.with(|s| markdown::session_html(s, &[], paths.get().as_ref()))></div>
+                        }.into_any()))}
+                    </div>
+                    {move || (times.get() == c6_api::TranscriptTimes::All).then(|| view! {
+                        <p class="invisible mt-0.5 text-[10px]" aria-hidden="true">"00:00"</p>
+                    })}
+                </div>
+            </Show>
             <Show when=move || to.get().is_none()>
                 {if let Some(chrome) = chrome {
                     view! { <crate::decisions::SessionDecisions session=id.get_value() list=chrome.decision_list /> }.into_any()
@@ -3857,8 +3872,7 @@ fn Transcript(
                 <RecoveryBanner recovery session_id=id.get_value() />
             </Show>
             {move || secrets.get().into_iter().map(|c| view! { <SecretCardView card=c on_dismiss=Callback::new(move |id: String| secrets.update(|s| s.retain(|x| x.call_id != id))) /> }).collect_view()}
-            // Failed deliveries belong to the transcript, before the growing
-            // reply so streaming cannot move them. Keep the input recoverable.
+            // Keep failed deliveries recoverable.
             {move || queued.get().into_iter().filter_map(|q| q.rejected.map(|reason| view! {
                 <div class="min-w-0 space-y-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200" data-rejected-command=q.command_id>
                     <div class="whitespace-pre-wrap">{q.text}</div>
@@ -3871,14 +3885,6 @@ fn Transcript(
                     </div>
                 </div>
             })).collect_view()}
-            // What streams in: the same elements, their text growing (not
-            // drawn again for every token).
-            {move || (has_thinking.get() || has_text.get()).then(|| view! {
-                <div class="space-y-2">
-                    {move || has_thinking.get().then(|| view! { <Thinking text=stream_thinking show=show_thinking /> })}
-                    {move || has_text.get().then(|| view! { <div class="md" on:click=crate::mentions::link_clicks() inner_html=move || markdown::session_html(&stream_text.get(), &[], paths.get().as_ref())></div> })}
-                </div>
-            })}
             // Waiting input follows everything above, including the live reply,
             // in the transcript's own scroll and follow-latest flow.
             <div class="space-y-2" data-waiting-messages="true">
@@ -5958,10 +5964,13 @@ fn sender_message(session: &str, e: &Event) -> AnyView {
 }
 
 /// Keep source copying separate from Markdown rendering/citation cleanup.
+fn reply_body(text: Signal<String>, body: AnyView) -> AnyView {
+    view! { <div><crate::components::CopyButton text label="Copy as Markdown" />{body}</div> }.into_any()
+}
+
 fn reply_text(text: &str, citations: &[c6_api::citations::UrlCitation], paths: Option<&markdown::Paths>) -> AnyView {
     let (col, ws) = (use_column(), use_context::<crate::workspace::Workspace>());
-    view! { <div><crate::components::CopyButton text=text.to_owned() label="Copy as Markdown" /><div class="md" on:click=move |ev| if let Some(ws) = ws { crate::mentions::follow_link(&ev, col, ws); } inner_html=markdown::session_html(text, citations, paths)></div></div> }
-        .into_any()
+    reply_body(text.to_owned().into(), view! { <div class="md" on:click=move |ev| if let Some(ws) = ws { crate::mentions::follow_link(&ev, col, ws); } inner_html=markdown::session_html(text, citations, paths)></div> }.into_any())
 }
 
 fn render_event(

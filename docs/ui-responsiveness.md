@@ -1,5 +1,13 @@
 # UI responsiveness investigation — November 6, 2026
 
+### Transcript follow (December 2026)
+
+The live answer occupies the next assistant row before decision and recovery
+cards, including copy controls, action padding and optional timestamp space.
+Stream deltas and durable events still land in one frame batch. The
+`transcript-steady` browser suite checks viewport coordinates on animation
+frames, including scroll and transform movement that layout-shift scores miss.
+
 Branch: `c6/p2-responsiveness`, explicitly based on `c6/next` at `d6f9787b`.
 The two changes are limited to browser rendering configuration and live
 connection-state publication. No icons, motion policy, drawer, Sessions sheet
