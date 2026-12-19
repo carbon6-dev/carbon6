@@ -351,6 +351,22 @@ async fn serve_worker(
             crate::liveness::forget_connection(&st, worker_id, conn_id).await;
         });
     }
+    // Streamed text has its own lane: it is shown as it comes and is never
+    // stored, so it must not wait behind storing events and their effects.
+    let (streamed, mut deltas) = mpsc::unbounded_channel::<c6_proto::EphemeralEvent>();
+    {
+        let (st, stop) = (st.clone(), guard.cancel.child_token());
+        tokio::spawn(async move {
+            let mut owners = sessions::Owners::default();
+            loop {
+                let ev = tokio::select! {
+                    _ = stop.cancelled() => break,
+                    ev = deltas.recv() => match ev { Some(ev) => ev, None => break },
+                };
+                sessions::on_ephemeral(&st, worker_id, ev, &mut owners).await;
+            }
+        });
+    }
     let stop = guard.cancel.child_token();
     let _stop = stop.clone().drop_guard();
     let mut lane = tokio::spawn(ordered_work(
@@ -512,6 +528,9 @@ async fn serve_worker(
                     };
                     st.registry.reply(worker_id, reply, control).await;
                 });
+            }
+            worker_msg::Msg::Ephemeral(ev) => {
+                let _ = streamed.send(ev);
             }
             m => {
                 // Keep messages which may depend on earlier durable events in
@@ -699,7 +718,7 @@ async fn ordered_work(
                     }
                 }
             }
-            Some(worker_msg::Msg::Ephemeral(ev)) => sessions::on_ephemeral(&st, worker_id, ev).await,
+            Some(worker_msg::Msg::Ephemeral(ev)) => sessions::on_ephemeral(&st, worker_id, ev, &mut sessions::Owners::default()).await,
             Some(worker_msg::Msg::ClaudeAuth(report)) => sessions::on_claude_auth(&st, worker_id, report).await,
             Some(worker_msg::Msg::Rejected(r)) => {
                 if crate::journal_watchdog::recoverable(&r.reason) && !st.store.is_incognito(&r.session_id) {

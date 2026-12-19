@@ -3854,13 +3854,56 @@ async fn export_turns(st: &HeadState, worker_id: WorkerId, session_id: &str, end
     }
 }
 
-pub async fn on_ephemeral(st: &HeadState, worker_id: WorkerId, ev: EphemeralEvent) {
+/// Sessions a connection's streamed text was lately checked to belong to.
+/// Text comes every few milliseconds while a model writes: checking the
+/// database for each piece kept it waiting.
+#[derive(Default)]
+pub struct Owners(HashMap<String, (i64, std::time::Instant)>, HashMap<String, std::time::Instant>);
+
+/// How long a session's owner is trusted without checking again. Streamed
+/// text is only shown, never stored; after a move, an old owner's last
+/// words may show for this long at most.
+const OWNER_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Owners {
+    async fn routable(&mut self, st: &HeadState, session: &str, worker: WorkerId, epoch: i64) -> bool {
+        if self.0.get(session).is_some_and(|(e, at)| *e == epoch && at.elapsed() < OWNER_CHECK) {
+            return true;
+        }
+        let ok = st.store.session_routable(session, worker, epoch).await.unwrap_or(false);
+        if ok {
+            if self.0.len() > 1024 {
+                self.0.retain(|_, (_, at)| at.elapsed() < OWNER_CHECK);
+            }
+            self.0.insert(session.to_owned(), (epoch, std::time::Instant::now()));
+        } else {
+            self.0.remove(session);
+        }
+        ok
+    }
+
+    /// Whether to record progress again: at most once a second per session,
+    /// so streamed text does not queue on the liveness lock.
+    fn progress_due(&mut self, session: &str) -> bool {
+        let now = std::time::Instant::now();
+        if self.1.get(session).is_some_and(|at| now.duration_since(*at) < std::time::Duration::from_secs(1)) {
+            return false;
+        }
+        if self.1.len() > 1024 {
+            self.1.retain(|_, at| now.duration_since(*at) < OWNER_CHECK);
+        }
+        self.1.insert(session.to_owned(), now);
+        true
+    }
+}
+
+pub async fn on_ephemeral(st: &HeadState, worker_id: WorkerId, ev: EphemeralEvent, owners: &mut Owners) {
     let Ok(epoch) = i64::try_from(ev.ownership_epoch) else { return };
-    if !st.store.session_routable(&ev.session_id, worker_id, epoch).await.unwrap_or(false) {
+    if !owners.routable(st, &ev.session_id, worker_id, epoch).await {
         return;
     }
     let incognito = st.store.is_incognito(&ev.session_id);
-    if !incognito {
+    if !incognito && owners.progress_due(&ev.session_id) {
         crate::liveness::progress(st, &ev.session_id).await;
     }
     match &ev.kind {
