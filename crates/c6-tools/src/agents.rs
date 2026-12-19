@@ -13,6 +13,11 @@ use crate::{Concurrency, Tool, ToolCtx, ToolOutput};
 /// conversation. Provided by the runtime for each turn.
 #[async_trait]
 pub trait Subagents: Send + Sync {
+    /// Original delegation, from local metadata only. Never contact or restore the child here.
+    async fn delegation_description(&self, _to: &str) -> Option<String> {
+        None
+    }
+
     /// Returns the subagent's final answer. `agent`: a named agent's
     /// instructions, tools and model; `None` for a general-purpose one.
     /// `background`: the background task it runs as, if it does. `choice`:
@@ -363,7 +368,7 @@ impl Tool for Task {
             }
             let (call_id, description, prompt, template) =
                 (ctx.call_id.clone(), description.to_owned(), prompt.to_owned(), template.to_owned());
-            return foreground_delegation(ctx, ctx.session.delegation_messages(), |cancel| async move {
+            return foreground_delegation(ctx, description.clone(), ctx.session.delegation_messages(), |cancel| async move {
                 agents.run_template(&call_id, &description, &prompt, &template, &on, None, None, cancel).await
             })
             .await;
@@ -380,7 +385,7 @@ impl Tool for Task {
             return task_launched(&id);
         }
         let (call_id, description, prompt, agent) = (ctx.call_id.clone(), description.to_owned(), prompt.to_owned(), agent.cloned());
-        foreground_delegation(ctx, ctx.session.delegation_messages(), |cancel| async move {
+        foreground_delegation(ctx, description.clone(), ctx.session.delegation_messages(), |cancel| async move {
             agents.run(&call_id, &description, &prompt, agent.as_ref(), &choice, None, None, cancel).await
         })
         .await
@@ -391,6 +396,7 @@ impl Tool for Task {
 /// future alive and publish its eventual result through the normal task sink.
 async fn foreground_delegation<F: std::future::Future<Output = Result<String, String>> + Send + 'static>(
     ctx: &ToolCtx,
+    description: String,
     mut messages: tokio::sync::watch::Receiver<u64>,
     start: impl FnOnce(CancellationToken) -> F,
 ) -> ToolOutput {
@@ -403,7 +409,7 @@ async fn foreground_delegation<F: std::future::Future<Output = Result<String, St
             Err(error) => ToolOutput::err(error),
         },
         _ = messages.changed() => {
-            let (task, stop) = ctx.session.background.start_agent("continued delegation", true);
+            let (task, stop) = ctx.session.background.start_agent(&description, true);
             let (session, call_id, agents) = (ctx.session.clone(), ctx.call_id.clone(), ctx.session.subagents());
             let linked = match &agents {
                 Some(agents) => agents.background_call(&call_id, &task).await.is_ok(),
@@ -492,7 +498,9 @@ impl Tool for SendMessage {
         }
         // Resolve and deliver in the background too: a remote lookup or
         // restoration must not hold the caller. Ignore legacy run_in_background.
-        let (id, cancel) = ctx.session.background.start_agent(&format!("continue {to}"), true);
+        let description =
+            agents.delegation_description(to).await.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("continue {to}"));
+        let (id, cancel) = ctx.session.background.start_agent(&description, true);
         let (session, call_id, recipient, message, task) =
             (ctx.session.clone(), ctx.call_id.clone(), to.to_owned(), message.to_owned(), id.clone());
         tokio::spawn(async move {

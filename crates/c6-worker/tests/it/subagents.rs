@@ -589,6 +589,10 @@ async fn continues_stopped_subagent(archive: bool) {
     })
     .await;
     assert_eq!(parent.iter().filter(|e| matches!(&e.kind, EventKind::User { command_id, .. } if command_id == &command)).count(), 1);
+    for expected in ["started", "finished"] {
+        assert!(parent.iter().any(|e| matches!(&e.kind, EventKind::BackgroundTask { task_id, description, state, .. }
+            if task_id == task && state == expected && description == "dig")));
+    }
     assert_eq!(env.children(&id).await.len(), 1, "the same subagent");
     let child = env.events(&child_id).await;
     let msgs = user_messages(&child);
@@ -811,7 +815,7 @@ async fn background_continuation_report(report: Option<&str>, detach: bool) {
     let leaf_gate = env.mock.push_gated_about(&format!(r"{LEAF_PROMPT}\n\n---\n"), Reply::Text(LEAF_REPORT.into()));
     env.mock.push_about_all(&[CONTINUE, r#""tool_call_id":"call_0_task""#], Reply::Text(OPENING.into()));
     let final_gate = env.mock.push_gated_about(&format!(r"Report:\n{LEAF_REPORT}"), Reply::Text(report.unwrap_or_default().into()));
-    let parent_task = format!("continue {child_id}");
+    let parent_task = "measure widgets";
     env.mock.push_about(&format!("Task: {parent_task}"), Reply::Text("I received the measurement outcome.".into()));
     if !detach {
         env.mock.push_about("Plan the widget measurements.", Reply::Text("I received the later background outcome.".into()));

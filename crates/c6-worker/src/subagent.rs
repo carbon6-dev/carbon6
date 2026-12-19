@@ -338,6 +338,10 @@ fn web_search_allowed(spec: &CreateSession, started: &SessionStarted, agent: Opt
 
 #[async_trait]
 impl Subagents for Runner {
+    async fn delegation_description(&self, to: &str) -> Option<String> {
+        self.find_spawn(to).await.ok().flatten().map(|spawn| spawn.description)
+    }
+
     async fn run(
         &self,
         parent_call_id: &str,
