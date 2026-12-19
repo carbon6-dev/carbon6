@@ -404,6 +404,50 @@ pub async fn start_subagent(
     start_subagent_with(st, parent, req, &t, &acting).await
 }
 
+pub(crate) async fn check_slots(st: &HeadState, parent: &crate::store::SessionRow, max: u32) -> anyhow::Result<()> {
+    if max == 0 {
+        return Ok(());
+    }
+    let root = parent.root_id.as_deref().unwrap_or(&parent.id);
+    let running = if parent.incognito {
+        st.store
+            .incognito
+            .rows()
+            .into_iter()
+            .filter(|row| {
+                row.root_id.as_deref() == Some(root)
+                    && row.parent_call_id.is_some()
+                    && matches!(row.status.as_str(), "starting" | "running")
+            })
+            .collect()
+    } else {
+        st.store.running_subagents(root).await?
+    };
+    if running.len() < max as usize {
+        return Ok(());
+    }
+    let mut holders = Vec::new();
+    for row in &running {
+        let call = crate::remote::turn_driver(st, row).await?;
+        let mut task = call.clone();
+        if let Some(id) = &row.parent_id {
+            let events = st.store.events_after(id, 0, i64::MAX).await?;
+            if let Some(bg) = events.iter().rev().find_map(|e| match &e.kind {
+                Some(c6_proto::session_event::Kind::SubagentSpawned(sp))
+                    if sp.child_session_id == row.id && sp.call_id == call && !sp.background_task_id.is_empty() =>
+                {
+                    Some(&sp.background_task_id)
+                }
+                _ => None,
+            }) {
+                task.clone_from(bg);
+            }
+        }
+        holders.push(format!("{} ({}, {task}, {})", row.title, row.id, row.status));
+    }
+    Err(bad_request(format!("{} of {max} subagent slots in use: {}; stop one with TaskStop", running.len(), holders.join("; "))))
+}
+
 async fn start_subagent_with(
     st: &HeadState,
     parent: &crate::store::SessionRow,
@@ -433,26 +477,7 @@ async fn start_subagent_with(
         return Err(bad_request(format!("subagents nest at most {max_depth} deep; this session may not start more")));
     }
     let root = parent.root_id.clone().unwrap_or_else(|| parent.id.clone());
-    if limits.max_running != 0 {
-        let running = if parent.incognito {
-            st.store
-                .incognito
-                .rows()
-                .into_iter()
-                .filter(|row| {
-                    row.root_id.as_deref() == Some(root.as_str())
-                        && (matches!(row.status.as_str(), "starting" | "running") || crate::remote::private_pending(st, &row.id))
-                })
-                .count() as i64
-        } else {
-            st.store.running_subagents(&root).await?
-        };
-        if running >= i64::from(limits.max_running) {
-            return Err(bad_request(format!(
-                "{running} subagents are already working in this session; wait for one to finish (or stop one) before starting another"
-            )));
-        }
-    }
+    check_slots(st, parent, limits.max_running).await?;
     let (targets, errors) = targets(st, name, t, &realm, Some(parent)).await?;
     let names: Vec<String> = targets.iter().map(target_name).collect();
     let target = match targets.len() {

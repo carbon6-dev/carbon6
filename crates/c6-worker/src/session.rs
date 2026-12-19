@@ -38,7 +38,7 @@ pub struct SessionManager {
     actors: Arc<Mutex<HashMap<String, Handle>>>,
     loads: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Delegations running per top-level session (for its limit).
-    working: Arc<Mutex<HashMap<String, usize>>>,
+    working: Slots,
     pub(crate) launch_pressure: Arc<crate::resource_pressure::Gate>,
     pub(crate) disk: Arc<crate::disk::Monitor>,
     /// The MCP server that gives Claude Code sessions carbon6's subagents
@@ -111,18 +111,36 @@ struct HeldConfig {
     limits: Option<c6_proto::NoticeLimits>,
 }
 
-/// One delegation counted against its tree's limit until dropped.
+type Slots = Arc<Mutex<HashMap<String, HashMap<String, Slot>>>>;
+
+struct Slot {
+    title: String,
+    since: std::time::Instant,
+    tasks: Vec<String>,
+}
+
+/// Reservation travels in the mailbox to the actor. Never owned by a
+/// report receiver: an idle child can still owe several reports.
 pub(crate) struct Working {
-    counts: Arc<Mutex<HashMap<String, usize>>>,
+    counts: Slots,
     root: String,
+    child: String,
+    task: String,
 }
 
 impl Drop for Working {
     fn drop(&mut self) {
         let mut c = self.counts.lock().unwrap();
-        if let Some(n) = c.get_mut(&self.root) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
+        if let Some(children) = c.get_mut(&self.root) {
+            if let Some(slot) = children.get_mut(&self.child) {
+                if let Some(i) = slot.tasks.iter().position(|t| t == &self.task) {
+                    slot.tasks.swap_remove(i);
+                }
+                if slot.tasks.is_empty() {
+                    children.remove(&self.child);
+                }
+            }
+            if children.is_empty() {
                 c.remove(&self.root);
             }
         }
@@ -318,8 +336,8 @@ pub(crate) enum ActorMsg {
     /// what is needed to pick the variant of a custom command it invokes.
     Input(Box<PendingInput>, Option<ModelSpec>, Box<CommandChoice>),
     Interrupt,
-    /// The parent cancelled its wait; stop the child's counted work too.
-    InterruptDelegation,
+    /// Only interrupt if this call started the current turn. None explicitly stops the child.
+    InterruptDelegation(Option<String>, Option<tokio::sync::oneshot::Sender<bool>>),
     /// Send now for an input already with the agent (its command id).
     SendNow(String),
     /// A background task started or ended.
@@ -374,7 +392,7 @@ pub(crate) enum ActorMsg {
     /// expansion, mentions or prompt hooks) and say how its turn ended.
     /// Without a sender it joins the running turn (or starts one), and the
     /// report goes to the parent as a notice unless a call waits on it.
-    Delegate(Box<PendingInput>, Option<tokio::sync::oneshot::Sender<Outcome>>),
+    Delegate(Box<PendingInput>, Option<tokio::sync::oneshot::Sender<Outcome>>, Option<Working>),
     /// What a subagent did in a turn no call waited on, for its parent.
     ChildReport {
         command_id: String,
@@ -1178,14 +1196,28 @@ impl SessionManager {
     }
 
     /// Counts a delegation in `root`'s tree, if fewer than `max` run; zero is unlimited.
-    pub(crate) fn working(&self, root: &str, max: usize) -> Option<Working> {
+    pub(crate) fn working(&self, root: &str, max: usize, child: &str, title: &str, task: &str) -> Result<Working, String> {
         let mut c = self.working.lock().unwrap();
-        let n = c.entry(root.to_owned()).or_default();
-        if max != 0 && *n >= max {
-            return None;
+        let children = c.entry(root.to_owned()).or_default();
+        if max != 0 && children.len() >= max && !children.contains_key(child) {
+            let mut holders: Vec<_> = children
+                .iter()
+                .map(|(id, s)| format!("{} ({id}, {}, running {}s)", s.title, s.tasks.join(", "), s.since.elapsed().as_secs()))
+                .collect();
+            holders.sort();
+            return Err(format!(
+                "{} of {max} subagent slots in use; already working: {}; stop one with TaskStop",
+                children.len(),
+                holders.join("; ")
+            ));
         }
-        *n += 1;
-        Some(Working { counts: self.working.clone(), root: root.to_owned() })
+        let slot = children.entry(child.to_owned()).or_insert_with(|| Slot {
+            title: title.to_owned(),
+            since: std::time::Instant::now(),
+            tasks: Vec::new(),
+        });
+        slot.tasks.push(task.to_owned());
+        Ok(Working { counts: self.working.clone(), root: root.to_owned(), child: child.to_owned(), task: task.to_owned() })
     }
 
     /// What a restart now would cut short, per session: a turn under way,
@@ -1353,6 +1385,43 @@ impl SessionManager {
             .unwrap()
             .get(session_id)
             .is_some_and(|a| !a.tx.is_closed() && a.running.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    pub(crate) fn stop_child(&self, id: &str) -> bool {
+        self.live(id).is_some_and(|tx| tx.send(ActorMsg::InterruptDelegation(None, None)).is_ok())
+    }
+
+    pub(crate) async fn stop_delegation(&self, id: &str, call: Option<String>) -> bool {
+        let Some(call) = call else { return self.stop_child(id) };
+        let Some(actor) = self.live(id) else { return false };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = actor.send(ActorMsg::InterruptDelegation(Some(call), Some(tx)));
+        rx.await.unwrap_or(false)
+    }
+
+    pub fn subagent_slots_in_use(&self, root: &str) -> usize {
+        self.working.lock().unwrap().get(root).map_or(0, HashMap::len)
+    }
+
+    /// Live child snapshot, without loading a dormant actor or consuming output.
+    pub fn task_state(&self, id: &str, task: &str) -> serde_json::Value {
+        let actor = self.actors.lock().unwrap().get(id).cloned();
+        let background: Vec<_> = actor
+            .iter()
+            .flat_map(|a| a.tools.background.list())
+            .filter(|t| t.running)
+            .map(|t| serde_json::json!({"id": t.id, "kind": t.kind.as_str(), "description": t.description}))
+            .collect();
+        let slot =
+            self.working.lock().unwrap().values().any(|children| children.get(id).is_some_and(|s| s.tasks.iter().any(|t| t == task)));
+        let status = if self.is_running(id) {
+            "running"
+        } else if background.is_empty() {
+            "idle"
+        } else {
+            "waiting"
+        };
+        serde_json::json!({"status": status, "background": background, "slot": slot})
     }
 
     /// Reuse the ordinary durable Notice event and head notification routing;
@@ -5301,6 +5370,8 @@ impl Actor {
         let adoption_budget = recovery_budget(self.spec.session_recovery_seconds);
         let adoption_writer = self.writer.clone();
         let mut maintenance_running = false;
+        let mut reservations: Vec<Working> = Vec::new();
+        let mut driver = String::new();
         let mut cache_warm_job: Option<CacheWarmJob> = None;
         let mut cache_warm_key: Option<CacheWarmKey> = None;
         let mut pending_spec: Option<Box<CreateSession>> = None;
@@ -5456,6 +5527,25 @@ impl Actor {
                         return;
                     }
                     self.inbox.lock().unwrap().finish_switch(&command_id);
+                }
+                driver = self
+                    .inbox
+                    .lock()
+                    .unwrap()
+                    .queue
+                    .front()
+                    .map(|(i, _)| if self.spec.delegation.is_some() { i.command_id.clone() } else { i.delegated_by.clone() })
+                    .unwrap_or_default();
+                // A queued steer can spill into another turn. User resumes
+                // and notices can also start turns without a fresh Delegate.
+                if reservations.is_empty()
+                    && let Some(d) = &self.spec.delegation
+                {
+                    reservations.push(
+                        self.manager
+                            .working(&d.root_session_id, 0, &self.writer.session_id, &self.started.title, &driver)
+                            .expect("unlimited turn accounting"),
+                    );
                 }
                 *running = Some(self.start_turn().await);
                 self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5706,12 +5796,21 @@ impl Actor {
                             }
                         }
                     }
-                    Some(msg @ (ActorMsg::Interrupt | ActorMsg::InterruptDelegation)) => {
+                    Some(msg @ (ActorMsg::Interrupt | ActorMsg::InterruptDelegation(..))) => {
+                        let delegated = matches!(&msg, ActorMsg::InterruptDelegation(..));
+                        if let ActorMsg::InterruptDelegation(Some(call), ack) = msg {
+                            let owns = running.is_some() && !maintenance_running && call == driver && (!call.is_empty() || self.turns == 1);
+                            if let Some(ack) = ack { let _ = ack.send(owns); }
+                            if !owns {
+                                self.waiting.retain(|(id, _)| id != &call);
+                                continue;
+                            }
+                        }
                         if let Some((_, cancel)) = running.as_ref() {
                             cancel.cancel();
                             self.stopping |= self.runs_claude_code();
                         }
-                        if matches!(msg, ActorMsg::InterruptDelegation) {
+                        if delegated {
                             let background = &self.session_tools.background;
                             for task in background.list() {
                                 if task.running && crate::subagent::counted_background(task.notify, task.kind.as_str()) {
@@ -5730,7 +5829,8 @@ impl Actor {
                             cancel.cancel();
                         }
                     }
-                    Some(ActorMsg::Delegate(input, done)) => {
+                    Some(ActorMsg::Delegate(input, done, reservation)) => {
+                        reservations.extend(reservation);
                         let wakes_wait = !self.inbox.lock().unwrap().seen.contains(&input.command_id);
                         if turn_running {
                             self.launch_pressure.advise(&self.writer).await;
@@ -6503,6 +6603,15 @@ impl Actor {
                 done = async { (&mut running.as_mut().unwrap().0).await }, if running.is_some() => {
                     *running = None;
                     let maintenance = std::mem::take(&mut maintenance_running);
+                    // Preserve a queued input's reservation across a turn
+                    // boundary if it arrived too late to join that turn.
+                    if !maintenance {
+                        let inbox = self.inbox.lock().unwrap();
+                        reservations.retain(|slot| inbox.queue.iter().any(|(i, _)| {
+                            i.command_id.rsplit_once(':').is_some_and(|(_, task)| task == slot.task)
+                        }));
+                    }
+                    driver.clear();
                     self.running_flag.store(false, std::sync::atomic::Ordering::SeqCst);
                     if !maintenance {
                         self.writer.ephemeral(ephemeral_event::Kind::Activity(SessionActivity { running: false, ..Default::default() }));
@@ -6556,22 +6665,55 @@ impl Actor {
         let sid = self.writer.session_id.clone();
         let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
         self.report_delegation_progress(&d.parent_session_id, &events).await?;
-        if self
+        let live_background = self
             .session_tools
             .background
             .list()
             .iter()
-            .any(|task| task.running && crate::subagent::counted_background(task.notify, task.kind.as_str()))
-        {
-            // Live tasks can precede their durable start callback. The turn
-            // end or terminal task event will recheck locally, without polling.
-            self.local_report_retry_at = None;
-            return Ok(());
-        }
+            .any(|task| task.running && crate::subagent::counted_background(task.notify, task.kind.as_str()));
         // Recheck a handoff even if this actor never runs another turn, and
         // retry any journal operation below that failed transiently.
         self.local_report_retry_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
-        let pending = pending_local_reports(&sid, &events);
+        let mut pending = pending_local_reports(&sid, &events);
+        if live_background {
+            // A task start can precede its journal callback. Only explicitly
+            // turn-scoped windows may be delivered across this barrier.
+            pending.retain(|(_, _, inputs)| inputs.iter().any(|u| u.command_id.starts_with("delegation:continue-")));
+            if pending.is_empty() {
+                self.local_report_retry_at = None;
+                return Ok(());
+            }
+        }
+        // A receipt retires durable delivery, not a second live receiver.
+        // Recover its exact window, never an unrelated later turn. Inputs
+        // still queued or on loan can yet be taken by the next turn.
+        if self.waiting.iter().any(|(id, _)| !pending.iter().any(|(_, _, inputs)| inputs.iter().any(|u| u.command_id == *id))) {
+            let windows = crate::subagent::local_report_windows(&events, 0, |_| false);
+            let inbox = self.inbox.lock().unwrap();
+            let mut keep = Vec::new();
+            for (id, tx) in std::mem::take(&mut self.waiting) {
+                if tx.is_closed() {
+                    continue;
+                }
+                if pending.iter().any(|(_, _, inputs)| inputs.iter().any(|u| u.command_id == id))
+                    || inbox.queue.iter().any(|(i, _)| i.command_id == id)
+                    || inbox.in_flight.iter().any(|i| i.command_id == id)
+                {
+                    keep.push((id, tx));
+                } else if let Some((_, end, _)) = windows.iter().find(|(_, _, inputs)| inputs.iter().any(|u| u.command_id == id)) {
+                    let _ = tx.send(local_report_outcome(&events[..=*end]));
+                } else if live_background || crate::subagent::local_progress_end(&events).is_some() {
+                    keep.push((id, tx));
+                } else {
+                    let _ = tx.send(Outcome {
+                        reason: TurnEndReason::Error,
+                        report: String::new(),
+                        error: "subagent ended without a report".into(),
+                    });
+                }
+            }
+            self.waiting = keep;
+        }
         if pending.is_empty() {
             if self.local_report_acks.is_empty() {
                 self.local_report_retry_at = None;
@@ -13710,6 +13852,7 @@ mod notice_tests {
             .send(ActorMsg::Delegate(
                 Box::new(PendingInput { command_id: "second".into(), text: "Continue the synthetic task.".into(), ..Default::default() }),
                 Some(report),
+                None,
             ))
             .unwrap();
         let outcome = c6_testkit::within("the resumed delegation's oneshot report", done).await.unwrap();
@@ -13743,7 +13886,7 @@ mod notice_tests {
                 ..Default::default()
             };
             let message = if local {
-                ActorMsg::Delegate(Box::new(input), None)
+                ActorMsg::Delegate(Box::new(input), None, None)
             } else {
                 ActorMsg::Input(
                     Box::new(input),
@@ -18640,12 +18783,14 @@ mod inbox_tests {
         *child.recovery.before_recovery.lock().unwrap() = Some(entered);
         let (done, outcome) = tokio::sync::oneshot::channel();
         let delegated = PendingInput { delegated_by: "parent-call".into(), ..input("delegated-input", "do not redeliver me") };
-        child.tx.send(ActorMsg::Delegate(Box::new(delegated), Some(done))).unwrap();
+        let slot = manager.working("parent", 1, "child", "fault", "bg1").unwrap();
+        child.tx.send(ActorMsg::Delegate(Box::new(delegated), Some(done), Some(slot))).unwrap();
 
         // The failed turn has exited. Keep recovery paused until the fault is
         // removed, so retry never races the trigger or depends on polling.
         let resume = c6_testkit::within("the actor to acknowledge the failed append", recovering).await.unwrap();
         assert!(!child.running.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(manager.working("parent", 1, "another", "after fault", "bg2").is_ok(), "recovery still owes a report but not a turn slot");
         assert_eq!(journal.is_applied("delegated-input").await.unwrap(), fail_turn_start);
         if !fail_turn_start {
             assert!(child.inbox.lock().unwrap().in_flight.iter().any(|i| i.command_id == "delegated-input"));
@@ -18756,8 +18901,8 @@ mod steering_wait_tests {
         );
         // The existing child already consumes the only tree permit. A steer
         // must reach its mailbox even though another launch would be refused.
-        let _working = manager.working("parent", 1).unwrap();
-        assert!(manager.working("parent", 1).is_none());
+        let _working = manager.working("parent", 1, "child", "running", "bg1").unwrap();
+        assert!(manager.working("parent", 1, "other", "another", "bg2").is_err());
         let runner = crate::subagent::Runner::new(
             crate::subagent::Parent {
                 session_id: "parent".into(),
@@ -18781,7 +18926,7 @@ mod steering_wait_tests {
         assert_eq!(output.content, "Sent to child; its reply/report arrives as a notice (task bg1).");
         let started = notices.recv().await.unwrap();
         assert_eq!(started.state, c6_tools::TaskState::Started);
-        let Some(ActorMsg::Delegate(input, Some(done))) = child.recv().await else { panic!("expected a report-owning steer") };
+        let Some(ActorMsg::Delegate(input, Some(done), _)) = child.recv().await else { panic!("expected a report-owning steer") };
         assert_eq!(input.text, "Update the summary.");
         assert_eq!(input.delegated_by, "steer");
         assert!(notices.try_recv().is_err(), "the report has not arrived yet");

@@ -116,12 +116,14 @@ mod tests {
     async fn browser_release_upgrade_preserves_policies_and_audits_without_grants() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("head.db");
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
             .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true))
-            .await.unwrap();
+            .await
+            .unwrap();
         let old = sqlx::migrate::Migrator {
             migrations: crate::store::MIGRATOR.iter().filter(|m| m.version <= 114).cloned().collect(),
-            ..Default::default()
+            ..sqlx::migrate::Migrator::DEFAULT
         };
         old.run(&pool).await.unwrap();
         let raw = r#"{"deny":["*.private.test"],"readOnly":["example.org"],"eval":false}"#;
@@ -130,15 +132,17 @@ mod tests {
             .execute(&pool).await.unwrap();
         pool.close().await;
         let store = crate::store::Store::open(&path).await.unwrap();
-        let saved: String = sqlx::query_scalar("SELECT policy FROM browser_policy WHERE realm='home'")
-            .fetch_one(&store.pool).await.unwrap();
+        let saved: String =
+            sqlx::query_scalar("SELECT policy FROM browser_policy WHERE realm='home'").fetch_one(&store.pool).await.unwrap();
         assert_eq!(saved, raw);
         assert!(!serde_json::from_str::<BrowserPolicy>(&saved).unwrap().enabled, "old policies require explicit enablement");
-        let row: (String, String, bool) = sqlx::query_as("SELECT session_id,origin,ok FROM browser_audit")
-            .fetch_one(&store.pool).await.unwrap();
+        let row: (String, String, bool) =
+            sqlx::query_as("SELECT session_id,origin,ok FROM browser_audit").fetch_one(&store.pool).await.unwrap();
         assert_eq!(row, ("historical".into(), "https://example.org".into(), true));
         let grants: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='authority_grants')")
-            .fetch_one(&store.pool).await.unwrap();
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
         assert!(!grants);
         store.pool.close().await;
     }

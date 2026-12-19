@@ -71,13 +71,17 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
                 return Err(bad_request(format!("not sent: {why}")));
             }
             let req = api::SendMessage { text, ..Default::default() };
-            let id = Uuid::now_v7().to_string();
+            let id = format!("continue-{}", Uuid::now_v7());
             // Every input owns a durable report obligation, including a
             // steer. The running snapshot can already be stale, and the
             // background task that owned the previous turn may have ended.
             // An ordinary steer has no waiter. A background SendMessage
             // owns its own report even when it joins an existing turn.
             let running = child.status == "running";
+            if !running && child.status != "starting" {
+                let limits = crate::sessions::subagent_limits(st, Some(&parent.realm)).await?;
+                crate::templates::check_slots(st, parent, limits.max_running).await?;
+            }
             let background = params["background"].as_str().is_some_and(|task| !task.trim().is_empty());
             let report_call = message_report_call(running, background, &call_id);
             if child.incognito {
@@ -102,6 +106,16 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
         }
         "interrupt" => {
             let child = own_child(st, parent, &s("to")).await?;
+            if params["task_stop"] == true {
+                let call = params["call_id"].as_str();
+                let initial = call.is_some() && call == child.parent_call_id.as_deref();
+                let args = json!({"session_id": child.id, "ownership_epoch": child.ownership_epoch, "call_id": call, "initial": initial});
+                return st
+                    .registry
+                    .call(child.worker_id.parse()?, "session.stop_delegation", args, std::time::Duration::from_secs(10))
+                    .await
+                    .map_err(|e| bad_request(format!("stopping delegation: {e}")));
+            }
             if params["wait_for_idle"] == true {
                 let timeout = quiescence_timeout(st, parent).await?;
                 // Subscribe before sending so even an immediate TurnEnded wakes us.
@@ -124,10 +138,45 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
         "state" => {
             let child = own_child(st, parent, &s("to")).await?;
             let waiting = child.status == "idle" && has_counted_background(st, &child.id).await?;
+            if params["recover"] == true && !child.incognito && matches!(child.status.as_str(), "idle" | "failed") {
+                let call = s("call_id");
+                // Never satisfy a new input with the previous turn's text.
+                // The outbox and the retirement of its obligations commit together.
+                flush_pending_turn(st, &child.id).await?;
+                let state: Option<String> = sqlx::query_scalar("SELECT state FROM remote_delegations WHERE child_id = ? AND parent_id = ? AND call_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+                    .bind(&child.id).bind(&parent.id).bind(&call).fetch_optional(st.store.pool()).await?;
+                if state.as_deref() == Some("reported") {
+                    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM commands WHERE session_id = ? AND substr(id, 1, length(?)) = ? AND substr(id, -length(?)) = ? ORDER BY created_at DESC LIMIT 1")
+                        .bind(&parent.id).bind(format!("subagent:{}:", child.id)).bind(format!("subagent:{}:", child.id))
+                        .bind(format!(":{call}")).bind(format!(":{call}")).fetch_optional(st.store.pool()).await?;
+                    if let Some(data) = data
+                        && let Some(session_command::Kind::DelegationEnded(e)) = c6_proto::decode_stored_command(&data)?.kind
+                        && e.call_id == call
+                        && e.child_session_id == child.id
+                    {
+                        return Ok(json!({"ended":true,"reason":e.reason,"report":e.report,"digest":e.digest}));
+                    }
+                    return Ok(json!({"ended":true}));
+                }
+                if child.status == "failed" {
+                    return Ok(json!({"ended":true}));
+                }
+            }
             // `running` describes the foreground turn, not whether the child
             // has more work. Keep the endpoint for older workers.
             let status = if waiting { "waiting" } else { child.status.as_str() };
-            Ok(json!({"running": child.status == "running", "status": status, "end_reason": child.end_reason}))
+            let background: Vec<String> = if child.incognito {
+                st.private_delegations.0.lock().unwrap().get(&child.id).map(|c| c.background.iter().cloned().collect()).unwrap_or_default()
+            } else {
+                sqlx::query_scalar("SELECT task_id FROM running_tasks WHERE session_id = ?")
+                    .bind(&child.id)
+                    .fetch_all(st.store.pool())
+                    .await?
+            };
+            let slot = matches!(child.status.as_str(), "starting" | "running") && turn_driver(st, &child).await? == s("call_id");
+            Ok(
+                json!({"running": child.status == "running", "status": status, "end_reason": child.end_reason, "background": background, "slot": slot}),
+            )
         }
         "peek" => {
             let child = own_child(st, parent, &s("to")).await?;
@@ -136,6 +185,23 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
         }
         _ => Err(bad_request(format!("unknown method session.subagent_{what}"))),
     }
+}
+
+pub(crate) async fn turn_driver(st: &HeadState, child: &SessionRow) -> anyhow::Result<String> {
+    let events = if child.incognito {
+        st.store.events_after(&child.id, 0, i64::MAX).await?
+    } else {
+        st.store.since_last_turn(&child.id, child.last_seq as u64).await?
+    };
+    let start = events.iter().rposition(|e| matches!(e.kind, Some(session_event::Kind::TurnEnded(_)))).map_or(0, |i| i + 1);
+    Ok(events[start..]
+        .iter()
+        .find_map(|e| match &e.kind {
+            Some(session_event::Kind::User(u)) if !u.delegated_by.is_empty() => Some(u.delegated_by.clone()),
+            _ => None,
+        })
+        .or_else(|| child.parent_call_id.clone())
+        .unwrap_or_default())
 }
 
 pub(crate) const LOCAL_WAIT_PREFIX: &str = "subagent:local-wait:delegation:";
@@ -288,6 +354,7 @@ pub(crate) fn private_register_and_send(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn private_pending(st: &HeadState, child: &str) -> bool {
     st.private_delegations.0.lock().unwrap().get(child).is_some_and(|entry| !entry.pending.is_empty())
 }
@@ -383,6 +450,33 @@ pub(crate) fn private_events(st: &HeadState, id: &str, events: &[SessionEvent]) 
                 let start =
                     history.iter().rev().find(|e| e.seq < event.seq && matches!(e.kind, Some(Kind::TurnEnded(_)))).map_or(0, |e| e.seq);
                 let log: Vec<_> = history.iter().filter(|e| e.seq > start && e.seq <= event.seq).cloned().collect();
+                let continued: Vec<_> = entry.taken.iter().filter(|id| id.starts_with("continue-")).cloned().collect();
+                if !continued.is_empty() {
+                    let mut calls = Vec::new();
+                    for id in continued {
+                        entry.taken.remove(&id);
+                        if let Some(call) = entry.pending.remove(&id) {
+                            calls.push(call);
+                        }
+                    }
+                    private_report(
+                        st,
+                        &child,
+                        calls,
+                        TurnEndReason::try_from(turn.reason).unwrap_or_default(),
+                        &c6_worker::final_assistant_report(&log),
+                    );
+                }
+                if log.iter().any(|e| matches!(&e.kind, Some(Kind::User(u)) if u.command == "task-notification")) && entry.taken.is_empty()
+                {
+                    private_report(
+                        st,
+                        &child,
+                        [String::new()],
+                        TurnEndReason::try_from(turn.reason).unwrap_or_default(),
+                        &c6_worker::final_assistant_report(&log),
+                    );
+                }
                 entry.ended = Some((
                     TurnEndReason::try_from(turn.reason).unwrap_or(TurnEndReason::Unspecified),
                     c6_worker::final_assistant_report(&log),
@@ -602,12 +696,64 @@ async fn relay_snapshot(st: &HeadState, child_id: &str, end_seq: u64, reason: i3
     if child.incognito || st.store.is_incognito(parent_id) {
         return Ok(true);
     }
+    let pending = st.store.waiting_delegations(child_id).await?;
+    // Split off SendMessage inputs before the background barrier. A batch
+    // may contain multiple turns: use each marker's own text, not the tail.
+    if pending.iter().any(|(id, _)| id.starts_with("continue-")) {
+        for (marker, _) in &pending {
+            let Some(seq) = turn_report_seq(child_id, marker) else { continue };
+            let log = st.store.since_last_turn(child_id, seq).await?;
+            let mut inputs = Vec::new();
+            let mut reports = Vec::new();
+            for (id, call) in &pending {
+                if !id.starts_with("continue-")
+                    || !log
+                        .iter()
+                        .any(|e| matches!(&e.kind, Some(session_event::Kind::User(u)) if u.command_id == *id && u.blocked.is_empty()))
+                {
+                    continue;
+                }
+                let reason = log
+                    .iter()
+                    .rev()
+                    .find_map(|e| match &e.kind {
+                        Some(session_event::Kind::TurnEnded(t)) => TurnEndReason::try_from(t.reason).ok(),
+                        _ => None,
+                    })
+                    .unwrap_or(TurnEndReason::Error);
+                let report = c6_worker::final_assistant_report(&log);
+                let digest = if report.trim().is_empty() { "Subagent ended without a report.".to_owned() } else { String::new() };
+                inputs.push(id.clone());
+                let suffix = if call.is_empty() { "notice" } else { call.as_str() };
+                reports.push((
+                    format!("subagent:{child_id}:{seq}:{suffix}"),
+                    DelegationEnded {
+                        child_session_id: child_id.to_owned(),
+                        call_id: call.clone(),
+                        reason: reason as i32,
+                        task_notice: Some(c6_worker::task_report_notice(&child.title, child_id, reason, &report)),
+                        report,
+                        digest,
+                        wake: call.is_empty(),
+                        ..Default::default()
+                    },
+                ));
+            }
+            if !reports.is_empty() {
+                inputs.push(marker.clone());
+                if !send_turn_reports(st, &child, parent_id, &inputs, reports).await? {
+                    return Ok(false);
+                }
+                clear_delivery_failure(st, child_id, &seq.to_string()).await;
+                return Ok(false);
+            }
+        }
+    }
     if child.status == "running" || has_counted_background(st, child_id).await? {
         // Keep the turn marker and the inputs it took. An ended foreground
         // turn is not the end of a child with outstanding background work.
         return Ok(true);
     }
-    let pending = st.store.waiting_delegations(child_id).await?;
     let mut earlier: Vec<_> = pending.iter().filter_map(|(id, _)| turn_report_seq(child_id, id)).collect();
     if earlier.iter().any(|&seq| seq > end_seq) {
         // Ingest commits an entire batch before running its hooks. Only the
@@ -1259,6 +1405,70 @@ async fn send(st: &HeadState, parent_id: &str, id: &str, inputs: &[String], ende
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn state_rpc_recovers_only_the_consumed_continuations_report_once() {
+        use c6_proto::session_event::Kind;
+        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        st.shutdown.cancel();
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id=? WHERE id='session'").bind(worker.to_string()).execute(st.store.pool()).await.unwrap();
+        let mut child = st.store.session("session").await.unwrap().unwrap();
+        child.id = "child".into();
+        child.parent_id = Some("session".into());
+        child.parent_call_id = Some("initial-call".into());
+        child.remote_template = "fixture".into();
+        st.store.create_session(&child, &[], false).await.unwrap();
+        st.store.add_remote_delegation("continue-first", "child", "session", "first-call").await.unwrap();
+        st.store.add_remote_delegation("continue-next", "child", "session", "next-call").await.unwrap();
+        let event = |seq, kind| SessionEvent { seq, ts_ms: 1, kind: Some(kind) };
+        st.store
+            .ingest(
+                worker,
+                "child",
+                &[
+                    event(
+                        1,
+                        Kind::User(c6_proto::UserMessage {
+                            command_id: "continue-first".into(),
+                            delegated_by: "first-call".into(),
+                            ..Default::default()
+                        }),
+                    ),
+                    event(2, Kind::TurnStarted(c6_proto::TurnStarted { turn: 1, ..Default::default() })),
+                    event(
+                        3,
+                        Kind::Assistant(c6_proto::AssistantMessage {
+                            blocks: vec![c6_proto::ContentBlock {
+                                block: Some(c6_proto::content_block::Block::Text("Only the first answer".into())),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                    ),
+                    event(4, Kind::TurnEnded(c6_proto::TurnEnded { reason: TurnEndReason::Completed as i32, ..Default::default() })),
+                ],
+            )
+            .await
+            .unwrap();
+        let request = |call| json!({"session_id":"session", "to":"child", "call_id":call, "recover":true});
+        let first = crate::fabric::handle(st, worker, "session.subagent_state", request("first-call")).await.unwrap();
+        assert_eq!(first["ended"], true);
+        assert_eq!(first["report"], "Only the first answer");
+        assert_eq!(first["reason"], TurnEndReason::Completed as i32);
+        assert_eq!(crate::fabric::handle(st, worker, "session.subagent_state", request("first-call")).await.unwrap(), first);
+        let next = crate::fabric::handle(st, worker, "session.subagent_state", request("next-call")).await.unwrap();
+        assert_ne!(next["ended"], true, "unconsumed continuation cannot inherit the previous turn");
+        assert!(crate::fabric::handle(st, WorkerId::new(), "session.subagent_state", request("first-call")).await.is_err());
+        let reports: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM commands WHERE session_id='session' AND id LIKE 'subagent:child:%:first-call'")
+                .fetch_one(st.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(reports, 1, "recovery must not create a duplicate outbox report");
+        head.shutdown().await.unwrap();
+    }
 
     #[test]
     fn local_loss_includes_idle_background_waiters_but_not_settled_or_new_inputs() {

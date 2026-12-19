@@ -233,6 +233,10 @@ async fn a_subagent_is_a_session_and_stops_with_its_parent() {
     })
     .await;
     assert!(child_events.iter().any(|e| matches!(&e.kind, EventKind::ToolResult { output, .. } if output.contains("found-half"))));
+    eventually("the interrupted child releases its tree slot", async || {
+        (worker.sessions.task_state(&child_id, &child.0)["slot"] == false).then_some(())
+    })
+    .await;
     let parent = eventually("the parent stopped", async || {
         let ev = env.events(&id).await;
         (turn_end(&ev) == Some(TurnEndReason::Interrupted)).then_some(ev)
@@ -605,16 +609,134 @@ async fn continues_stopped_subagent(archive: bool) {
 }
 
 #[tokio::test]
-async fn a_background_continuation_reports_only_after_its_own_background_notice_turn() {
-    background_continuation_report(Some("The widget measurements are complete.")).await;
+async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
+    use c6_proto::session_event::Kind;
+    let env = Env::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    env.enroll(state.path()).await;
+    let (worker, stop) = run_worker(state.path()).await;
+    env.http
+        .put(format!("{}/settings/subagent-limits", env.api))
+        .json(&json!({"max_depth": 2, "max_running": 1}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    env.mock.push(Reply::ToolCalls(vec![(
+        "task".into(),
+        json!({"description":"integrator","prompt":"Start a build.","run_in_background":true}).to_string(),
+    )]));
+    env.mock.push_about("lead-control", Reply::Text("Ready for updates.".into()));
+    env.mock.push_about(
+        "Start a build.",
+        Reply::ToolCalls(vec![(
+            "bash".into(),
+            json!({"command":"mkfifo build-gate && cat build-gate", "run_in_background":true}).to_string(),
+        )]),
+    );
+    env.mock.push_about("Start a build.", Reply::Text("Build running.".into()));
+    let id = env.create(&worker, project.path(), "lead-control").await;
+    let (child, task) = eventually("integrator and parent both between turns", async || {
+        let events = worker.journal.events_after(&id, 0, u32::MAX).await.unwrap();
+        events.iter().find(|e| matches!(e.kind, Some(Kind::TurnEnded(_))))?;
+        let sp = events.iter().find_map(|e| match &e.kind {
+            Some(Kind::SubagentSpawned(s)) => Some(s),
+            _ => None,
+        })?;
+        let state = worker.sessions.task_state(&sp.child_session_id, &sp.background_task_id);
+        (state["status"] == "waiting" && state["slot"] == false && state["background"][0]["kind"] == "shell")
+            .then(|| (sp.child_session_id.clone(), sp.background_task_id.clone()))
+    })
+    .await;
+    for i in 0..70 {
+        let after = worker.journal.events_after(&id, 0, u32::MAX).await.unwrap().last().unwrap().seq;
+        let message = format!("build-question-{i:02}");
+        let answer = format!("build-answer-{i:02}");
+        env.mock
+            .push_about("lead-control", Reply::ToolCalls(vec![("send_message".into(), json!({"to":task,"message":message}).to_string())]));
+        env.mock.push_about("lead-control", Reply::Text("Sent.".into()));
+        env.mock.push_about("lead-control", Reply::Text("Noted.".into()));
+        let gate = env.mock.push_gated_about(&message, Reply::Text(answer.clone()));
+        env.http
+            .post(format!("{}/sessions/{id}/messages", env.api))
+            .json(&json!({"text":format!("lead-control {i}")}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let waiter = eventually("continuation issued and parent idle", async || {
+            let events = worker.journal.events_after(&id, after, u32::MAX).await.unwrap();
+            events.iter().find(|e| matches!(e.kind, Some(Kind::TurnEnded(_))))?;
+            let bg = events.iter().find_map(|e| match &e.kind {
+                Some(Kind::SubagentSpawned(s)) => Some(&s.background_task_id),
+                _ => None,
+            })?;
+            (worker.sessions.task_state(&child, bg)["status"] == "running").then(|| bg.clone())
+        })
+        .await;
+        assert_eq!(worker.sessions.subagent_slots_in_use(&id), 1);
+        gate.notify_one();
+        eventually("continuation finished with its own text while the shell still runs", async || {
+            let events = worker.journal.events_after(&id, after, u32::MAX).await.unwrap();
+            let notice = events.iter().find(
+                |e| matches!(&e.kind, Some(Kind::User(u)) if u.command_id == format!("task:{waiter}:finished") && u.text.contains(&answer)),
+            )?;
+            events.iter().any(|e| e.seq > notice.seq && matches!(e.kind, Some(Kind::TurnEnded(_)))).then_some(())
+        })
+        .await;
+        assert_eq!(worker.sessions.subagent_slots_in_use(&id), 0);
+        assert_eq!(worker.sessions.task_state(&child, &waiter)["status"], "waiting");
+    }
+    env.mock.push_about(
+        "lead-control",
+        Reply::ToolCalls(vec![("task".into(), json!({"description":"fresh","prompt":"Independent work."}).to_string())]),
+    );
+    env.mock.push_about("Independent work.", Reply::Text("Fresh task ran.".into()));
+    env.mock.push_about("lead-control", Reply::Text("Done.".into()));
+    env.http
+        .post(format!("{}/sessions/{id}/messages", env.api))
+        .json(&json!({"text":"lead-control fresh"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    eventually("fresh Task admitted", async || {
+        worker.journal.events_after(&id, 0, u32::MAX).await.unwrap().into_iter().find(
+            |e| matches!(&e.kind, Some(Kind::ToolResult(t)) if t.tool == "task" && !t.is_error && t.output.contains("Fresh task ran.")),
+        )
+    })
+    .await;
+    env.mock.push_about("Start a build.", Reply::Text("The build ended.".into()));
+    env.mock.push_about("lead-control", Reply::Text("Received.".into()));
+    let path = project.path().join("build-gate");
+    c6_testkit::within("release the counted shell", tokio::task::spawn_blocking(move || std::fs::write(path, "done")))
+        .await
+        .unwrap()
+        .unwrap();
+    eventually("the shell exits", async || (worker.sessions.task_state(&child, &task)["background"] == json!([])).then_some(())).await;
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_background_continuation_reports_before_its_own_background_notice_turn() {
+    background_continuation_report(Some("The widget measurements are complete."), false).await;
 }
 
 #[tokio::test]
 async fn a_background_continuation_can_finish_without_a_report() {
-    background_continuation_report(None).await;
+    background_continuation_report(None, false).await;
 }
 
-async fn background_continuation_report(report: Option<&str>) {
+#[tokio::test]
+async fn stopping_an_idle_continuation_detaches_without_stopping_its_background_work() {
+    background_continuation_report(Some("Still running after detach."), true).await;
+}
+
+async fn background_continuation_report(report: Option<&str>, detach: bool) {
     use c6_proto::{TurnEndReason, session_event::Kind};
 
     const CONTINUE: &str = "Collect the remaining widget measurements.";
@@ -673,6 +795,9 @@ async fn background_continuation_report(report: Option<&str>) {
     let final_gate = env.mock.push_gated_about(&format!(r"Report:\n{LEAF_REPORT}"), Reply::Text(report.unwrap_or_default().into()));
     let parent_task = format!("continue {child_id}");
     env.mock.push_about(&format!("Task: {parent_task}"), Reply::Text("I received the measurement outcome.".into()));
+    if !detach {
+        env.mock.push_about("Plan the widget measurements.", Reply::Text("I received the later background outcome.".into()));
+    }
 
     env.http
         .post(format!("{}/sessions/{id}/messages", env.api))
@@ -721,6 +846,83 @@ async fn background_continuation_report(report: Option<&str>) {
         || env.mock.log(),
     )
     .await;
+
+    let parent_events = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
+    let waiter = parent_events
+        .iter()
+        .find_map(|e| match &e.kind {
+            Some(Kind::SubagentSpawned(s)) if s.child_session_id == child_id => Some(s.background_task_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let snapshot = worker.sessions.task_state(&child_id, &waiter);
+    assert_eq!(snapshot["slot"], false, "the outstanding report must not reserve a slot");
+    assert_eq!(snapshot["status"], "waiting");
+    assert_eq!(snapshot["background"][0]["id"], inner_task);
+    eventually_or(
+        "the consuming turn's own report before the build completes",
+        async || {
+            let events = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
+            let done = events.iter().find(
+                |e| matches!(&e.kind, Some(Kind::User(u)) if u.command_id == format!("task:{waiter}:finished") && u.text.contains(OPENING)),
+            )?;
+            events.iter().any(|e| e.seq > done.seq && matches!(&e.kind, Some(Kind::TurnEnded(_)))).then_some(())
+        },
+        || env.mock.log(),
+    )
+    .await;
+    if detach {
+        env.mock.push_about("Inspect and detach", Reply::ToolCalls(vec![("bash_output".into(), "{}".into())]));
+        env.mock.push_about("Inspect and detach", Reply::ToolCalls(vec![("kill_shell".into(), json!({"id":waiter}).to_string())]));
+        env.mock.push_about("Inspect and detach", Reply::Text("Detached.".into()));
+        env.http
+            .post(format!("{}/sessions/{id}/messages", env.api))
+            .json(&json!({"text":"Inspect and detach"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let listing = eventually_or(
+            "the list and stop of the idle continuation",
+            async || {
+                let events = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
+                events.iter().find(|e| matches!(&e.kind, Some(Kind::ToolResult(t)) if t.tool == "kill_shell" && !t.is_error))?;
+                events.iter().find_map(|e| match &e.kind {
+                    Some(Kind::ToolResult(t)) if t.tool == "bash_output" && !t.is_error => Some(t.output.clone()),
+                    _ => None,
+                })
+            },
+            || env.mock.log(),
+        )
+        .await;
+        let rows: serde_json::Value = serde_json::from_str(&listing).unwrap();
+        assert_eq!(rows[0]["child"], child_id);
+        assert_eq!(rows[0]["id"], waiter);
+        assert_eq!(rows[0]["slot"], false);
+        assert_eq!(rows[0]["background"][0]["id"], inner_task);
+        assert_eq!(worker.sessions.task_state(&child_id, &waiter)["background"][0]["id"], inner_task);
+        leaf_gate.notify_one();
+        eventually_or(
+            "the surviving leaf starts its owner's follow-up",
+            async || {
+                worker
+                    .journal
+                    .events_after(&child_id, opening_end, u32::MAX)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| matches!(e.kind, Some(Kind::User(ref u)) if u.command_id == format!("task:{inner_task}:finished")))
+            },
+            || env.mock.log(),
+        )
+        .await;
+        final_gate.notify_one();
+        stop_first.cancel();
+        c6_testkit::within("the worker connection to stop", first_conn).await.unwrap().unwrap();
+        env.head.shutdown().await.unwrap();
+        return;
+    }
 
     // A second foreground turn while the same leaf is gated produces another
     // update, not a completion. Progress identities belong to each turn.
@@ -788,8 +990,8 @@ async fn background_continuation_report(report: Option<&str>) {
     .await;
     let parent = worker.journal.events_after(&id, parent_seq, u32::MAX).await.unwrap();
     assert!(
-        !parent.iter().any(|e| matches!(&e.kind, Some(Kind::BackgroundTask(t)) if t.description == parent_task && t.state != "started")),
-        "the original waiter must stay open through the child's follow-up turn"
+        parent.iter().any(|e| matches!(&e.kind, Some(Kind::BackgroundTask(t)) if t.description == parent_task && t.state == "finished")),
+        "the original waiter must not stay open through the child's follow-up turn"
     );
     final_gate.notify_one();
 
@@ -801,7 +1003,12 @@ async fn background_continuation_report(report: Option<&str>) {
                 Some(Kind::BackgroundTask(t)) if t.description == parent_task && t.state != "started" => Some(t),
                 _ => None,
             })?;
-            let command_id = format!("task:{}:{}", terminal.task_id, terminal.state);
+            let command_id = events.iter().find_map(|e| match &e.kind {
+                Some(Kind::NoticeQueued(n)) if n.command_id.starts_with(&format!("subagent:local:{child_id}:")) => {
+                    Some(n.command_id.clone())
+                }
+                _ => None,
+            })?;
             let delivered = events.iter().find(|e| matches!(&e.kind, Some(Kind::User(u)) if u.command_id == command_id))?;
             let ended = events.iter().any(|e| e.seq > delivered.seq && matches!(e.kind, Some(Kind::TurnEnded(_))));
             ended.then_some((terminal.task_id.clone(), command_id, events))
@@ -846,15 +1053,14 @@ async fn background_continuation_report(report: Option<&str>) {
     let terminals =
         parent.iter().filter(|e| matches!(&e.kind, Some(Kind::BackgroundTask(t)) if t.task_id == task_id && t.state != "started"));
     assert_eq!(terminals.count(), 1);
-    for (index, progress_id) in progress_ids.iter().enumerate() {
+    for progress_id in &progress_ids {
         let delivered = parent.iter().filter(|e| matches!(&e.kind, Some(Kind::User(u)) if &u.command_id == progress_id));
-        let expected = usize::from(index == progress_ids.len() - 1);
-        assert_eq!(delivered.count(), expected, "only the latest progress for this child joins the parent's final notice turn");
+        assert_eq!(delivered.count(), 1, "each report consumes its own progress update");
     }
     let detached_prefix = format!("subagent:local:{child_id}:");
     assert!(
-        !parent.iter().any(|e| matches!(&e.kind, Some(Kind::NoticeQueued(n)) if n.command_id.starts_with(&detached_prefix))),
-        "the final report must not also be queued as a detached completion"
+        parent.iter().any(|e| matches!(&e.kind, Some(Kind::NoticeQueued(n)) if n.command_id.starts_with(&detached_prefix))),
+        "the final report is a separate completion"
     );
     let parent_before_restart = parent.last().unwrap().seq;
 
@@ -1434,7 +1640,14 @@ async fn subagent_limits_apply() {
         })
         .collect();
     assert_eq!(results.len(), 2);
-    assert!(results.iter().any(|(o, e)| *e && o.contains("already working")), "{results:?}");
+    assert!(
+        results.iter().any(|(o, e)| *e
+            && o.contains("1 of 1 subagent slots in use")
+            && o.contains("one (")
+            && o.contains("bg")
+            && o.contains("TaskStop")),
+        "{results:?}"
+    );
     assert!(results.iter().any(|(o, e)| !*e && o.starts_with("Started the subagent in the background")), "{results:?}");
     let children = env.children(&id).await;
     assert_eq!(children.len(), 1);

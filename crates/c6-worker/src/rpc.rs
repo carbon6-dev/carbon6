@@ -242,6 +242,14 @@ pub async fn handle(worker: &Arc<Worker>, method: &str, params: Value) -> anyhow
             Ok(serde_json::to_value(crate::worktree::end(&req, &labels).await)?)
         }
         "kit.job" => kit_job(worker.clone(), params).await,
+        "session.stop_delegation" => {
+            let id = params["session_id"].as_str().context("session_id required")?;
+            let epoch = params["ownership_epoch"].as_u64().context("ownership_epoch required")?;
+            worker.journal.check_ownership(id, epoch).await?;
+            let call = params["call_id"].as_str().map(|s| if params["initial"] == true { String::new() } else { s.to_owned() });
+            let sent = worker.sessions.stop_delegation(id, call).await;
+            Ok(json!({"sent": sent, "detached": !sent}))
+        }
         "session.quiescent" => {
             let id = params["session_id"].as_str().context("session_id required")?;
             let epoch = params["ownership_epoch"].as_u64().context("ownership_epoch required")?;

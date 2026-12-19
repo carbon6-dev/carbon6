@@ -372,7 +372,7 @@ impl Subagents for Runner {
             return Err("subagent was stopped before it started".into());
         }
         let limits = self.check_depth()?;
-        let _working = self.permit(&root, limits.running as usize)?;
+        let working = p.manager.working(&root, limits.running as usize, &child_id, description, background.unwrap_or(parent_call_id))?;
         // An alias retains its stable ID in the child spec. Its provider
         // family is fixed, but "alias" itself is not a provider kind: ask
         // the head rather than silently building OpenAI tools for Claude.
@@ -570,7 +570,7 @@ impl Subagents for Runner {
             delegated_by: parent_call_id.to_owned(),
             ..Default::default()
         };
-        self.delegate(&child_id, &child, input, cancel).await
+        self.delegate(&child_id, &child, input, working, cancel).await
     }
 
     async fn background_call(&self, call_id: &str, task: &str) -> Result<(), String> {
@@ -722,38 +722,63 @@ impl Subagents for Runner {
             Err(e) => return Err(format!("subagent {to} could not be loaded: {e:#}")),
         };
         let input = PendingInput {
-            command_id: delegation_command_id(Some(background)),
+            // Keep the existing delegation:<opaque>:<task> identity shape.
+            command_id: format!("delegation:continue-{}:{background}", uuid::Uuid::now_v7()),
             text: message.to_owned(),
             delegated_by: call_id.to_owned(),
             ..Default::default()
         };
-        if p.manager.is_running(child_id) {
-            // Steering joins already admitted work: it needs a report waiter,
-            // not another launch permit.
-            self.link_continuation(&spawn, call_id, background).await?;
-            return self.delegate(child_id, &child, input, cancel).await.map(Some);
-        }
         let root = p.spec.delegation.as_ref().map_or(p.session_id.as_str(), |d| d.root_session_id.as_str()).to_owned();
         if cancel.is_cancelled() {
             return Err("subagent continuation cancelled".into());
         }
-        let limits = self.check_depth()?;
-        let _working = self.permit(&root, limits.running as usize)?;
+        let max = if p.manager.is_running(child_id) { 0 } else { self.check_depth()?.running as usize };
+        let working = p.manager.working(&root, max, child_id, &spawn.description, background)?;
         // Link this task's report waiter before delivering the input.
         self.link_continuation(&spawn, call_id, background).await?;
-        self.delegate(child_id, &child, input, cancel).await.map(Some)
+        self.delegate(child_id, &child, input, working, cancel).await.map(Some)
     }
 
     async fn interrupt_remote(&self, to: &str) -> Result<bool, String> {
-        let Some(child) = self.find_spawn(to).await?.filter(|s| s.remote.is_some()) else {
+        let Some(child) = self.find_spawn(to).await?.filter(|s| s.child_session_id == to) else {
             return Ok(false);
         };
+        if child.remote.is_none() {
+            return Ok(self.parent.manager.stop_child(to));
+        }
         // Only relay the canonical child id. The head checks ownership again.
-        let reply = self.head("session.subagent_interrupt", serde_json::json!({"to": child.child_session_id})).await?;
+        let reply = self.head("session.subagent_interrupt", serde_json::json!({"to": child.child_session_id, "task_stop": true})).await?;
         if reply["sent"].as_bool() != Some(true) {
             return Err(format!("Could not send a stop request for {to}: the remote worker is not connected"));
         }
         Ok(true)
+    }
+
+    async fn tasks(&self) -> Result<String, String> {
+        let p = &self.parent;
+        let events = p.manager.journal().events_after(&p.session_id, 0, u32::MAX).await.map_err(|e| format!("{e:#}"))?;
+        let mut tasks = BTreeMap::new();
+        for event in &events {
+            if let Some(session_event::Kind::SubagentSpawned(sp)) = &event.kind
+                && !sp.background_task_id.is_empty()
+            {
+                tasks.insert(&sp.background_task_id, sp);
+            }
+        }
+        let mut rows = Vec::new();
+        for (id, sp) in tasks {
+            let child = &sp.child_session_id;
+            let state = if sp.remote.is_some() {
+                self.head("session.subagent_state", serde_json::json!({"to": child, "call_id": sp.call_id}))
+                    .await
+                    .unwrap_or_else(|_| serde_json::json!({"status":"unavailable"}))
+            } else {
+                p.manager.task_state(child, id)
+            };
+            rows.push(serde_json::json!({"id": id, "child": child, "title": sp.description, "state": state["status"],
+                "background": state["background"], "slot": state["slot"]}));
+        }
+        serde_json::to_string(&rows).map_err(|e| e.to_string())
     }
 
     async fn peek(&self, to: &str) -> Result<String, String> {
@@ -786,13 +811,6 @@ impl Runner {
             return Err("this session is as deep as subagents nest; it may not start or continue subagents".into());
         }
         Ok(limits)
-    }
-
-    /// Counts a delegation against its tree's limit while it runs.
-    fn permit(&self, root: &str, max: usize) -> Result<crate::session::Working, String> {
-        self.parent.manager.working(root, max).ok_or_else(|| {
-            format!("{max} subagents are already working in this session; wait for one to finish (or stop one) before starting another")
-        })
     }
 
     /// The session id of one of this session's subagents, named by its
@@ -862,13 +880,50 @@ impl Runner {
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let p = &self.parent;
-        let mut guard = RemoteInterruptOnDrop(Some((p.manager.link.clone(), p.session_id.clone(), child_id.to_owned())));
+        let mut guard =
+            RemoteInterruptOnDrop(Some((p.manager.link.clone(), p.session_id.clone(), child_id.to_owned())), call_id.to_owned());
         let mut stopped_here = false;
+        // The push path is authoritative. On a missed push (for example a
+        // reconnect), recover only a retired, call-specific outbox report.
+        let recover = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let params = serde_json::json!({"to": child_id, "call_id": call_id, "recover": true});
+                if let Ok(v) = self.head("session.subagent_state", params).await
+                    && v["ended"] == true
+                {
+                    break c6_proto::DelegationEnded {
+                        child_session_id: child_id.to_owned(),
+                        call_id: call_id.to_owned(),
+                        reason: v["reason"].as_i64().unwrap_or(TurnEndReason::Error as i64) as i32,
+                        report: v["report"].as_str().unwrap_or_default().to_owned(),
+                        digest: v["digest"].as_str().unwrap_or("subagent ended without a report").to_owned(),
+                        ..Default::default()
+                    };
+                }
+            }
+        };
+        let receive = async {
+            tokio::select! {
+                biased;
+                result = &mut rx => result,
+                report = recover => {
+                    p.manager.take_remote_wait(&p.session_id, call_id);
+                    Ok(report)
+                }
+            }
+        };
+        tokio::pin!(receive);
         let ended = tokio::select! {
-            r = &mut rx => r,
+            r = &mut receive => r,
             _ = cancel.cancelled() => {
                 stopped_here = true;
-                let sent = self.head("session.subagent_interrupt", serde_json::json!({"to": child_id})).await;
+                let sent = self.head("session.subagent_interrupt", serde_json::json!({"to": child_id, "task_stop": true, "call_id": call_id})).await;
+                if sent.as_ref().is_ok_and(|v| v["detached"] == true) {
+                    guard.0 = None;
+                    p.manager.take_remote_wait(&p.session_id, call_id);
+                    return Err(format!("Stopped waiting for subagent {child_id}"));
+                }
                 if !sent.is_ok_and(|v| v["sent"].as_bool() == Some(true)) {
                     guard.0 = None;
                     p.manager.take_remote_wait(&p.session_id, call_id);
@@ -876,7 +931,7 @@ impl Runner {
                         "<subagent id=\"{child_id}\" status=\"running\">\nIts worker is not connected, so it could not be stopped; its report will come as a notice.\n</subagent>"
                     )));
                 }
-                (&mut rx).await
+                receive.await
             }
         };
         guard.0 = None;
@@ -893,6 +948,7 @@ impl Runner {
         child_id: &str,
         child: &tokio::sync::mpsc::UnboundedSender<crate::session::ActorMsg>,
         input: PendingInput,
+        working: crate::session::Working,
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let p = &self.parent;
@@ -916,13 +972,14 @@ impl Runner {
             .await
             .map_err(|e| format!("could not record the local subagent wait: {e:#}"))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let command = input.command_id.clone();
         child
-            .send(crate::session::ActorMsg::Delegate(Box::new(input), Some(tx)))
+            .send(crate::session::ActorMsg::Delegate(Box::new(input), Some(tx), Some(working)))
             .map_err(|_| "the subagent stopped before it started".to_owned())?;
         // Stopping the parent's turn (or this background task) stops the
         // subagent's turn; its log keeps what it did. The delegation's
         // outcome follows once the foreground and its counted work stop.
-        let mut guard = InterruptOnDrop(Some(child.clone()));
+        let mut guard = InterruptOnDrop(Some(child.clone()), command.clone());
         let mut stopped_here = false;
         let outcome = wait_local_outcome(child_id, rx, loss);
         tokio::pin!(outcome);
@@ -930,8 +987,13 @@ impl Runner {
             biased;
             o = &mut outcome => o,
             _ = cancel.cancelled() => {
+                let (ack, owns) = tokio::sync::oneshot::channel();
+                let _ = child.send(crate::session::ActorMsg::InterruptDelegation(Some(command), Some(ack)));
+                guard.0 = None;
+                if !owns.await.unwrap_or(false) {
+                    return Err(format!("Stopped waiting for subagent {child_id}"));
+                }
                 stopped_here = true;
-                let _ = child.send(crate::session::ActorMsg::InterruptDelegation);
                 outcome.await
             }
         };
@@ -954,7 +1016,9 @@ impl Runner {
                 let by = if o.reason == TurnEndReason::Interrupted && !stopped_here { "user" } else { "" };
                 Err(o.with_failure_cause(&p.spec, partial(&p.spec, &digest(journal, child_id, status, by).await)))
             }
-            Ok(None) => Err(partial(&p.spec, &digest(journal, child_id, "lost", "").await)),
+            Ok(None) => {
+                Err(partial(&p.spec, &format!("{}\nSubagent ended without a report.", digest(journal, child_id, "lost", "").await)))
+            }
         }
     }
 }
@@ -1121,6 +1185,17 @@ pub(crate) fn local_report_windows(
             Some(Kind::TurnStarted(_)) => foreground = true,
             Some(Kind::TurnEnded(_)) => {
                 foreground = false;
+                // A SendMessage owns its consuming turn, not the lifetime of
+                // every build the child ever runs. Keep any earlier Task's
+                // inputs separate for the eventual background completion.
+                if turn_inputs.iter().any(|u| u.command_id.starts_with("delegation:continue-")) {
+                    if !received(e.seq) {
+                        pending.push((e.seq, i, std::mem::take(&mut turn_inputs)));
+                    } else {
+                        turn_inputs.clear();
+                    }
+                    continue;
+                }
                 inputs.append(&mut turn_inputs);
                 if received(e.seq) {
                     // Also recognize receipts from before background-aware
@@ -1506,27 +1581,33 @@ fn remote_outcome(spec: &CreateSession, e: &c6_proto::DelegationEnded, stopped_h
 
 /// Interrupts a remote subagent (through the head) if the call is dropped
 /// before it returns.
-struct RemoteInterruptOnDrop(Option<(Arc<crate::link::HeadLink>, String, String)>);
+struct RemoteInterruptOnDrop(Option<(Arc<crate::link::HeadLink>, String, String)>, String);
 
 impl Drop for RemoteInterruptOnDrop {
     fn drop(&mut self) {
         if let Some((link, session_id, child)) = self.0.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
+            let call_id = self.1.clone();
             rt.spawn(async move {
-                let _ = link.call("session.subagent_interrupt", serde_json::json!({"session_id": session_id, "to": child})).await;
+                let _ = link
+                    .call(
+                        "session.subagent_interrupt",
+                        serde_json::json!({"session_id": session_id, "to": child, "task_stop": true, "call_id": call_id}),
+                    )
+                    .await;
             });
         }
     }
 }
 
 /// Interrupts the subagent if the call is dropped before it returns.
-struct InterruptOnDrop(Option<tokio::sync::mpsc::UnboundedSender<crate::session::ActorMsg>>);
+struct InterruptOnDrop(Option<tokio::sync::mpsc::UnboundedSender<crate::session::ActorMsg>>, String);
 
 impl Drop for InterruptOnDrop {
     fn drop(&mut self) {
         if let Some(c) = &self.0 {
-            let _ = c.send(crate::session::ActorMsg::InterruptDelegation);
+            let _ = c.send(crate::session::ActorMsg::InterruptDelegation(Some(self.1.clone()), None));
         }
     }
 }

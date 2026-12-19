@@ -1551,16 +1551,16 @@ impl Tool for BashOutput {
         ToolSpec {
             name: self.name.into(),
             description: if self.carbon6 {
-                "Shows what one of carbon6's background subagents (started by this server's Task with run_in_background or continued by SendMessage) has done so far, and whether it has finished. Its report arrives as a notice when it finishes; do not poll just to wait. Your own background tasks have their own tool."
+                "Omit task_id to list carbon6 subagent tasks, children, slots and live background work. With an id, shows what the subagent has done and whether it finished. Its report arrives as a notice; do not poll just to wait. Your own background tasks have their own tool."
             } else {
-                "Returns new output from a background task (a command or subagent started with run_in_background), and whether it has finished. Optional processes/files/tail inspect a local shell task on demand without consuming output. Tail accepts only a discovered file, defaults to 200 lines and is bounded to 64 KiB. Completion is pushed automatically when notify is true (the default); do not poll just to wait."
+                "Omit id to list subagent tasks, children, slots and live background work. With an id, returns new output from a background task and whether it has finished. Optional processes/files/tail inspect a local shell task on demand without consuming output. Tail accepts only a discovered file, defaults to 200 lines and is bounded to 64 KiB. Completion is pushed automatically when notify is true (the default); do not poll just to wait."
             }
             .into(),
             parameters: json!({"type": "object", "properties": {self.id_key: {"type": "string", "description": if self.carbon6 { "The background task id (bg…) or the subagent's id" } else { "The background command's id" }},
                 "processes": {"type": "boolean", "description": "Inspect the running local process tree on demand."},
                 "files": {"type": "boolean", "description": "Discover files open for writing or named as log targets."},
                 "tail": {"type": "object", "properties": {"path": {"type": "string"}, "lines": {"type": "integer", "minimum": 1, "default": 200}}, "required": ["path"], "additionalProperties": false}},
-                "required": [self.id_key], "additionalProperties": false}),
+                "additionalProperties": false}),
         }
     }
 
@@ -1582,6 +1582,15 @@ impl Tool for BashOutput {
             };
         }
         // A subagent (by its task id or session id): what it has done so far.
+        if id.is_empty() {
+            return match ctx.session.subagents() {
+                Some(agents) => match agents.tasks().await {
+                    Ok(tasks) => ToolOutput::limited(tasks, false),
+                    Err(e) => ToolOutput::err(e),
+                },
+                None => ToolOutput::ok("[]"),
+            };
+        }
         if !ctx.session.background.is_command(id)
             && let Some(agents) = ctx.session.subagents()
             && let Ok(digest) = agents.peek(id).await
@@ -1633,9 +1642,9 @@ impl Tool for KillShell {
         ToolSpec {
             name: self.name.into(),
             description: if self.carbon6 {
-                "Stops one of carbon6's background subagents (started by this server's Task with run_in_background or continued by SendMessage). Its work so far is kept, and SendMessage can continue it. Your own background tasks have their own tool."
+                "Stop a carbon6 task. A bg id interrupts only the turn it started and its counted work; otherwise it detaches the wait, leaving the child's build running. Use the child session id to explicitly stop the child. Your own background tasks have their own tool."
             } else {
-                "Stops a background task: a command (with its child processes) or a subagent."
+                "Stops a command and its child processes. A subagent bg id interrupts only the turn it started and its counted work; otherwise it detaches the wait, leaving the child's build running. Use the child session id to explicitly stop the child."
             }
             .into(),
             parameters: json!({"type": "object", "properties": {self.id_key: {"type": "string", "description": "Background task id or remote child session id"}},
@@ -1663,7 +1672,7 @@ impl Tool for KillShell {
             && let Some(agents) = ctx.session.subagents()
         {
             match agents.interrupt_remote(id).await {
-                Ok(true) => return ToolOutput::ok(format!("Stop requested for remote subagent {id}")),
+                Ok(true) => return ToolOutput::ok(format!("Stop requested for subagent {id}")),
                 Err(e) => return ToolOutput::err(e),
                 Ok(false) => {}
             }

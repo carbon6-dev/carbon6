@@ -52,6 +52,10 @@ pub trait Subagents: Send + Sync {
     /// What the subagent `to` has done so far.
     async fn peek(&self, to: &str) -> Result<String, String>;
 
+    async fn tasks(&self) -> Result<String, String> {
+        Ok("[]".into())
+    }
+
     /// Request a stop through the head when no live task owns cancellation.
     /// False means this is not one of this session's remote children.
     async fn interrupt_remote(&self, _to: &str) -> Result<bool, String> {

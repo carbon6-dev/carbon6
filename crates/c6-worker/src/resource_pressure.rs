@@ -670,12 +670,12 @@ mod tests {
             load: Some(50.0),
             cpu_percent: Some(100.0),
         }));
-        let uncapped: Vec<_> = (0..65).map(|_| manager.working("uncapped", 0).unwrap()).collect();
+        let uncapped: Vec<_> = (0..65).map(|i| manager.working("uncapped", 0, &i.to_string(), "test", "bg1").unwrap()).collect();
         assert_eq!(uncapped.len(), 65);
-        let capped = manager.working("capped", 1).unwrap();
-        assert!(manager.working("capped", 1).is_none());
+        let capped = manager.working("capped", 1, "a", "test", "bg1").unwrap();
+        assert!(manager.working("capped", 1, "b", "test", "bg2").is_err());
         drop(capped);
-        assert!(manager.working("capped", 1).is_some());
+        assert!(manager.working("capped", 1, "b", "test", "bg2").is_ok());
         let command = |session: &str, id: String, kind| SessionCommand {
             session_id: session.into(),
             command_id: id,
@@ -719,7 +719,11 @@ mod tests {
                     let actor = manager.actor_for(child).await.unwrap().unwrap();
                     let (done, outcome) = tokio::sync::oneshot::channel();
                     actor
-                        .send(ActorMsg::Delegate(Box::new(PendingInput { command_id: id.clone(), text, ..Default::default() }), Some(done)))
+                        .send(ActorMsg::Delegate(
+                            Box::new(PendingInput { command_id: id.clone(), text, ..Default::default() }),
+                            Some(done),
+                            None,
+                        ))
                         .unwrap();
                     let outcome = c6_testkit::within("local child report under pressure", outcome).await.unwrap();
                     assert_eq!(outcome.reason, TurnEndReason::Completed);

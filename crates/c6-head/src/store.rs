@@ -911,11 +911,11 @@ impl Store {
         Ok(())
     }
 
-    /// How many subagents of a tree are working now.
-    pub async fn running_subagents(&self, root: &str) -> anyhow::Result<i64> {
-        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE root_id = ? AND parent_call_id IS NOT NULL AND status = 'running'")
+    /// Idle sessions with outstanding report obligations are not running turns.
+    pub async fn running_subagents(&self, root: &str) -> anyhow::Result<Vec<SessionRow>> {
+        Ok(sqlx::query_as("SELECT * FROM sessions WHERE root_id = ? AND parent_call_id IS NOT NULL AND status IN ('starting','running')")
             .bind(root)
-            .fetch_one(&self.pool)
+            .fetch_all(&self.pool)
             .await?)
     }
 

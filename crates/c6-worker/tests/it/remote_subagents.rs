@@ -429,6 +429,19 @@ async fn background_continuation_identity(remote: bool) {
         gate.notify_one();
         assert_eq!(env.turn_ended_after(&child_id, child_seq).await, TurnEndReason::Completed);
         assert_eq!(env.turn_ended_after(&id, parent_seq).await, TurnEndReason::Completed);
+        let terminal = env.events(&id).await;
+        assert_eq!(
+            terminal
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::BackgroundTask { task_id: task, state, .. }
+            if task == &task_id && state == "finished"))
+                .count(),
+            1,
+            "each continuation must resolve exactly once"
+        );
+        if !remote {
+            assert_eq!(alpha.sessions.task_state(&child_id, &task_id)["slot"], false);
+        }
         to = task_id;
     }
 
