@@ -1874,8 +1874,14 @@ impl Journal {
     /// An ack for another ownership epoch is skipped, as `set_acked_owned`
     /// would refuse it; the count of skipped ones is returned.
     pub async fn set_acked_batch(&self, acks: &[(String, u64, u64)]) -> anyhow::Result<usize> {
+        Ok(self.record_positions(acks).await?.0)
+    }
+
+    /// Only a committed advance counts as progress, not a duplicate or stale epoch.
+    pub(crate) async fn record_positions(&self, acks: &[(String, u64, u64)]) -> anyhow::Result<(usize, bool)> {
+        let mut advanced = false;
         if acks.is_empty() {
-            return Ok(0);
+            return Ok((0, false));
         }
         let mut skipped = 0;
         for (private, pool) in [(false, &self.pool), (true, &self.private_pool)] {
@@ -1891,16 +1897,18 @@ impl Journal {
                     skipped += 1;
                     continue;
                 }
-                sqlx::query("UPDATE sessions SET acked_seq = MAX(acked_seq, MIN(?, last_seq)) WHERE id = ?")
-                    .bind(i64::try_from(*seq).context("acknowledgment sequence exceeds SQLite INTEGER range")?)
-                    .bind(session_id)
-                    .execute(&mut *tx)
-                    .await?;
+                let result =
+                    sqlx::query("UPDATE sessions SET acked_seq = MIN(?1, last_seq) WHERE id = ?2 AND acked_seq < MIN(?1, last_seq)")
+                        .bind(i64::try_from(*seq).context("acknowledgment sequence exceeds SQLite INTEGER range")?)
+                        .bind(session_id)
+                        .execute(&mut *tx)
+                        .await?;
+                advanced |= result.rows_affected() > 0;
             }
             tx.commit().await?;
         }
         self.acknowledged.notify_waiters();
-        Ok(skipped)
+        Ok((skipped, advanced))
     }
 
     /// Imports a session from the head's log (see `Restore`). Everything is

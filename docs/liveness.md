@@ -32,6 +32,15 @@ older workers are unknown, never evidence that their actors died.
 
 ### Worker journal health
 
+Event replication has its own deadline (`C6_UPLINK_STALL_SECONDS` on the
+worker, default 60, range 1–86400). An empty pending scan or an advance of
+a committed, epoch-matched acknowledgment resets it. A blocked scan is not
+evidence of an empty journal. Expiry or an uploader/ack-recorder exit triggers
+reattach, not a process restart. The replacement Hello reports the incident;
+the first confirmed progress or empty scan reports recovery via Ping. The head
+sends machine notifications once per episode and transition. If reattachment
+is impossible the worker logs the failure locally until it can report it.
+
 An attached worker can still be unable to write its journal. A watchdog
 runs independently of the link and attempts a bounded write in the same
 durable SQLite pool used by sessions. A separate connection could succeed

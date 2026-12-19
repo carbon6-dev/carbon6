@@ -108,6 +108,58 @@ impl Env {
     }
 }
 
+#[tokio::test]
+async fn stalled_upload_with_live_control_reconnects_and_resolves() {
+    let env = Env::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    env.enroll(state.path()).await;
+    let worker = crate::open_worker(state.path()).await;
+    let expire = Arc::new(tokio::sync::Notify::new());
+    worker.overrides.lock().unwrap().stall_upload = Some(expire.clone());
+    let (tx, mut rx) = watch::channel(ConnState::Connecting);
+    let stop = CancellationToken::new();
+    tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));
+    c6_testkit::within("first attach", rx.wait_for(|s| matches!(s, ConnState::Attached { .. }))).await.unwrap();
+    let head = &env.head.as_ref().unwrap().state;
+    let wid = worker.identity.meta.worker_id;
+    let original = head.registry.get(wid).unwrap().conn_id;
+    env.mock
+        .push(Reply::ToolCalls(vec![("task".into(), json!({"description":"dig","prompt":"Dig.","run_in_background":true}).to_string())]));
+    let inspect = env.mock.push_gated(Reply::ToolCalls(vec![("bash_output".into(), json!({"id":"bg1"}).to_string())]));
+    env.mock.push(Reply::Text("Waiting for the child.".into()));
+    env.mock.push(Reply::Text("Child admitted.".into()));
+    env.mock.push(Reply::Text("Done.".into()));
+    let id = env.create(&worker, project.path(), "delegate").await;
+    eventually("child is awaiting admission", async || {
+        let events = worker.journal.events_after(&id, 0, 100).await.ok()?;
+        let child = events.iter().find_map(|event| match &event.kind {
+            Some(c6_proto::session_event::Kind::SubagentSpawned(s)) => Some(s),
+            _ => None,
+        })?;
+        (worker.sessions.task_state(&child.child_session_id, &child.background_task_id)["status"] == "waiting").then_some(())
+    })
+    .await;
+    inspect.notify_one();
+    eventually("parent sees the admission wait", async || {
+        env.mock.requests().iter().any(|r| r.to_string().contains("waiting for the head to admit this subagent")).then_some(())
+    })
+    .await;
+    worker.link.fresh_credential(&id, &env.conn_id).await.unwrap();
+    assert_eq!(head.registry.get(wid).unwrap().conn_id, original);
+    let last = worker.journal.unacked().await.unwrap().into_iter().find(|c| c.session_id == id).unwrap().last_seq;
+    expire.notify_one();
+    eventually("replacement attach, ordered replay and recovered incident", async || {
+        if head.registry.get(wid)?.conn_id == original { return None; }
+        let episodes: i64 = sqlx::query_scalar("SELECT count(*) FROM worker_journal_alerts a JOIN worker_journal_alerts b USING(worker_id,episode_ms) WHERE a.kind='uplink' AND b.kind='uplink_recovered' AND a.worker_id=?")
+            .bind(wid.to_string()).fetch_one(head.store.pool()).await.unwrap();
+        let events = env.events(&id).await;
+        (episodes == 1 && events.last()?.seq >= last && events.windows(2).all(|w| w[1].seq == w[0].seq + 1)
+            && !worker.journal.unacked().await.unwrap().iter().any(|c| c.session_id == id && c.acked_seq < last)).then_some(())
+    }).await;
+    stop.cancel();
+}
+
 /// A durability failure is local to an actor, not a worker restart. Neither
 /// resuming the open turn nor delivering inputs already queued needs a poke.
 #[tokio::test]

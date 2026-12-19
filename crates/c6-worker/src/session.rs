@@ -81,6 +81,40 @@ const CONCURRENT_PULLS: usize = 4;
 /// How soon a failed configuration pull is retried.
 const SPEC_PULL_RETRY: Duration = Duration::from_secs(5);
 
+#[derive(Default)]
+struct SpecRetry {
+    failed: Option<(u64, String, Duration, tokio::time::Instant)>,
+}
+
+impl SpecRetry {
+    fn blocked(&self, generation: u64, now: tokio::time::Instant) -> bool {
+        self.failed.as_ref().is_some_and(|(g, _, _, until)| *g == generation && now < *until)
+    }
+
+    fn fail(&mut self, generation: u64, why: String, now: tokio::time::Instant) -> (Duration, bool) {
+        let previous = self.failed.as_ref().filter(|(_, reason, _, _)| *reason == why);
+        let delay = previous.map_or(SPEC_PULL_RETRY, |(_, _, delay, _)| (*delay * 2).min(Duration::from_secs(30)));
+        let changed = previous.is_none();
+        self.failed = Some((generation, why, delay, now + delay));
+        (delay, changed)
+    }
+}
+
+#[test]
+fn admission_retry_gates_every_mailbox_wake_but_not_a_new_attach() {
+    let mut retry = SpecRetry::default();
+    let mut now = tokio::time::Instant::now();
+    for seconds in [5, 10, 20, 30, 30] {
+        let (delay, changed) = retry.fail(1, "session is not admitted yet".into(), now);
+        assert_eq!(changed, seconds == 5);
+        assert_eq!(delay.as_secs(), seconds);
+        assert!(retry.blocked(1, now + delay - Duration::from_nanos(1)));
+        assert!(!retry.blocked(2, now));
+        now += delay;
+        assert!(!retry.blocked(1, now));
+    }
+}
+
 /// The notice settings in a configuration snapshot, applied at once rather
 /// than at the next quiet boundary.
 fn notice_limits_of(spec: &CreateSession) -> c6_proto::NoticeLimits {
@@ -454,6 +488,7 @@ enum RecoveryAction {
 /// Independent of the regular mailbox and the journal pool.
 #[derive(Default)]
 struct RecoveryGate {
+    awaiting_admission: std::sync::atomic::AtomicBool,
     epoch: u64,
     process_policy: Arc<Mutex<crate::process_liveness::Policy>>,
     /// A projection of the actor's timer, not independent work/liveness evidence.
@@ -1379,6 +1414,14 @@ impl SessionManager {
     }
 
     /// Whether the session's actor is running a turn.
+    pub(crate) fn awaiting_admission(&self, session_id: &str) -> bool {
+        self.actors
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|h| h.recovery.awaiting_admission.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     pub(crate) fn is_running(&self, session_id: &str) -> bool {
         self.actors
             .lock()
@@ -1414,7 +1457,9 @@ impl SessionManager {
             .collect();
         let slot =
             self.working.lock().unwrap().values().any(|children| children.get(id).is_some_and(|s| s.tasks.iter().any(|t| t == task)));
-        let status = if self.is_running(id) {
+        let status = if self.awaiting_admission(id) {
+            "waiting"
+        } else if self.is_running(id) {
             "running"
         } else if background.is_empty() {
             "idle"
@@ -2978,6 +3023,7 @@ impl SessionManager {
             config_generation: self.config_generation.load(std::sync::atomic::Ordering::SeqCst),
             validated: None,
             validating: false,
+            spec_retry: SpecRetry::default(),
             snapshot_digest: String::new(),
             needs_config_rebuild,
             spec,
@@ -4622,6 +4668,7 @@ struct Actor {
     /// configuration was last checked against, and whether a check is out.
     validated: Option<(u64, u64)>,
     validating: bool,
+    spec_retry: SpecRetry,
     /// Digest of the last snapshot the head gave, so an unchanged one
     /// costs no transfer.
     snapshot_digest: String,
@@ -4933,8 +4980,13 @@ impl Actor {
         if !self.manager.link.is_connected() {
             return; // the next attach sends Revalidate
         }
-        self.validating = true;
         let generation = self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst);
+        // Revalidate wakes us; it isn't the gate. Any mailbox traffic or
+        // even handling the failure itself returns to this point.
+        if self.spec_retry.blocked(generation, tokio::time::Instant::now()) {
+            return;
+        }
+        self.validating = true;
         let (link, pulls) = (self.manager.link.clone(), self.manager.pulls.clone());
         let me = self.relay.clone();
         let (session, epoch, digest) = (self.writer.session_id.clone(), self.writer.ownership_epoch, self.snapshot_digest.clone());
@@ -5939,6 +5991,8 @@ impl Actor {
                     // The top of the loop pulls if this leaves it stale.
                     Some(ActorMsg::Revalidate) => {}
                     Some(ActorMsg::SpecValidated(generation, rev, digest)) => {
+                        gate.awaiting_admission.store(false, Ordering::Relaxed);
+                        self.spec_retry.failed = None;
                         self.validating = false;
                         self.snapshot_digest = digest;
                         self.validated = Some((generation, rev));
@@ -5972,11 +6026,15 @@ impl Actor {
                                     Ok(reply) => reply.error,
                                     Err(e) => e,
                                 };
-                                warn!(session = %self.writer.session_id, "checking session configuration: {why}");
+                                gate.awaiting_admission.store(why.contains("session is not admitted yet"), Ordering::Relaxed);
+                                let (delay, changed) = self.spec_retry.fail(generation, why.clone(), tokio::time::Instant::now());
+                                if changed {
+                                    warn!(session = %self.writer.session_id, "checking session configuration: {why}");
+                                }
                                 // Ask again shortly; turns wait meanwhile.
                                 let me = self.relay.clone();
                                 tokio::spawn(async move {
-                                    tokio::time::sleep(SPEC_PULL_RETRY).await;
+                                    tokio::time::sleep(delay).await;
                                     me.send(ActorMsg::Revalidate);
                                 });
                             }

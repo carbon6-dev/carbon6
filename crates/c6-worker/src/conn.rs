@@ -37,7 +37,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A connection that lasted this long resets the backoff.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// Events per upload message.
-const UPLOAD_BATCH: u32 = 256;
+const UPLOAD_BATCH: u32 = 1024;
 /// Encoded bytes per upload message, including the `WorkerMsg` envelope.
 /// Small enough that a batch never occupies the link for long; the outbox
 /// interleaves sessions between batches (docs/control-plane.md §4).
@@ -104,10 +104,11 @@ pub async fn run(worker: Arc<Worker>, state: watch::Sender<ConnState>, shutdown:
     sweep_kits(shutdown.clone());
     let mut backoff = MIN_BACKOFF;
     let mut private_grace = None;
+    let mut episode = None;
     loop {
         state.send_replace(ConnState::Connecting);
         let started = Instant::now();
-        let ended = attach_once(&worker, &state, &shutdown, &mut private_grace).await;
+        let ended = attach_once(&worker, &state, &shutdown, &mut private_grace, &mut episode).await;
         if !matches!(&ended, Ended::Retry(_)) {
             worker.link.stop_credentials();
             worker.sessions.close_all_incognito().await?;
@@ -155,7 +156,14 @@ async fn attach_once(
     state: &watch::Sender<ConnState>,
     shutdown: &CancellationToken,
     private_grace: &mut Option<CancellationToken>,
+    episode: &mut Option<(i64, u64)>,
 ) -> Ended {
+    let stall = std::env::var("C6_UPLINK_STALL_SECONDS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| (1..=86400).contains(n))
+        .map(Duration::from_secs)
+        .unwrap_or(DATA_STALL);
     let identity = &worker.identity;
     let endpoint = match Endpoint::from_shared(identity.meta.head_url.clone()).and_then(|e| e.tls_config(identity.tls_config())) {
         Ok(e) => e
@@ -207,15 +215,17 @@ async fn attach_once(
     let sessions = if degraded {
         Vec::new()
     } else {
-        match worker.journal.session_cursors().await {
-            Ok(cursors) => cursors,
-            Err(error) => {
-                warn!(%error, "attaching without journal cursors; unacknowledged events will replay");
+        match tokio::time::timeout(CONNECT_DEADLINE, worker.journal.session_cursors()).await {
+            Ok(Ok(cursors)) => cursors,
+            _ => {
+                warn!("attaching without journal cursors; unacknowledged events will replay");
                 Vec::new()
             }
         }
     };
     let hello = Hello {
+        uplink_episode_ms: episode.unwrap_or_default().0,
+        uplink_stalled_seconds: episode.unwrap_or_default().1,
         protocol_version: c6_core::PROTOCOL_VERSION,
         version: c6_core::build().into(),
         hostname: crate::hostname(),
@@ -251,8 +261,8 @@ async fn attach_once(
             // One transaction for every session's position, before the
             // uploader reads what the head still lacks.
             let acks: Vec<_> = w.acks.iter().map(|a| (a.session_id.clone(), a.seq, a.ownership_epoch)).collect();
-            if let Err(error) = worker.journal.set_acked_batch(&acks).await {
-                warn!(%error, "could not record attach acknowledgments; unacknowledged events will replay");
+            if !matches!(tokio::time::timeout(CONNECT_DEADLINE, worker.journal.set_acked_batch(&acks)).await, Ok(Ok(_))) {
+                warn!("could not record attach acknowledgments; unacknowledged events will replay");
             }
             state.send_replace(ConnState::Attached { worker_name: w.worker_name, head_version: w.head_version });
             (w.capabilities, w.control_token, w.config_rev)
@@ -287,10 +297,8 @@ async fn attach_once(
     let uploads = CancellationToken::new();
     let _stop_uploads = uploads.clone().drop_guard();
     // A separate task so a slow uplink never stops us reading acks and commands.
-    tokio::spawn(upload(worker.journal.clone(), tx.clone(), uploads.clone()));
     tokio::spawn(crate::machines::run(worker.clone(), tx.clone(), uploads.clone()));
     let requests = dispatch_rpcs(worker.clone(), tx.clone(), uploads.clone());
-    let acks = record_acks(worker.journal.clone(), uploads.clone());
     // Commands are applied in order by their own task, so the read loop
     // keeps going while one waits on the head (e.g. for a credential, whose
     // reply arrives on this very stream). A head that sends no worker-wide
@@ -312,6 +320,14 @@ async fn attach_once(
         tx.set_window(Some(c6_link::Window::new().bytes()));
     }
     let mut window = c6_link::Window::new();
+    // Install the byte window first. Drop aborts even a stuck journal query.
+    let mut tasks = tokio::task::JoinSet::new();
+    let (progress, mut observed) = watch::channel(tokio::time::Instant::now());
+    let (acks, queue) = mpsc::unbounded_channel();
+    tasks.spawn(record_acks(worker.journal.clone(), queue, progress.clone()));
+    let fault = worker.overrides.lock().unwrap().stall_upload.take();
+    tasks.spawn(upload(worker.journal.clone(), tx.clone(), progress, stall, fault));
+    let mut recovered = 0;
     let mut reassembler = c6_link::Reassembler::new(4 * MAX_MESSAGE);
     let mut received = 0u64;
     let mut last_progress = Instant::now();
@@ -328,6 +344,7 @@ async fn attach_once(
     let mut deadline = tokio::time::Instant::now() + READ_TIMEOUT;
 
     loop {
+        let last = *observed.borrow();
         let (msg, data) = tokio::select! {
             _ = async {
                 match &mut browser {
@@ -335,6 +352,22 @@ async fn attach_once(
                     None => std::future::pending::<()>().await,
                 }
             } => return Ended::Retry(anyhow::anyhow!("browser connection changed: refresh capabilities")),
+            result = tasks.join_next() => {
+                episode.get_or_insert((c6_core::now_ms(), 0));
+                return Ended::Retry(anyhow::anyhow!("event uploader or ack recorder stopped: {result:?}"));
+            }
+            Ok(()) = observed.changed() => {
+                if let Some((id, _)) = episode.take() {
+                    recovered = id;
+                    pings.reset_immediately();
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until(last + stall) => {
+                if *observed.borrow() != last { continue; }
+                episode.get_or_insert((c6_core::now_ms(), stall.as_secs()));
+                return Ended::Retry(anyhow::anyhow!("event uplink stalled for {}s; reconnecting", stall.as_secs()));
+            }
             _ = shutdown.cancelled() => return Ended::Shutdown,
             _ = tokio::time::sleep_until(deadline) => return Ended::Retry(anyhow::anyhow!("head unresponsive")),
             _ = look_for_kits.tick(), if offers_kits && !kits => {
@@ -358,11 +391,13 @@ async fn attach_once(
                     if tx.stats().in_flight == 0 {
                         last_progress = Instant::now();
                     } else if last_progress.elapsed() > DATA_STALL {
+                        episode.get_or_insert((c6_core::now_ms(), DATA_STALL.as_secs()));
                         return Ended::Retry(anyhow::anyhow!("data stream stalled: no credit from the head for {}s", DATA_STALL.as_secs()));
                     }
                 }
                 let journal_health = worker.journal_health.lock().unwrap().clone();
-                if tx.push(WorkerMsg { msg: Some(worker_msg::Msg::Ping(Ping { nonce, last_rtt_us, liveness, journal_health })) }).is_err() {
+                let ping = Ping { nonce, last_rtt_us, liveness, journal_health, uplink_recovered_episode_ms: recovered };
+                if tx.push(WorkerMsg { msg: Some(worker_msg::Msg::Ping(ping)) }).is_err() {
                     return Ended::Retry(anyhow::anyhow!("outbound stream closed"));
                 }
                 continue;
@@ -426,6 +461,7 @@ async fn attach_once(
             // busy, and this loop must keep reading (docs/control-plane.md §5.4).
             head_msg::Msg::Ack(a) => {
                 if acks.send(a).is_err() {
+                    episode.get_or_insert((c6_core::now_ms(), 0));
                     return Ended::Retry(anyhow::anyhow!("ack recorder stopped"));
                 }
             }
@@ -707,57 +743,73 @@ async fn reject_command(
     tx.send(WorkerMsg { msg: Some(worker_msg::Msg::Rejected(rejected)) }).await
 }
 
-/// Streams journaled events the head has not acknowledged, in seq order per
-/// session, starting from the head's acked position.
 /// Records the head's acknowledgments off the read loop: whatever has
 /// arrived, newest per session, in one transaction.
-fn record_acks(journal: Arc<Journal>, stop: CancellationToken) -> mpsc::UnboundedSender<c6_proto::EventAck> {
-    let (acks, mut queue) = mpsc::unbounded_channel::<c6_proto::EventAck>();
-    tokio::spawn(async move {
-        loop {
-            let first = tokio::select! {
-                _ = stop.cancelled() => return,
-                a = queue.recv() => match a {
-                    Some(a) => a,
-                    None => return,
-                },
-            };
-            let mut newest: HashMap<String, (u64, u64)> = HashMap::new(); // session: (epoch, seq)
-            let mut add = |a: c6_proto::EventAck| {
-                let e = newest.entry(a.session_id).or_insert((a.ownership_epoch, a.seq));
-                if e.0 == a.ownership_epoch {
-                    e.1 = e.1.max(a.seq);
-                } else {
-                    *e = (a.ownership_epoch, a.seq);
-                }
-            };
-            add(first);
-            while let Ok(a) = queue.try_recv() {
-                add(a);
+async fn record_acks(
+    journal: Arc<Journal>,
+    mut queue: mpsc::UnboundedReceiver<c6_proto::EventAck>,
+    progress: watch::Sender<tokio::time::Instant>,
+) {
+    while let Some(first) = queue.recv().await {
+        let mut newest: HashMap<String, (u64, u64)> = HashMap::new(); // session: (epoch, seq)
+        let mut add = |a: c6_proto::EventAck| {
+            let e = newest.entry(a.session_id).or_insert((a.ownership_epoch, a.seq));
+            if e.0 == a.ownership_epoch {
+                e.1 = e.1.max(a.seq);
+            } else {
+                *e = (a.ownership_epoch, a.seq);
             }
-            let batch: Vec<_> = newest.into_iter().map(|(session, (epoch, seq))| (session, seq, epoch)).collect();
-            match journal.set_acked_batch(&batch).await {
-                Ok(0) => {}
-                Ok(skipped) => warn!(skipped, "acknowledgments for another ownership epoch ignored"),
-                Err(e) => warn!("recording acks: {e:#}"),
+        };
+        add(first);
+        while let Ok(a) = queue.try_recv() {
+            add(a);
+        }
+        let batch: Vec<_> = newest.into_iter().map(|(session, (epoch, seq))| (session, seq, epoch)).collect();
+        match journal.record_positions(&batch).await {
+            Ok((skipped, advanced)) => {
+                if advanced {
+                    progress.send_replace(tokio::time::Instant::now());
+                }
+                if skipped != 0 {
+                    warn!(skipped, "acknowledgments for another ownership epoch ignored");
+                }
+            }
+            Err(e) => {
+                warn!("recording acks: {e:#}");
+                return;
             }
         }
-    });
-    acks
+    }
 }
 
-async fn upload(journal: Arc<Journal>, tx: WorkerTx, stop: CancellationToken) {
+async fn upload(
+    journal: Arc<Journal>,
+    tx: WorkerTx,
+    progress: watch::Sender<tokio::time::Instant>,
+    stall: Duration,
+    fault: Option<Arc<tokio::sync::Notify>>,
+) {
     let mut sent: HashMap<String, (u64, u64)> = HashMap::new(); // (epoch, seq)
     loop {
         let mut progressed = false;
         let cursors = match journal.unacked().await {
-            Ok(c) => c,
+            Ok(c) => {
+                if c.is_empty() {
+                    progress.send_replace(tokio::time::Instant::now());
+                }
+                c
+            }
             Err(e) => {
                 warn!("reading journal: {e:#}");
                 Vec::new()
             }
         };
         for c in cursors {
+            if let Some(expire) = &fault {
+                expire.notified().await;
+                progress.send_replace(tokio::time::Instant::now() - stall);
+                std::future::pending::<()>().await;
+            }
             let from = match sent.get(&c.session_id) {
                 Some(&(epoch, seq)) if epoch == c.epoch => seq.max(c.acked_seq),
                 _ => c.acked_seq,
@@ -775,18 +827,15 @@ async fn upload(journal: Arc<Journal>, tx: WorkerTx, stop: CancellationToken) {
             };
             let batch = upload_batch(c.session_id.clone(), c.epoch, events, UPLOAD_BYTES);
             let last = batch.events.last().map(|e| e.seq).unwrap_or(from);
-            tokio::select! {
-                _ = stop.cancelled() => return,
-                r = tx.send(WorkerMsg { msg: Some(worker_msg::Msg::Events(batch)) }) => if r.is_err() { return },
+            if tx.send(WorkerMsg { msg: Some(worker_msg::Msg::Events(batch)) }).await.is_err() {
+                return;
             }
             sent.insert(c.session_id, (c.epoch, last));
             progressed = true;
         }
         if !progressed {
-            tokio::select! {
-                _ = stop.cancelled() => return,
-                _ = journal.appended.notified() => {}
-            }
+            // Failed reads can consume the only append wakeup. Retry even when idle.
+            let _ = tokio::time::timeout((stall / 4).min(Duration::from_secs(5)), journal.appended.notified()).await;
         }
     }
 }
@@ -844,6 +893,32 @@ fn disk_warning_thresholds(welcome: &c6_proto::Welcome) -> DiskWarningThresholds
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn backlog_pipelines_five_batches_without_waiting_for_an_ack() {
+        use c6_proto::session_event::Kind;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+        let event = |seq, kind| SessionEvent { seq, kind: Some(kind), ..Default::default() };
+        journal.create_session("s", &Default::default(), &event(1, Kind::Started(Default::default()))).await.unwrap();
+        let mut events: Vec<_> = (2..5000).map(|seq| event(seq, Kind::User(Default::default()))).collect();
+        events.push(event(5000, Kind::TurnStarted(Default::default())));
+        journal.append_turn_owned("s", &events, 0).await.unwrap();
+        let (tx, mut rx) = WorkerTx::new();
+        let (progress, _seen) = watch::channel(tokio::time::Instant::now());
+        let sender = tokio::spawn(upload(journal, tx, progress, DATA_STALL, None));
+        let mut expected = 1;
+        for _ in 0..5 {
+            let msg = c6_testkit::within("pipelined batch", rx.recv()).await.unwrap();
+            let Some(worker_msg::Msg::Events(batch)) = msg.msg else { panic!("expected events") };
+            for event in batch.events {
+                assert_eq!(event.seq, expected);
+                expected += 1;
+            }
+        }
+        assert_eq!(expected, 5001);
+        sender.abort();
+    }
 
     #[test]
     fn welcome_disk_thresholds_preserve_old_wire_tags_defaults_and_explicit_zero() {

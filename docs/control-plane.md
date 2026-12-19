@@ -125,6 +125,20 @@ streaming output.
 
 ## 4. Data plane: scheduled, chunked, credit-based
 
+Transport credit and control pongs do not prove event persistence. The worker
+supervises both replication tasks per attach and independently bounds time
+without journal ack progress (see [liveness](liveness.md#worker-journal-health)).
+It retries scans even without another append. On reconnect only durable
+positions survive: the per-epoch sent cursor is discarded. Uploads pipeline
+up to 1,024 events per session per pass, subject to the encoded byte bound
+(one oversized event goes alone). The head acknowledges each committed batch
+cumulatively; the worker coalesces queued acks into a single transaction.
+
+An unregistered local child can still reach the head for configuration. A
+failed pull gates further requests for 5, 10, 20, then 30 seconds, even on
+mailbox activity. A new configuration generation can retry immediately.
+TaskOutput explains when the child's registration is waiting on event upload.
+
 ### 4.1 Framing
 
 Data-plane messages larger than 256 KiB are split into `Chunk { stream_id,

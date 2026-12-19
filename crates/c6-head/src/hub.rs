@@ -309,6 +309,10 @@ impl WorkerHub for HubSvc {
                 st.memex_feed.wake();
             }
             info!(worker = %worker_id, name = %row.name, version = %hello.version, "worker attached");
+            if hello.uplink_episode_ms > 0 {
+                let alert = crate::journal_watchdog::Alert::Uplink(hello.uplink_episode_ms, hello.uplink_stalled_seconds);
+                crate::journal_watchdog::notify(&st, worker_id, vec![alert]).await;
+            }
             // A lazy worker's sessions pull settings when they next run.
             if !has(&hello.capabilities, c6_proto::LAZY_SPECS_CAPABILITY) {
                 let settings = st.clone();
@@ -379,6 +383,7 @@ async fn serve_worker(
     let mut credentials = tokio::task::JoinSet::new();
     // The data plane (docs/control-plane.md §4): chunked, credit-controlled.
     let data_plane = has(&hello.capabilities, c6_proto::DATA_PLANE_CAPABILITY);
+    let mut uplink_episode = hello.uplink_episode_ms;
     if data_plane {
         tx.set_chunking(Some(c6_link::CHUNK_BYTES));
         tx.set_window(Some(c6_link::Window::new().bytes()));
@@ -452,7 +457,11 @@ async fn serve_worker(
                 if let Some(us) = rtt {
                     window.rtt(Duration::from_micros(us.into()));
                 }
-                let alerts = st.registry.heartbeat(worker_id, guard.conn_id, now_ms(), rtt, p.journal_health);
+                let mut alerts = st.registry.heartbeat(worker_id, guard.conn_id, now_ms(), rtt, p.journal_health);
+                if p.uplink_recovered_episode_ms > 0 && p.uplink_recovered_episode_ms == uplink_episode {
+                    uplink_episode = 0;
+                    alerts.push(crate::journal_watchdog::Alert::Recovered(p.uplink_recovered_episode_ms));
+                }
                 // The control lane: ahead of every queued session message.
                 let _ = tx.push(Ok(head(head_msg::Msg::Pong(Pong { nonce: p.nonce, want_full_liveness: want_full }))));
                 if !alerts.is_empty() {

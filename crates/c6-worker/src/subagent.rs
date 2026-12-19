@@ -788,6 +788,9 @@ impl Subagents for Runner {
             let v = self.head("session.subagent_peek", serde_json::json!({"to": child_id})).await?;
             return Ok(v["text"].as_str().unwrap_or_default().to_owned());
         }
+        if p.manager.awaiting_admission(&child_id) {
+            return Ok(format!("{child_id}: waiting for the head to admit this subagent (head not receiving events from this worker)"));
+        }
         let journal = p.manager.journal();
         let events = journal.events_after(&child_id, 0, u32::MAX).await.map_err(|e| format!("{e:#}"))?;
         let status = if p.manager.is_running(&child_id) { "running" } else { logged_state(&events) };

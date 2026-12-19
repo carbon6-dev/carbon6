@@ -206,6 +206,9 @@ message Hello {
   // Live private actor IDs, used only to close actors the head no longer knows.
   // Never a replay or recovery inventory.
   repeated string incognito_sessions = 8;
+  // Report on the replacement connection: the broken stream cannot be trusted.
+  int64 uplink_episode_ms = 9;
+  uint64 uplink_stalled_seconds = 10; // zero: uploader exited
 }
 
 message Welcome {
@@ -241,6 +244,7 @@ message Ping {
   SessionLivenessReport liveness = 3;
   // Absent on older workers or before the first write probe completes.
   JournalHealth journal_health = 4;
+  int64 uplink_recovered_episode_ms = 5;
 }
 
 message JournalHealth {

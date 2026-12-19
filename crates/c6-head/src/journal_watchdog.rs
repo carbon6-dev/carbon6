@@ -12,6 +12,8 @@ use crate::HeadState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Alert {
+    Uplink(i64, u64),
+    Recovered(i64),
     Degraded(i64),
     Restarted(i64),
     LoopGuard(i64),
@@ -131,7 +133,30 @@ pub(crate) async fn notify(st: &HeadState, worker: WorkerId, alerts: Vec<Alert>)
     let name = row.as_ref().map(|row| row.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&id);
     let labels: Vec<String> = row.as_ref().and_then(|row| serde_json::from_str(&row.labels).ok()).unwrap_or_default();
     for alert in alerts {
+        if matches!(alert, Alert::Uplink(..) | Alert::Recovered(_)) {
+            let (kind, episode, message, priority) = match alert {
+                Alert::Uplink(id, 0) => ("uplink", id, format!("event sender on {name} stopped; reconnecting"), "high"),
+                Alert::Uplink(id, n) => ("uplink", id, format!("events from {name} stalled for {n}s; reconnecting"), "high"),
+                Alert::Recovered(id) => ("uplink_recovered", id, format!("events from {name} flowing again"), "normal"),
+                _ => unreachable!(),
+            };
+            match claim_alert(st.store.pool(), &id, kind, episode).await {
+                Ok(true) => st.notifier.send(crate::notify::Note {
+                    event: "machine",
+                    title: format!("Worker event uplink: {name}"),
+                    message,
+                    priority,
+                    labels: labels.clone(),
+                    path: Some("/machines".into()),
+                    ..Default::default()
+                }),
+                Ok(false) => (),
+                Err(error) => tracing::warn!(%worker, %error, kind, "could not record uplink notification"),
+            }
+            continue;
+        }
         let (kind, episode, title, prompt, priority) = match alert {
+            Alert::Uplink(..) | Alert::Recovered(_) => unreachable!(),
             Alert::Degraded(since) => ("degraded", since, "Worker journal unavailable", "worker.journal_degraded_notification", "high"),
             Alert::Restarted(at) => {
                 ("restart", at, "Worker restarted by journal watchdog", "worker.journal_restarted_notification", "normal")

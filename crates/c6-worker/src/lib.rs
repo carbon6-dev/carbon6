@@ -68,6 +68,8 @@ pub trait Extension: Send + Sync {
 /// What tests set on a worker instead of the environment (docs/testing.md).
 #[derive(Clone, Debug, Default)]
 pub struct Overrides {
+    /// Hold this attach's first pending upload; signal to expire its progress clock.
+    pub stall_upload: Option<Arc<tokio::sync::Notify>>,
     /// Machine telemetry cadence; production defaults to 15 seconds.
     pub machine_every: Option<std::time::Duration>,
     /// Synthetic pressure inventories must not inspect the test host's home.
