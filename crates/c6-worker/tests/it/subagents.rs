@@ -671,7 +671,8 @@ async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
             .unwrap();
         let waiter = eventually(&format!("continuation {i} issued and parent idle"), async || {
             let events = worker.journal.events_after(&id, after, u32::MAX).await.unwrap();
-            events.iter().find(|e| matches!(e.kind, Some(Kind::TurnEnded(_))))?;
+            assert!(!events.iter().any(|e| matches!(e.kind, Some(Kind::Error(_)))), "{}", env.mock.log());
+            events.iter().find(|e| matches!(&e.kind, Some(Kind::TurnEnded(t)) if t.reason == c6_proto::TurnEndReason::Completed as i32))?;
             let bg = events.iter().find_map(|e| match &e.kind {
                 Some(Kind::SubagentSpawned(s)) => Some(&s.background_task_id),
                 _ => None,
@@ -683,10 +684,17 @@ async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
         gate.notify_one();
         eventually(&format!("continuation {i} finished with its own text while the shell still runs"), async || {
             let events = worker.journal.events_after(&id, after, u32::MAX).await.unwrap();
+            assert!(!events.iter().any(|e| matches!(e.kind, Some(Kind::Error(_)))), "{}", env.mock.log());
             let notice = events.iter().find(
                 |e| matches!(&e.kind, Some(Kind::User(u)) if u.command_id == format!("task:{waiter}:finished") && u.text.contains(&answer)),
             )?;
-            events.iter().any(|e| e.seq > notice.seq && matches!(e.kind, Some(Kind::TurnEnded(_)))).then_some(())
+            events
+                .iter()
+                .any(|e| {
+                    e.seq > notice.seq
+                        && matches!(&e.kind, Some(Kind::TurnEnded(t)) if t.reason == c6_proto::TurnEndReason::Completed as i32)
+                })
+                .then_some(())
         })
         .await;
         // The parent may consume the durable report before the detached

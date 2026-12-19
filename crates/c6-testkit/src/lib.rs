@@ -229,7 +229,11 @@ async fn completions(State(inner): State<Arc<Inner>>, headers: axum::http::Heade
     let naming = messages.contains(NAMING);
     let step = {
         let mut script = inner.script.lock().unwrap();
-        let at = script.iter().position(|s| (!naming || !s.about.is_empty()) && s.about.iter().all(|a| messages.contains(a.as_str())));
+        let at = script.iter().position(|s| {
+            // Naming includes the conversation's text too. A foreground
+            // selector matching that text is not an explicit naming script.
+            (!naming || s.about.iter().any(|a| a.contains(NAMING))) && s.about.iter().all(|a| messages.contains(a.as_str()))
+        });
         at.and_then(|i| script.remove(i))
     };
     if !naming || step.is_some() {
@@ -307,4 +311,36 @@ fn async_stream(chunks: Vec<Value>, usage: Value, gate: Option<Arc<Notify>>) -> 
         }
         Some((Ok(Bytes::from(frame)), (it, gate)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn naming_does_not_consume_scoped_foreground_replies() {
+        let inner = Arc::new(Inner::default());
+        inner.script.lock().unwrap().push_back(Step { reply: Reply::Status(201), gate: None, about: vec!["lead-control".into()] });
+        let naming = json!({"model": "m", "messages": [{"role": "user", "content": format!("{NAMING}: lead-control")}]});
+        let reply = completions(State(inner.clone()), axum::http::HeaderMap::new(), Json(naming.clone())).await;
+        assert_eq!(reply.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(inner.requests.lock().unwrap().is_empty());
+        assert_eq!(inner.script.lock().unwrap().len(), 1);
+
+        let foreground = json!({"model": "m", "messages": [{"role": "user", "content": "lead-control"}]});
+        let reply = completions(State(inner.clone()), axum::http::HeaderMap::new(), Json(foreground)).await;
+        assert_eq!(reply.status(), axum::http::StatusCode::CREATED);
+        assert!(inner.script.lock().unwrap().is_empty());
+        assert_eq!(inner.requests.lock().unwrap().len(), 1);
+
+        inner.script.lock().unwrap().push_back(Step {
+            reply: Reply::Status(202),
+            gate: None,
+            about: vec![NAMING.into(), "lead-control".into()],
+        });
+        let reply = completions(State(inner.clone()), axum::http::HeaderMap::new(), Json(naming)).await;
+        assert_eq!(reply.status(), axum::http::StatusCode::ACCEPTED);
+        assert!(inner.script.lock().unwrap().is_empty());
+        assert_eq!(inner.requests.lock().unwrap().len(), 2);
+    }
 }

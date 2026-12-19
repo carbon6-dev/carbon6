@@ -7,8 +7,8 @@
 
 use c6_api::{Claim, Connection, Install};
 use c6_head::HeadConfig;
-use c6_testkit::eventually;
 use c6_testkit::{MockLlm, Reply};
+use c6_testkit::{eventually, eventually_or};
 use c6_worker::{ConnState, Identity, Worker, conn, enroll};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -46,7 +46,10 @@ async fn claims_are_owned_and_readers_choose() {
         serde_json::from_value(ok(send(M::POST, "connections", json!({"name": "m", "base_url": mock.base_url()})).await).await).unwrap();
     let e = c6_head::api::new_enrollment(&head.state, None).await.unwrap();
     enroll::enroll(&e.token).await.unwrap().save(state.path()).unwrap();
-    let worker = Worker::open(state.path(), Identity::load(state.path()).unwrap()).await.unwrap();
+    let worker =
+        Worker::open_with_resource_sampler(state.path(), Identity::load(state.path()).unwrap(), c6_worker::ResourceMeasurement::default)
+            .await
+            .unwrap();
     let (tx, mut rx) = watch::channel(ConnState::Connecting);
     let stop = CancellationToken::new();
     tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));
@@ -155,7 +158,10 @@ async fn claims_are_owned_and_readers_choose() {
     // agent can't retire it.
     mock.push(Reply::ToolCalls(vec![(
         "knowledge_record".into(),
-        json!({"claim": "Acme bills quarterly", "about": ["org:acme"], "status": "inferred"}).to_string(),
+        // This tests ownership, not live memory delivery into earlier turns.
+        // An unscoped fact can inject a follow-up model step into the app and
+        // consume the separately scripted realm session's retirement call.
+        json!({"claim": "Acme bills quarterly", "about": ["org:acme"], "labels": ["project:crm-facts"], "status": "inferred"}).to_string(),
     )]));
     mock.push(Reply::Text("noted".into()));
     ok(send(M::POST, "templates/guess/run", json!({"input": "x"})).await).await;
@@ -171,10 +177,14 @@ async fn claims_are_owned_and_readers_choose() {
     ok(send(M::POST, "sessions", json!({"worker_id": wid, "cwd": "", "connection_id": conn.id, "model": "m", "prompt": "retire it"}))
         .await)
     .await;
-    eventually("the refusal", async || {
-        (mock.requests().len() > before + 1 && mock.requests().iter().any(|r| r["messages"].to_string().contains("is app:crm's")))
-            .then_some(())
-    })
+    eventually_or(
+        "the refusal",
+        async || {
+            (mock.requests().len() > before + 1 && mock.requests().iter().any(|r| r["messages"].to_string().contains("is app:crm's")))
+                .then_some(())
+        },
+        || mock.log(),
+    )
     .await;
 
     // Removing the app retracts its claims.

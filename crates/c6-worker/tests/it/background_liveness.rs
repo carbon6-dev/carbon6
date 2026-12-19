@@ -115,6 +115,19 @@ fn actor(node: &Node, id: &str) -> SessionLiveness {
 
 async fn tick(env: &Env, node: &Node, id: &str) {
     // Stay below transport watchdogs; each step lets real I/O drain before the next.
+    // Heartbeats use the independent control lane. Receiving one does not
+    // mean the ordered event lane has committed its outstanding acknowledgments.
+    // Do not turn a few milliseconds of real database I/O into an uplink stall
+    // by advancing another minute while that work is still in flight.
+    let deadline = std::time::Instant::now() + c6_testkit::wait::deadline();
+    loop {
+        let unacked = node.worker.journal.unacked().await.unwrap();
+        if unacked.is_empty() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the real event acknowledgments to drain before advancing time");
+        tokio::task::yield_now().await;
+    }
     let worker = node.worker.identity.meta.worker_id;
     let before = head(env).registry.get(worker).expect("fixture worker connected").last_seen;
     spin("a distinct heartbeat receipt timestamp", || (c6_core::now_ms() > before).then_some(())).await;
@@ -178,6 +191,10 @@ async fn scenario(fault: Fault, history: bool, budget: bool) {
         })
     })
     .await;
+    eventually("the initial event acknowledgments before pausing time", async || {
+        node.worker.journal.unacked().await.unwrap().is_empty().then_some(())
+    })
+    .await;
     let _clock = paused_clock();
     if matches!(fault, Fault::Orphan) {
         for _ in 0..4 {
@@ -222,7 +239,7 @@ async fn scenario(fault: Fault, history: bool, budget: bool) {
         let report: ProcessLivenessIncident = match found {
             Some(report) => report,
             None => {
-                eventually("the final fixed-clock process observation to publish", async || {
+                spin("the final fixed-clock process observation to publish", || {
                     actor(&node, &id).process_incidents.into_iter().find(|p| p.kind == expected)
                 })
                 .await
