@@ -498,6 +498,7 @@ struct RecoveryGate {
     active: std::sync::atomic::AtomicBool,
     adopting: std::sync::atomic::AtomicBool,
     activity: Arc<std::sync::atomic::AtomicI32>,
+    logged: Arc<std::sync::atomic::AtomicU64>,
     disk_wait: Mutex<Option<String>>,
     probe: Mutex<ActorProbe>,
     request: Mutex<Option<RecoveryRequest>>,
@@ -1326,6 +1327,7 @@ impl SessionManager {
         let sessions = actors
             .into_iter()
             .map(|(session_id, a)| {
+                let logged = a.recovery.logged.load(Ordering::SeqCst);
                 let disk_wait = a.recovery.disk_wait.lock().unwrap().clone();
                 let (state, reason) = if a.tx.is_closed() {
                     (SessionActorState::Stopped, "The worker's session actor exited")
@@ -1369,6 +1371,7 @@ impl SessionManager {
                     })
                     .collect();
                 SessionLiveness {
+                    last_event_seq: (a.recovery.logged.load(Ordering::SeqCst) == logged).then_some(logged.saturating_sub(1)),
                     session_id,
                     ownership_epoch: a.recovery.epoch,
                     actor_state: state as i32,
@@ -3083,6 +3086,7 @@ impl SessionManager {
             epoch,
             process_policy,
             activity: actor.writer.activity.clone(),
+            logged: actor.writer.logged.clone(),
             has_turn: std::sync::atomic::AtomicBool::new(turns > 0),
             ..Default::default()
         });
@@ -10646,7 +10650,7 @@ pub(crate) struct Writer {
     pub(crate) ownership_epoch: u64,
     /// `next_seq` as of the last append, read without waiting on one: what
     /// streamed text is stamped with.
-    logged: std::sync::atomic::AtomicU64,
+    logged: Arc<std::sync::atomic::AtomicU64>,
     activity: Arc<std::sync::atomic::AtomicI32>,
     /// Outstanding call IDs; true means a subagent dependency, not other work.
     outstanding_tools: Mutex<HashMap<String, bool>>,
@@ -10760,7 +10764,7 @@ impl Writer {
             link,
             next_seq: tokio::sync::Mutex::new(next_seq),
             ownership_epoch: 0,
-            logged: std::sync::atomic::AtomicU64::new(next_seq),
+            logged: Arc::new(std::sync::atomic::AtomicU64::new(next_seq)),
             activity: Default::default(),
             outstanding_tools: Default::default(),
             disk_probe: None,
@@ -13518,6 +13522,33 @@ mod notice_tests {
             assert!(!manager.liveness_ping(true).delta, "the head asked for everything");
             assert!(!manager.liveness_ping(false).delta, "a head without deltas always gets full reports");
         });
+    }
+
+    #[tokio::test]
+    async fn liveness_frontier_tracks_the_actor_journal_without_waiting_for_upload() {
+        let (_dir, manager, _mock) = idle_session().await;
+        manager.actor("held").await.unwrap().unwrap();
+        let report = || manager.liveness_report().sessions.into_iter().find(|s| s.session_id == "held").unwrap();
+        let (_, events) = manager.journal.load_session("held").await.unwrap().unwrap();
+        assert_eq!(report().last_event_seq, events.last().map(|e| e.seq));
+
+        let handle = manager.actors.lock().unwrap()["held"].clone();
+        handle
+            .tx
+            .send(ActorMsg::Published(c6_tools::Published {
+                name: "synthetic.txt".into(),
+                title: "Synthetic".into(),
+                mime: "text/plain".into(),
+                data: b"synthetic".to_vec(),
+            }))
+            .unwrap();
+        c6_testkit::eventually("the actor to journal the publication", async || {
+            let (_, next) = manager.journal.load_session("held").await.unwrap()?;
+            (next.len() > events.len() && report().last_event_seq == next.last().map(|e| e.seq)).then_some(())
+        })
+        .await;
+        let (_, events) = manager.journal.load_session("held").await.unwrap().unwrap();
+        assert_eq!(report().last_event_seq, events.last().map(|e| e.seq));
     }
 
     #[tokio::test]

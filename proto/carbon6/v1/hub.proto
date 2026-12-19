@@ -290,6 +290,10 @@ message SessionLiveness {
   optional uint32 non_stalled_background_processes = 12;
   repeated ProcessLivenessIncident process_incidents = 13;
   bool waiting_on_background = 14;
+  // Journal frontier sampled with actor state. Absent on older workers or
+  // when an append raced the snapshot. Idle alone cannot certify lost work
+  // until the head has persisted this exact frontier.
+  optional uint64 last_event_seq = 15;
 }
 
 message ProcessLivenessIncident {

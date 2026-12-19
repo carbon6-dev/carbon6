@@ -290,10 +290,15 @@ async fn sweep_since(st: &HeadState, started: i64, now: i64) -> anyhow::Result<(
                     SessionActorState::Recovering if current && elapsed(now, e.changed) >= i64::from(l.session_recovery_seconds) * 1000 => {
                         Some(format!("session recovering beyond {} seconds: {}", l.session_recovery_seconds, r.reason))
                     }
-                    SessionActorState::Idle if current && s.status == "running" && r.running_background_tasks == 0 => {
-                        // Event persistence and the control lane can race. A
-                        // second sweep must confirm this is not a turn end
-                        // merely in flight on the ordered persistence lane.
+                    SessionActorState::Idle
+                        if current
+                            && s.status == "running"
+                            && r.running_background_tasks == 0
+                            && r.last_event_seq == Some(s.last_seq as u64) =>
+                    {
+                        // The independent control lane can overtake event replay
+                        // for arbitrarily long. Require the exact journal frontier
+                        // as well as a report newer than the last ingested event.
                         (elapsed(now, e.changed) >= i64::from(l.liveness_sweep_seconds) * 1000)
                             .then(|| "turn marked running but its actor is idle with no live work".into())
                     }
@@ -1659,6 +1664,75 @@ mod tests {
         assert_eq!(ended.call_id, "call");
         assert_eq!(ended.task_notice.unwrap().status, "lost");
         assert!(st.store.waiting_delegations("child").await.unwrap().is_empty());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_loss_waits_for_replay_and_a_fresh_matching_journal_frontier() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let setup = st.liveness.sweep.lock().await;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ?, status = 'running', last_seq = 4 WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        let (tx, _rx) = crate::registry::HeadTx::new();
+        let live = st.registry.attach(worker, 1, tx, vec![], "worker").await;
+        let health = |last_event_seq| SessionLivenessReport {
+            sessions: vec![SessionLiveness {
+                session_id: "session".into(),
+                actor_state: SessionActorState::Idle as i32,
+                last_event_seq,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let later = now_ms() + 60_000;
+        // After restart the independent control lane can deliver the worker's
+        // completed state while the ordered lane still has TurnEnded to replay.
+        report(st, worker, live.conn_id, health(Some(5))).await;
+        drop(setup);
+        sweep_at(st, later).await.unwrap();
+        assert!(!is_lost(st, "session").await.unwrap());
+        assert_eq!(st.store.session("session").await.unwrap().unwrap().status, "running");
+
+        // Replay publishes its normal completion, never an invented error.
+        sqlx::query("UPDATE sessions SET status = 'idle', end_reason = 'completed', last_seq = 5 WHERE id = 'session'")
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        progress(st, "session").await;
+        sweep_at(st, later).await.unwrap();
+        assert_eq!(st.store.session("session").await.unwrap().unwrap().end_reason, "completed");
+        assert!(!is_lost(st, "session").await.unwrap());
+
+        sqlx::query("UPDATE sessions SET status = 'running', end_reason = '', last_seq = 6 WHERE id = 'session'")
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        progress(st, "session").await;
+        // Unknown frontiers (old workers), a preceding turn, and events still
+        // in flight cannot certify the current turn's death, even in new pings.
+        for frontier in [None, Some(5), Some(7)] {
+            report(st, worker, live.conn_id, health(frontier)).await;
+            sweep_at(st, later).await.unwrap();
+            assert!(!is_lost(st, "session").await.unwrap(), "frontier {frontier:?}");
+        }
+        report(st, worker, live.conn_id, health(Some(6))).await;
+        progress(st, "session").await;
+        sweep_at(st, later).await.unwrap();
+        assert!(!is_lost(st, "session").await.unwrap(), "progress requires a newer observation");
+
+        // A genuinely idle actor with no pending events is still detected.
+        report(st, worker, live.conn_id, health(Some(6))).await;
+        sweep_at(st, later).await.unwrap();
+        assert!(is_lost(st, "session").await.unwrap());
+        let row = st.store.session("session").await.unwrap().unwrap();
+        assert_eq!(row.end_reason, "error");
+        assert_eq!(row.error.as_deref(), Some("turn marked running but its actor is idle with no live work"));
+        drop(live);
         head.shutdown().await.unwrap();
     }
 
