@@ -3886,24 +3886,25 @@ fn Transcript(
             // Waiting input follows everything above, including the live reply,
             // in the transcript's own scroll and follow-latest flow.
             <div class="space-y-2" data-waiting-messages="true">
-                {move || {
-                    let rows = queued.get().into_iter().filter(|q| q.rejected.is_none() && !withdrawn.with(|ids| ids.contains(&q.command_id))).collect::<Vec<_>>();
-                    rows.into_iter().map(|q| {
+                <For each=move || queued.with(|rows| withdrawn.with(|ids| {
+                    rows.iter().filter(|q| q.rejected.is_none() && !ids.contains(&q.command_id)).map(|q| {
                         use futures::FutureExt;
                         if !draft_files.with_value(|m| m.contains_key(&q.command_id)) {
                             let files = api::message_draft(id.get_value(), q.command_id.clone()).boxed_local().shared();
                             draft_files.update_value(|m| { m.insert(q.command_id.clone(), files.clone()); });
                             spawn_local(async move { let _ = files.await; });
                         }
-                        let command_id = StoredValue::new(q.command_id.clone());
-                        view! {
-                            <Queued q session_id=id.get_value() take_back />
-                            {move || withdrawal_notes.with(|notes| notes.get(&command_id.get_value()).cloned()).map(|note| view! {
-                                <p class="text-right text-xs text-muted" role="status">{note}</p>
-                            })}
-                        }
-                    }).collect_view()
-                }}
+                        q.command_id.clone()
+                    }).collect::<Vec<_>>()
+                })) key=|cid| cid.clone() let:cid>
+                    {let command_id = StoredValue::new(cid);
+                    view! {
+                        <Queued command_id queued session_id=id.get_value() take_back />
+                        {move || withdrawal_notes.with(|notes| notes.get(&command_id.get_value()).cloned()).map(|note| view! {
+                            <p class="text-right text-xs text-muted" role="status">{note}</p>
+                        })}
+                    }}
+                </For>
             </div>
             // One compact line in the reading column's existing bottom gutter:
             // status/usage/tasks never add height, even when they arrive apart.
@@ -7201,27 +7202,35 @@ fn ToolBody(
 }
 
 #[component]
-fn Queued(q: QueuedInput, session_id: String, take_back: Callback<QueuedInput>) -> impl IntoView {
-    // The worker handed it to the agent: it reads it at its next step.
-    let with_agent = q.with_agent;
-    let text = q.text.clone();
+fn Queued(
+    command_id: StoredValue<String>,
+    queued: RwSignal<Vec<QueuedInput>>,
+    session_id: String,
+    take_back: Callback<QueuedInput>,
+) -> impl IntoView {
+    // The key survives queue snapshots. Don't capture the first text or
+    // handoff state, even in the Copy and Take back handlers.
+    let q = Memo::new(move |_| {
+        queued.with(|rows| command_id.with_value(|id| rows.iter().find(|q| &q.command_id == id && q.rejected.is_none()).cloned()))
+    });
+    let text = Memo::new(move |_| q.with(|row| row.as_ref().map(|q| q.text.clone()).unwrap_or_default()));
+    let with_agent = Memo::new(move |_| q.with(|row| row.as_ref().is_some_and(|q| q.with_agent)));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let (session_id, command_id, text) = (StoredValue::new(session_id), StoredValue::new(q.command_id.clone()), StoredValue::new(text));
-    let q = StoredValue::new(q);
+    let session_id = StoredValue::new(session_id);
     view! {
         <div class="flex flex-col items-end gap-1" data-queued-command=command_id.get_value()>
             <div class="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-zinc-200 px-4 py-2 text-sm dark:bg-zinc-800">
-                {text.get_value()}
-                <crate::components::CopyButton text=text.get_value() label="Copy queued message" />
+                {move || text.get()}
+                <crate::components::CopyButton text label="Copy queued message" />
             </div>
             <div class="flex items-center justify-end gap-2 text-xs text-muted" data-queue-actions="true">
             <button class="relative flex h-7 w-7 items-center justify-center rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-800 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2"
                 title="Take this back" aria-label="Take this back"
-                on:click=move |_| take_back.run(q.get_value())>{crate::icons::x()}</button>
+                on:click=move |_| if let Some(row) = q.get_untracked() { take_back.run(row); }>{crate::icons::x()}</button>
             // Send now only interrupts an input already handed to the worker;
             // it cannot dispatch an input still held in the head's queue.
-            {with_agent.then(|| view! {
+            {move || with_agent.get().then(|| view! {
                 <button class="relative h-7 rounded-md bg-zinc-100 px-2 text-xs hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-y-2 [@media(pointer:coarse)]:after:inset-x-0" title="Send now"
                     prop:disabled=move || busy.get() on:click=move |_| {
                         busy.set(true);
@@ -8682,7 +8691,7 @@ mod tests {
         assert!(!source.contains("api::pull_queued") && !source.contains("api::cancel_queued_input"));
         let queued = source.split("fn Queued(").nth(1).unwrap().split("#[wasm_bindgen").next().unwrap();
         assert!(queued.contains("aria-label=\"Take this back\""));
-        assert!(queued.contains("with_agent.then") && queued.contains("api::send_queued_now"));
+        assert!(queued.contains("with_agent.get().then") && queued.contains("api::send_queued_now"));
         assert!(!queued.contains("border-dashed") && !queued.contains("Edit"));
     }
 
