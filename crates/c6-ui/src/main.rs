@@ -119,7 +119,7 @@ fn App() -> impl IntoView {
         <Router>
             {move || match status.get() {
                 None => ().into_any(),
-                Some(Ok(s)) if s.authenticated && !signed_out.get() => view! { <Main /> }.into_any(),
+                Some(Ok(s)) if s.authenticated && !signed_out.get() => view! { <Main signed_in=s.required /> }.into_any(),
                 Some(Ok(s)) => view! {
                     <Routes fallback=move || view! { <auth::SignIn status=s.clone() /> }>
                         <Route path=path!("/login/:token") view=auth::LinkSignIn />
@@ -132,7 +132,8 @@ fn App() -> impl IntoView {
 }
 
 #[component]
-fn Main() -> impl IntoView {
+fn Main(signed_in: bool) -> impl IntoView {
+    provide_context(sessions::SignedIn(signed_in));
     let live = api::LiveFeed::connect();
     provide_context(live);
     util::watch_visible_viewport();

@@ -15,6 +15,10 @@ A session's trust comes from **who started its root**. Descendants inherit that 
 
 A signed-in browser or a personal (root) API token starts a trusted tree. A realm-scoped token, incoming mail or chat, triggers, watchers and unknown origins do not. Subagents and side chats use the same root at any depth. Private trees keep their origin only in memory. Trust doesn't extend a realm's access to another realm. Allowing a rename doesn't authorize the next rename or a later deletion.
 
+For saved top-level sessions from before start tracking, the head assumes you started the session unless it finds evidence otherwise (such as an automation run, watcher, assistant, app instance, incoming message or private start). This one-time check excludes commons and doesn't relax the rule for new sessions.
+
+If the head missed a session you started, choose **Started by me** in the session list's row menu and confirm. This permanently trusts that session and its descendants for routine operations. Only a signed-in browser can do this, never an agent or API token. Administration stays yours.
+
 For `sessions.tasks.stop`, use `{"id":"child-session","task":"job"}`. For `sessions.interrupt`, use `{"id":"child-session"}`. The gate follows `parent_id` from `id` to the caller. A shared root is not enough: the caller cannot target itself, an ancestor or a sibling. The task name never establishes ancestry. Both operations still require a connected worker.
 
 The head's assistant in root retains its explicit console handoff: starting or messaging a session in another realm requires the user's approval of the exact destination and input each time. That exception is root-only, never applies to administration or answering approval cards, and does not make the resulting input human-origin. A realm's assistant uses the same dedicated start/message tools as other agents.

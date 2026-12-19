@@ -115,6 +115,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/messages/{command_id}/take-back", post(take_back_message))
         .route("/api/v1/sessions/{id}/seen", post(seen_session))
         .route("/api/v1/sessions/{id}/viewed", post(viewed_session))
+        .route("/api/v1/sessions/{id}/started-by-me", post(started_by_me))
         .route("/api/v1/sessions/recent", get(recent_sessions))
         .route("/api/v1/sessions/{id}/interrupt", post(interrupt_session))
         .route("/api/v1/sessions/{id}/resume", post(resume_session))
@@ -2814,6 +2815,27 @@ async fn seen_session(State(st): State<Arc<HeadState>>, Path(id): Path<String>) 
     if !row.incognito {
         crate::work::seen_session(&st, &id, now_ms()).await?;
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn started_by_me(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    if !caller.human_origin(true) || crate::agent_ops::actor().is_some() {
+        return Err(crate::forbidden("Only a signed-in browser can confirm a session start").into());
+    }
+    let row = st.store.session(&id).await?.filter(|s| caller.sees(&s.realm)).ok_or_else(|| crate::not_found("no such session"))?;
+    if row.incognito || row.parent_id.is_some() || row.realm == crate::realms::COMMONS || row.root_id.as_deref().is_some_and(|r| r != id) {
+        return Err(crate::bad_request("Choose a saved top-level session in your realm").into());
+    }
+    sqlx::query("UPDATE sessions SET trusted=1 WHERE id=? AND realm=? AND parent_id IS NULL")
+        .bind(id)
+        .bind(row.realm)
+        .execute(&st.store.pool)
+        .await
+        .map_err(anyhow::Error::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

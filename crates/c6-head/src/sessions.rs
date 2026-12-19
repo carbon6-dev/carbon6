@@ -244,52 +244,73 @@ pub(crate) async fn trusted(st: &HeadState, session: &str) -> anyhow::Result<boo
     .await?)
 }
 
-// Legacy commands do not distinguish user tokens from scoped tokens. Only
-// accept an authenticated browser opening input, never a later follow-up.
+fn external_start_label(label: &str) -> bool {
+    matches!(
+        label.split(':').next(),
+        Some(
+            "trigger"
+                | "automation"
+                | "watcher"
+                | "schedule"
+                | "webhook"
+                | "mail"
+                | "chat"
+                | "slack"
+                | "intake"
+                | "side-chat"
+                | "incognito"
+                | "assistant"
+                | "started-by"
+                | "decision"
+                | "card-chat"
+        )
+    )
+}
+
+// Only migrations mark legacy roots NULL. Missing commands are common;
+// look for contrary evidence, not proof of a browser opening pair.
 pub(crate) async fn backfill_start_origins(st: &HeadState) -> anyhow::Result<()> {
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if st.auth.required {
-        let ids = sqlx::query_scalar::<_, String>("SELECT id FROM sessions WHERE trusted IS NULL").fetch_all(&mut *tx).await?;
-        for id in ids {
-            // insert allocates the opening input UUIDv7 before the Create
-            // UUIDv7, then enqueues both consecutively in one transaction.
-            let pair: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
-                "SELECT c.data,i.data FROM commands c JOIN commands i ON i.seq=c.seq+1 AND i.session_id=c.session_id
-                 WHERE c.seq=(SELECT min(seq) FROM commands WHERE session_id=?) AND i.enqueued_after_seq=0
-                 AND substr(i.id,15,1)='7' AND substr(c.id,15,1)='7' AND i.id<c.id",
-            )
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let Some((create, input)) = pair else { continue };
-            let (Ok(create), Ok(input)) = (c6_proto::decode_stored_command(&create), c6_proto::decode_stored_command(&input)) else {
-                continue;
+    // run_sessions is the trigger_runs link, even if the run is gone.
+    let roots: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT id, labels, realm IN ('','commons') OR observed OR instance<>'' OR parent_call_id IS NOT NULL
+         OR fork_seq IS NOT NULL OR remote_template<>'' OR (root_id IS NOT NULL AND root_id<>id)
+         OR id IN (SELECT session_id FROM run_sessions) OR id IN (SELECT session_id FROM watcher_state)
+         OR id IN (SELECT session_id FROM watcher_findings)
+         FROM sessions WHERE trusted IS NULL AND parent_id IS NULL",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut accepted = 0usize;
+    for (id, labels, external) in &roots {
+        let mut denied =
+            *external || serde_json::from_str::<Vec<String>>(labels).map_or(true, |ls| ls.iter().any(|l| external_start_label(l)));
+        let opening: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT data FROM commands WHERE session_id=? AND enqueued_after_seq=0 ORDER BY seq LIMIT 2")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        for data in opening {
+            let Ok(command) = c6_proto::decode_stored_command(&data) else { continue };
+            denied |= match command.kind {
+                Some(session_command::Kind::Create(spec)) => {
+                    spec.incognito || !spec.seed.is_empty() || spec.labels.iter().any(|l| external_start_label(l))
+                }
+                Some(session_command::Kind::Input(first)) => {
+                    first.api_origin.is_some()
+                        || first.task_card_origin != 0
+                        || !first.delegated_by.is_empty()
+                        || !first.from_session_id.is_empty()
+                        || first.labels.iter().any(|l| external_start_label(l))
+                }
+                _ => false,
             };
-            if create.session_id != id || input.session_id != id {
-                continue;
-            }
-            let (Some(session_command::Kind::Create(spec)), Some(session_command::Kind::Input(first))) = (create.kind, input.kind) else {
-                continue;
-            };
-            if !spec.incognito
-                && spec.seed.is_empty()
-                && first.human_origin
-                && first.api_origin.is_none()
-                && first.task_card_origin == 0
-                && first.delegated_by.is_empty()
-                && !spec.labels.iter().any(|l| {
-                    matches!(
-                        l.split(':').next(),
-                        Some("trigger" | "watcher" | "schedule" | "webhook" | "mail" | "chat" | "intake" | "side-chat" | "incognito")
-                    )
-                })
-            {
-                sqlx::query("UPDATE sessions SET trusted=1 WHERE id=?").bind(id).execute(&mut *tx).await?;
-            }
         }
+        sqlx::query("UPDATE sessions SET trusted=? WHERE id=? AND trusted IS NULL").bind(!denied).bind(id).execute(&mut *tx).await?;
+        accepted += usize::from(!denied);
     }
-    sqlx::query("UPDATE sessions SET trusted=0 WHERE trusted IS NULL").execute(&mut *tx).await?;
     tx.commit().await?;
+    tracing::info!(trusted = accepted, untrusted = roots.len() - accepted, "backfilled legacy session origins");
     Ok(())
 }
 
@@ -4555,6 +4576,47 @@ mod input_compatibility_tests {
             .execute(&st.store.pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_trust_is_inherited_and_only_backfilled_once() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        for id in ["browser", "trigger", "private", "child"] {
+            sqlx::query(
+                "INSERT INTO sessions (id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm,trusted)
+                VALUES (?, '', '', '', 'cc', 'opus', 'idle', 1, 1, ?, NULL)",
+            )
+            .bind(id)
+            .bind(crate::realms::HOME)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE sessions SET parent_id='browser',root_id='browser',trusted=0 WHERE id='child'").execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO run_sessions(session_id,run_id) VALUES ('trigger','run')").execute(pool).await.unwrap();
+        let private = SessionCommand {
+            session_id: "private".into(),
+            kind: Some(session_command::Kind::Create(CreateSession { incognito: true, ..Default::default() })),
+            ..Default::default()
+        };
+        sqlx::query("INSERT INTO commands(id,session_id,worker_id,data,created_at) VALUES ('create','private','',?,1)")
+            .bind(private.encode_to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+        backfill_start_origins(st).await.unwrap();
+        sqlx::query("DELETE FROM run_sessions WHERE session_id='trigger'").execute(pool).await.unwrap();
+        backfill_start_origins(st).await.unwrap();
+        assert!(trusted(st, "browser").await.unwrap());
+        assert!(trusted(st, "child").await.unwrap());
+        for id in ["private", "trigger", "session"] {
+            assert!(!trusted(st, id).await.unwrap());
+        }
+        let err = crate::agent_ops::call_for(st, "browser", "sessions.started_by_me", json!({"id":"trigger"})).await.unwrap_err();
+        assert!(err.to_string().contains("user's alone"));
+        head.shutdown().await.unwrap();
     }
 
     #[tokio::test]

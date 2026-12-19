@@ -115,6 +115,7 @@ const NEVER: &[&str] = &[
     "workers.codex_limits.put",
     // Approvals and answers to your decisions.
     "sessions.approvals.decide",
+    "sessions.started_by_me",
     "decisions.answer",
     "decisions.review_recommended",
     "decisions.close_stale",
@@ -1585,6 +1586,7 @@ mod tests {
         assert_eq!(c("decisions.discussion_session"), Class::Never);
         assert_eq!(c("connections.create"), Class::Never);
         assert_eq!(c("auth.tokens.list"), Class::Never);
+        assert_eq!(c("sessions.started_by_me"), Class::Never);
         assert_eq!(c("realms.create"), Class::Never);
         assert_eq!(c("realms.list"), Class::Read);
         assert_eq!(c("settings.prompts.put"), Class::Never);

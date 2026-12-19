@@ -1769,6 +1769,10 @@ pub async fn session_seen(id: String) {
     let _ = empty(Request::post(&format!("/api/v1/sessions/{id}/seen")).send().await).await;
 }
 
+pub async fn started_by_me(id: String) -> Result<(), String> {
+    empty(Request::post(&format!("/api/v1/sessions/{id}/started-by-me")).send().await).await
+}
+
 /// You viewed a session: it goes first in recently viewed, on every device.
 pub async fn session_viewed(id: String) -> bool {
     empty(Request::post(&format!("/api/v1/sessions/{id}/viewed")).send().await).await.is_ok()

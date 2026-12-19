@@ -840,6 +840,9 @@ pub fn GroupBar(grouping: Grouping) -> impl IntoView {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SignedIn(pub bool);
+
 /// A session's menu in a list (its row, a card, the dock): archive it
 /// without opening it (offering its docs if any, otherwise with Undo);
 /// and what the list adds (`dismiss`).
@@ -861,6 +864,18 @@ pub(crate) fn SessionMenu(id: String, #[prop(optional)] dismiss: Option<Callback
             items.push(("Close and erase", Callback::new(move |()| ws.erase_incognito(id.get_value()))));
         } else {
             items.push(("Archive", archive));
+            if s.realm != "commons" && use_context::<SignedIn>().is_some_and(|s| s.0) {
+                items.push(("Started by me", Callback::new(move |()| {
+                    if window().confirm_with_message("Trust this session and its descendants to make routine changes without approval? Only confirm if you started it.").unwrap_or(false) {
+                        let request = api::started_by_me(id.get_value());
+                        spawn_local(async move {
+                            if let Err(e) = request.await {
+                                let _ = window().alert_with_message(&e);
+                            }
+                        });
+                    }
+                })));
+            }
         }
     }
     view! { <crate::util::Menu items row=true label="Session actions" /> }
