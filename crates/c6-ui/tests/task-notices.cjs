@@ -134,6 +134,7 @@ async function recoveryCheck(browser, origin, engine, name, theme) {
       });
     const { page } = f;
     f.stream({ type: 'recovery', status: { incident, reason } });
+    await page.locator('[data-suggestion-chip]').filter({ hasText: '1 waiting' }).click();
     const banner = page.getByRole('status').filter({ hasText: 'Session recovery is stuck' });
     await banner.waitFor();
     assert((await banner.textContent()).includes(reason), 'the actual recovery refusal is visible');

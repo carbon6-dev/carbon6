@@ -4,30 +4,21 @@ Status: built (2026-11-12). Decisions in §7, as built in §8.
 
 ## 1. The problem
 
-Task cards (docs/task-cards.md) and work to-dos (docs/work.md §12) start one at a time: **Start session** on a card, ▶ Start on a to-do. Often a few belong together: three cleanups in one module, a test and the doc that describes it, the to-dos of one work item that touch the same files. Started one by one, each session reads the same code again, their branches conflict, and you review several changes where one would do.
+Task cards (docs/task-cards.md) and work to-dos (docs/work.md §12) start one at a time: **Start** on a card, ▶ Start on a to-do. Often a few belong together: three cleanups in one module, a test and the doc that describes it, the to-dos of one work item that touch the same files. Started one by one, each session reads the same code again, their branches conflict, and you review several changes where one would do.
 
 The card already has four actions and a fifth control. Batching must not add to it.
 
 ## 2. The idea
 
-Nothing changes on a card or a to-do row. Where two or more can be started, the **group's header** gets one quiet link, **Start together…**. It opens a small picker:
+In the session panel and Decisions, tick one or more **Suggested tasks**. The cards compact to titles and metadata. The footer acts in list order, not click order:
 
-- the open cards (or to-dos) of that group, each with a checkbox, none ticked, in the order shown, with each one's title and where it would run;
-- one primary button, **Start N in one session**, enabled from two ticked items;
-- for cards all from one session, a secondary **Do them here**;
-- Cancel.
+- **Start N in one session** opens one session beside this one. If places differ, the button is disabled and the footer names the conflict.
+- **Do N here** appears only for a single proposing session. It sends one message.
+- **Later** and **×** answer each selected card separately, as Add to this work and Not now respectively. **Clear** only resets the selection.
 
-The picker is a separate dialog. The to-do row's checkbox keeps meaning "done", and selecting never looks like ticking off.
+With one card, starts use the ordinary answer endpoint. For two or more, they use `decisions.task_batch`. A work item still has **Start together…** in the **To do** header when there are two or more items. Its separate picker keeps the row checkbox meaning “done”.
 
-Where the link shows:
-
-| Place | Group | Shown when |
-|---|---|---|
-| A session's panel | **Suggested tasks** | 2+ open cards |
-| Decisions | **Suggested tasks** (all sessions) | 2+ open cards |
-| A work item | **To do** | 2+ open to-dos and task cards together |
-
-**Cards and to-dos together.** A work item's picker lists its open to-dos and, below them, the open task cards raised by the sessions it holds. Each card is marked "task card". Starting a batch that includes cards first saves each picked card as a to-do on this work (as Save for later does, answering the card) and then starts them all as to-dos (§3). So every task in the batch is tracked and ticked off the same way. Cards from sessions outside this work still get there by Save elsewhere….
+**Cards and to-dos together.** A work item's picker lists its open to-dos and, below them, the open task cards raised by the sessions it holds. Each card is marked "task card". Starting a batch that includes cards first saves each picked card as a to-do on this work (as Later does, answering the card) and then starts them all as to-dos (§3). So every task in the batch is tracked and ticked off the same way. Cards from sessions outside this work still get there through the destination beside Later.
 
 ## 3. What starting together does
 
@@ -47,15 +38,13 @@ Where the link shows:
 
 ## 4. Rules that keep it simple
 
-- **Same place only.** Items batch only if they would run in the same realm, worker, folder and repo. The picker greys out the rest, with the reason on hover ("in acme, the others in carbon6"). No splitting into several sessions behind your back.
-- **At most 10 per batch,** and the combined message stays within the to-do prompt limit (20,000 bytes × 10). The picker says when you've hit either.
+- **Same place only.** Items batch only if they would run in the same realm, worker, folder and repo. The selection footer explains incompatible places. No splitting into several sessions behind your back.
+- **At most 10 per batch,** and the combined message stays within the to-do prompt limit (20,000 bytes × 10). The head validates the limits.
 - **Once and only once:** each card's answer and each to-do's `session` go through the same paths as a single start. The batch is all or nothing: if the session can't be created, no card is answered.
 
 ## 5. Not doing
 
-- Selection mode or checkboxes on the cards themselves.
-- Batches the agent proposes (`task_propose` stays one task). A session that proposes related cards puts them side by side, where Start together finds them.
-- Batch Save for later or Not now: those stay per card (except that a card picked on a work item is saved there as part of its start, §2).
+- Batches proposed by the agent (`task_propose` stays one task).
 - Batching across workers or repos; starting each in its own session from the picker (that's the existing Start).
 
 ## 6. Steps
@@ -94,6 +83,6 @@ Where the link shows:
   - `work::from_cards` (`POST …/todos/from-cards`) answers each card "Add to work:<id>" and returns its to-do.
   - `work::todos_start` (`GET …/todos/start?todos=`) fills `work.todos`.
   - `CreateSession.todos` (with `todo`) links each to-do to the new session, which is titled "‹first› + N more".
-- **UI:** `capture::CardsTogether` sits in every Suggested tasks group header (the session panel and Decisions share it). `capture::WorkTogether` sits in the work item's To do header. The new-session form takes several to-dos, comma-separated in its `todo`.
+- **UI:** `decisions::Suggestions` supplies selection and the footer in the session panel and Decisions. `capture::WorkTogether` sits in the work item's To do header. The new-session form takes several to-dos, comma-separated in its `todo`.
 - **Different from §4:** the work item's picker doesn't check places. Everything in it becomes this work's to-dos, and the new-session form chooses where the session runs, as for one to-do.
 - **Tests:** `batch_capture::task_cards_start_together_in_one_session_or_here` and `batch_capture::notes_while_it_works_and_to_dos_with_cards_start_together`.

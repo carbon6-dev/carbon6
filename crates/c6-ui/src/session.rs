@@ -4393,8 +4393,8 @@ fn RecoveryBanner(recovery: RwSignal<Option<SessionRecovery>>, session_id: Strin
     }
 }
 
-/// While the session is idle: the notices waiting for its agent, and a way
-/// to deliver them now.
+/// A session's waiting items and suggestions share one overlay. Only the
+/// button participates in layout; the transcript never measures the cards.
 #[component]
 fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, feed: Feed, running: Signal<bool>) -> impl IntoView {
     use crate::decisions::{SessionDecisions, Suggestions, suggestion};
@@ -4533,6 +4533,8 @@ fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, 
     }
 }
 
+/// While the session is idle: the notices waiting for its agent, and a way
+/// to deliver them now.
 #[component]
 fn WaitingNotices(
     events: RwSignal<Vec<Event>>,

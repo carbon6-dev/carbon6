@@ -6,14 +6,15 @@ Status: built (2026-10-20). Decided: shown in the session that raised them and i
 
 While an agent works, it notices things worth doing that don't belong in the current change: dead code, a stale doc, a missing test, a confirmed TODO, a security issue spotted in passing. Instead of doing them, which bloats the change, or forgetting them, it proposes each as a **task card**:
 
-- A title and one or two lines on why now.
-- **Start session** is the primary button. It begins a new session that does the task: same worker, folder and realm, with a self-contained prompt the agent wrote.
-- **Do it here** is an outlined secondary button. It has the session that proposed it do it, as your next message to it; its tooltip names that session.
-- **Save for later** is an identical outlined secondary button. It keeps the card as a to-do in the work its session belongs to (docs/work.md), creating new work if it belongs to none. Its tooltip names the work when available.
-- **Not now** is quiet; it puts the card away.
-- **Save elsewhere…** is a small, muted control after the buttons. It opens a dialog offering **New work** and a searchable list of the card's realm's open work items. New work first opens an editable name seeded from the selected card's title; Enter or **Create work** confirms, while Cancel or Escape creates nothing. This uncommon path does not repeat the main Save action. The dialog uses a portal over the workspace, with a scrollable list, so the card and message box cannot clip it; outside click, Close or Escape dismisses it.
+The composer’s lightbulb shows **N suggested**. When a session needs an answer, the bell shows **N waiting** first. A new arrival shows a toast until the next interaction. The chip opens an overlay above the composer (a bottom sheet on phones), not another transcript row. Escape, outside click or the close button dismisses it without answering. Waiting decisions, secrets and recovery come first, then suggestions, then held notices. Queued and rejected user messages stay in the transcript.
 
-The four actions share one line, wrapping on narrow screens. They stay compact on desktop and have at least 44px touch targets with a coarse pointer. There is no split button or arrow. Task cards have no note field, Work on it, Tomorrow or Dismiss controls; other decisions keep their existing controls. Both the transcript and Decisions use the same card renderer. Saved cards are ordinary work to-dos, with their existing start and completion controls.
+The session panel and Decisions share the task list. Each card shows its title, reason, folder and proposed time. Expand one at a time:
+
+- **Start** opens a new session beside this one. Its arrow offers that same action or **Do it here**, which sends the task to the proposing session after its current work.
+- **Later** keeps the task as a to-do in the session’s work, creating work named for the task if necessary. Click the destination beside Later to search open work in the same realm or create new work with an editable name. Cancel or Escape creates nothing.
+- **×** means **Not now**. **Ask** opens the card’s discussion.
+
+Tick tasks to act on them in list order (docs/batch-starts.md). **Clear** unticks them; **Not now for all** applies only to suggestions. Saved tasks use ordinary work to-do controls.
 
 The current session carries on undisturbed, never waiting on a card.
 
@@ -41,7 +42,7 @@ A decision, so it's kept, listed and answered like everything else that needs yo
 - `context: {session, prompt, worker, cwd, repo, worktree, labels}`;
 - `document`: the why, then the prompt in a collapsed block, so you see exactly what the new session will be told.
 
-The stored option labels above remain the action identifiers for compatibility with existing cards and the head. The UI maps **Start session** to `Start it`, **Save for later** to `Add to this work`, and confirmed **New work** to `Add as new work`, with the name in the structured answer's `values.work_title` string (never concatenated into the action). The head accepts that extra field only for task-card New work answers, validates its type and the normal work-title limits, and passes it to `work::keep_todo`. Quotes, colons, backslashes, Unicode and markup-like text are data. Old clients omitting it still use the card title. Do it here and Not now keep their identifiers. For an existing destination the answer accepts `Add to work:<id>`, including on old cards without that stored option. Only task-card decisions accept this dynamic option; the head validates that the work exists, is open and is in the card's realm, which the answering caller must be able to see. A failed save leaves the decision open. No database migration is needed.
+The stored option labels above remain the action identifiers for compatibility with existing cards and the head. The UI maps **Start** to `Start it`, **Later** to `Add to this work`, and confirmed **New work** to `Add as new work`, with the name in the structured answer's `values.work_title` string (never concatenated into the action). The head accepts that extra field only for task-card New work answers, validates its type and the normal work-title limits, and passes it to `work::keep_todo`. Quotes, colons, backslashes, Unicode and markup-like text are data. Old clients omitting it still use the card title. Do it here and Not now keep their identifiers. For an existing destination the answer accepts `Add to work:<id>`, including on old cards without that stored option. Only task-card decisions accept this dynamic option; the head validates that the work exists, is open and is in the card's realm, which the answering caller must be able to see. A failed save leaves the decision open. No database migration is needed.
 
 Where it shows:
 
@@ -50,7 +51,7 @@ Where it shows:
 
 ## 4. Starting one
 
-**Start session** creates a session from the card's own prompt, not a helper to settle the decision:
+**Start** creates a session from the card's own prompt, not a helper to settle the decision:
 
 - same worker (or any online one, if it's gone), folder, repo and realm;
 - a fresh worktree if `worktree`;
@@ -73,9 +74,9 @@ only to that message, never to later messages merely because the session has a
 ### 4.1 The other answers
 
 - **Do it here** sends the card's prompt to the session that proposed it, as a message from you ("Do the task you proposed here … (task card #N: title)"). The message explicitly says the card is already closed and the agent need not close or withdraw it. If the session is in a turn, the message waits for it, as yours do.
-- **Save for later** adds the card as a to-do (docs/work.md §12) to the open work, in the card's realm, that holds the session (its root, for a subagent): its title as the text, its prompt as the prompt, `from: decision:<id>`, and the session as its origin. If no work holds the session, it makes new work, as below. The work name follows the live session list; the action always uses the session's current work when clicked.
-- **Save elsewhere… → New work → Create work** makes a work item with the confirmed name, initially the card's title, with that one to-do. Renaming the work does not rename the to-do or alter its prompt or origin.
-- **Save elsewhere… → an existing work item** files the same to-do, with its prompt and origin, into the chosen open work item, without moving the proposing session.
+- **Later** adds the card as a to-do (docs/work.md §12) to the open work, in the card's realm, that holds the session (its root, for a subagent): its title as the text, its prompt as the prompt, `from: decision:<id>`, and the session as its origin. If no work holds the session, it makes new work, as below. The work name follows the live session list; the action always uses the session's current work when clicked.
+- **Destination → New work → Create work** makes a work item with the confirmed name, initially the card's title, with that one to-do. Renaming the work does not rename the to-do or alter its prompt or origin.
+- **Destination → an existing work item** files the same to-do, with its prompt and origin, into the chosen open work item, without moving the proposing session.
 - **Starting it later:** ▶ Start on the to-do opens the new-session form where the proposing session worked, with the card's prompt (by `work.todo`). The session joins the work and can tick the to-do off.
 
 Start session, the Save answers (including Save for later's new-work fallback), and Not now send text in your voice. The task-card answer's transcript text is exactly what the proposing agent gets:
