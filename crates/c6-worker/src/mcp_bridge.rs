@@ -148,6 +148,26 @@ impl Registration {
     }
 }
 
+// Fingerprint the actual wire description, including alwaysLoad. The head's
+// derived spec alone doesn't describe tools compiled into the worker.
+fn tool_list(tools: &[Arc<dyn Tool>], core: &[String]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| {
+            let s = t.spec();
+            let mut tool = json!({"name": s.name, "description": s.description, "inputSchema": s.parameters});
+            if core.iter().any(|c| c6_tools::tool_allowed(std::slice::from_ref(c), &s.name)) {
+                tool["_meta"] = json!({"anthropic/alwaysLoad": true});
+            }
+            tool
+        })
+        .collect()
+}
+
+pub(crate) fn fingerprint(tools: &[Arc<dyn Tool>], core: &[String]) -> String {
+    c6_core::sha256_hex(&serde_json::to_vec(&tool_list(tools, core)).expect("JSON tool list"))
+}
+
 async fn no_stream() -> axum::http::StatusCode {
     axum::http::StatusCode::METHOD_NOT_ALLOWED
 }
@@ -189,21 +209,7 @@ async fn handle(
             )
         }
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => {
-            let tools: Vec<Value> = entry
-                .tools
-                .iter()
-                .map(|t| {
-                    let s = t.spec();
-                    let mut tool = json!({"name": s.name, "description": s.description, "inputSchema": s.parameters});
-                    if entry.core.iter().any(|c| c6_tools::tool_allowed(std::slice::from_ref(c), &s.name)) {
-                        tool["_meta"] = json!({"anthropic/alwaysLoad": true});
-                    }
-                    tool
-                })
-                .collect();
-            rpc_result(id, json!({"tools": tools}))
-        }
+        "tools/list" => rpc_result(id, json!({"tools": tool_list(&entry.tools, &entry.core)})),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default().to_owned();
             let input = params.get("arguments").cloned().unwrap_or_else(|| json!({}));

@@ -24,6 +24,17 @@ fn fake_claude(dir: &Path) -> std::path::PathBuf {
         r#"#!/bin/sh
 [ "$1" = --version ] && exit 0
 echo start >> {spawns}
+if [ -f check-schema ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --mcp-config) url=$(printf '%s' "$2" | sed 's/.*"url":"\([^"]*\)".*/\1/');;
+      --resume) echo "$2" > resumed;;
+    esac
+    shift
+  done
+  curl -fsS -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    --data '{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}' "$url" > schema.tmp && mv schema.tmp schema.json || exit 4
+fi
 uuid_of() {{ printf '%s' "$1" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'; }}
 say() {{ printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"%s"}}],"stop_reason":"end_turn"}},"parent_tool_use_id":null}}\n' "$1"; }}
 while read -r line; do
@@ -72,10 +83,13 @@ async fn a_claude_code_turn_goes_on_through_a_worker_restart() {
     )
     .unwrap();
     for token in [None, Some("sk-ant-oat01-fixture_restart_not_a_real_credential")] {
-        restart_turn(token).await;
+        restart_turn(token, false).await;
         if let Some(token) = token {
             assert_no_token(&logs.lock().unwrap(), token);
         }
+    }
+    if c6_testkit::have("curl") {
+        restart_turn(None, true).await;
     }
 }
 
@@ -112,7 +126,7 @@ fn assert_state_has_no_token(dir: &Path, token: &str) {
     }
 }
 
-async fn restart_turn(token: Option<&str>) {
+async fn restart_turn(token: Option<&str>, schema_change: bool) {
     let bins = tempfile::tempdir().unwrap();
     let claude = fake_claude(bins.path());
     let old_path = std::env::var_os("PATH").unwrap();
@@ -155,6 +169,9 @@ async fn restart_turn(token: Option<&str>) {
         assert_no_token(&listed, token);
     }
     let gate = project.path().join("gate");
+    if schema_change {
+        std::fs::write(project.path().join("check-schema"), "").unwrap();
+    }
     let s: Value = http
         .post(format!("{api}/sessions"))
         .json(&json!({"worker_id": first.id, "cwd": project.path().display().to_string(),
@@ -174,6 +191,25 @@ async fn restart_turn(token: Option<&str>) {
         assert!(says(&events().await, "credential:[redacted]"));
     }
 
+    let schema = project.path().join("schema.json");
+    let mut conversation = String::new();
+    if schema_change {
+        // Simulate a previous worker's wire schema, with exactly the same
+        // names, derived spec and build. Only the launch digest differs.
+        let mut list: Value = serde_json::from_slice(&std::fs::read(&schema).unwrap()).unwrap();
+        let tools = &mut list["result"]["tools"];
+        let digest = |v: &Value| c6_core::sha256_hex(&serde_json::to_vec(v).unwrap());
+        let held = std::fs::read_dir(state.path().join("claude/held")).unwrap().next().unwrap().unwrap().path();
+        let meta_path = held.join("meta.json");
+        let mut meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        conversation = meta["launch"]["conversation"].as_str().unwrap().into();
+        assert_eq!(meta["launch"]["tools_fingerprint"], digest(tools));
+        let remember = tools.as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "Remember").unwrap();
+        assert!(remember["inputSchema"]["properties"].as_object_mut().unwrap().remove("version").is_some());
+        meta["launch"]["tools_fingerprint"] = json!(digest(tools));
+        std::fs::write(meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        std::fs::remove_file(&schema).unwrap();
+    }
     // The worker goes mid-turn; Claude Code doesn't.
     let second = first.restart().await;
     if let Some(token) = token {
@@ -183,8 +219,24 @@ async fn restart_turn(token: Option<&str>) {
     // Its turn finishes under the new worker, which shows what it said.
     std::fs::write(&gate, "").unwrap();
     eventually("the rest of its turn, shown", async || says(&events().await, "Done.").then_some(())).await;
+    if schema_change {
+        eventually("quiet schema refresh without another input", async || {
+            (schema.exists()
+                && events()
+                    .await
+                    .iter()
+                    .any(|e| matches!(&e.kind, EventKind::Notice { message, .. } if message == "tools updated; resumed")))
+            .then_some(())
+        })
+        .await;
+        assert_eq!(std::fs::read_to_string(project.path().join("resumed")).unwrap().trim(), conversation);
+        let list: Value = serde_json::from_slice(&std::fs::read(&schema).unwrap()).unwrap();
+        let remember = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Remember").unwrap();
+        assert_eq!(remember["inputSchema"]["properties"]["version"]["type"], "integer");
+    }
+    let expected = if schema_change { 2 } else { 1 };
     let starts = std::fs::read_to_string(bins.path().join("spawns.txt")).unwrap();
-    assert_eq!(starts.lines().count(), 1, "the same process, not started again: {starts}");
+    assert_eq!(starts.lines().count(), expected, "only a schema change should restart: {starts}");
 
     // And it carries on talking to the new worker.
     http.post(format!("{api}/sessions/{id}/messages")).json(&json!({"text": "and now?"})).send().await.unwrap();
@@ -196,7 +248,7 @@ async fn restart_turn(token: Option<&str>) {
     })
     .await;
     let starts = std::fs::read_to_string(bins.path().join("spawns.txt")).unwrap();
-    assert_eq!(starts.lines().count(), 1, "still the same process: {starts}");
+    assert_eq!(starts.lines().count(), expected, "still the same process: {starts}");
     if let Some(token) = token {
         assert_no_token(&serde_json::to_vec(&events().await).unwrap(), token);
         assert_state_has_no_token(state.path(), token);

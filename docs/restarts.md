@@ -61,6 +61,13 @@ configuration applies at a quiet turn boundary, without resetting conversation,
 placement or explicit model choices. For Claude Code it waits for native work
 and pending notifications to finish, then uses the existing supervised
 replacement path to resume the same conversation with current guidance/tools.
+The held launch records a digest of the actual MCP `tools/list` (including
+schemas, descriptions and always-load flags). On adoption or configuration
+refresh, a different or missing digest schedules `--resume` once the turn,
+native notifications and counted background tasks are clear. The transcript
+says “tools updated; resumed”. The bridge is request/response only, without
+a server notification stream; a worker upgrade cannot reliably invalidate
+the CLI's cached tools with `notifications/tools/list_changed`.
 This does not replace the process-preservation layers described below.
 
 - **Busy means "a turn is running"** (`Sessions::running`, `crates/c6-worker/src/update.rs`). A session whose turn ended while its background work runs counts as idle, so the update restarts the worker under it.

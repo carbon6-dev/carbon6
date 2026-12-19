@@ -430,9 +430,21 @@ mod tests {
     #[test]
     fn relative_state_exports_absolute_paths_and_long_sockets_fail_open() {
         let config = Config { enabled: true, ..Default::default() };
-        let env = environment(&config, Path::new("worker-state"), Some(Path::new("/tools/sccache")), None, false, [false; 2]).unwrap();
-        for key in ["SCCACHE_DIR", "SCCACHE_SERVER_UDS", "RUSTC_WRAPPER"] {
-            assert!(Path::new(&env.iter().find(|(name, _)| name == key).unwrap().1).is_absolute());
+        let relative = Path::new("worker-state");
+        let absolute = absolute_state(relative).unwrap();
+        assert!(absolute.is_absolute());
+        match environment(&config, relative, Some(Path::new("/tools/sccache")), None, false, [false; 2]) {
+            Ok(env) => {
+                for key in ["SCCACHE_DIR", "SCCACHE_SERVER_UDS", "RUSTC_WRAPPER"] {
+                    assert!(Path::new(&env.iter().find(|(name, _)| name == key).unwrap().1).is_absolute());
+                }
+            }
+            Err(error) => {
+                // A relative state can itself exceed the UDS limit in a long checkout.
+                let socket = server_socket(&absolute, &directory(&config, &absolute), limit(&config, None));
+                assert!(validate_socket(&socket).is_err());
+                assert!(error.to_string().contains("sccache socket path is too long"));
+            }
         }
         let long = PathBuf::from(format!("/{}", "long-worker-state".repeat(10)));
         assert!(environment(&config, &long, Some(Path::new("/tools/sccache")), None, false, [false; 2]).is_err());

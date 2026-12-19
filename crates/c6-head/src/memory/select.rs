@@ -297,6 +297,24 @@ pub(crate) async fn session_call(st: &HeadState, row: &SessionRow, op: &str, p: 
     let project = crate::sessions::session_project(st, row, None).await?;
     let ctx = Context::new(st, row, project.as_deref()).await?;
     match op {
+        "read" if !row.incognito => {
+            let note = retrieve(st, ctx, op, p).await?;
+            // Ambiguous name matches return choices, not a read. Never stamp a
+            // later revision if a writer got there between selection and insert.
+            if let (Some(id), Some(version)) = (note["id"].as_str(), note["version"].as_i64()) {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO memory_reads(session_id,note_id,version) \
+                     SELECT ?,id,version FROM records WHERE id=? AND realm=? AND collection='memory' AND version=?",
+                )
+                .bind(&row.id)
+                .bind(id)
+                .bind(&row.realm)
+                .bind(version)
+                .execute(&st.store.pool)
+                .await?;
+            }
+            Ok(note)
+        }
         "list" | "read" | "search" => retrieve(st, ctx, op, p).await,
         "remember" | "forget" if !row.incognito => super::write(st, row, &ctx, op, p).await,
         _ => Err(crate::forbidden("memory operation not available")),

@@ -5370,6 +5370,7 @@ impl Actor {
         let adoption_budget = recovery_budget(self.spec.session_recovery_seconds);
         let adoption_writer = self.writer.clone();
         let mut maintenance_running = false;
+        let mut refresh_tools = false;
         let mut reservations: Vec<Working> = Vec::new();
         let mut driver = String::new();
         let mut cache_warm_job: Option<CacheWarmJob> = None;
@@ -5388,11 +5389,7 @@ impl Actor {
                     error!(session = %self.writer.session_id, "refreshing session configuration: {e:#}");
                     return;
                 }
-                if !self.spec.incognito && self.claude.as_ref().is_some_and(|p| p.trim_quiet()) {
-                    *running = Some(self.start_claude_maintenance().await);
-                    maintenance_running = true;
-                    self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+                refresh_tools = self.claude.is_some();
             }
             // Recovery's editable continuation text must be rendered from the
             // refreshed prompts, not captured before the attach handshake.
@@ -5472,7 +5469,25 @@ impl Actor {
                     .get_or_insert_with(|| HeldAdoptionRecovery::new(gate.clone(), adoption_budget, crate::disk::retry_delays(&self.spec)));
                 if recovery.check(&adoption_writer, self.take_up_held()).await {
                     adoption = None;
+                    let tools = self.claude_code_subagent_tools().await;
+                    refresh_tools = self.claude.as_ref().is_some_and(|p| {
+                        p.launch().tools_fingerprint
+                            != crate::mcp_bridge::fingerprint(&tools, &claude_code_core(&self.spec))
+                    });
                 }
+            }
+            if refresh_tools
+                && running.is_none()
+                && !rewind_blocked
+                && !self.spec.incognito
+                && spec_checked
+                && pending_spec.is_none()
+                && self.claude.as_ref().is_some_and(|p| p.tools_quiet())
+            {
+                refresh_tools = false;
+                *running = Some(self.start_claude_maintenance().await);
+                maintenance_running = true;
+                self.running_flag.store(true, Ordering::SeqCst);
             }
             let adoption_blocked = adoption.is_some();
             let adoption_retry_at = adoption.as_ref().and_then(|r| r.retry_at);
@@ -8361,6 +8376,7 @@ impl Actor {
             worker: c6_core::build().into(),
             compile_cache_env_fingerprint: crate::claude_code::compile_cache_env_fingerprint(&self.session_tools.command_defaults()),
             spec_fingerprint: c6_core::sha256_hex(&prost::Message::encode_to_vec(&self.spec.derived())),
+            tools_fingerprint: crate::mcp_bridge::fingerprint(&tools, &core),
             native: claude_code_native(&self.spec),
             extra_args: Vec::new(),
         };
@@ -8506,7 +8522,9 @@ impl Actor {
             return Ok(());
         };
         let bridge_tools = self.claude_code_subagent_tools().await;
-        let needs_bridge = !bridge_tools.is_empty();
+        // A CLI launched without MCP has no token to re-register. Adopt it
+        // first and add its first tools by quiet replacement, not mid-turn.
+        let needs_bridge = token.is_some() && !bridge_tools.is_empty();
         let registration = match token {
             Some(token) if !bridge_tools.is_empty() => self.manager.bridge().await.map(|b| {
                 b.register_as(
@@ -8550,6 +8568,17 @@ impl Actor {
             Some(observer),
         )
         .await;
+        // Startup closes the journal turn with WorkerRestarted, but a held
+        // CLI can still be generating its reply with an empty stdout queue.
+        if let Some(process) = &mut self.claude
+            && events.iter().rev().find_map(|e| match &e.kind {
+                Some(session_event::Kind::TurnEnded(end)) => Some(end.reason == TurnEndReason::WorkerRestarted as i32),
+                Some(session_event::Kind::TurnStarted(_)) => Some(true),
+                _ => None,
+            }) == Some(true)
+        {
+            process.awaiting_held_reply();
+        }
         anyhow::ensure!(
             self.claude.is_some() || !record.join("meta.json").try_exists()?,
             "Cannot confirm ownership of the held Claude Code runtime"
@@ -8836,6 +8865,8 @@ impl Actor {
         launch.system_prompt = Some(self.claude_code_system_prompt(&bridge_tools));
         launch.native = claude_code_native(&self.spec);
         launch.spec_fingerprint = c6_core::sha256_hex(&prost::Message::encode_to_vec(&self.spec.derived()));
+        launch.tools_fingerprint = crate::mcp_bridge::fingerprint(&bridge_tools, &bridge_core);
+        launch.worker = c6_core::build().to_owned();
         launch.tools = bridge_tools
             .iter()
             .map(|tool| {
@@ -9118,6 +9149,7 @@ impl Actor {
                     settings: claude_settings,
                     system_prompt: bridge_prompt,
                     tools: bridge_names,
+                    tools_fingerprint: crate::mcp_bridge::fingerprint(&bridge_tools, &bridge_core),
                     worker: c6_core::build().to_owned(),
                     compile_cache_env_fingerprint: crate::claude_code::compile_cache_env_fingerprint(&session_tools.command_defaults()),
                     spec_fingerprint: c6_core::sha256_hex(&prost::Message::encode_to_vec(
@@ -9263,6 +9295,14 @@ impl ClaudeTrim {
     }
 }
 
+fn restart_message(tools_changed: bool) -> String {
+    if tools_changed {
+        "tools updated; resumed".into()
+    } else {
+        "to apply carbon6's settings as they are now (its tools, guidance or hooks); the conversation continues.".into()
+    }
+}
+
 /// Context maintenance at a quiet boundary, including one reached while the
 /// actor drains idle output. This does not run a model turn or take any input.
 #[allow(clippy::too_many_arguments)]
@@ -9288,6 +9328,10 @@ async fn maintain_claude_context(
     let trim = journal.load_session(session).await?.and_then(|(spec, events)| ClaudeTrim::from_events(&spec, &events));
     let path = trim.as_ref().and_then(|trim| trim.candidate(&process, cwd));
     let changed = desired_launch.as_ref().is_some_and(|launch| process.launch() != launch);
+    let tools_changed = desired_launch.as_ref().is_some_and(|launch| process.launch().tools_fingerprint != launch.tools_fingerprint);
+    if tools_changed && !process.tools_quiet() {
+        return Ok(Some(process));
+    }
     if !process.trim_quiet() || (!changed && path.is_none()) {
         return Ok(Some(process));
     }
@@ -9345,8 +9389,7 @@ async fn maintain_claude_context(
                 sink.append(session_event::Kind::Notice(c6_proto::Notice {
                     title: "Claude Code started again".into(),
                     command_id: String::new(),
-                    message: "to apply carbon6's settings as they are now (its tools, guidance or hooks); the conversation continues."
-                        .into(),
+                    message: restart_message(tools_changed),
                     priority: "low".into(),
                     quiet: true,
                 }))
@@ -9459,6 +9502,7 @@ async fn claude_turn(
     // no tasks (a restart would end them; the next quiet turn does it), no
     // inputs it has not taken, no turn it has begun.
     let mut restarted = false;
+    let tools_changed = process.as_ref().is_some_and(|p| p.launch().tools_fingerprint != launch.tools_fingerprint);
     let mut promoted = false;
     let mut admission = None;
     let mut credential = if process.as_ref().is_none_or(|p| p.trim_quiet()) && observer.link.is_connected() {
@@ -9477,6 +9521,7 @@ async fn claude_turn(
             || (credential.as_ref().is_none_or(Result::is_ok)
                 && (credential.is_some() || p.credential_revision().is_empty())
                 && !private
+                && (!tools_changed || p.tools_quiet())
                 && (p.replacement_ready(&launch) || (worth_trimming && p.trim_quiet())))
     }) {
         // A reset initializes non-held until its branch is confirmed. Promote
@@ -9568,7 +9613,7 @@ async fn claude_turn(
         sink.append(session_event::Kind::Notice(c6_proto::Notice {
             title: "Claude Code started again".into(),
             command_id: String::new(),
-            message: "to apply carbon6's settings as they are now (its tools, guidance or hooks); the conversation continues.".into(),
+            message: restart_message(tools_changed),
             priority: "low".into(),
             quiet: true,
         }))
@@ -16695,6 +16740,7 @@ trace(dict(kind='eof'))
             settings: Some(claude_code_settings(spec, None)),
             system_prompt: Some(claude_code_system_prompt(spec, &[], &tools)),
             spec_fingerprint: c6_core::sha256_hex(&prost::Message::encode_to_vec(&spec.derived())),
+            tools_fingerprint: crate::mcp_bridge::fingerprint(&tools, &claude_code_core(spec)),
             worker: c6_core::build().to_owned(),
             native: claude_code_native(spec),
             ..Default::default()

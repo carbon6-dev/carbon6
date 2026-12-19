@@ -384,16 +384,32 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
     let replacement = p[if op == "forget" { "id" } else { "replaces" }].as_str().filter(|id| !id.is_empty());
     let mut m = if let Some(id) = replacement {
         let old = get(&mut tx, id, realm).await?.filter(|m| active(m) && ctx.allows_note(m)).ok_or_else(|| not_found("no such note"))?;
-        if Some(old.details.version) != p["version"].as_i64() {
-            return Err(crate::conflict("read the note and retry with its current version"));
+        let version = old.details.version;
+        let current = match p.get("version") {
+            Some(v) => v.as_i64() == Some(version),
+            None if version == 1 => true,
+            None => {
+                sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM memory_reads WHERE session_id=? AND note_id=? AND version=?)")
+                    .bind(&session.id)
+                    .bind(id)
+                    .bind(version)
+                    .fetch_one(&mut *tx)
+                    .await?
+            }
+        };
+        if !current {
+            return Err(crate::conflict(format!(
+                "Use memory_read on {id}, reconcile changes and retry with the current version {version}. Full current text:\n{}",
+                old.text
+            )));
         }
         if !old.enforced_by.is_empty() {
             return Err(crate::forbidden("change standards through watcher review"));
         }
         old
     } else {
-        if op == "forget" || ["name", "description"].iter().any(|k| p[*k].as_str().is_none_or(|s| s.trim().is_empty())) {
-            return Err(bad_request("a new note needs name and description; forget needs id"));
+        if op == "forget" {
+            return Err(bad_request("forget needs id"));
         }
         api::Memory { id: uuid::Uuid::now_v7().simple().to_string()[20..].into(), ..Default::default() }
     };
@@ -414,6 +430,11 @@ async fn write(st: &HeadState, session: &crate::store::SessionRow, ctx: &select:
         }
         if !ctx.allowed(&m.scope) {
             return Err(crate::forbidden("scope is not a session label"));
+        }
+        if replacement.is_none() {
+            m.details.name = m.text.lines().next().unwrap_or_default().chars().take(60).collect();
+            metadata(&mut m);
+            m.details.provisional = false;
         }
         let d = &mut m.details;
         for (key, dst) in [("name", &mut d.name), ("description", &mut d.description), ("type", &mut d.kind)] {
@@ -733,6 +754,35 @@ mod trial_tests {
         .unwrap();
         assert_eq!(list(st, &caller).await.unwrap(), restored);
         assert!(mock.requests().is_empty());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_memory_writes_require_an_unchanged_note_or_a_current_session_read() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let session = st.store.session("session").await.unwrap().unwrap();
+        let create = json!({"request_id":"old-create","text":"Use the east mirror. Local only.\nIt is private."});
+        let saved = session_call(st, &session, "remember", &create).await.unwrap();
+        let id = &saved["id"];
+        let read = json!({"id":id});
+        let note = session_call(st, &session, "read", &read).await.unwrap();
+        assert_eq!(note["name"], "Use the east mirror. Local only.");
+        assert_eq!(note["description"], "Use the east mirror.");
+        let edit = json!({"request_id":"old-edit","replaces":id,"text":"Use the west mirror.\nOnly for builds."});
+        assert_eq!(session_call(st, &session, "remember", &edit).await.unwrap()["version"], 2);
+        let forget = json!({"request_id":"old-forget","id":id});
+        let retry = json!({"request_id":"old-retry","replaces":id,"text":"Use the north mirror."});
+        for (op, input) in [("forget", &forget), ("remember", &retry)] {
+            let err = session_call(st, &session, op, input).await.unwrap_err().to_string();
+            assert!(err.contains("current version 2") && err.contains(edit["text"].as_str().unwrap()), "{err}");
+        }
+        session_call(st, &session, "read", &read).await.unwrap();
+        assert_eq!(session_call(st, &session, "remember", &retry).await.unwrap()["version"], 3);
+        assert!(session_call(st, &session, "forget", &forget).await.is_err());
+        session_call(st, &session, "read", &read).await.unwrap();
+        session_call(st, &session, "forget", &forget).await.unwrap();
+        assert!(session_call(st, &session, "read", &read).await.is_err());
         head.shutdown().await.unwrap();
     }
 

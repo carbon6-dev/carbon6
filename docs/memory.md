@@ -1,5 +1,12 @@
 # Memory notes
 
+Older session tools can omit a new note's name (first line, 60 characters)
+or description (first sentence, 150 characters). A versionless replace or
+forget requires version 1 or a full `memory_read` of the current revision in
+that session. Search and index entries don't count. On conflict, compare the
+returned text, read again and reconcile before retrying. Explicit versions
+always have to match.
+
 Ordinary notes are advice. **Rules** are must-follow feedback. In Settings →
 Memory, select Must follow and provide the instruction plus nonempty `Why:` and
 `Apply:` lines. Rules appear first. Every active matching rule goes into the

@@ -350,6 +350,9 @@ pub struct Launch {
     /// their names stay identical. Old held metadata has no fingerprint.
     #[serde(default)]
     pub spec_fingerprint: String,
+    /// Actual MCP tools/list at launch, independent of the head's revision.
+    #[serde(default)]
+    pub tools_fingerprint: String,
     /// More arguments: the head's Ask passes `--tools ""` and
     /// `--strict-mcp-config`, so Claude Code has only carbon6's tools there
     /// (docs/ask.md §3).
@@ -3891,6 +3894,14 @@ echo "$code" > "$C6_HELD_CODE""#
             && !self.native_reply_pending
     }
 
+    pub(crate) fn awaiting_held_reply(&mut self) {
+        self.native_reply_pending = true;
+    }
+
+    pub(crate) fn tools_quiet(&self) -> bool {
+        self.trim_quiet() && !self.mapper.observer.as_ref().is_some_and(|o| o.tools.background.list().iter().any(|t| t.running && t.notify))
+    }
+
     /// Changed launch settings (including cache defaults) wait until no turn,
     /// unconfirmed input or background task can be lost. Quiet non-held
     /// processes are also promoted to the restart-surviving transport.
@@ -6971,6 +6982,11 @@ print('held shell finished', flush=True)
         assert!(tools.background.snapshot(&shell).unwrap().running);
         assert!(!p.tasks_running(), "carbon6 owns these tasks, not the CLI");
         assert!(p.trim_quiet(), "carbon6-held work must not defer native context maintenance");
+        assert!(p.tools_quiet(), "uncounted work need not defer a tool refresh");
+        let (counted, _) = tools.background.start_agent("counted delegation", true);
+        assert!(!p.tools_quiet(), "tool refresh waits for counted background work");
+        tools.background.finish_agent(&counted, Ok("done".into()));
+        assert!(p.tools_quiet());
         p.close().await;
         assert!(tools.background.snapshot(&agent).unwrap().running, "closing Claude must not end the delegation");
         assert!(!agent_cancel.is_cancelled());
