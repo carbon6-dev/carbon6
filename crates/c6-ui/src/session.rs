@@ -3854,9 +3854,7 @@ fn Transcript(
                 <div class=format!("c6-transcript-row group relative {}", if can_branch { REPLY_SPACE } else { "" })>
                     <div class="space-y-2">
                         {move || has_thinking.get().then(|| view! { <Thinking text=stream_thinking show=show_thinking /> })}
-                        {move || has_text.get().then(|| reply_body(stream_text.into(), view! {
-                            <div class="md" on:click=crate::mentions::link_clicks() inner_html=move || stream_text.with(|s| markdown::session_html(s, &[], paths.get().as_ref()))></div>
-                        }.into_any()))}
+                        {move || has_text.get().then(|| streaming_reply(stream_text, paths))}
                     </div>
                     {move || (times.get() == c6_api::TranscriptTimes::All).then(|| view! {
                         <p class="invisible mt-0.5 text-[10px]" aria-hidden="true">"00:00"</p>
@@ -5964,6 +5962,22 @@ fn sender_message(session: &str, e: &Event) -> AnyView {
 }
 
 /// Keep source copying separate from Markdown rendering/citation cleanup.
+fn streaming_reply(text: Memo<String>, paths: Memo<Option<markdown::Paths>>) -> AnyView {
+    let blocks = Memo::new(move |old| markdown::StreamBlocks::new(text.get(), old));
+    let count = Memo::new(move |_| blocks.with(|b| b.starts.len()));
+    let body = view! {
+        <div class="md" on:click=crate::mentions::link_clicks()>
+            <For each=move || 0..count.get() key=|i| *i let:i>
+                {let piece = Memo::new(move |_| blocks.with(|b| b.piece(i).to_owned()));
+                view! {
+                    <div class="c6-stream-piece" inner_html=move || piece.with(|s| markdown::session_html(s, &[], paths.get().as_ref()))></div>
+                }}
+            </For>
+        </div>
+    };
+    reply_body(text.into(), body.into_any())
+}
+
 fn reply_body(text: Signal<String>, body: AnyView) -> AnyView {
     view! { <div><crate::components::CopyButton text label="Copy as Markdown" />{body}</div> }.into_any()
 }

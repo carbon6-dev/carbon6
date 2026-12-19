@@ -271,7 +271,7 @@ html.dark {
   .summarized-update .md { @apply text-xs; }
   /* Unless it is the message's only reply: then it reads like one. */
   .summarized-reply .md { @apply text-sm text-zinc-900 dark:text-zinc-100; }
-  .md > * + * { @apply mt-3; }
+  .md > * + *, .md > .c6-stream-piece > * + * { @apply mt-3; }
   .md h1 { @apply text-lg font-semibold; }
   .md h2 { @apply text-base font-semibold; }
   .md h3, .md h4 { @apply font-semibold; }

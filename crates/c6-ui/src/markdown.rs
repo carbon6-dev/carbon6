@@ -102,6 +102,64 @@ pub fn with_citations(src: &str, citations: &[c6_api::citations::UrlCitation]) -
     session_html(src, citations, None)
 }
 
+fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+}
+
+/// Offsets of independent pieces, including the always-live last one. Only
+/// revisit that last piece on append. Never commit a trailing blank line on
+/// its own: another item can still extend (and loosen) the preceding list.
+#[derive(PartialEq)]
+pub(crate) struct StreamBlocks {
+    pub text: String,
+    pub starts: Vec<usize>,
+}
+
+impl StreamBlocks {
+    pub fn new(text: String, previous: Option<&Self>) -> Self {
+        let mut starts = vec![0];
+        // HTML balancing, reference definitions, provider markers and the
+        // whole-message diff viewer can all reach across parser blocks.
+        if text.contains(['<', '\u{e200}', '\u{e201}', '\u{e202}', '\r'])
+            || text.contains("]:")
+            || text.lines().any(|l| l.starts_with("diff --git ") || l.starts_with("--- "))
+        {
+            return Self { text, starts };
+        }
+        if let Some(old) = previous.filter(|old| text.starts_with(&old.text)) {
+            starts.clone_from(&old.starts);
+        }
+        let base = *starts.last().unwrap();
+        let tail = &text[base..];
+        if tail.contains("\n\n") {
+            let mut depth = 0;
+            for (event, range) in Parser::new_ext(tail, options()).into_offset_iter() {
+                // Only top-level starts, never blank lines inside a container.
+                // Wait for a complete next line (e.g. `1` may become `1.`).
+                if depth == 0
+                    && matches!(event, Event::Start(_) | Event::Rule)
+                    && tail[..range.start].ends_with("\n\n")
+                    && tail[range.start..].contains('\n')
+                    && !text[*starts.last().unwrap()..base + range.start].trim().is_empty()
+                {
+                    starts.push(base + range.start);
+                }
+                match event {
+                    Event::Start(_) => depth += 1,
+                    Event::End(_) => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        Self { text, starts }
+    }
+
+    pub fn piece(&self, index: usize) -> &str {
+        let Some(&start) = self.starts.get(index) else { return "" };
+        &self.text[start..self.starts.get(index + 1).copied().unwrap_or(self.text.len())]
+    }
+}
+
 /// Only transcripts supply worker paths; other Markdown surfaces stay unchanged.
 pub fn session_html(src: &str, citations: &[c6_api::citations::UrlCitation], paths: Option<&Paths>) -> String {
     // Titles and marks as the message renders, untracked: a message isn't
@@ -212,7 +270,7 @@ fn render_paths(src: &str, citations: &[c6_api::citations::UrlCitation], here: &
         return crate::file_viewers::fence(src, "diff");
     }
     let src = c6_api::citations::markdown(src, citations);
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let opts = options();
     // Sanitize model HTML before adding our own trusted mentions/citations.
     // The parser can split plain text at brackets. Keep whole bare URLs
     // together so path detection can distinguish their suffixes from paths.
@@ -304,7 +362,10 @@ fn viewer_fences(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
                 }
             }
             let language = if language == "json" && text.lines().count() <= 30 { "json-code" } else { &language };
-            let html = crate::file_viewers::fence(&text, language);
+            // Like the parser's other block elements, end the viewer with a
+            // newline so serialization is independent of the following block.
+            let mut html = crate::file_viewers::fence(&text, language);
+            html.push('\n');
             out.push(Event::Html(html.into()));
         } else {
             out.push(event);
@@ -723,6 +784,48 @@ mod tests {
 
     fn nothing(_: Kind, _: &str) -> Known {
         Known::default()
+    }
+
+    #[test]
+    fn stream_only_freezes_complete_root_blocks() {
+        for body in [
+            "```rs\na\n\nb\n```",
+            "~~~\na\n\nb\n~~~",
+            "- a\n\n  ```\n  b\n\n  c\n  ```",
+            "- a\n\n- b",
+            "1. a\n\n   b",
+            "> a\n>\n> b",
+            "a | b\n---|---\nx | y",
+        ] {
+            let blocks = StreamBlocks::new(format!("intro\n\n{body}\n\nend\n"), None);
+            assert_eq!(blocks.starts.len(), 3, "{body}");
+            assert_eq!(blocks.piece(1), format!("{body}\n\n"));
+        }
+        for body in ["```\na\n\nb\n", "~~~\na\n\nb\n", "<div>\na\n\nb\n</div>\n", "[later]\n\nmore\n\n[later]: https://example.org\n"] {
+            assert_eq!(StreamBlocks::new(body.into(), None).starts, [0]);
+        }
+    }
+
+    #[test]
+    fn streamed_pieces_match_full_html_at_every_character() {
+        for src in [
+            "雪\n\n## Two\n\n- a\n\n- b\n\nend\n",
+            "intro\n\n```rs\nlet a = 1;\n\n```\n\nnext\n",
+            "~~~\nx\n~~~\n\n> quote\n>\n> end\n",
+            "- list\n\n  ```\n  code\n\n  ```\n\n- next\n",
+            "a | b\n---|---\nx | y\n\nend\n",
+            "[later]\n\nmore\n\n[later]: https://example.org\n",
+            "a\n\n<div>\n\nb\n\n</div>\n",
+        ] {
+            let mut last = None;
+            for (i, ch) in src.char_indices() {
+                let text = &src[..i + ch.len_utf8()];
+                let blocks = StreamBlocks::new(text.into(), last.as_ref());
+                let joined: String = (0..blocks.starts.len()).map(|n| render(blocks.piece(n), &here(&nothing))).collect();
+                assert_eq!(joined, render(text, &here(&nothing)), "{text:?}");
+                last = Some(blocks);
+            }
+        }
     }
 
     #[test]
