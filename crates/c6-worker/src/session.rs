@@ -12019,8 +12019,8 @@ mod route_tool_tests {
         c6_head::memex::call_in(
             &head.state,
             "home",
-            "memex.ingest",
-            serde_json::to_value(c6_head::memex::memory_item("fixture-argo", "ci:argo", "Argo fixture reference")).unwrap(),
+            "memex.note",
+            serde_json::json!({"text": "Argo fixture reference", "about": ["ci:argo"]}),
         )
         .await
         .unwrap();

@@ -17,6 +17,8 @@ A signed-in browser or a personal (root) API token starts a trusted tree. A real
 
 For `sessions.tasks.stop`, use `{"id":"child-session","task":"job"}`. For `sessions.interrupt`, use `{"id":"child-session"}`. The gate follows `parent_id` from `id` to the caller. A shared root is not enough: the caller cannot target itself, an ancestor or a sibling. The task name never establishes ancestry. Both operations still require a connected worker.
 
+The head's assistant in root retains its explicit console handoff: starting or messaging a session in another realm requires the user's approval of the exact destination and input each time. That exception is root-only, never applies to administration or answering approval cards, and does not make the resulting input human-origin. A realm's assistant uses the same dedicated start/message tools as other agents.
+
 ## 2. How
 
 - **One tool for everything**, `carbon6` (`Carbon6` for Claude-family models; on Claude Code it comes through the MCP bridge like the other carbon6 tools). With `find` (words) it lists matching operations with their inputs. With `op` and `input` it runs one, in the session's realm, as `session:<id>`. This is the same catalog and the same `assistant::execute` path Ask and the API use, so every operation the UI has is there, and a new operation is there too as soon as it's in the catalog.

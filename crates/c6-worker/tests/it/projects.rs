@@ -198,7 +198,9 @@ async fn projects_keep_their_plan_documents_and_where_they_are() {
         (edited && guide).then_some(())
     })
     .await;
-    assert!(get("decisions".into()).await.as_array().unwrap().iter().all(|d| d["context"]["op"] != "docs.edit" || d["state"] == "answered"));
+    assert!(
+        get("decisions".into()).await.as_array().unwrap().iter().all(|d| d["context"]["op"] != "docs.edit" || d["state"] == "answered")
+    );
 
     // 3. Where we are: written by the routed model when the project moves.
     let p = eventually("its note", async || {

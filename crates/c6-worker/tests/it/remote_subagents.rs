@@ -268,7 +268,10 @@ async fn classified_background_outcome(remote: bool, case: &str) {
     } else {
         assert!(!text.contains("status=\"failed\""), "{text}");
         if case == "empty" {
-            assert!(text.contains("Subagent ended without a report."), "{text}");
+            // The live continuation and recovered durable digest have distinct
+            // empty-report renderings, but neither is a failed child or a report.
+            assert!(text.contains("completed with no output") || text.contains("Subagent ended without a report."), "{text}");
+            assert!(text.contains("status=\"finished\"") && !text.contains(REPORT), "{text}");
         } else {
             assert!(text.contains(REPORT), "{text}");
             assert!(!text.contains("Last message:"), "{text}");

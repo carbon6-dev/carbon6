@@ -16,7 +16,7 @@ const choose = (name, values, fallback = values) => {
 };
 const engines = choose('ENGINE', ['chromium', 'webkit', 'both'], ['both']).flatMap(e => e === 'both' ? ['chromium', 'webkit'] : [e]);
 const themes = choose('THEME', ['light', 'dark']);
-const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'browser', 'command-start', 'report-delivery', 'observer', 'obligations']);
+const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'browser', 'skills', 'command-start', 'report-delivery', 'observer', 'obligations']);
 const viewport = process.env.RESOURCE_VIEWPORT || 'desktop';
 assert(['desktop', 'phone'].includes(viewport), 'Invalid RESOURCE_VIEWPORT');
 const layout = view => ({ tiles: [{ key: 2, columns: [{ key: 3, view }], cursor: 0,
@@ -266,6 +266,39 @@ async function browserPolicy(f, state) {
   assert(!f.requests.some(r => r.includes('/authority/')), 'retired authority routes are not used');
 }
 
+async function skills(f, state) {
+  const { page } = f;
+  f.phase = 'versioned skill edit, rejected proposal, usage refresh and historical restore';
+  const row = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Fixture skill', exact: true }) });
+  await row.getByRole('button', { name: 'Edit or view history', exact: true }).click();
+  const instructions = row.getByPlaceholder('1. …', { exact: true });
+  await instructions.fill('Edited synthetic instructions');
+  await instructions.evaluate(el => { window.__skillDraft = el; });
+  state.skillUses++;
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await row.getByText('4 uses in 30 days', { exact: false }).waitFor();
+  assert(await instructions.evaluate(el => el === window.__skillDraft), 'usage refresh must retain the open editor');
+  assert.equal(await instructions.inputValue(), 'Edited synthetic instructions');
+  await row.getByRole('button', { name: 'Propose change', exact: true }).click();
+  await row.getByText('Enter a reason for the change.', { exact: true }).waitFor();
+  await row.getByLabel('Reason for change or restore', { exact: true }).fill('Synthetic versioned change');
+  await row.getByRole('button', { name: 'Propose change', exact: true }).click();
+  await row.getByText('Fixture stale skill version', { exact: true }).waitFor();
+  assert.equal(await instructions.inputValue(), 'Edited synthetic instructions', 'rejected proposal retains draft');
+  await row.getByRole('button', { name: 'Propose change', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Change submitted' }).waitFor();
+  assert.equal(state.skillWrites[1].body.expected_version, 2);
+  assert.equal(state.skillWrites[1].body.skill.body, 'Edited synthetic instructions');
+  assert.equal(state.skillWrites[1].body.previous.body, state.skill.body, 'proposal does not mutate the saved version');
+  await row.getByRole('button', { name: 'Edit or view history', exact: true }).click();
+  await row.locator('summary').filter({ hasText: 'v1' }).click();
+  await row.getByLabel('Reason for change or restore', { exact: true }).fill('Restore synthetic history');
+  await row.getByRole('button', { name: 'Restore v1', exact: true }).click();
+  await row.getByRole('button', { name: 'Edit or view history', exact: true }).waitFor();
+  assert.deepEqual(state.skillWrites[2], { action: 'restore', body: { version: 1, expected_version: 2, reason: 'Restore synthetic history' } });
+  await page.screenshot({ path: path.join(output, `${f.theme}-skills-${viewport}.png`), fullPage: true });
+}
+
 async function check(browser, origin, engine, theme, kind) {
   let f;
   const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false, abandons: [],
@@ -276,16 +309,33 @@ async function check(browser, origin, engine, theme, kind) {
   const directory = path.join(output, label);
   fs.mkdirSync(directory, { recursive: true });
   const isChat = kind === 'chat' || kind === 'stale';
+  const isSettings = kind === 'browser' || kind === 'skills';
   const isStart = kind === 'command-start' || kind === 'report-delivery' || kind === 'observer' || kind === 'obligations';
   console.log(`START ${label}`);
   try {
     await within(label, async () => {
       f = await fixture(browser, origin, viewport === 'phone' ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, theme,
         { choice: 'off', effective: 'off', os: 'no-preference' }, progress => { f = progress; }, {}, {
-          path: isChat ? '/chat' : isStart ? '/sessions/parent' : kind === 'browser' ? '/settings/browser' : `/${kind}`, instrumentation: false,
-          ready: isChat ? 'input[placeholder="Filter conversations"]' : isStart ? 'textarea' : kind === 'browser' ? 'textarea' : '[role="switch"]',
-          layout: layout(isChat ? { view: 'chat' } : isStart ? { view: 'session', id: 'parent' } : kind === 'browser' ? { view: 'settings', section: 'browser' } : { view: kind, id: '' }),
+          path: isChat ? '/chat' : isStart ? '/sessions/parent' : isSettings ? `/settings/${kind}` : `/${kind}`, instrumentation: false,
+          ready: isChat ? 'input[placeholder="Filter conversations"]' : isStart ? 'textarea' : kind === 'browser' ? 'textarea' : kind === 'skills' ? 'article h3' : '[role="switch"]',
+          layout: layout(isChat ? { view: 'chat' } : isStart ? { view: 'session', id: 'parent' } : isSettings ? { view: 'settings', section: kind } : { view: kind, id: '' }),
           setup: async ({ context }) => {
+            if (kind === 'skills') {
+              state.skill = { name: 'Fixture skill', description: 'Use on synthetic fixtures', body: 'Saved synthetic instructions', applies_to: [], enabled: true };
+              state.skillUses = 3;
+              state.skillWrites = [];
+              await context.route('**/api/v1/skills**', async route => {
+                const request = route.request(), url = new URL(request.url());
+                assert.equal(url.origin, origin);
+                if (request.method() === 'GET') return route.fulfill({ json: { pending: [], skills: [{ skill: state.skill,
+                  version: 2, uses_30d: state.skillUses, last_used: null,
+                  history: [{ version: 1, skill: { ...state.skill, body: 'Historical synthetic instructions' }, session: null, reason: 'Initial fixture', at: 1 }] }] } });
+                const action = url.pathname.split('/').at(-1), body = request.postDataJSON();
+                state.skillWrites.push({ action, body });
+                if (state.skillWrites.length === 1) return route.fulfill({ status: 409, json: { error: 'Fixture stale skill version' } });
+                await route.fulfill({ json: { submitted: true } });
+              });
+            }
             if (kind === 'browser') {
               state.browserPolicy = { enabled: false, deny: [], readOnly: [], eval: false };
               await context.route('**/api/v1/settings/browser**', async route => {
@@ -344,7 +394,7 @@ async function check(browser, origin, engine, theme, kind) {
               }
               await route.fulfill({ json });
             });
-          if (!isChat && !isStart) await context.route(`**/api/v1/${kind}**`, async route => {
+          if (!isChat && !isStart && !isSettings) await context.route(`**/api/v1/${kind}**`, async route => {
               const request = route.request(), url = new URL(request.url());
               if (url.origin !== origin || url.pathname !== `/api/v1/${kind}`) return route.fallback();
               assert.equal(request.method(), 'GET');
@@ -356,6 +406,7 @@ async function check(browser, origin, engine, theme, kind) {
         });
       if (isChat) await chat(f, state, kind === 'stale');
       else if (kind === 'browser') await browserPolicy(f, state);
+      else if (kind === 'skills') await skills(f, state);
       else if (kind === 'report-delivery') await reportDelivery(f);
       else if (kind === 'observer') await observer(f);
       else if (kind === 'obligations') await obligations(f, state);
@@ -373,7 +424,7 @@ async function check(browser, origin, engine, theme, kind) {
     return false;
   } finally {
     fs.writeFileSync(path.join(directory, 'evidence.json'), JSON.stringify({ calls: state.calls,
-      saves: state.saves, closed: state.closed, phase: f?.phase,
+      saves: state.saves, skillWrites: state.skillWrites, closed: state.closed, phase: f?.phase,
       errors: f?.errors, console: f?.consoleMessages, requests: f?.requests,
       navigation: f?.navigation?.ledger, rawPageErrors: f?.navigation?.rawPageErrors }, null, 2));
     await f?.context.close();

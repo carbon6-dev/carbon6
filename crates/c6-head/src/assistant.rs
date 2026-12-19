@@ -868,7 +868,12 @@ impl Tool for Call {
         let name = input["op"].as_str().unwrap_or("").to_owned();
         let Some(op) = catalog::find(&name) else { return ToolOutput::err(format!("no operation {name:?}; use c6_discover")) };
         let class = crate::agent_ops::class(op);
-        if class == crate::agent_ops::Class::Never || !op.secret.is_empty() {
+        // Root's console handoffs retain their exact, one-shot human approval.
+        // This exception never applies to administration or approval answers,
+        // and must resolve to a real destination realm below before dispatch.
+        let handoff = self.env.realm == crate::realms::ROOT
+            && matches!(op.name, "sessions.create" | "sessions.send" | "sessions.side_chat" | "sessions.queue.edit");
+        if (class == crate::agent_ops::Class::Never && !handoff) || !op.secret.is_empty() {
             return ToolOutput::err("Only the user can do that. Ask them to do it in the UI.");
         }
         let mut args = if input["input"].is_object() { input["input"].clone() } else { json!({}) };
@@ -896,6 +901,7 @@ impl Tool for Call {
                     asked = Some(i.shown.clone());
                     elsewhere = Some(i);
                 }
+                Ok(None) if handoff => return ToolOutput::err("A console handoff must name a destination realm outside root."),
                 Ok(None) => {}
                 Err(e) => return ToolOutput::err(e),
             }

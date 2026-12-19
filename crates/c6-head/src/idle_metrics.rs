@@ -302,21 +302,25 @@ mod tests {
         sqlx::query("INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at) VALUES('fixture','worker','Fixture','','connection','mock','idle',1,2)")
             .execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO session_idle(session_id,misses,state,left_to_do) VALUES('fixture',7,'checking','retired continuation')")
-            .execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO session_idle_intervals(id,session_id,started_at,ended_at,reason) VALUES(3,'fixture',11,22,'waiting_work'),(9,'fixture',33,NULL,'no_work_in_flight')")
             .execute(&pool).await.unwrap();
         pool.close().await;
         let store = crate::store::Store::open(&path).await.unwrap();
-        let misses: i64 = sqlx::query_scalar("SELECT misses FROM liveness_misses WHERE session_id='fixture'")
-            .fetch_one(store.pool()).await.unwrap();
+        let misses: i64 =
+            sqlx::query_scalar("SELECT misses FROM liveness_misses WHERE session_id='fixture'").fetch_one(store.pool()).await.unwrap();
         assert_eq!(misses, 7);
         let intervals: Vec<(i64, String, i64, Option<i64>, String)> =
             sqlx::query_as("SELECT id,session_id,started_at,ended_at,reason FROM liveness_intervals ORDER BY id")
-                .fetch_all(store.pool()).await.unwrap();
-        assert_eq!(intervals, vec![
-            (3, "fixture".into(), 11, Some(22), "waiting_work".into()),
-            (9, "fixture".into(), 33, None, "no_work_in_flight".into()),
-        ]);
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            intervals,
+            vec![(3, "fixture".into(), 11, Some(22), "waiting_work".into()), (9, "fixture".into(), 33, None, "no_work_in_flight".into()),]
+        );
         store.pool().close().await;
     }
 

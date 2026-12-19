@@ -1,7 +1,7 @@
 //! The assistant (docs/assistant.md): it runs in the head with no worker
 //! attached, finds operations, asks for what it needs with a form, keeps
-//! secrets out of the model's sight (they go to you as a card), and waits
-//! for your approval before destructive operations. The catalog also
+//! leaves secrets and administration to the user, and requires exact
+//! approval for root console handoffs. The catalog also
 //! serves the CLI.
 
 use c6_api::{Connection, Event, EventKind, Session, StreamMsg};
@@ -733,7 +733,7 @@ async fn assistant_reload_restores_usage_since_compaction() {
 }
 
 #[tokio::test]
-async fn assistant_discovers_asks_acts_and_asks_first() {
+async fn assistant_discovers_asks_and_leaves_administration_to_the_user() {
     let mock = MockLlm::start().await;
     let head_dir = tempfile::tempdir().unwrap();
     let head = c6_head::start(HeadConfig {
@@ -786,9 +786,8 @@ async fn assistant_discovers_asks_acts_and_asks_first() {
         .unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // "Create an enrollment token for a new worker": it finds the
-    // operation, asks for the name, makes the token, and the token goes to
-    // you, not to the model.
+    // Discovery and the input form still work, but even answering the form
+    // does not let the assistant create an administrative secret.
     mock.push(Reply::ToolCalls(vec![("c6_discover".into(), r#"{"query":"enrollment token for a new worker"}"#.into())]));
     mock.push(Reply::ToolCalls(vec![(
         "c6_ask".into(),
@@ -798,7 +797,7 @@ async fn assistant_discovers_asks_acts_and_asks_first() {
         "c6_call".into(),
         r#"{"op":"workers.enrollments.create","input":{"body":{"name":"build-1"}}}"#.into(),
     )]));
-    mock.push(Reply::Text("Done: the token is in the card above. On the new machine run c6w enroll <token>.".into()));
+    mock.push(Reply::Text("Create the enrollment token in the UI.".into()));
     let s: Session = http
         .post(format!("{api}/assistant"))
         .json(&json!({"prompt": "create an enrollment token for a new worker", "context": "Workers"}))
@@ -809,7 +808,6 @@ async fn assistant_discovers_asks_acts_and_asks_first() {
         .await
         .unwrap();
     assert_eq!(s.labels, vec!["assistant".to_owned()]);
-    let mut live = head.state.hub.subscribe(&s.id);
     let events = |id: String| {
         let (http, api) = (http.clone(), api.clone());
         async move { http.get(format!("{api}/sessions/{id}/events?after=0")).send().await.unwrap().json::<Vec<Event>>().await.unwrap() }
@@ -848,60 +846,43 @@ async fn assistant_discovers_asks_acts_and_asks_first() {
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    // The secret card, live.
-    let card = c6_testkit::within("a secret card", async {
-        loop {
-            if let Ok(StreamMsg::Secret { title, value, note, .. }) = live.recv().await {
-                return (title, value, note);
-            }
-        }
-    })
-    .await;
-    assert_eq!(card.0, "Enrollment token");
-    assert!(card.1.starts_with("c6e1."), "{}", card.1);
-    assert!(card.2.contains("c6w enroll"));
+    // A form answer does not authorize administration or mint a token.
     let done = eventually("the turn's end", async || {
         let ev = events(s.id.clone()).await;
         ev.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { .. })).then_some(ev)
     })
     .await;
     let log = serde_json::to_string(&done).unwrap();
-    assert!(!log.contains(&card.1), "the token is not in the log");
-    assert!(log.contains("[shown to the user]"));
+    assert!(
+        done.iter().any(|e| matches!(&e.kind, EventKind::ToolResult { output, is_error: true, .. }
+        if output.contains("Only the user can do that"))),
+        "{log}"
+    );
+    assert!(!log.contains("c6e1."));
     assert!(log.contains("\"name\":\"build-1\""), "the answer is logged");
-    // The model saw the discovery result and the answer, not the token.
+    // The model saw the discovery result and the answer, not a token.
     let requests = mock.requests();
     let sent = serde_json::to_string(&requests).unwrap();
-    assert!(!sent.contains(&card.1));
+    assert!(!sent.contains("c6e1."));
     assert!(requests[1].to_string().contains("workers.enrollments.create"), "discovery found it");
     assert!(requests[0].to_string().contains("The user is looking at: Workers"));
 
-    // A destructive operation waits for your approval.
+    // Administrative deletion is refused, not offered as an agent approval.
     mock.push(Reply::ToolCalls(vec![("c6_call".into(), format!(r#"{{"op":"connections.delete","input":{{"id":"{}"}}}}"#, old.id))]));
-    mock.push(Reply::Text("Deleted the old connection.".into()));
+    mock.push(Reply::Text("Connection administration is yours to do in the UI.".into()));
     let r =
         http.post(format!("{api}/sessions/{}/messages", s.id)).json(&json!({"text": "delete the old connection"})).send().await.unwrap();
     assert!(r.status().is_success());
-    let call_id = eventually("an approval request", async || {
-        events(s.id.clone()).await.into_iter().find_map(|e| match e.kind {
-            EventKind::Approval { call_id, state, tool, input, .. } if state == "requested" => {
-                assert_eq!(tool, "c6_call");
-                assert!(input.contains("connections.delete"));
-                Some(call_id)
-            }
-            _ => None,
-        })
+    let done = eventually("the refused administration turn", async || {
+        let ev = events(s.id.clone()).await;
+        (ev.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count() == 2).then_some(ev)
     })
     .await;
+    assert!(done.iter().any(|e| matches!(&e.kind, EventKind::ToolResult { output, is_error: true, .. }
+        if output.contains("Only the user can do that"))));
+    assert!(!done.iter().any(|e| matches!(e.kind, EventKind::Approval { .. })));
     let still: Vec<Connection> = http.get(format!("{api}/connections")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(still.len(), 2, "nothing deleted before you approve");
-    let r = http.post(format!("{api}/sessions/{}/approvals/{call_id}", s.id)).json(&json!({"allow": true})).send().await.unwrap();
-    assert!(r.status().is_success());
-    eventually("the connection deleted", async || {
-        let c: Vec<Connection> = http.get(format!("{api}/connections")).send().await.ok()?.json().await.ok()?;
-        (c.len() == 1).then_some(())
-    })
-    .await;
+    assert_eq!(still.len(), 2, "administration changed nothing");
 
     // The catalog, for the CLI: destructive operations need confirming.
     let catalog: Value = http.get(format!("{api}/catalog")).send().await.unwrap().json().await.unwrap();
@@ -974,7 +955,7 @@ async fn assistant_in_a_realm_stays_there() {
     .await;
     assert!(!results[0].1, "{results:?}");
     assert!(results[1].0.contains("contacts") && !results[1].0.contains("home_only"), "only crm's: {}", results[1].0);
-    assert!(results[2].1 && results[2].0.contains("limited to realm crm"), "{results:?}");
+    assert!(results[2].1 && results[2].0.contains("Only the user can do that"), "{results:?}");
     let crm: Value = http.get(format!("{api}/collections?realm=crm")).send().await.unwrap().json().await.unwrap();
     assert!(crm.to_string().contains("\"contacts\""));
     let realms: Value = http.get(format!("{api}/realms")).send().await.unwrap().json().await.unwrap();
@@ -1129,7 +1110,8 @@ async fn assistant_in_root_starts_sessions_in_a_realm_you_approve() {
     assert_eq!(approvals(&events(s.id.clone()).await).len(), 2, "no approval asked for those");
     assert_eq!(on_thalassa().await.len(), 1);
 
-    // A realm's assistant starts sessions in its own realm only, as before.
+    // The root handoff exception does not let a realm's assistant bypass
+    // the dedicated session-start tools, even within its own realm.
     mock.push(Reply::ToolCalls(vec![create("home", "x"), create("lab", "Tidy up")]));
     mock.push(Reply::Text("Done.".into()));
     let s: Session = http
@@ -1142,15 +1124,11 @@ async fn assistant_in_root_starts_sessions_in_a_realm_you_approve() {
         .await
         .unwrap();
     let out = results(s.id.clone(), 1).await;
-    assert!(out[0].1 && out[0].0.contains("limited to realm lab"), "{out:?}");
-    assert!(!out[1].1, "{out:?}");
+    assert!(out.iter().all(|(text, error)| *error && text.contains("Only the user can do that")), "{out:?}");
     assert!(approvals(&events(s.id.clone()).await).is_empty());
     let started = on_thalassa().await;
-    assert_eq!(started.len(), 2);
+    assert_eq!(started.len(), 1);
     assert!(started.iter().all(|x| x.realm == "lab"));
-    let made: Value = serde_json::from_str(&out[1].0).unwrap();
-    let own = started.iter().find(|x| made["id"] == x.id.as_str()).unwrap();
-    assert!(!own.labels.contains(&"started-by:console".to_owned()), "{:?}", own.labels);
     head.shutdown().await.unwrap();
 }
 
@@ -1350,8 +1328,8 @@ async fn assistant_in_root_puts_things_in_a_realm_only_as_you_approve() {
     let made = triggers().await;
     assert!(made.len() == 1 && made[0]["name"] == "nightly disk", "{made:?}");
 
-    // A realm's assistant messages its realm's sessions and runs its
-    // templates without asking, as itself, as before.
+    // A realm's assistant cannot use the root-only message exception;
+    // template starts still obey their existing realm/worker gate.
     mock.push(Reply::ToolCalls(vec![
         send("How far along are you?"),
         call("templates.run", json!({"name": "disk", "body": {"input": "/tmp"}})),
@@ -1367,10 +1345,10 @@ async fn assistant_in_root_puts_things_in_a_realm_only_as_you_approve() {
         .await
         .unwrap();
     let out = results(own.id.clone(), 1).await;
-    assert!(!out[0].1 && !out[1].1, "{out:?}");
+    assert!(out[0].1 && out[0].0.contains("Only the user can do that") && !out[1].1, "{out:?}");
     assert!(events(own.id.clone()).await.iter().all(|e| !matches!(e.kind, EventKind::Approval { .. })), "no approval asked");
     let plain: Vec<_> = messages().await.into_iter().filter(|m| m.text == "How far along are you?").collect();
-    assert!(plain.len() == 1 && plain[0].from_session_id.is_empty(), "{plain:?}");
+    assert!(plain.is_empty(), "no unapproved message was queued: {plain:?}");
     let theirs: Vec<Session> = on_thalassa().await.into_iter().filter(|x| x.id != audit.id && x.id != started[0].id).collect();
     assert_eq!(theirs.len(), 1, "{theirs:?}");
     assert!(theirs[0].realm == "lab" && !theirs[0].labels.contains(&"started-by:console".to_owned()), "{:?}", theirs[0]);
@@ -1434,7 +1412,7 @@ async fn assistant_never_answers_an_approval_for_you() {
     })
     .await;
     for (out, err) in &results {
-        assert!(*err && out.contains("approvals are the user's to answer"), "{results:?}");
+        assert!(*err && out.contains("Only the user can do that"), "{results:?}");
     }
     // The decision still waits on you.
     let after: Value = http.get(format!("{api}/decisions/{id}")).send().await.unwrap().json().await.unwrap();
