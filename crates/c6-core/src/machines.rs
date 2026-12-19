@@ -47,8 +47,9 @@ impl Sampler {
         self.system.refresh_memory();
         self.disks.refresh(true);
         let load = System::load_average();
+        let mut owned_processes = Vec::new();
         let (sessions, process_groups) = match roots {
-            Some(roots) => self.process_usage(roots),
+            Some(roots) => self.process_usage(roots, &mut owned_processes),
             None => {
                 self.processes = None;
                 (Vec::new(), BTreeMap::new())
@@ -91,10 +92,15 @@ impl Sampler {
             disks,
             sessions,
             process_groups,
+            owned_processes,
         }
     }
 
-    fn process_usage(&mut self, roots: &[(u32, String)]) -> (Vec<MachineSessionUsage>, BTreeMap<i32, u64>) {
+    fn process_usage(
+        &mut self,
+        roots: &[(u32, String)],
+        owned: &mut Vec<c6_api::machines::OwnedProcess>,
+    ) -> (Vec<MachineSessionUsage>, BTreeMap<i32, u64>) {
         #[cfg(target_os = "linux")]
         {
             // sysinfo otherwise retains one /proc stat FD per indexed process.
@@ -123,7 +129,17 @@ impl Sampler {
                 rss: p.memory(),
             })
             .collect();
-        summarize_processes(&processes, roots)
+        summarize_processes(&processes, roots, |session, process| {
+            if let Some(p) = system.process(sysinfo::Pid::from_u32(process.pid)) {
+                owned.push(c6_api::machines::OwnedProcess {
+                    session_id: session.into(),
+                    pid: process.pid,
+                    name: p.name().to_string_lossy().into_owned(),
+                    cpu_percent: process.cpu_percent,
+                    rss: process.rss,
+                });
+            }
+        })
     }
 }
 
@@ -153,10 +169,14 @@ fn process_group(_: u32) -> Option<u32> {
 }
 
 pub fn attribute_processes(processes: &[ProcessUsage], roots: &[(u32, String)]) -> Vec<MachineSessionUsage> {
-    summarize_processes(processes, roots).0
+    summarize_processes(processes, roots, |_, _| {}).0
 }
 
-fn summarize_processes(processes: &[ProcessUsage], roots: &[(u32, String)]) -> (Vec<MachineSessionUsage>, BTreeMap<i32, u64>) {
+fn summarize_processes(
+    processes: &[ProcessUsage],
+    roots: &[(u32, String)],
+    mut attributed: impl FnMut(&str, &ProcessUsage),
+) -> (Vec<MachineSessionUsage>, BTreeMap<i32, u64>) {
     let roots: HashMap<_, _> = roots.iter().map(|(pid, session)| (*pid, session)).collect();
     let parents: HashMap<_, _> = if roots.is_empty() { HashMap::new() } else { processes.iter().map(|p| (p.pid, p.parent)).collect() };
     let mut sessions: BTreeMap<String, MachineSessionUsage> = BTreeMap::new();
@@ -197,6 +217,7 @@ fn summarize_processes(processes: &[ProcessUsage], roots: &[(u32, String)]) -> (
             roots.get(&group).copied()
         });
         if let Some(session) = owner {
+            attributed(session, process);
             let usage = sessions
                 .entry(session.clone())
                 .or_insert_with(|| MachineSessionUsage { session_id: session.clone(), ..Default::default() });
@@ -475,11 +496,11 @@ mod tests {
             ProcessUsage { pid: 22, parent: Some(10), process_group: Some(10), cpu_percent: 0.0, rss: 50 },
         ];
         let expected_groups = BTreeMap::from([(10, 150), (20, 70)]);
-        let (sessions, groups) = summarize_processes(&processes, &[]);
+        let (sessions, groups) = summarize_processes(&processes, &[], |_, _| {});
         assert!(sessions.is_empty());
         assert_eq!(groups, expected_groups);
 
-        let (sessions, groups) = summarize_processes(&processes, &[(10, "session".into())]);
+        let (sessions, groups) = summarize_processes(&processes, &[(10, "session".into())], |_, _| {});
         assert_eq!(sessions, [MachineSessionUsage { session_id: "session".into(), cpu_percent: 0.0, rss: 220 }]);
         assert_eq!(groups, expected_groups);
     }

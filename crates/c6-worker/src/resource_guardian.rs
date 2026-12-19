@@ -91,7 +91,6 @@ pub(crate) struct Guardian {
     critical_reviewed: bool,
     episode_active: bool,
     episode_disks: BTreeSet<String>,
-    memory_pressure: bool,
     notice_ids: BTreeMap<String, String>,
     since_ms: Option<i64>,
     recovery_streak: u32,
@@ -107,11 +106,67 @@ pub(crate) struct Guardian {
 #[serde(default)]
 pub(crate) struct Guardians {
     mounts: BTreeMap<String, Guardian>,
+    advised: BTreeSet<String>,
+    #[serde(skip)]
+    healthy_samples: u32,
+    #[serde(skip)]
+    last_sample: Option<i64>,
     #[serde(skip)]
     config: Config,
 }
 
 impl Guardians {
+    /// One worker-wide episode, independent of how many mounts are monitored.
+    pub(crate) fn advisories(&mut self, sample: &MachineSample) -> BTreeMap<String, String> {
+        let memory = sample.memory_total > 0 && sample.memory_available < self.config.memory_reserve;
+        let load = crate::resource_pressure::Measurement::observed(sample).high_load();
+        let fresh = self.last_sample.is_none_or(|last| sample.at_ms > last);
+        if fresh {
+            self.last_sample = Some(sample.at_ms);
+        }
+        let reserve = self.config.memory_reserve;
+        if memory
+            || load
+            || sample.memory_total == 0
+            || sample.cpu_count == 0
+            || sample.memory_available < reserve.saturating_add(reserve / 10)
+        {
+            self.healthy_samples = 0;
+        } else if fresh {
+            self.healthy_samples = self.healthy_samples.saturating_add(1);
+            if self.healthy_samples >= self.config.recovery_samples.max(2) {
+                self.advised.clear();
+            }
+        }
+        if !memory && !load {
+            return BTreeMap::new();
+        }
+        let mut notices = BTreeMap::<String, String>::new();
+        let mut processes: Vec<_> = sample.owned_processes.iter().collect();
+        let mut included = BTreeSet::new();
+        for (by_memory, pressured) in [(true, memory), (false, load)] {
+            if !pressured {
+                continue;
+            }
+            processes.sort_by(|a, b| {
+                let order = if by_memory { b.rss.cmp(&a.rss) } else { b.cpu_percent.total_cmp(&a.cpu_percent) };
+                order.then(a.pid.cmp(&b.pid))
+            });
+            for p in processes.iter().take(3) {
+                let busy = if by_memory { p.rss > 0 } else { p.cpu_percent.is_finite() && p.cpu_percent > 0.0 };
+                if !busy || self.advised.contains(&p.session_id) || !included.insert(p.pid) {
+                    continue;
+                }
+                notices.entry(p.session_id.clone()).or_default().push_str(&format!(
+                    "Session {}: {:?} (PID {}), RSS {} bytes, CPU {:.1}%\n",
+                    p.session_id, p.name, p.pid, p.rss, p.cpu_percent
+                ));
+            }
+        }
+        self.advised.extend(notices.keys().cloned());
+        notices
+    }
+
     pub(crate) fn open(state_dir: &Path, saved: Option<&[u8]>) -> anyhow::Result<Self> {
         let mut state: Self = saved.map(serde_json::from_slice).transpose()?.unwrap_or_default();
         state.config = Guardian::open(state_dir).config;
@@ -146,8 +201,6 @@ impl Guardians {
             .map(|mount| {
                 let mut sample = scoped.clone();
                 sample.disks.retain(|disk| disk.mount == mount);
-                // Storage reclamation is driven by storage, not unrelated RAM.
-                sample.memory_total = 0;
                 let forecast = self.mount(&mount).sample_with_recovery(&sample, observed);
                 (mount, forecast)
             })
@@ -157,6 +210,7 @@ impl Guardians {
 
 #[derive(Default, Debug)]
 pub(crate) struct Forecast {
+    pub measured_warning: bool,
     pub warning: bool,
     pub critical: bool,
     pub disk_critical: bool,
@@ -195,7 +249,7 @@ impl Guardian {
         let config = &self.config;
         let mut forecast = Forecast::default();
         let thresholds = DiskWarningThresholds { percent: config.warning_percent, bytes: config.warning_bytes };
-        let mut recovered = observed.disks.iter().any(|disk| disk.total > 0) || sample.memory_total > 0;
+        let mut recovered = observed.disks.iter().any(|disk| disk.total > 0);
         for disk in sample.disks.iter().filter(|d| d.total > 0) {
             let predicted = self
                 .previous
@@ -208,6 +262,7 @@ impl Guardian {
                 })
                 .unwrap_or(disk.available);
             let warning = thresholds.warning(disk.total, predicted);
+            forecast.measured_warning |= thresholds.warning(disk.total, disk.available);
             let critical = disk.available == 0 || (disk.available as f64) < disk.total as f64 * config.critical_percent / 100.0;
             forecast.warning |= warning;
             if warning || critical {
@@ -221,16 +276,6 @@ impl Guardian {
             .episode_disks
             .iter()
             .all(|mount| observed.disks.iter().any(|disk| &disk.mount == mount && thresholds.recovered(disk.total, disk.available)));
-        if sample.memory_total > 0 {
-            // Transient allocation trends are not a measured memory shortage.
-            // Disk growth can motivate reclaim advice; CPU/load and predicted
-            // memory consumption alone must not start a reclaim episode.
-            forecast.warning |= sample.memory_available < config.memory_reserve;
-            forecast.critical |= sample.memory_available < config.memory_reserve;
-            self.memory_pressure |= sample.memory_available < config.memory_reserve;
-            recovered &= sample.memory_available >= config.memory_reserve.saturating_add(config.memory_reserve / 10);
-        }
-        recovered &= !self.memory_pressure || sample.memory_total > 0;
         forecast.critical |= forecast.disk_critical;
         self.previous = Some(sample.clone());
         let fresh_sample = self.last_recovery_sample_ms.is_none_or(|last| observed.at_ms > last);
@@ -258,7 +303,6 @@ impl Guardian {
             self.critical_notified = false;
             self.critical_reviewed = false;
             self.episode_disks.clear();
-            self.memory_pressure = false;
             self.notice_ids.clear();
             self.since_ms = None;
             self.card_id = None;
@@ -350,11 +394,15 @@ pub(crate) struct ReclaimPlan {
 pub(crate) fn plan(folders: &[MachineBuildFolder]) -> ReclaimPlan {
     let mut result = ReclaimPlan::default();
     for folder in folders {
+        // Keep live output visible in Machines, but never in either action list.
+        if folder.active {
+            continue;
+        }
         if !folder.session_ids.is_empty() && folder.archived_at_ms.is_none() {
             for session in &folder.session_ids {
                 result.sessions.entry(session.clone()).or_default().push(folder.clone());
             }
-        } else if folder.carbon6_owned && !folder.active && !folder.partial {
+        } else if folder.carbon6_owned && !folder.partial {
             result.orphans.push(folder.clone());
         } else {
             result.foreign.push(folder.clone());
@@ -373,7 +421,7 @@ pub(crate) fn listing(folders: &[MachineBuildFolder]) -> String {
         .map(|f| {
             // JSON quoting keeps paths from becoming instructions/Markdown syntax.
             format!(
-                "- {}: {}{} bytes{}; last used {} ms; modified {} ms; owners {}; active {}; partial {}",
+                "- {}: {}{} bytes{}; last used {} ms; modified {} ms; owners {}; {}; partial {}",
                 serde_json::to_string(&f.path).unwrap_or_default(),
                 if f.partial { "at least " } else { "" },
                 f.bytes,
@@ -381,7 +429,7 @@ pub(crate) fn listing(folders: &[MachineBuildFolder]) -> String {
                 f.last_used_ms.map_or_else(|| "unknown".into(), |ms| ms.to_string()),
                 f.modified_ms.map_or_else(|| "unknown".into(), |ms| ms.to_string()),
                 serde_json::to_string(&f.session_ids).unwrap_or_default(),
-                f.active,
+                if f.active { "in use" } else { "inactive" },
                 f.partial
             )
         })
@@ -752,18 +800,69 @@ mod tests {
 
     #[test]
     fn memory_pressure_needs_consecutive_recovery_samples() {
-        let mut guardian = Guardian {
+        let mut guardian = Guardians {
             config: Config { memory_reserve: 100, warning_bytes: 0, forecast_secs: 0, ..Default::default() },
             ..Default::default()
         };
-        let memory = |at_ms, available| MachineSample { at_ms, memory_total: 1000, memory_available: available, ..Default::default() };
-        assert!(guardian.sample(&memory(1, 99)).warning);
-        guardian.noticed("owner");
-        assert!(guardian.sample(&memory(2, 101)).warning);
-        assert!(!guardian.needs_notice("owner"));
-        assert!(guardian.sample(&memory(3, 110)).warning);
-        assert!(!guardian.sample(&memory(4, 110)).warning);
+        let memory = |at_ms, available| MachineSample {
+            at_ms,
+            memory_total: 1000,
+            memory_available: available,
+            cpu_count: 8,
+            disks: vec![MachineDisk { mount: "/".into(), total: 1000, available: 500, ..Default::default() }],
+            owned_processes: (1..=4)
+                .map(|pid| c6_api::machines::OwnedProcess {
+                    session_id: format!("owner{pid}"),
+                    pid,
+                    name: format!("compiler{pid}"),
+                    rss: u64::from(pid) * 10,
+                    cpu_percent: 80.0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let low = memory(1, 99);
+        assert!(!guardian.sample(&low, &low)[0].1.measured_warning);
+        assert!(!guardian.mount("/").episode_active);
+        let notices = guardian.advisories(&low);
+        assert_eq!(notices.len(), 3);
+        assert!(!notices.contains_key("owner1"));
+        for part in ["owner4", "compiler4", "RSS", "80.0%"] {
+            assert!(notices["owner4"].contains(part));
+        }
+        assert!(!notices["owner4"].contains("compiler2"));
+        assert!(guardian.advisories(&low).is_empty());
+        guardian.advisories(&memory(2, 101));
+        guardian.advisories(&memory(3, 110));
+        assert!(!guardian.advised.is_empty());
+        guardian.advisories(&memory(4, 110));
+        let load = MachineSample { cpu_percent: 100.0, load: [100.0; 3], ..memory(5, 900) };
+        assert_eq!(guardian.advisories(&load).len(), 3);
+        assert!(guardian.advisories(&load).is_empty());
+    }
+
+    #[test]
+    fn disk_requests_exclude_live_output_and_do_not_repeat() {
+        let mut guardian = Guardian::default();
+        let mut sample = MachineSample {
+            disks: vec![MachineDisk { mount: "/".into(), total: 1000 * GIB, available: GIB, ..Default::default() }],
+            ..Default::default()
+        };
+        let mut folders =
+            [MachineBuildFolder { path: "/target".into(), active: true, session_ids: vec!["owner".into()], ..Default::default() }];
+        assert!(guardian.sample(&sample).measured_warning);
+        let live = plan(&folders);
+        assert!(live.sessions.is_empty() && live.foreign.is_empty() && live.orphans.is_empty());
+        assert!(listing(&folders).contains("in use"));
+        folders[0].active = false;
+        assert_eq!(plan(&folders).sessions["owner"].len(), 1);
         assert!(guardian.needs_notice("owner"));
+        guardian.begin_followup("owner", 0, Some(GIB));
+        sample.at_ms = 600_000;
+        assert!(guardian.sample(&sample).measured_warning);
+        assert!(!guardian.needs_notice("owner"));
+        sample.disks[0].available = 500 * GIB;
+        assert!(!guardian.sample(&sample).measured_warning);
     }
 
     #[test]
@@ -778,6 +877,7 @@ mod tests {
         assert!(!guardian.sample(&sample(1000, 400)).warning);
         let forecast = guardian.sample(&sample(11000, 250));
         assert!(forecast.warning);
+        assert!(!forecast.measured_warning);
         assert!(!forecast.critical);
         assert!(guardian.sample(&sample(21000, 40)).critical);
         assert!(!guardian.sample(&sample(31000, 500)).critical);

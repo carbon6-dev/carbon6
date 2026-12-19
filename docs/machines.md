@@ -103,11 +103,14 @@ Machines and the worker guardian share the head's `disk_warn_percent` and
 15% **or** 30 GiB warns. Either setting can be disabled independently with
 zero. Worker-local legacy warning thresholds are superseded on attach; other
 guardian settings, including the forecast horizon and follow-up delay, remain
-local. A warning is advisory, never an admission hold. Projected pressure uses
-the same thresholds and is reported on Machines even before measured space
-crosses them.
-CPU utilization or load alone never starts a reclaim episode. Memory reclaim
-requires measured available memory below the reserve, not a projected trend.
+local. A warning is advisory, never an admission hold. Only a measured warning
+on the mount holding the output triggers consumer inventory and cleanup requests.
+A projection or an episode awaiting recovery is not enough.
+
+Low memory or high load never triggers disk cleanup. The guardian sends a quiet
+`machine.pressure` advisory at most once per owning session per episode, listing
+only its own processes among the top three by RSS for low memory or CPU for high
+load (both rankings if both apply). Consecutive healthy samples re-arm advisories.
 
 Automatic pressure investigation includes targets referenced by worker-local
 session settings/environment and journaled shell commands, not just
@@ -155,7 +158,8 @@ when a command points to them or a stray Cargo marker is present. The worker
 rechecks this identity through the held directory before removal. Older worker
 inventory without recognized-output provenance cannot authorize a cleanup card.
 
-The guardian asks owners to reclaim only unused output, preserving evidence.
+The guardian lists active output as in use and excludes it from owner requests
+and cleanup cards. It asks owners to reclaim only unused output, preserving evidence.
 Unowned space becomes a cleanup card. Acceptance chooses exact Cargo target
 paths; the worker revalidates markers, canonical paths and existing live-writer
 barriers before bounded no-follow removal. No scan or notice authorizes deletion.

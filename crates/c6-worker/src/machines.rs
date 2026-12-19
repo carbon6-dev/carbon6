@@ -88,6 +88,8 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
             sample = sample => sample,
         };
         if let Ok(mut sample) = sample {
+            let advisories = worker.resource_guardian.lock().unwrap().advisories(&sample);
+            sample.owned_processes.clear();
             let mut paths = worker.sessions.launch_pressure.disk_paths();
             paths.push(worker.state_dir.clone());
             if let Some(home) = dirs::home_dir() {
@@ -99,13 +101,21 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
             // Persist identity/recovery before external effects when possible.
             // A full journal must not hide critical pressure: owner delivery
             // still requires its durable id, while review can proceed safely.
-            if let Err(error) = persist_guardian(&worker).await {
+            let checkpoint = persist_guardian(&worker).await;
+            if let Err(error) = &checkpoint {
                 tracing::warn!(%error, "resource guardian episode checkpoint deferred");
             }
             if let Some(advice) = worker.sessions.launch_pressure.machine_advice(&scoped) {
                 sample.pressure.insert(crate::resource_pressure::MACHINE_ADVISORY_KEY.into(), advice);
             }
             send_sample(&tx, &sample);
+            if checkpoint.is_ok() {
+                for (session, processes) in advisories {
+                    if let Err(error) = worker.sessions.machine_pressure_notice(&session, processes).await {
+                        tracing::warn!(%session, %error, "resource advisory unavailable");
+                    }
+                }
+            }
             for (mount, forecast) in forecasts {
                 let available = sample.disks.iter().find(|disk| disk.mount == mount && disk.total > 0).map(|disk| disk.available);
                 let episode = worker.resource_guardian.lock().unwrap().mount(&mount).episode(&mount, available);
@@ -115,7 +125,8 @@ pub(crate) async fn run(worker: Arc<Worker>, tx: crate::link::WorkerTx, stop: Ca
                     worker.resource_guardian.lock().unwrap().mount(&mount).recovery_reported();
                     let _ = persist_guardian(&worker).await;
                 }
-                if !(forecast.warning || forecast.critical) {
+                // A projection or a latched episode is not measured disk pressure.
+                if !forecast.measured_warning {
                     continue;
                 }
                 let inventory = tokio::select! {

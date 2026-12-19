@@ -64,6 +64,11 @@ pub const DEFAULTS: &[Prompt] = &[
         default: "Topology role: {{role}}\n\n{{prompt}}\n\nPermissions: {{capabilities}}. Respect the project contract's approvals. Record your batch hand-offs and findings on the durable batches board; use notices rather than polling.",
     },
     Prompt {
+        name: "machine.pressure",
+        description: "Quiet memory or load advisory to heavy process owners. Substitution: {{processes}}.",
+        default: text::MACHINE_PRESSURE,
+    },
+    Prompt {
         name: "machine.reclaim",
         description: "Asks an owning session to reclaim unused build output before worker limits. Substitution: {{folders}}.",
         default: text::MACHINE_RECLAIM,
@@ -788,6 +793,8 @@ pub async fn for_worker(st: &HeadState, realm: &str) -> String {
                 || k == "project.contract_reminder"
                 || k == "topology.role"
                 || k == "decision.guidance"
+                || k == "machine.pressure"
+                || k == "machine.reclaim"
         })
         .collect();
     Value::Object(picked).to_string()

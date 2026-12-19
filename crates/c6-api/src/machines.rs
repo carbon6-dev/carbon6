@@ -66,6 +66,18 @@ pub struct MachineSample {
     /// pages more than once; this is not proportional set size (PSS).
     #[serde(skip)]
     pub process_groups: BTreeMap<i32, u64>,
+    /// Worker-local attribution only; process names never enter machine telemetry.
+    #[serde(skip)]
+    pub owned_processes: Vec<OwnedProcess>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnedProcess {
+    pub session_id: String,
+    pub pid: u32,
+    pub name: String,
+    pub rss: u64,
+    pub cpu_percent: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

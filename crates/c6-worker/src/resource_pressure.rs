@@ -27,6 +27,20 @@ pub struct Measurement {
 }
 
 impl Measurement {
+    pub(crate) fn observed(sample: &c6_api::machines::MachineSample) -> Self {
+        Self {
+            memory: (sample.memory_total > 0).then_some((sample.memory_available, sample.memory_total)),
+            load: (sample.cpu_count > 0).then(|| sample.load[0] / sample.cpu_count as f64),
+            cpu_percent: (sample.cpu_count > 0).then_some(sample.cpu_percent),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn high_load(self) -> bool {
+        let compute = Self { load: self.load, cpu_percent: self.cpu_percent, ..Self::default() };
+        !compute.reasons(USING_MACOS_CPU, 0.0).is_empty()
+    }
+
     fn reasons(self, using_macos_cpu: bool, disk_percent: f64) -> Vec<String> {
         let mut reasons = Vec::new();
         if self.disk_nearly_full {
@@ -288,10 +302,7 @@ impl Gate {
         let version = self.shared.disk_percent.load(std::sync::atomic::Ordering::Relaxed);
         let observed = Measurement {
             disk_nearly_full: sample.disks.iter().any(|d| below_disk_floor(d.available, d.total, f64::from_bits(version))),
-            memory: (sample.memory_total > 0).then_some((sample.memory_available, sample.memory_total)),
-            load: (sample.cpu_count > 0).then(|| sample.load[0] / sample.cpu_count as f64),
-            cpu_percent: (sample.cpu_count > 0).then_some(sample.cpu_percent),
-            ..Measurement::default()
+            ..Measurement::observed(sample)
         };
         if USING_MACOS_CPU {
             *self.shared.macos_sample.lock().unwrap() = Some((Instant::now(), observed));

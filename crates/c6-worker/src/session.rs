@@ -357,6 +357,7 @@ pub(crate) enum ActorMsg {
     /// The agent sent you a notification.
     Notice(c6_tools::Notice),
     QuietNotice(c6_proto::Notice),
+    MachinePressure(String),
     CapabilityObservation(c6_proto::CapabilityObservation),
     MachineReclaim {
         folders: String,
@@ -1372,6 +1373,13 @@ impl SessionManager {
             }
         }
         anyhow::bail!("cleanup notice has no retained local session")
+    }
+
+    pub(crate) async fn machine_pressure_notice(&self, session: &str, processes: String) -> anyhow::Result<()> {
+        if let Some(actor) = self.actor(session).await? {
+            actor.send(ActorMsg::MachinePressure(processes)).map_err(|_| anyhow::anyhow!("session stopped before pressure advisory"))?;
+        }
+        Ok(())
     }
 
     /// Wait for the actor to acknowledge the durable notice, not just the mailbox send.
@@ -6268,6 +6276,16 @@ impl Actor {
                         if let Err(e) = self.writer.append(session_event::Kind::Notice(notice)).await {
                             error!(session = %self.writer.session_id, "recording a notice: {e:#}");
                             return;
+                        }
+                    }
+                    Some(ActorMsg::MachinePressure(processes)) => {
+                        let message = spec_prompt(&self.spec, "machine.pressure", c6_api::prompts::MACHINE_PRESSURE)
+                            .replace("{{processes}}", &processes);
+                        let notice = c6_proto::Notice {
+                            title: "Worker resource pressure".into(), message, quiet: true, priority: "low".into(), ..Default::default()
+                        };
+                        if let Err(e) = self.writer.append(session_event::Kind::Notice(notice)).await {
+                            error!(session = %self.writer.session_id, "recording pressure advisory: {e:#}");
                         }
                     }
                     Some(ActorMsg::MachineReclaim { folders, command_id, reply }) => {
