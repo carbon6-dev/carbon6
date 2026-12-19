@@ -3919,9 +3919,12 @@ async fn restore(st: &HeadState, worker_id: WorkerId, epoch: i64, session_id: &s
     }
     let Some((text, _created_at, data)) = st.store.pending_input(command_id).await? else { return Ok(false) };
     // The same input (model switch, attachments and all), under a new id.
+    // Only a message is worth a whole log: a notice to a session the worker
+    // lacks would restore it just to start an empty turn.
     let input = match c6_proto::decode_stored_command(&data).ok().and_then(|c| c.kind) {
         Some(session_command::Kind::Input(i)) => i,
-        _ => UserInput { text: text.clone(), ..Default::default() },
+        Some(_) => return Ok(false),
+        None => UserInput { text: text.clone(), ..Default::default() },
     };
     let events = st.store.events_after(session_id, 0, i64::MAX).await?;
     if events.is_empty() {
@@ -5439,6 +5442,40 @@ mod input_compatibility_tests {
         };
         assert_eq!(restored, input, "recovery must not fall back to a text-only input");
         drop(guard);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_notice_does_not_restore_its_session() {
+        use prost::Message;
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        assign_worker(st, worker).await;
+        st.store
+            .ingest(worker, "session", &[SessionEvent { seq: 1, ts_ms: 1, kind: Some(session_event::Kind::Started(Default::default())) }])
+            .await
+            .unwrap()
+            .unwrap();
+        let notice = SessionCommand {
+            command_id: "memory:note".into(),
+            session_id: "session".into(),
+            kind: Some(session_command::Kind::DelegationEnded(Default::default())),
+            ownership_epoch: 0,
+        };
+        st.store
+            .enqueue_command(&NewCommand {
+                id: "memory:note",
+                session_id: "session",
+                worker_id: worker,
+                data: notice.encode_to_vec(),
+                text: None,
+            })
+            .await
+            .unwrap();
+        assert!(!restore(st, worker, 0, "session", "memory:note").await.unwrap());
+        let pending = st.store.pending_commands(worker, 0).await.unwrap();
+        assert_eq!(pending.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["memory:note"]);
         head.shutdown().await.unwrap();
     }
 }

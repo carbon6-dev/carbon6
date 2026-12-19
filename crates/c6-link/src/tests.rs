@@ -183,6 +183,24 @@ async fn a_full_flow_makes_only_its_own_sender_wait() {
 }
 
 #[tokio::test]
+async fn room_waits_for_the_whole_data_queue_to_drain_below_a_limit() {
+    let (tx, rx) = Outbox::new();
+    for (i, key) in ["a", "b", "c"].into_iter().enumerate() {
+        tx.send(m(Class::Durable, key, 1000, i as u32)).await.unwrap();
+    }
+    tx.push(m(Class::Control, "", 5000, 9)).unwrap();
+    assert!(tx.room(3001).now_or_never().is_some(), "control does not count");
+    let mut waiting = Box::pin(tx.room(2500));
+    assert!(waiting.as_mut().now_or_never().is_none(), "separate flows add up");
+    while pop(&rx).is_some_and(|x| x.class == Class::Control) {}
+    assert!(waiting.as_mut().now_or_never().is_some(), "taking data makes room");
+    let mut closing = Box::pin(tx.room(1));
+    assert!(closing.as_mut().now_or_never().is_none());
+    drop(rx);
+    assert!(closing.now_or_never().is_some_and(|r| r.is_err()), "a closed outbox has no room");
+}
+
+#[tokio::test]
 async fn dropping_the_receiver_closes_the_outbox() {
     let (tx, rx) = Outbox::<M>::new();
     let mut closed = Box::pin(tx.closed());

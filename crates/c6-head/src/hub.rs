@@ -798,6 +798,10 @@ async fn deliver_pending(
     deliver_pending_while(st, worker_id, delivered, i64::MAX, tx, capabilities, || true).await
 }
 
+/// Queued command bytes after which delivery waits for the link. A restore
+/// carries a whole log; a backlog of them must not be read all at once.
+const DELIVERY_QUEUE: usize = 16 * 1024 * 1024;
+
 async fn deliver_pending_while(
     st: &HeadState,
     worker_id: WorkerId,
@@ -808,7 +812,11 @@ async fn deliver_pending_while(
     writable: impl Fn() -> bool,
 ) -> anyhow::Result<bool> {
     while *delivered < through_seq && writable() {
-        let rows = st.store.pending_commands_through(worker_id, *delivered, through_seq).await.map_err(command_read_error)?;
+        if tx.room(DELIVERY_QUEUE).await.is_err() {
+            return Ok(false);
+        }
+        let rows =
+            st.store.pending_commands_through(worker_id, *delivered, through_seq, DELIVERY_QUEUE).await.map_err(command_read_error)?;
         if rows.is_empty() {
             if through_seq != i64::MAX {
                 // The exact retry row was already acked or no longer routable.

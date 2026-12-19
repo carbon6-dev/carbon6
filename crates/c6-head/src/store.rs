@@ -242,6 +242,8 @@ pub const UPGRADES: c6_core::upgrade::Plan = c6_core::upgrade::Plan {
         },
     ],
     allow: &[
+        // Undelivered memory notices to every idle session.
+        c6_core::upgrade::Allow { version: 127, table: "memory_push" },
         // Retired projections, their legacy foreign keys and configuration.
         c6_core::upgrade::Allow { version: 126, table: "obligations" },
         c6_core::upgrade::Allow { version: 126, table: "obligation_events" },
@@ -2481,7 +2483,7 @@ impl Store {
 
     /// Pending commands for a worker after `after_seq`, in delivery order.
     pub async fn pending_commands(&self, worker_id: WorkerId, after_seq: i64) -> anyhow::Result<Vec<CommandRow>> {
-        self.pending_commands_through(worker_id, after_seq, i64::MAX).await
+        self.pending_commands_through(worker_id, after_seq, i64::MAX, usize::MAX).await
     }
 
     pub(crate) async fn pending_commands_through(
@@ -2489,15 +2491,45 @@ impl Store {
         worker_id: WorkerId,
         after_seq: i64,
         through_seq: i64,
+        max_bytes: usize,
     ) -> anyhow::Result<Vec<CommandRow>> {
-        Ok(sqlx::query_as("SELECT c.* FROM commands c WHERE c.worker_id = ? AND c.state = 'pending' AND c.seq > ? AND c.seq <= ? \
-            AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id = c.session_id AND (s.worker_id <> c.worker_id OR s.ownership_epoch <> c.ownership_epoch)) \
-            AND NOT EXISTS(SELECT 1 FROM session_moves m WHERE m.session_id = c.session_id AND m.state NOT IN ('done', 'failed')) ORDER BY c.seq LIMIT 500")
+        let mut after_seq = after_seq;
+        loop {
+            // Size the page first: up to 500 commands, but no more than
+            // `max_bytes` of them past the first.
+            let sizes: Vec<(i64, i64)> = sqlx::query_as(
+                "SELECT seq, length(data) FROM commands WHERE worker_id = ? AND state = 'pending' AND seq > ? AND seq <= ? ORDER BY seq LIMIT 500",
+            )
             .bind(worker_id.to_string())
             .bind(after_seq)
             .bind(through_seq)
             .fetch_all(&self.pool)
-            .await?)
+            .await?;
+            let Some(&(last, _)) = sizes.last() else { return Ok(Vec::new()) };
+            let mut total = 0usize;
+            let mut page_end = last;
+            for (seq, len) in sizes {
+                total += len.max(0) as usize;
+                page_end = seq;
+                if total >= max_bytes {
+                    break;
+                }
+            }
+            let rows: Vec<CommandRow> = sqlx::query_as("SELECT c.* FROM commands c WHERE c.worker_id = ? AND c.state = 'pending' AND c.seq > ? AND c.seq <= ? \
+                AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id = c.session_id AND (s.worker_id <> c.worker_id OR s.ownership_epoch <> c.ownership_epoch)) \
+                AND NOT EXISTS(SELECT 1 FROM session_moves m WHERE m.session_id = c.session_id AND m.state NOT IN ('done', 'failed')) ORDER BY c.seq")
+                .bind(worker_id.to_string())
+                .bind(after_seq)
+                .bind(page_end)
+                .fetch_all(&self.pool)
+                .await?;
+            // A page of commands held back (moving, or another owner's) is
+            // skipped; it says nothing about the commands after it.
+            if !rows.is_empty() || page_end == through_seq {
+                return Ok(rows);
+            }
+            after_seq = page_end;
+        }
     }
 
     /// The exact still-routable command that a worker deferred before its
@@ -2924,6 +2956,97 @@ pub(crate) mod tests {
             sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM events WHERE session_id='parent' AND seq=1").fetch_one(pool).await.unwrap(),
             event
         );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_127_drops_memory_fanout_and_its_empty_restores() {
+        use c6_proto::{Restore, SessionCommand, UserInput, session_command::Kind};
+        use prost::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head-126.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
+            .await
+            .unwrap();
+        let old = sqlx::migrate::Migrator {
+            migrations: MIGRATOR.iter().filter(|m| m.version < 127).cloned().collect(),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        old.run(&pool).await.unwrap();
+        let (idle, busy) = ("01a1f23a-9a66-773d-b02c-71e57e043870", "01a1f23a-51b0-75a0-8b68-06b309f29a13");
+        for (id, status) in [(idle, "idle"), (busy, "running")] {
+            sqlx::query("INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at) VALUES(?,'worker','','','connection','mock',?,1,2)")
+                .bind(id).bind(status).execute(&pool).await.unwrap();
+        }
+        // The 0117 trigger fans a note out to both sessions.
+        sqlx::query("INSERT INTO records(id,realm,collection,fields,created_by,updated_by,created_at,updated_at) VALUES('note','home','memory','{}','you','you',1,1)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("UPDATE memory_push SET command='memory:sent' WHERE session=?").bind(busy).execute(&pool).await.unwrap();
+        let command = |id: &str, session: &str, kind: Kind| {
+            SessionCommand { command_id: id.into(), session_id: session.into(), kind: Some(kind), ownership_epoch: 0 }.encode_to_vec()
+        };
+        let restore = Kind::Restore(Restore { spec: None, events: vec![Default::default()] });
+        let queued = [
+            ("memory:sent", busy, command("memory:sent", busy, Kind::DelegationEnded(Default::default())), None),
+            // What on_rejected queued for a notice: a whole log, then nothing to say.
+            ("01a1f9f0-2d92-724e-b97d-596b51de864a", idle, command("01a1f9f0-2d92-724e-b97d-596b51de864a", idle, restore.clone()), None),
+            (
+                "01a1f9f0-7a3d-767d-8d81-848efe410b88",
+                idle,
+                command("01a1f9f0-7a3d-767d-8d81-848efe410b88", idle, Kind::Input(UserInput::default())),
+                Some(""),
+            ),
+            // A person's message keeps its restore.
+            ("01a1f9f0-7a3d-767d-8d81-848efe410b89", busy, command("01a1f9f0-7a3d-767d-8d81-848efe410b89", busy, restore), None),
+            (
+                "01a1f9f0-7a3d-767d-8d81-848efe410b8a",
+                busy,
+                command(
+                    "01a1f9f0-7a3d-767d-8d81-848efe410b8a",
+                    busy,
+                    Kind::Input(UserInput { text: "hello".into(), ..Default::default() }),
+                ),
+                Some("hello"),
+            ),
+        ];
+        for (id, session, data, text) in &queued {
+            sqlx::query("INSERT INTO commands(id,session_id,worker_id,data,text,created_at) VALUES(?,?,'worker',?,?,1)")
+                .bind(id)
+                .bind(session)
+                .bind(data)
+                .bind(text)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+        let store = Store::open(&path).await.unwrap();
+        let pool = store.pool();
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_push").fetch_one(pool).await.unwrap(), 0);
+        let pending: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM commands WHERE state='pending' ORDER BY seq").fetch_all(pool).await.unwrap();
+        assert_eq!(pending, [queued[3].0, queued[4].0], "notices and their empty restores are gone; a message keeps its restore");
+        // Only sessions in a turn get notices now; every write moves the revision.
+        sqlx::query("UPDATE records SET fields='{\"text\":\"new\"}',version=2 WHERE id='note'").execute(pool).await.unwrap();
+        let pushes: Vec<String> = sqlx::query_scalar("SELECT session FROM memory_push").fetch_all(pool).await.unwrap();
+        assert_eq!(pushes, [busy]);
+        // A rejected notice for a session the worker lacks is not retried.
+        sqlx::query("UPDATE memory_push SET command='memory:new'").execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO commands(id,session_id,worker_id,data,created_at) VALUES('memory:new',?,'worker',x'',1)")
+            .bind(busy)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE commands SET state='rejected',error='unknown session on this worker' WHERE id='memory:new'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_push").fetch_one(pool).await.unwrap(), 0);
+        sqlx::query("DELETE FROM records WHERE id='note'").execute(pool).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT rev FROM memory_rev").fetch_one(pool).await.unwrap(), 2);
         pool.close().await;
     }
 

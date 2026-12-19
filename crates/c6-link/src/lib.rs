@@ -337,6 +337,26 @@ impl<T: Message> Outbox<T> {
         self.enqueue(msg, class, None)
     }
 
+    /// Waits until fewer than `limit` data bytes are queued in all, so a
+    /// sender with a large backlog reads its next piece only once the link
+    /// takes the last. Err once the outbox closed.
+    pub async fn room(&self, limit: usize) -> Result<(), Closed<()>> {
+        loop {
+            let mut space = pin!(self.shared.space.notified());
+            space.as_mut().enable();
+            {
+                let st = self.shared.state.lock().unwrap();
+                if st.closed {
+                    return Err(Closed(()));
+                }
+                if st.data_bytes < limit {
+                    return Ok(());
+                }
+            }
+            space.await;
+        }
+    }
+
     pub fn try_send(&self, msg: T) -> Result<(), TrySendError<T>> {
         let class = msg.class();
         if class != Class::Control {

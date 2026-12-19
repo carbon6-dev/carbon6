@@ -7,7 +7,14 @@ use prost::Message;
 use std::{sync::Arc, time::Duration};
 
 pub(crate) async fn run(st: Arc<HeadState>) -> anyhow::Result<()> {
+    let mut rev = None;
     loop {
+        // Idle sessions get no notice: they read current notes from their
+        // settings, which lazy workers pull again after a new config_rev.
+        match announce(&st, rev).await {
+            Ok(now) => rev = Some(now),
+            Err(e) => tracing::warn!("reading memory revision: {e:#}"),
+        }
         let result = tokio::select! {
             _ = st.shutdown.cancelled() => return Ok(()),
             result = sweep(&st, now_ms()) => result,
@@ -22,6 +29,15 @@ pub(crate) async fn run(st: Arc<HeadState>) -> anyhow::Result<()> {
             _ = tokio::time::sleep(Duration::from_secs(1)) => (),
         }
     }
+}
+
+/// The notes' revision, announcing settings changes when it moved since `seen`.
+async fn announce(st: &HeadState, seen: Option<i64>) -> anyhow::Result<i64> {
+    let rev: i64 = sqlx::query_scalar("SELECT rev FROM memory_rev WHERE id = 1").fetch_one(&st.store.pool).await?;
+    if seen.is_some_and(|seen| seen != rev) {
+        st.registry.config_changed();
+    }
+    Ok(rev)
 }
 
 async fn sweep(st: &HeadState, now: i64) -> anyhow::Result<usize> {
@@ -114,7 +130,7 @@ mod tests {
         let st = &head.state;
         let pool = &st.store.pool;
         let mut tx = pool.begin().await.unwrap();
-        sqlx::query("UPDATE sessions SET worker_id='00000000-0000-0000-0000-000000000001' WHERE id='session'")
+        sqlx::query("UPDATE sessions SET worker_id='00000000-0000-0000-0000-000000000001',status='running' WHERE id='session'")
             .execute(&mut *tx)
             .await
             .unwrap();
