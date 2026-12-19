@@ -617,16 +617,23 @@ async fn live_socket(st: Arc<HeadState>, caller: Caller, mut socket: WebSocket) 
     let mut changes = st.registry.subscribe();
     let mut docs = st.docs.live.subscribe();
     let mut attention = st.attention.subscribe();
+    // What this page last got of each: an unchanged snapshot isn't sent.
+    let mut sent: [Option<String>; 3] = Default::default();
     loop {
         changes.borrow_and_update();
         let Ok(workers) = workers_for(&st, &caller).await else { return };
         let Ok(sessions) = sessions_snapshot(&st, &caller).await else { return };
         let Ok(marks) = crate::marks::book(&st, &caller).await else { return };
-        for ev in [api::LiveEvent::Workers { workers }, api::LiveEvent::Sessions { sessions }, api::LiveEvent::Marks { marks }] {
-            let Ok(text) = serde_json::to_string(&ev) else { return };
-            if socket.send(Message::Text(text.into())).await.is_err() {
+        let events = [api::LiveEvent::Workers { workers }, api::LiveEvent::Sessions { sessions }, api::LiveEvent::Marks { marks }];
+        for (ev, last) in events.iter().zip(&mut sent) {
+            let Ok(text) = serde_json::to_string(ev) else { return };
+            if last.as_deref() == Some(text.as_str()) {
+                continue;
+            }
+            if socket.send(Message::Text(text.clone().into())).await.is_err() {
                 return;
             }
+            *last = Some(text);
         }
         // Documents' changes go out as they happen, between snapshots, and
         // so does word that what needs you may have changed (already
@@ -643,8 +650,8 @@ async fn live_socket(st: Arc<HeadState>, caller: Caller, mut socket: WebSocket) 
                 }
                 r = changes.changed() => {
                     if r.is_err() { return }
-                    // Coalesce bursts (e.g. many heartbeats) into one snapshot.
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    // Coalesce bursts into one snapshot.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     break;
                 }
                 c = docs.recv() => match c {

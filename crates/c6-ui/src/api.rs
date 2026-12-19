@@ -65,9 +65,17 @@ impl LiveFeed {
                                 connection_state(connected, set_connected, true);
                                 backoff = 500;
                                 match ev {
-                                    LiveEvent::Workers { workers } => set_workers.set(workers),
-                                    LiveEvent::Sessions { sessions } => {
-                                        set_sessions.set(sessions.into_iter().filter(Session::is_user_session).collect());
+                                    // Only a change re-renders what lists them.
+                                    LiveEvent::Workers { workers: given } => {
+                                        if workers.with_untracked(|w| *w != given) {
+                                            set_workers.set(given)
+                                        }
+                                    }
+                                    LiveEvent::Sessions { sessions: given } => {
+                                        let given: Vec<Session> = given.into_iter().filter(Session::is_user_session).collect();
+                                        if sessions.with_untracked(|s| *s != given) {
+                                            set_sessions.set(given);
+                                        }
                                         if !sessions_loaded.get_untracked() {
                                             set_sessions_loaded.set(true);
                                         }

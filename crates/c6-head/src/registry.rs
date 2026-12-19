@@ -322,6 +322,7 @@ impl Registry {
         if rtt_us.is_some() {
             c.rtt_us = rtt_us;
         }
+        let was_degraded = c.journal.borrow().degraded;
         let alerts = journal_health.map_or_else(Vec::new, |health| {
             c.journal.send_modify(|pulse| {
                 pulse.generation += 1;
@@ -329,8 +330,13 @@ impl Registry {
             });
             self.journals.lock().unwrap().entry(worker_id).or_default().observe(conn_id, now, health)
         });
+        let changed = c.journal.borrow().degraded != was_degraded || !alerts.is_empty();
         drop(conns);
-        self.bump();
+        // A heartbeat every 10s per worker made every open page reload its
+        // sessions. Only what a page shows counts as a change.
+        if changed {
+            self.bump();
+        }
         alerts
     }
 
@@ -464,6 +470,13 @@ impl Registry {
 
     pub fn bump(&self) {
         self.changed.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// The live connections, in order: changes when a worker comes or goes.
+    pub(crate) fn connected_ids(&self) -> Vec<(WorkerId, u64)> {
+        let mut ids: Vec<_> = self.conns.lock().unwrap().iter().map(|(id, c)| (*id, c.conn_id)).collect();
+        ids.sort();
+        ids
     }
 }
 
