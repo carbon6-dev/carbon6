@@ -22,7 +22,7 @@ pub(super) fn status(text: &str) -> Option<String> {
         .collect::<Vec<_>>();
     if ids.len() >= 3 || !ids.is_empty() && DONE.is_match(text) {
         Some(format!(
-            "{}: {}. Put status in a work item, report or obligation. Rewrite as a durable fact, or set allow_status_like: true if the identifiers matter.",
+            "{}: {}. Put status in a work item or report. Rewrite as a durable fact, or set allow_status_like: true if the identifiers matter.",
             if ids.len() >= 3 { "dense identifiers" } else { "completion with identifier" },
             ids.join(", ")
         ))

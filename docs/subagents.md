@@ -106,8 +106,8 @@ Each delegation/background-task identity receives at most one terminal report.
 The background-task notice carries the last turn's final report, not the opening
 plan. A genuinely empty final response is reported once as `completed with no
 output`. Parent journal notices and child `SubagentReported` receipts survive
-worker recovery; the head claims remote obligations and enqueues their reports
-in one transaction. A terminal background-task event and its notice obligation
+worker recovery; the head claims remote delivery records and enqueues their reports
+in one transaction. A terminal background-task event and its notice delivery record
 are also journaled together, so a restart cannot mistake the gap before notice
 delivery for completion. Continuing a finished child creates a new delegation.
 
@@ -206,7 +206,7 @@ Stable `subagent:local:<child>:<end-seq>` notice IDs deduplicate retries; a chil
 receipt is written only after its parent recorded the notice, or recovery
 finds the waiting call's durable result/background notice. Merely sending a
 oneshot is not a durable receipt. All unreceipted turns are considered, not
-only the last one. Startup scans local children for these obligations without
+only the last one. Startup scans local children for these delivery records without
 the held-notice recovery window, but does not recreate tools/MCP processes for
 children whose parents already durably recorded their reports. A tracking boundary on creation/first load
 avoids replaying already-reported history from older versions; this is not a

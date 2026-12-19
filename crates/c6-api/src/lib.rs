@@ -7,7 +7,6 @@ pub mod docs_archive;
 pub mod labels;
 pub mod machines;
 pub mod marks;
-pub mod obligations;
 pub mod projects;
 pub mod prompts;
 pub mod slides;
@@ -614,15 +613,6 @@ pub struct Session {
     /// Next cache-warming request, in absolute Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_warm_next_ms: Option<i64>,
-    /// Capable-worker commands accepted without an exact work-start marker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_start: Option<PendingCommandStart>,
-    /// Durable task/report delivery awaiting an exact destination receipt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_report: Option<PendingReportDelivery>,
-    /// Exact one-shot observers or results still awaiting consumption.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_observer: Option<PendingObserver>,
     pub effort: Option<String>,
     /// Subagent sessions: the parent session and the Task call that ran it.
     #[serde(default)]
@@ -6508,42 +6498,6 @@ pub struct Attention {
     pub worth: Vec<AttentionItem>,
     /// Other realms with something waiting: a count each, nothing more.
     pub elsewhere: Vec<AttentionElsewhere>,
-}
-
-/// A bounded projection for the existing session strip, not a second work state.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct PendingCommandStart {
-    pub count: i64,
-    pub command_id: String,
-    pub since: UnixMs,
-    pub due: Option<UnixMs>,
-    pub stuck: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct PendingReportDelivery {
-    pub count: i64,
-    pub report_id: String,
-    pub state: String,
-    pub attempts: i64,
-    pub due: Option<UnixMs>,
-    pub stuck: bool,
-    /// Classified, non-provider diagnostic; no raw error text.
-    pub blocker: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct PendingObserver {
-    pub count: i64,
-    pub registration_id: String,
-    pub target: String,
-    pub condition: String,
-    pub state: String,
-    pub outcome: Option<String>,
-    pub expires_at: UnixMs,
 }
 
 /// One thing that needs you (or an offered task in a session's waiting list).

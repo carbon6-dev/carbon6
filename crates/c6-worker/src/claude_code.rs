@@ -4329,16 +4329,6 @@ echo "$code" > "$C6_HELD_CODE""#
             sink.append(session_event::Kind::TurnStarted(TurnStarted { turn: self.mapper.turn, ..Default::default() })).await?;
             *started = true;
         }
-        // A joining notice can sit in the CLI queue across a turn boundary.
-        // Bind it to the confirming turn just like an initial input; the
-        // earlier InputDelivered at write time deliberately has no turn.
-        if (w.recorded || w.input.command == "task-notification") && sink.exact_obligations() {
-            sink.append(session_event::Kind::InputDelivered(c6_proto::InputDelivered {
-                command_id: w.input.command_id.clone(),
-                started_turn: Some(self.mapper.turn),
-            }))
-            .await?;
-        }
         Ok(())
     }
 
@@ -4515,7 +4505,7 @@ echo "$code" > "$C6_HELD_CODE""#
                             alive &= sent.is_ok();
                             // It is with the agent now, not yet confirmed.
                             if sent.is_ok() && !command_id.is_empty() {
-                                sink.append(session_event::Kind::InputDelivered(c6_proto::InputDelivered { command_id, ..Default::default() })).await?;
+                                sink.append(session_event::Kind::InputDelivered(c6_proto::InputDelivered { command_id })).await?;
                             }
                             // Send now: at once.
                             if let Ok(uuid) = &sent
@@ -5861,14 +5851,10 @@ pub(crate) mod tests {
     }
 
     #[derive(Default)]
-    struct VecSink(Mutex<Vec<SessionEvent>>, bool);
+    struct VecSink(Mutex<Vec<SessionEvent>>);
 
     #[async_trait]
     impl EventSink for VecSink {
-        fn exact_obligations(&self) -> bool {
-            self.1
-        }
-
         async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64> {
             let mut v = self.0.lock().unwrap();
             let seq = v.len() as u64 + 1;
@@ -11046,46 +11032,6 @@ while True:
     }
 
     #[tokio::test]
-    async fn exact_cli_start_requires_uuid_confirmation_not_stdin_or_the_ownership_bundle() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = live_claude(dir.path());
-        let vec_sink = Arc::new(VecSink(Default::default(), true));
-        let sink: Arc<dyn EventSink> = vec_sink.clone();
-        let mut p = spawn(&bin, dir.path(), "confirmation", false, None);
-        p.mapper.turn = 11;
-        let uuid = p.send_in_turn(input("initial", "first"), None, true, &CancellationToken::new()).await.unwrap();
-        assert!(vec_sink.0.lock().unwrap().is_empty(), "stdin/recorded admission is not execution");
-        let mut started = false;
-        p.confirm("unrelated-uuid", &mut started, &sink).await.unwrap();
-        assert!(vec_sink.0.lock().unwrap().is_empty());
-        p.confirm(&uuid, &mut started, &sink).await.unwrap();
-        p.confirm(&uuid, &mut started, &sink).await.unwrap();
-        {
-            let events = vec_sink.0.lock().unwrap();
-            assert_eq!(events.len(), 2, "one boundary, no duplicate user or confirmation");
-            assert!(matches!(&events[0].kind,Some(session_event::Kind::TurnStarted(t)) if t.command_ids.is_empty()));
-            assert!(
-                matches!(&events[1].kind,Some(session_event::Kind::InputDelivered(d)) if d.command_id=="initial" && d.started_turn==Some(11))
-            );
-        }
-        let mut report = input("subagent:child:report", "completed");
-        report.command = "task-notification".into();
-        let queued = p.send_in_turn(report, None, false, &CancellationToken::new()).await.unwrap();
-        assert_eq!(vec_sink.0.lock().unwrap().len(), 2, "queued is not consumed");
-        p.mapper.turn = 12;
-        p.confirm(&queued, &mut started, &sink).await.unwrap();
-        p.confirm(&queued, &mut started, &sink).await.unwrap();
-        {
-            let events = vec_sink.0.lock().unwrap();
-            assert_eq!(events.len(), 4);
-            assert!(matches!(&events[2].kind, Some(session_event::Kind::User(u)) if u.command_id == "subagent:child:report"));
-            assert!(matches!(&events[3].kind, Some(session_event::Kind::InputDelivered(d))
-                if d.command_id == "subagent:child:report" && d.started_turn == Some(12)));
-        }
-        p.close().await;
-    }
-
-    #[tokio::test]
     async fn rewind_transfers_only_unconfirmed_unrecorded_inputs_once() {
         let dir = tempfile::tempdir().unwrap();
         let bin = live_claude(dir.path());
@@ -11562,129 +11508,6 @@ done
 
     async fn send_now_turn(p: &mut Process, first: &str, sink: &Arc<dyn EventSink>, vec_sink: &VecSink, next: PendingInput) -> TurnEnd {
         joined_input_turn(p, first, sink, vec_sink, PendingInput { send_now: true, ..next }).await
-    }
-
-    #[tokio::test]
-    async fn joining_report_uuid_echo_acknowledges_the_head_only_after_cli_consumption() {
-        let dir = tempfile::tempdir().unwrap();
-        let head_dir = tempfile::tempdir().unwrap();
-        let head = c6_head::start(c6_head::HeadConfig {
-            data_dir: head_dir.path().to_owned(),
-            bind: vec!["127.0.0.1".parse().unwrap()],
-            ui_port: 0,
-            worker_port: 0,
-            auth: false,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let st = head.state.clone();
-        // Keep the durable fixture, not unrelated background sweepers.
-        head.shutdown().await.unwrap();
-        let worker = c6_core::WorkerId::new();
-        let pool = st.store.pool();
-        for (id, parent) in [("session", None), ("child", Some("session"))] {
-            sqlx::query("INSERT INTO sessions(id,parent_id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm) VALUES(?,?,?,'Fixture','','api','fixture','idle',0,0,'home')")
-                .bind(id).bind(parent).bind(worker.to_string()).execute(pool).await.unwrap();
-        }
-        sqlx::query("INSERT INTO obligation_workers VALUES(?,1,0)").bind(worker.to_string()).execute(pool).await.unwrap();
-        let report = "subagent:child:7:call";
-        let command_id = format!("subagent:{report}");
-        st.store.add_remote_delegation("call", "child", "session", "call").await.unwrap();
-        let command = c6_proto::SessionCommand {
-            command_id: report.into(),
-            session_id: "session".into(),
-            kind: Some(c6_proto::session_command::Kind::DelegationEnded(c6_proto::DelegationEnded {
-                child_session_id: "child".into(),
-                call_id: "call".into(),
-                report: "synthetic completion".into(),
-                reason: 1,
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        st.store
-            .enqueue_subagent_report(
-                &c6_head::store::NewCommand {
-                    id: report,
-                    session_id: "session",
-                    worker_id: worker,
-                    data: prost::Message::encode_to_vec(&command),
-                    text: None,
-                },
-                &["call".into()],
-            )
-            .await
-            .unwrap();
-        let state = async || {
-            sqlx::query_scalar::<_, String>("SELECT state FROM obligation_outbox WHERE command_id=? AND intent='report'")
-                .bind(report)
-                .fetch_one(pool)
-                .await
-                .unwrap()
-        };
-        let bin = send_now_claude(dir.path());
-        let vec_sink = Arc::new(VecSink(Default::default(), true));
-        let sink: Arc<dyn EventSink> = vec_sink.clone();
-        let mut p = spawn(&bin, dir.path(), "session", false, None);
-        let queue = Mutex::new(Vec::new());
-        let more = tokio::sync::Notify::new();
-        let feed = || Joining { inputs: std::mem::take(&mut *queue.lock().unwrap()), now: Vec::new() };
-        let cancel = CancellationToken::new();
-        let turn = p.turn(1, vec![input("c1", "queued")], false, None, "opus", &sink, &feed, &more, &cancel);
-        let send = async {
-            replied(&vec_sink).await;
-            let mut notice = input(&command_id, "synthetic completion");
-            notice.command = "task-notification".into();
-            // The session actor persists admission before handing the notice
-            // to Process; stdin placement alone is not that durable receipt.
-            sink.append(session_event::Kind::NoticeQueued(c6_proto::NoticeQueued { command_id: command_id.clone(), ..Default::default() }))
-                .await
-                .unwrap();
-            queue.lock().unwrap().push(notice);
-            more.notify_one();
-            c6_testkit::eventually("the report to enter the busy CLI queue without confirmation", async || {
-                vec_sink
-                    .0
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|e| {
-                        matches!(&e.kind,
-                    Some(session_event::Kind::InputDelivered(d)) if d.command_id == command_id && d.started_turn.is_none())
-                    })
-                    .then_some(())
-            })
-            .await;
-            let pending = vec_sink.0.lock().unwrap().clone();
-            st.store.ingest(worker, "session", &pending).await.unwrap();
-            assert_eq!(state().await, "delivered", "busy CLI admission is not consumption");
-            queue.lock().unwrap().push(input("release", "Release the fixture"));
-            more.notify_one();
-        };
-        let (end, ()) = c6_testkit::within("the queued report's actual CLI UUID echo", async { tokio::join!(turn, send) }).await;
-        assert_eq!(end.unwrap().reason, Some(TurnEndReason::Completed));
-        let events = vec_sink.0.lock().unwrap().clone();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(&e.kind,
-            Some(session_event::Kind::InputDelivered(d)) if d.command_id == command_id && d.started_turn == Some(1)))
-                .count(),
-            1
-        );
-        st.store.ingest(worker, "session", &events).await.unwrap();
-        assert_eq!(state().await, "acknowledged");
-        st.store.ingest(worker, "session", &events).await.unwrap();
-        assert_eq!(state().await, "acknowledged", "journal replay does not reopen the report");
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM obligation_events WHERE stage='report_stalled'")
-                .fetch_one(pool)
-                .await
-                .unwrap(),
-            0
-        );
-        p.close().await;
     }
 
     #[tokio::test]

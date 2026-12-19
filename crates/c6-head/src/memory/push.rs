@@ -109,7 +109,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn scoped_changes_retry_rejection_without_waking_or_registering_obligations() {
+    async fn scoped_changes_retry_rejection_without_waking() {
         let (_dir, head, mock, _) = crate::work::tests::routing_fixture().await;
         let st = &head.state;
         let pool = &st.store.pool;
@@ -142,13 +142,6 @@ mod tests {
         assert_eq!(sqlx::query_scalar::<_, Vec<u8>>(sql).fetch_all(pool).await.unwrap().len(), 1);
         sqlx::query("UPDATE commands SET state='done' WHERE id GLOB 'memory:*' AND state='pending'").execute(pool).await.unwrap();
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_push").fetch_one(pool).await.unwrap(), 0);
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM obligations WHERE idempotency_key GLOB 'memory:*'")
-                .fetch_one(pool)
-                .await
-                .unwrap(),
-            0
-        );
         assert!(mock.requests().is_empty());
     }
 }

@@ -3888,9 +3888,6 @@ pub async fn on_rejected(st: &HeadState, worker_id: WorkerId, r: CommandRejected
         }
         return Ok(());
     }
-    if crate::obligations::outbox::rejected(st, worker_id, &r, c6_core::now_ms()).await? {
-        return Ok(());
-    }
     // The worker lost (or trimmed) this session: send it the log, then the
     // input again. At most once a minute per session, so a worker that
     // cannot restore does not loop.

@@ -32,8 +32,6 @@ const LINK_CAPABILITIES: &[&str] = &[
     c6_proto::DATA_PLANE_CAPABILITY,
     c6_proto::LAZY_SPECS_CAPABILITY,
     c6_proto::LIVENESS_DELTA_CAPABILITY,
-    c6_proto::OBLIGATIONS_EXACT_CAPABILITY,
-    c6_proto::OBLIGATIONS_WAITS_CAPABILITY,
 ];
 
 fn has(capabilities: &[String], capability: &str) -> bool {
@@ -281,17 +279,6 @@ impl WorkerHub for HubSvc {
             // accept any creates. They cannot be in the earlier Hello.
             let private_before_attach = st.store.incognito.rows();
             let guard = st.registry.attach(worker_id, now_ms(), tx.clone(), hello.capabilities.clone(), &role).await;
-            if let Err(error) = crate::obligations::exact::worker_capability(
-                st.store.pool(),
-                worker_id,
-                has(&hello.capabilities, c6_proto::OBLIGATIONS_EXACT_CAPABILITY),
-                now_ms(),
-            )
-            .await
-            {
-                warn!(%error, "could not record exact obligation capability");
-                return;
-            }
             crate::incognito::reconcile_worker_from(&st, worker_id, &hello.incognito_sessions, private_before_attach).await;
             if control {
                 let offer = crate::registry::ControlOffer {
@@ -709,9 +696,6 @@ async fn ordered_work(
             Some(worker_msg::Msg::ClaudeAuth(report)) => sessions::on_claude_auth(&st, worker_id, report).await,
             Some(worker_msg::Msg::Rejected(r)) => {
                 if crate::journal_watchdog::recoverable(&r.reason) && !st.store.is_incognito(&r.session_id) {
-                    if crate::obligations::outbox::rejected(&st, worker_id, &r, c6_core::now_ms()).await.map_err(attach_error)? {
-                        continue;
-                    }
                     let pulse = *journal.borrow();
                     let seq = retry_sqlite_busy(|| st.store.pending_rejected_seq(worker_id, &r)).await.map_err(attach_error)?;
                     if let Some(seq) = seq.filter(|seq| *seq <= delivered) {
@@ -940,20 +924,6 @@ async fn deliver_pending_while(
                 if tx.send(Ok(head(head_msg::Msg::Command(refresh)))).await.is_err() {
                     return Ok(false);
                 }
-            }
-            if !crate::obligations::outbox::dispatch(
-                st,
-                worker_id,
-                &cmd.command_id,
-                row.ownership_epoch,
-                has(capabilities, c6_proto::OBLIGATIONS_EXACT_CAPABILITY),
-                c6_core::now_ms(),
-            )
-            .await
-            .map_err(command_read_error)?
-            {
-                *delivered = row.seq;
-                continue;
             }
             if tx.send(Ok(head(head_msg::Msg::Command(cmd)))).await.is_err() {
                 return Ok(false);

@@ -1347,18 +1347,7 @@ async fn act(
             if !note.is_empty() {
                 text.push_str(&format!("\nNote: {note}"));
             }
-            // Pin delivery before dispatch: a fast local worker can receipt
-            // the answer before record() closes the card. Card edits do not
-            // mint new delivery identities; only an explicit reopen does.
-            let episode: i64 = sqlx::query_scalar("SELECT coalesce((SELECT episode FROM obligations WHERE kind='decision' AND realm=? AND idempotency_key=CAST(? AS TEXT)),0)")
-                .bind(&d.realm).bind(d.id).fetch_one(&st.store.pool).await?;
-            let command = format!("decision-answer:{}:{episode}", d.id);
-            let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-            let already_queued = crate::obligations::cards::prepare_answer(&mut tx, d.id, d.updated_at, session, &command, &text).await?;
-            tx.commit().await?;
-            if already_queued {
-                return Ok(());
-            }
+            let command = format!("decision-answer:{}:{}", d.id, d.updated_at);
             if let Err(e) =
                 crate::sessions::send_input_as(st, session, &api::SendMessage { text, ..Default::default() }, command, "", None, false)
                     .await

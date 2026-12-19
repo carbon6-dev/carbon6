@@ -220,7 +220,7 @@ pub fn event(ev: &SessionEvent) -> Option<api::Event> {
         Kind::InputDelivered(_) => return None,
         // The worker emits a separate human-readable Notice. This event is
         // the replayable runtime snapshot, not another transcript entry.
-        Kind::SpecRefreshed(_) | Kind::WorkStartGate(_) | Kind::SubscriptionWait(_) => return None,
+        Kind::SpecRefreshed(_) => return None,
         Kind::NoticeQueued(n) => api::EventKind::NoticeQueued {
             command_id: n.command_id.clone(),
             text: n.text.clone(),
@@ -282,9 +282,6 @@ pub fn session(r: &SessionRow, head: Option<WorkerId>) -> api::Session {
         liveness_loss: None,
         waiting_on: String::new(),
         keep_warm_next_ms: None,
-        pending_start: None,
-        pending_report: None,
-        pending_observer: None,
         effort: r.effort.clone(),
         parent_id: r.parent_id.clone(),
         parent_call_id: r.parent_call_id.clone(),

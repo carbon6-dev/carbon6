@@ -781,7 +781,7 @@ async fn waiting_on_live_background_work_is_not_tree_silence_or_loss() {
     assert!(!is_error && output.contains(&child), "{output}");
     assert_eq!(end_after(&env, &child, child_floor).await, TurnEndReason::Completed);
     assert_eq!(end_after(&env, &parent, 0).await, TurnEndReason::Completed);
-    eventually("the completed child's report obligations to be delivered", async || {
+    eventually("the completed child's pending reports to be delivered", async || {
         (head(&env).store.waiting_delegations(&child).await.unwrap().is_empty()
             && head(&env).store.session(&child).await.unwrap().unwrap().status == "idle")
             .then_some(())
@@ -1144,7 +1144,7 @@ async fn local_send_message_loss_releases_the_waiter_before_the_child_journals_t
     peer.actor(1, &child, 0, SessionActorState::Stopped, cause).await;
     sweep(&env, c6_core::now_ms()).await;
     let rows = incidents(&env, &child).await;
-    assert_eq!(rows.len(), 1, "the unconsumed obligation makes the idle child eligible for loss: {rows:?}");
+    assert_eq!(rows.len(), 1, "the unconsumed delivery record makes the idle child eligible for loss: {rows:?}");
     assert!(rows[0].1.contains(cause), "{rows:?}");
     assert_eq!(env.events(&child).await, before, "the head did not fabricate the missing child input");
 

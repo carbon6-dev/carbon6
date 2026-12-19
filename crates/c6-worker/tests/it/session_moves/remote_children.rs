@@ -148,7 +148,7 @@ async fn running_child_needs_explicit_stop_then_confirmed_idle_before_retry() {
         assert!(error.is_some_and(|e| e.contains(&child) && e.contains("unconfirmed")));
         env.assert_source_unchanged(&root, &before, 0).await;
         // The moving parent refused the child's report. Replay the real
-        // retained obligation after rollback, then consume its quiet notice.
+        // retained delivery record after rollback, then consume its quiet notice.
         c6_head::remote::recover(&env.head().state).await.unwrap();
         acknowledge_report(&env, &root, &child).await;
         env.moved(&root, request, &env.target).await;

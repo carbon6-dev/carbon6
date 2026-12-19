@@ -152,10 +152,6 @@ async fn tick(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
     let (next, fire) = next_tick(now, step, last_message(&mut tx, id, now, step).await?);
     if fire {
         let cmd_id = command_id(id, now);
-        // Capture before registering this occurrence so the tick cannot count
-        // itself. The persisted snapshot is the status authority; a model may
-        // add narrative, but cannot settle anything by claiming progress.
-        let (snapshot, snapshot_scope) = crate::obligations::reads::snapshot(st, &mut tx, &s.realm, id, now).await?;
         // Use the durable report transport, but not a child completion or
         // ordinary user message (either can settle existing waits).
         let cmd = SessionCommand {
@@ -169,15 +165,13 @@ async fn tick(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
                     title: "Periodic status update".into(),
                     ..Default::default()
                 }),
-                report: format!("{snapshot}\n\nOptional narrative guidance (not status evidence):\n{text}"),
+                report: text,
                 wake: true,
                 ..Default::default()
             })),
         };
         let command = NewCommand { id: &cmd_id, session_id: id, worker_id: worker, data: cmd.encode_to_vec(), text: None };
         crate::store::insert_command(&mut tx, &command, false).await?;
-        crate::obligations::ticks::register(&mut tx, id, &cmd_id, now).await?;
-        crate::obligations::ticks::publish(&mut tx, id, &cmd_id, &snapshot, &snapshot_scope, now).await?;
     }
     sqlx::query("UPDATE session_updates SET next_due_at = ?, last_update_at = ? WHERE session_id = ?")
         .bind(next)
@@ -199,57 +193,6 @@ mod tests {
     use c6_proto::{AssistantMessage, ContentBlock, SessionEvent, content_block, session_event};
     use prost::Message;
     use sqlx::{Connection, SqliteConnection};
-
-    #[tokio::test]
-    async fn only_a_fired_tick_admits_one_occurrence_and_pending_tick_does_not_stack() {
-        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
-        let st = &head.state;
-        st.shutdown.cancel();
-        let worker = c6_core::WorkerId::new();
-        sqlx::query("UPDATE sessions SET worker_id=? WHERE id='session'").bind(worker.to_string()).execute(st.store.pool()).await.unwrap();
-        let schedule = super::set(st, "session", 5).await.unwrap();
-        let count = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM obligations WHERE kind='status_tick'");
-        assert_eq!(count().fetch_one(st.store.pool()).await.unwrap(), 0, "a schedule is not an occurrence");
-        let now = schedule.next_due_at;
-        super::tick(st, "session", now).await.unwrap();
-        super::tick(st, "session", now).await.unwrap();
-        super::tick(st, "session", now + 300000).await.unwrap();
-        assert_eq!(count().fetch_one(st.store.pool()).await.unwrap(), 1);
-        let command = super::command_id("session", now);
-        let evidence: (String, bool, bool) = sqlx::query_as(
-            "SELECT state,started_at IS NULL,finished_at IS NULL FROM obligations WHERE kind='status_tick' AND idempotency_key=?",
-        )
-        .bind(&command)
-        .fetch_one(st.store.pool())
-        .await
-        .unwrap();
-        assert_eq!(evidence, ("acknowledged".into(), true, false));
-        let snapshot: String =
-            sqlx::query_scalar("SELECT json_extract(subject_refs,'$.snapshot') FROM obligations WHERE idempotency_key=?")
-                .bind(&command)
-                .fetch_one(st.store.pool())
-                .await
-                .unwrap();
-        assert!(snapshot.contains("head evidence"));
-        assert!(!snapshot.contains(&command), "the occurrence cannot include itself");
-        // After transport acceptance a recent public reply suppresses the next
-        // due occurrence. No speculative future promise is left behind.
-        sqlx::query("UPDATE commands SET state='done' WHERE id=?").bind(command).execute(st.store.pool()).await.unwrap();
-        let event = SessionEvent {
-            seq: 1,
-            ts_ms: now + 299999,
-            kind: Some(session_event::Kind::Assistant(AssistantMessage {
-                blocks: vec![ContentBlock { block: Some(content_block::Block::Text("A current update".into())), ..Default::default() }],
-                ..Default::default()
-            })),
-        };
-        st.store.ingest(worker, "session", &[event]).await.unwrap();
-        super::tick(st, "session", now + 300000).await.unwrap();
-        assert_eq!(count().fetch_one(st.store.pool()).await.unwrap(), 1);
-        let after = super::get(st, "session").await.unwrap().unwrap();
-        assert_eq!(after.next_due_at, now + 600000);
-        assert_eq!(after.last_update_at, Some(now));
-    }
 
     #[tokio::test]
     async fn recent_reply_text_or_narration_skips_a_tick_but_private_thinking_does_not() {

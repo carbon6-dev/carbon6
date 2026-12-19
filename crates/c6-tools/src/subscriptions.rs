@@ -71,33 +71,7 @@ struct Wait {
     progress_generation: u64,
     started: Instant,
     deadline: Instant,
-    expires_at_ms: i64,
     cancelled: tokio_util::sync::CancellationToken,
-}
-
-/// Worker-local evidence carried through the existing task relay. An empty
-/// outcome attaches an observer; a nonempty outcome settles only this wait.
-#[derive(Clone, Debug)]
-pub struct SubscriptionEvidence {
-    pub registration_id: String,
-    pub command_id: String,
-    pub target: String,
-    pub condition: String,
-    pub expires_at_ms: i64,
-    pub outcome: String,
-}
-
-impl Wait {
-    fn evidence(&self, outcome: &str) -> SubscriptionEvidence {
-        SubscriptionEvidence {
-            registration_id: self.id.clone(),
-            command_id: self.command_id.clone(),
-            target: self.target.clone(),
-            condition: self.until.clone(),
-            expires_at_ms: self.expires_at_ms,
-            outcome: outcome.into(),
-        }
-    }
 }
 
 pub(crate) struct ActiveWait {
@@ -127,7 +101,6 @@ enum Outcome {
     TaskEnded,
     TimedOut,
     Message,
-    Superseded,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -196,20 +169,13 @@ impl Subscriptions {
         let wait = state.wait.take()?;
         let task = state.tasks.get(&wait.target)?;
         let mut event = task.event.clone();
-        event.subscription = Some(wait.evidence(match outcome {
-            Outcome::Reached => "matched",
-            Outcome::TaskEnded => "task_ended",
-            Outcome::TimedOut => "expired",
-            Outcome::Message => "interrupted",
-            Outcome::Superseded => "superseded",
-        }));
         if event.kind == crate::TaskKind::Agent && terminal(event.state) && matches!(outcome, Outcome::Reached | Outcome::TaskEnded) {
             event.settled_agent = Some((wait.target.clone(), event.state));
         }
         event.id = wait.command_id.clone();
         event.description = format!("Wait for {} ({})", wait.target, wait.until);
         event.state = TaskState::Subscription;
-        event.notify = !matches!(outcome, Outcome::Superseded);
+        event.notify = true;
         event.output = match outcome {
             Outcome::TimedOut => format!(
                 "Timed out waiting for {}: {}. The observer has not reported that condition; the task was not stopped.",
@@ -219,9 +185,6 @@ impl Subscriptions {
             Outcome::TaskEnded => format!("{} ended without reaching {}.\n{}", wait.target, wait.until, task.event.output),
             Outcome::Message => {
                 format!("A message woke the wait for {} ({}). The task continues; this did not stop it.", wait.target, wait.until)
-            }
-            Outcome::Superseded => {
-                format!("The wait for {} ({}) was replaced by a new registration. Its task was not stopped.", wait.target, wait.until)
             }
         };
         Some(event)
@@ -516,9 +479,6 @@ impl Subscriptions {
             Some(_) => Registration::Replaced,
             None => Registration::New,
         };
-        if registration == Registration::Replaced {
-            self.complete(&mut state, Outcome::Superseded);
-        }
         state.next += 1;
         let command_id = call_id.map(|id| format!("subscription:{id}")).unwrap_or_else(|| format!("wait-{}", state.next));
         let id = registration_id();
@@ -534,17 +494,8 @@ impl Subscriptions {
             progress_generation,
             started,
             deadline,
-            expires_at_ms: chrono::Utc::now().timestamp_millis() + timeout.min(Duration::from_secs(86400)).as_millis() as i64,
             cancelled: cancelled.clone(),
         });
-        let mut attached = state.tasks[target].event.clone();
-        let wait = state.wait.as_ref().expect("new registration");
-        attached.id = wait.command_id.clone();
-        attached.state = TaskState::Subscription;
-        attached.notify = false;
-        attached.output.clear();
-        attached.subscription = Some(wait.evidence(""));
-        self.publish(attached);
         self.resolve(&mut state, target);
         if state.wait.is_none() {
             return Ok(registration);
@@ -681,7 +632,6 @@ mod tests {
 
     fn event(id: &str, task_state: TaskState) -> TaskEvent {
         TaskEvent {
-            subscription: None,
             settled_agent: None,
             id: id.into(),
             kind: TaskKind::Shell,
@@ -705,41 +655,7 @@ mod tests {
     }
 
     fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<TaskEvent>) -> Vec<TaskEvent> {
-        // Existing tests below assert wakes/observations, not quiet ledger
-        // callbacks. The raw relay contract is checked separately below.
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .filter(|e| e.subscription.as_ref().is_none_or(|s| !s.outcome.is_empty() && s.outcome != "superseded"))
-            .collect()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn typed_registration_precedes_result_and_replacement_retains_both_identities() {
-        let (observer, mut rx) = observer();
-        observer.send(event("bg1", TaskState::Started));
-        drain(&mut rx);
-        observer.subscribe_as("bg1", "progress", Duration::from_secs(20), Some("first")).unwrap();
-        let attached = rx.try_recv().unwrap();
-        assert!(!attached.notify);
-        let first = attached.subscription.unwrap();
-        assert_eq!((&first.command_id[..], &first.target[..], &first.condition[..]), ("subscription:first", "bg1", "progress"));
-        assert!(first.outcome.is_empty());
-        assert!(first.expires_at_ms > 0);
-        observer.subscribe_as("bg1", "progress", Duration::from_secs(1), Some("duplicate")).unwrap();
-        assert!(rx.try_recv().is_err(), "a duplicate cannot invent a registration or replace its expiry");
-        observer.subscribe_as("bg1", "finished", Duration::from_secs(30), Some("second")).unwrap();
-        let replaced = rx.try_recv().unwrap();
-        assert!(!replaced.notify, "replacement supplies no independent wake");
-        let replaced = replaced.subscription.unwrap();
-        assert_eq!(replaced.registration_id, first.registration_id);
-        assert_eq!(replaced.expires_at_ms, first.expires_at_ms);
-        assert_eq!(replaced.outcome, "superseded");
-        let second = rx.try_recv().unwrap().subscription.unwrap();
-        assert_ne!(second.registration_id, first.registration_id);
-        let interrupted = observer.wake_for_message().unwrap().subscription.unwrap();
-        assert_eq!(interrupted.registration_id, second.registration_id);
-        assert_eq!(interrupted.outcome, "interrupted");
-        assert!(observer.contains("bg1"));
-        assert!(rx.try_recv().is_err());
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
     #[tokio::test(start_paused = true)]

@@ -28,10 +28,6 @@ pub const DATA_PLANE_CAPABILITY: &str = "data_plane_v1";
 pub const LAZY_SPECS_CAPABILITY: &str = "lazy_specs_v1";
 /// Pings carry liveness changes rather than every session (docs/control-plane.md §6).
 pub const LIVENESS_DELTA_CAPABILITY: &str = "liveness_delta_v1";
-/// Command-correlated work boundaries and exact report receipts.
-pub const OBLIGATIONS_EXACT_CAPABILITY: &str = "obligations_exact_v1";
-/// Typed, durable one-shot observer registrations and result identities.
-pub const OBLIGATIONS_WAITS_CAPABILITY: &str = "obligations_waits_v1";
 
 /// Head calls answered on the control plane: small, and needed while
 /// session traffic is backed up (docs/control-plane.md §3.1).

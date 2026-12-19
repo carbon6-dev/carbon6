@@ -81,11 +81,6 @@ impl Notifier {
     pub(crate) fn sent_count(&self) -> usize {
         self.sent.lock().unwrap().len()
     }
-
-    #[cfg(test)]
-    pub(crate) fn sent_title_count(&self, event: &str, title: &str) -> usize {
-        self.sent.lock().unwrap().iter().filter(|(e, t)| *e == event && t == title).count()
-    }
 }
 
 /// Sends queued notes until shutdown, one at a time (in order).

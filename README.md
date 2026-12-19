@@ -12,7 +12,7 @@ See [docs/requirements.md](docs/requirements.md) and [docs/architecture.md](docs
 Proposed designs: [hierarchical heads](docs/hierarchy.md) for scoped sharing
 and policy improvement between personal and team heads.
 
-See [obligations](docs/obligations.md) for durable hand-offs, [memory](docs/memory.md)
+See [memory](docs/memory.md)
 for rule notes and pending proposals, and [decisions](docs/decisions.md) for reviewed agent choices.
 
 ## What it does

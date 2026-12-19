@@ -1476,7 +1476,7 @@ impl Journal {
             .is_some())
     }
 
-    /// Local children own receipts here; template children's obligations
+    /// Local children own receipts here; template children's delivery records
     /// belong to the head instead (they have no local Delegation).
     pub async fn local_subagent_ids(&self) -> anyhow::Result<Vec<String>> {
         let rows = sqlx::query(
@@ -1538,7 +1538,7 @@ impl Journal {
         Ok(())
     }
 
-    /// A terminal task and its report obligation must survive together.
+    /// A terminal task and its report record must survive together.
     pub(crate) async fn append_task_notice_owned(&self, session_id: &str, events: &[SessionEvent], epoch: u64) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(events, [task, notice]

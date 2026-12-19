@@ -249,6 +249,10 @@ async fn classified_background_outcome(remote: bool, case: &str) {
     .await;
     assert_eq!(task.exit_code != 0, case == "failure", "{task:?}\n{text}");
     if case == "report" {
+        let parent_events = alpha.journal.events_after(&id, 0, u32::MAX).await.unwrap();
+        assert!(!parent_events.iter().any(|event| matches!(
+            &event.kind, Some(Kind::NoticeQueued(n)) if n.command_id.starts_with("obligation:")
+        )));
         let journal = if remote { &beta.journal } else { &alpha.journal };
         let events = journal.events_after(&child.id, 0, u32::MAX).await.unwrap();
         for prompt in ["Plan widget work.", "Finish the widget work."] {
@@ -576,7 +580,7 @@ async fn failed_background_resume(remote: bool) {
     let gate = env.mock.push_gated(Reply::Text("Recovered final report.".into()));
     env.message(&id, "resume failure probe", false).await;
     // SendMessage returns immediately; its background sender then links the
-    // report obligation to the existing child without starting another run.
+    // report record to the existing child without starting another run.
     let parent_events = eventually("the steering parent idle", async || {
         let events = env.events(&id).await;
         let sent = result_of(&events, "send_message").is_some();
@@ -594,13 +598,13 @@ async fn failed_background_resume(remote: bool) {
     assert_eq!(
         parent_events.iter().filter(|e| matches!(e.kind, EventKind::SubagentSpawned { .. })).count(),
         2,
-        "steering links its background report obligation to the existing child"
+        "steering links its background report record to the existing child"
     );
     if remote {
         assert_eq!(
             env.head.state.store.waiting_delegations(&child_id).await.unwrap().len(),
             1,
-            "a steer owns a durable report obligation even after its background task failed"
+            "a steer owns a durable report record even after its background task failed"
         );
     }
     let parent_end = last_seq(&parent_events);

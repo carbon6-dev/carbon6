@@ -77,8 +77,6 @@ pub enum TaskState {
 #[derive(Clone, Debug)]
 pub struct TaskEvent {
     pub id: String,
-    /// Exact one-shot observer registration/result; never inferred from prose.
-    pub subscription: Option<crate::subscriptions::SubscriptionEvidence>,
     /// For a wait result carrying a subagent's terminal report: the task
     /// whose ordinary report this replaces, and its terminal state.
     pub settled_agent: Option<(String, TaskState)>,
@@ -500,7 +498,6 @@ fn proc_event(secrets: &crate::Secrets, id: &str, p: &BackgroundProc, state: Tas
     let output = if state == TaskState::Started { String::new() } else { p.tail(secrets) };
     TaskEvent {
         id: id.to_owned(),
-        subscription: None,
         settled_agent: None,
         kind: p.kind,
         description: secrets.redact(&p.command),
@@ -684,7 +681,6 @@ impl Background {
         task.foreground = false;
         {
             self.sink.send(TaskEvent {
-                subscription: None,
                 settled_agent: None,
                 id,
                 kind: TaskKind::ClaudeCode,
@@ -770,7 +766,6 @@ impl Background {
         }
         {
             let event = |state| TaskEvent {
-                subscription: None,
                 settled_agent: None,
                 id: id.clone(),
                 kind: TaskKind::ClaudeCode,
@@ -822,7 +817,6 @@ impl Background {
             task.elapsed = Some(elapsed);
             {
                 sink.send(TaskEvent {
-                    subscription: None,
                     settled_agent: None,
                     id: id.clone(),
                     kind: TaskKind::ClaudeCode,
@@ -1276,7 +1270,6 @@ impl Background {
         // A report goes to the agent whole (up to the inline limit), not
         // just its end.
         self.sink.send(TaskEvent {
-            subscription: None,
             settled_agent: None,
             id: id.to_owned(),
             kind: p.kind,

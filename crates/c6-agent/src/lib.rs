@@ -88,12 +88,6 @@ working: its report will arrive as a notice when it finishes.";
 /// return; ephemeral events are best-effort live updates.
 #[async_trait]
 pub trait EventSink: Send + Sync {
-    /// Both journal peers negotiated exact obligation evidence. Legacy sinks
-    /// must retain their event stream, not receive empty confirmation markers.
-    fn exact_obligations(&self) -> bool {
-        false
-    }
-
     /// Appends a durable event and returns its seq.
     async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64>;
 
@@ -161,7 +155,6 @@ impl PendingInput {
             prompt: self.prompt.clone(),
             blocked: self.blocked.clone(),
             delegated_by: self.delegated_by.clone(),
-            started_turn: None,
             wake: self.wake,
             from_session_id: self.from_session_id.clone(),
             from_title: self.from_title.clone(),

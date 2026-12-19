@@ -286,13 +286,9 @@ fn filter_tools(tools: Vec<Arc<dyn Tool>>, parent: Option<(&[Arc<dyn Tool>], boo
                 // Nor into messages to other sessions, sent in its top-level
                 // session's name (docs/background.md §6).
                 && !c6_tools::messages::is_message_tool(&name)
-                // Local subagents have no own head-side update schedule or
-                // persistent artifact hand-off identity. Apply this to cloned
+                // Local subagents have no head-side update schedule. Apply this to cloned
                 // parent inventories as well as freshly assembled tools.
                 && !name.eq_ignore_ascii_case("updates")
-                && !name.eq_ignore_ascii_case("handoff")
-                && !name.eq_ignore_ascii_case("obligations_list")
-                && !name.eq_ignore_ascii_case("ObligationsList")
                 && agent.is_none_or(|a| a.allows(&name))
                 && parent.is_none_or(|(tools, search)| {
                     tools.iter().any(|t| c6_tools::tool_allowed(&[t.spec().name], &name))
@@ -970,7 +966,6 @@ impl Runner {
                 child_session_id: child_id.to_owned(),
                 call_id: call_id.clone(),
                 status: "waiting".into(),
-                ..Default::default()
             }))
             .await
             .map_err(|e| format!("could not record the local subagent wait: {e:#}"))?;
@@ -2088,20 +2083,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_child_filters_head_owned_handoffs_in_cloned_and_rebuilt_profiles() {
+    async fn local_child_filters_head_owned_updates_in_cloned_and_rebuilt_profiles() {
         let dir = tempfile::tempdir().unwrap();
         for profile in [ToolProfile::Generic, ToolProfile::Claude] {
             let parent = CreateSession::default();
             let built = crate::session::build_tools(&parent, dir.path(), profile, &[], &[]).await;
-            assert!(built.tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("handoff")));
-            assert!(built.tools.iter().any(|t| c6_tools::tool_allowed(&["obligations_list".into()], &t.spec().name)));
+            assert!(built.tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("updates")));
             let cloned = filter_tools(built.tools.clone(), None, None);
-            assert!(!cloned.iter().any(|t| t.spec().name.eq_ignore_ascii_case("handoff")));
-            assert!(!cloned.iter().any(|t| c6_tools::tool_allowed(&["obligations_list".into()], &t.spec().name)));
+            assert!(!cloned.iter().any(|t| t.spec().name.eq_ignore_ascii_case("updates")));
             let child = CreateSession { delegation: Some(Delegation::default()), ..parent };
             let rebuilt = crate::session::build_tools(&child, dir.path(), profile, &[], &[]).await;
-            assert!(!rebuilt.tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("handoff")));
-            assert!(!rebuilt.tools.iter().any(|t| c6_tools::tool_allowed(&["obligations_list".into()], &t.spec().name)));
+            assert!(!rebuilt.tools.iter().any(|t| t.spec().name.eq_ignore_ascii_case("updates")));
         }
     }
 

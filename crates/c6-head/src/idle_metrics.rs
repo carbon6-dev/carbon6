@@ -18,9 +18,7 @@ const BLOCKERS_SQL: &str = "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT s
          SELECT EXISTS(SELECT 1 FROM sessions s JOIN tree t ON t.id = s.id WHERE s.archived = 0 AND \
            (s.notices_proceeding OR (s.id != ?1 AND s.status IN ('running', 'waiting', 'starting')))) \
          OR EXISTS(SELECT 1 FROM running_tasks WHERE counted = 1 AND session_id IN tree) \
-         OR EXISTS(SELECT 1 FROM obligations o JOIN sessions p ON p.id=o.owner_session_id AND p.ownership_epoch=o.owner_epoch \
-           WHERE p.id IN tree AND o.kind='subscription' AND o.state IN ('created','started')) \
-         OR EXISTS(SELECT 1 FROM obligation_waits WHERE parent_id IN tree) \
+         OR EXISTS(SELECT 1 FROM remote_delegations WHERE state = 'waiting' AND parent_id IN tree) \
          OR EXISTS(SELECT 1 FROM commands WHERE session_id IN tree AND state IN ('pending', 'held') AND text IS NOT NULL), \
          EXISTS(SELECT 1 FROM decisions d WHERE d.realm = (SELECT realm FROM sessions WHERE id = ?1) \
            AND d.state IN ('open', 'snoozed') AND d.ref NOT LIKE 'watch:%' AND d.kind != 'task' \
@@ -51,34 +49,6 @@ fn subscribed(events: &[SessionEvent]) -> bool {
         Some(Kind::User(u)) => u.command_id == id,
         _ => false,
     })
-}
-
-/// Typed registrations own the wait once journaled, even across rewind. The
-/// legacy reader remains a compatibility adapter for old-worker admissions,
-/// including a later admission following a capability downgrade.
-pub(crate) async fn subscription_wait(db: &mut SqliteConnection, id: &str, events: &[SessionEvent]) -> anyhow::Result<bool> {
-    let typed: Option<(i64, String, String)> = sqlx::query_as(
-        "SELECT json_extract(o.subject_refs,'$.registration_seq'),json_extract(o.subject_refs,'$.command'),o.state \
-         FROM obligations o JOIN sessions s ON s.id=o.owner_session_id AND s.realm=o.realm AND s.ownership_epoch=o.owner_epoch \
-         WHERE o.kind='subscription' AND s.id=? ORDER BY json_extract(o.subject_refs,'$.registration_seq') DESC LIMIT 1",
-    )
-    .bind(id)
-    .fetch_optional(db)
-    .await?;
-    if let Some((seq, command, state)) = typed {
-        let legacy_after = events.iter().any(|event| {
-            event.seq as i64 > seq
-                && matches!(&event.kind,
-            Some(Kind::ToolResult(r)) if matches!(r.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for")
-                && !r.is_error && r.output.contains(c6_tools::subscriptions::WAIT_ACCEPTED)
-                && !r.output.contains(c6_tools::subscriptions::WAIT_ALREADY)
-                && format!("subscription:{}", r.call_id) != command)
-        });
-        if !legacy_after {
-            return Ok(matches!(state.as_str(), "created" | "started"));
-        }
-    }
-    Ok(subscribed(events))
 }
 
 async fn interval(db: &mut SqliteConnection, id: &str, reason: Option<&str>, now: i64) -> anyhow::Result<()> {
@@ -116,7 +86,7 @@ async fn reason(db: &mut SqliteConnection, s: &SessionRow, events: &[SessionEven
         return Ok(None);
     }
     let (work, decision) = blockers(db, &s.id).await?;
-    Ok(Some(if work || subscription_wait(db, &s.id, events).await? {
+    Ok(Some(if work || subscribed(events) {
         "waiting_work"
     } else if decision {
         "waiting_person"
@@ -242,11 +212,6 @@ mod tests {
         assert_eq!(blockers(&mut conn, "session").await.unwrap(), (true, false));
         sqlx::query("UPDATE remote_delegations SET state='reported' WHERE command_id='legacy-wait'").execute(&mut *conn).await.unwrap();
         assert_eq!(blockers(&mut conn, "session").await.unwrap(), (false, false), "legacy queue completion is not a consumption claim");
-        let unresolved: i64 = sqlx::query_scalar("SELECT count(*) FROM obligations WHERE kind='subagent' AND state!='acknowledged'")
-            .fetch_one(&mut *conn)
-            .await
-            .unwrap();
-        assert_eq!(unresolved, 1, "a generic open obligation must not replace this compatibility predicate");
         sqlx::query("INSERT INTO running_tasks(session_id,task_id,counted) VALUES('session','actual-task',1)")
             .execute(&mut *conn)
             .await

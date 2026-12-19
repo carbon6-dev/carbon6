@@ -16,7 +16,7 @@ const choose = (name, values, fallback = values) => {
 };
 const engines = choose('ENGINE', ['chromium', 'webkit', 'both'], ['both']).flatMap(e => e === 'both' ? ['chromium', 'webkit'] : [e]);
 const themes = choose('THEME', ['light', 'dark']);
-const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'browser', 'skills', 'command-start', 'report-delivery', 'observer', 'obligations']);
+const cases = choose('RESOURCE_CASE', ['chat', 'stale', 'work', 'projects', 'browser', 'skills']);
 const viewport = process.env.RESOURCE_VIEWPORT || 'desktop';
 assert(['desktop', 'phone'].includes(viewport), 'Invalid RESOURCE_VIEWPORT');
 const layout = view => ({ tiles: [{ key: 2, columns: [{ key: 3, view }], cursor: 0,
@@ -155,99 +155,6 @@ async function closed(f, state, kind) {
   assert.equal(state.closed, 2, 'fresh disabled owner does not fetch closed data');
 }
 
-async function commandStart(f) {
-  const { page } = f;
-  f.phase = 'exact command start: queued, eligible, stalled, and proven start';
-  const panel = page.getByTestId('command-start-evidence');
-  const pending = { count: 2, command_id: 'fixture-accepted-command-with-a-long-immutable-identity', since: 1, due: null, stuck: false };
-  await f.setState('idle', { pending_start: pending });
-  await panel.getByText('Accepted work awaiting execution', { exact: true }).waitFor();
-  await panel.getByText('Queued behind current work or held. No start deadline is running.', { exact: true }).waitFor();
-  await panel.scrollIntoViewIfNeeded();
-  await page.screenshot({ path: path.join(output, `${f.theme}-command-start-queued.png`), fullPage: true });
-  await f.setState('idle', { pending_start: { ...pending, due: 30_000 } });
-  await panel.getByText('Waiting for a command-correlated work-start marker. An actor receipt is not a start.', { exact: true }).waitFor();
-  await f.setState('idle', { pending_start: { ...pending, due: 30_000, stuck: true } });
-  await panel.getByText('Accepted work has not started', { exact: true }).waitFor();
-  await panel.scrollIntoViewIfNeeded();
-  assert.equal(await panel.getByRole('button').count(), 0, 'evidence read cannot retry or abandon work');
-  await page.screenshot({ path: path.join(output, `${f.theme}-command-start-stalled.png`), fullPage: true });
-  await f.setState('working', { pending_start: null });
-  await panel.waitFor({ state: 'detached' });
-  assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart|abandon)$/.test(r)), 'status display performs no lifecycle writes');
-}
-
-async function reportDelivery(f) {
-  const { page } = f;
-  f.phase = 'durable report: awaiting, retry, blocked, delivery without consumption, and exact receipt';
-  const panel = page.getByTestId('report-delivery-evidence');
-  const pending = { count: 2, report_id: 'fixture-report-with-a-long-immutable-continuation-identity', state: 'pending', attempts: 0, due: 30_000, stuck: false, blocker: null };
-  await f.setState('idle', { pending_report: pending });
-  await panel.getByText('Report awaiting receipt', { exact: true }).waitFor();
-  await panel.getByText("Queued or sent is not delivery proof. Waiting for the destination's durable journal receipt.", { exact: true }).waitFor();
-  await f.setState('idle', { pending_report: { ...pending, state: 'retry', attempts: 1, blocker: 'pre_append_transient' } });
-  await panel.getByText('Known pre-append failure. Waiting for backoff and fresh healthy journal evidence; the report identity is unchanged.', { exact: true }).waitFor();
-  await f.setState('idle', { pending_report: { ...pending, state: 'blocked', attempts: 2, stuck: true, blocker: 'blocked_reconcile_or_repair' } });
-  await panel.getByText('Report delivery is blocked', { exact: true }).waitFor();
-  await panel.scrollIntoViewIfNeeded();
-  assert.equal(await panel.getByRole('button').count(), 0, 'status cannot retry an ambiguous effect');
-  await page.screenshot({ path: path.join(output, `${f.theme}-report-delivery-blocked.png`), fullPage: true });
-  await f.setState('idle', { pending_report: { ...pending, state: 'delivered', attempts: 2 } });
-  await panel.getByText('Destination delivery is recorded. A bound consumption receipt is still missing; delivery does not prove the model read it.', { exact: true }).waitFor();
-  await f.setState('idle', { pending_report: null });
-  await panel.waitFor({ state: 'detached' });
-  assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart|abandon)$/.test(r)), 'status performs no lifecycle writes');
-}
-
-async function observer(f) {
-  const { page } = f;
-  f.phase = 'typed observer attachment, wait-only outcomes, pending consumption, and receipt';
-  const panel = page.getByTestId('observer-evidence');
-  const pending = { count: 2, registration_id: 'fixture-observer-with-a-long-immutable-registration-identity',
-    target: 'task:fixture-run-pinned-to-its-original-reference', condition: 'progress', state: 'started', outcome: null, expires_at: 30_000 };
-  await f.setState('idle', { pending_observer: pending });
-  await panel.getByText('Observer attached', { exact: true }).waitFor();
-  await panel.getByText('The worker owns this one-shot observer and its expiry. No polling or second head-side timeout is running.', { exact: true }).waitFor();
-  for (const outcome of ['matched', 'expired', 'superseded', 'observer_unavailable']) {
-    await f.setState('idle', { pending_observer: { ...pending, state: 'finished', outcome } });
-    await panel.getByText('Observer result awaiting consumption', { exact: true }).waitFor();
-    await panel.getByText(`Wait outcome: ${outcome}. This settles only the registration, not the observed task. A queued notice is not consumption proof.`, { exact: true }).waitFor();
-  }
-  assert.equal(await panel.getByRole('button').count(), 0, 'evidence cannot poll, retry or abandon');
-  await panel.scrollIntoViewIfNeeded();
-  await page.screenshot({ path: path.join(output, `${f.theme}-observer-unavailable.png`), fullPage: true });
-  await f.setState('idle', { pending_observer: null });
-  await panel.waitFor({ state: 'detached' });
-  assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart|abandon)$/.test(r)), 'read-only evidence has no lifecycle effects');
-}
-
-async function obligations(f, state) {
-  const { page } = f;
-  f.phase = 'authorized obligation snapshot, paging, history and explicit user abandonment';
-  const panel = page.getByTestId('obligation-evidence');
-  await panel.locator('> summary').click();
-  await panel.getByTestId('obligation-snapshot').waitFor();
-  await panel.getByRole('link', { name: 'session parent', exact: true }).waitFor();
-  assert.equal(state.abandons.length, 0, 'opening evidence cannot mutate work');
-  await panel.getByRole('button', { name: 'Next obligations', exact: true }).click();
-  await panel.locator('[data-obligation="fixture-second-obligation"]').waitFor();
-  await panel.getByRole('button', { name: 'First page', exact: true }).click();
-  await panel.locator('[data-obligation="fixture-long-obligation-identity-for-wrap-and-readability"]').waitFor();
-  await panel.getByLabel('Include history').check();
-  await panel.locator('[data-obligation="fixture-history"]').waitFor();
-  await panel.getByLabel('Include history').uncheck();
-  await panel.locator('[data-obligation="fixture-history"]').waitFor({ state: 'detached' });
-  await panel.getByText('Abandon this obligation…', { exact: true }).click();
-  const abandon = panel.getByRole('button', { name: 'Abandon obligation', exact: true });
-  assert(await abandon.isDisabled(), 'reason is mandatory');
-  await panel.getByRole('textbox', { name: 'Abandonment reason' }).fill('Synthetic fixture is no longer needed');
-  await page.screenshot({ path: path.join(output, `${f.theme}-obligations-evidence.png`), fullPage: true });
-  await abandon.click();
-  await panel.locator('> summary').filter({ hasText: 'Obligations: 0 stuck · 0 pending' }).waitFor();
-  assert.deepEqual(state.abandons, [{ expected_revision: 7, reason: 'Synthetic fixture is no longer needed' }]);
-  assert(!f.requests.some(r => /^POST .*\/(messages|interrupt|restart)$/.test(r)), 'abandonment never cancels or retries work');
-}
-
 async function browserPolicy(f, state) {
   const { page } = f;
   f.phase = 'realm browser policy survives saves without authority controls';
@@ -301,7 +208,7 @@ async function skills(f, state) {
 
 async function check(browser, origin, engine, theme, kind) {
   let f;
-  const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false, abandons: [],
+  const state = { calls: [], saves: [], closed: 0, reject: false, hold: false, held: null, remount: false,
     project: { id: 'widget', realm: 'home', version: 1, title: 'Widget project', status: 'active', state: 'quiet',
       labels: [], created_at: 1, updated_at: 1,
     } };
@@ -310,15 +217,14 @@ async function check(browser, origin, engine, theme, kind) {
   fs.mkdirSync(directory, { recursive: true });
   const isChat = kind === 'chat' || kind === 'stale';
   const isSettings = kind === 'browser' || kind === 'skills';
-  const isStart = kind === 'command-start' || kind === 'report-delivery' || kind === 'observer' || kind === 'obligations';
   console.log(`START ${label}`);
   try {
     await within(label, async () => {
       f = await fixture(browser, origin, viewport === 'phone' ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, theme,
         { choice: 'off', effective: 'off', os: 'no-preference' }, progress => { f = progress; }, {}, {
-          path: isChat ? '/chat' : isStart ? '/sessions/parent' : isSettings ? `/settings/${kind}` : `/${kind}`, instrumentation: false,
-          ready: isChat ? 'input[placeholder="Filter conversations"]' : isStart ? 'textarea' : kind === 'browser' ? 'textarea' : kind === 'skills' ? 'article h3' : '[role="switch"]',
-          layout: layout(isChat ? { view: 'chat' } : isStart ? { view: 'session', id: 'parent' } : isSettings ? { view: 'settings', section: kind } : { view: kind, id: '' }),
+          path: isChat ? '/chat' : isSettings ? `/settings/${kind}` : `/${kind}`, instrumentation: false,
+          ready: isChat ? 'input[placeholder="Filter conversations"]' : kind === 'browser' ? 'textarea' : kind === 'skills' ? 'article h3' : '[role="switch"]',
+          layout: layout(isChat ? { view: 'chat' } : isSettings ? { view: 'settings', section: kind } : { view: kind, id: '' }),
           setup: async ({ context }) => {
             if (kind === 'skills') {
               state.skill = { name: 'Fixture skill', description: 'Use on synthetic fixtures', body: 'Saved synthetic instructions', applies_to: [], enabled: true };
@@ -341,32 +247,6 @@ async function check(browser, origin, engine, theme, kind) {
               await context.route('**/api/v1/settings/browser**', async route => {
                 if (route.request().method() === 'PUT') state.browserPolicy = route.request().postDataJSON();
                 await route.fulfill({ json: state.browserPolicy });
-              });
-            }
-            if (isStart) {
-              await context.route('**/api/v1/sessions/parent/obligations**', async route => {
-                assert.equal(route.request().method(), 'GET');
-                const url = new URL(route.request().url());
-                const counts = { pending: 0, stuck: 0, needs_user: 0, escalations: 0, retries: 0, abandoned: state.abandons.length,
-                  started_samples: 0, start_latency_ms: 0, receipt_samples: 0, receipt_latency_ms: 0 };
-                const json = { observed_at: 50000, counts, items: [], next_cursor: null, latest_snapshot: null };
-                if (kind === 'obligations' && !state.abandons.length) {
-                  Object.assign(counts, { pending: 0, stuck: 1, needs_user: 1, escalations: 3, retries: 2 });
-                  const item = { id: 'fixture-long-obligation-identity-for-wrap-and-readability', kind: 'handoff', owner: 'parent',
-                    owner_role: 'lead', waiter_type: 'user', waiter: 'user', stage: 'delivered', outcome: 'completed',
-                    state_since: 1000, age_ms: 49000, due_at: 2000, stuck: true, needs_user: true,
-                    blocker: 'consumption_evidence_missing', episode: 3, revision: 7, refs: [{ kind: 'session', id: 'parent', version: null }] };
-                  json.items = [{ ...item, id: url.searchParams.has('cursor') ? 'fixture-second-obligation' : item.id }];
-                  json.next_cursor = url.searchParams.has('cursor') ? null : 'fixture-stable-cursor';
-                  json.latest_snapshot = 'Obligation snapshot at 50000 (head evidence): 1 stuck; 0 pending; 0 unknown; 0 finished; 1 need user.\nQueued is not started; delivered is not consumed.';
-                  if (url.searchParams.get('history') === 'true') json.items.push({ ...item, id: 'fixture-history', stage: 'acknowledged' });
-                }
-                await route.fulfill({ json });
-              });
-              await context.route('**/api/v1/obligations/*/abandon', async route => {
-                assert.equal(route.request().method(), 'POST');
-                state.abandons.push(route.request().postDataJSON());
-                await route.fulfill({ json: { abandoned: true, underlying_work_cancelled: false } });
               });
             }
             await context.route('**/api/v1/memex/rpc**', async route => {
@@ -394,7 +274,7 @@ async function check(browser, origin, engine, theme, kind) {
               }
               await route.fulfill({ json });
             });
-          if (!isChat && !isStart && !isSettings) await context.route(`**/api/v1/${kind}**`, async route => {
+          if (!isChat && !isSettings) await context.route(`**/api/v1/${kind}**`, async route => {
               const request = route.request(), url = new URL(request.url());
               if (url.origin !== origin || url.pathname !== `/api/v1/${kind}`) return route.fallback();
               assert.equal(request.method(), 'GET');
@@ -407,12 +287,6 @@ async function check(browser, origin, engine, theme, kind) {
       if (isChat) await chat(f, state, kind === 'stale');
       else if (kind === 'browser') await browserPolicy(f, state);
       else if (kind === 'skills') await skills(f, state);
-      else if (kind === 'report-delivery') await reportDelivery(f);
-      else if (kind === 'observer') await observer(f);
-      else if (kind === 'obligations') await obligations(f, state);
-      else if (isStart) {
-        await commandStart(f);
-      }
       else await closed(f, state, kind);
       assert.deepEqual(f.errors, [], 'no external traffic, UI crashes or runtime errors');
     });

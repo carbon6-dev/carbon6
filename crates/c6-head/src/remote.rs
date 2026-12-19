@@ -72,7 +72,7 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
             }
             let req = api::SendMessage { text, ..Default::default() };
             let id = format!("continue-{}", Uuid::now_v7());
-            // Every input owns a durable report obligation, including a
+            // Every input owns a durable report record, including a
             // steer. The running snapshot can already be stale, and the
             // background task that owned the previous turn may have ended.
             // An ordinary steer has no waiter. A background SendMessage
@@ -141,7 +141,7 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
             if params["recover"] == true && !child.incognito && matches!(child.status.as_str(), "idle" | "failed") {
                 let call = s("call_id");
                 // Never satisfy a new input with the previous turn's text.
-                // The outbox and the retirement of its obligations commit together.
+                // The outbox and the retirement of its delivery records commit together.
                 flush_pending_turn(st, &child.id).await?;
                 let state: Option<String> = sqlx::query_scalar("SELECT state FROM remote_delegations WHERE child_id = ? AND parent_id = ? AND call_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
                     .bind(&child.id).bind(&parent.id).bind(&call).fetch_optional(st.store.pool()).await?;
@@ -301,7 +301,7 @@ async fn has_counted_background(st: &HeadState, session_id: &str) -> anyhow::Res
         .await?)
 }
 
-/// Incognito excludes durable delivery, so these obligations live only as
+/// Incognito excludes durable delivery, so these delivery records live only as
 /// long as the child. They never go through commands or remote_delegations.
 #[derive(Default)]
 pub(crate) struct PrivateDelegations(Mutex<HashMap<String, PrivateChild>>);
@@ -594,7 +594,7 @@ async fn delivery_failed(st: &HeadState, session_id: &str, report: &str, error: 
         event: "failed",
         title: "Subagent report delivery failed".into(),
         message: format!(
-            "Report from subagent {session_id} could not reach its parent: {error:#}. Its delivery obligation is retained for retry."
+            "Report from subagent {session_id} could not reach its parent: {error:#}. Its delivery record is retained for retry."
         ),
         priority: "high",
         session_id: Some(session_id.to_owned()),
@@ -655,7 +655,7 @@ async fn flush_pending_turn(st: &HeadState, child: &str) -> anyhow::Result<()> {
             turn_ended(st, child, seq, t.reason).await;
         }
     } else if !pending.is_empty() {
-        // Older logs can have an input obligation but no per-turn marker.
+        // Older logs can have an input record but no per-turn marker.
         let mut taken = false;
         for event in st.store.events_after(child, 0, i64::MAX).await? {
             match event.kind {
@@ -672,7 +672,7 @@ async fn flush_pending_turn(st: &HeadState, child: &str) -> anyhow::Result<()> {
 }
 
 /// Ingest commits the child's events before running its hooks. If the
-/// head stopped between those operations, replay outstanding obligations
+/// head stopped between those operations, replay outstanding delivery records
 /// from that durable log rather than waiting for another child turn.
 pub async fn recover(st: &HeadState) -> anyhow::Result<()> {
     let children: Vec<String> =
@@ -865,7 +865,7 @@ async fn relay_snapshot(st: &HeadState, child_id: &str, end_seq: u64, reason: i3
         wake,
         task_notice: Some(c6_worker::task_report_notice(&child.title, child_id, reason, &report)),
     };
-    let (mut inputs, calls) = group_obligations(settled);
+    let (mut inputs, calls) = group_pending_reports(settled);
     let mut reports = Vec::new();
     if calls.is_empty() {
         let id = format!("subagent:{child_id}:{end_seq}:notice");
@@ -896,7 +896,7 @@ pub(crate) fn is_completion_notice(id: &str) -> bool {
 }
 
 /// The terminal task record and its notice can replicate separately. Keep
-/// the preceding turn's obligation until the waking notice's turn ends.
+/// the preceding turn's delivery record until the waking notice's turn ends.
 fn pending_background_turn<'a>(turns: &'a [SessionEvent], tail: &'a [SessionEvent]) -> (bool, Vec<&'a c6_proto::BackgroundTask>) {
     use session_event::Kind;
     let mut pending = HashSet::new();
@@ -1014,18 +1014,7 @@ async fn send_turn_reports(
         .await?
         .ok_or_else(|| anyhow::anyhow!("parent session {parent_id} is missing"))?;
     let worker_id: WorkerId = worker.parse()?;
-    for (report_index, (id, ended)) in reports.into_iter().enumerate() {
-        let mut covered = Vec::new();
-        for input in inputs {
-            let call: Option<String> = sqlx::query_scalar("SELECT call_id FROM remote_delegations WHERE command_id=? AND child_id=?")
-                .bind(input)
-                .bind(&child.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if call.as_deref() == Some(ended.call_id.as_str()) || (report_index == 0 && call.as_deref() == Some("")) {
-                covered.push(input.clone());
-            }
-        }
+    for (id, ended) in reports {
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?)").bind(&id).fetch_one(&mut *tx).await?;
         if !exists {
             let cmd = SessionCommand {
@@ -1040,7 +1029,6 @@ async fn send_turn_reports(
                 false,
             )
             .await?;
-            crate::obligations::outbox::register(&mut tx, &id, &covered, c6_core::now_ms()).await?;
         }
     }
     tx.commit().await?;
@@ -1057,7 +1045,7 @@ fn message_report_call(running: bool, background: bool, call_id: &str) -> &str {
     if running && !background { "" } else { call_id }
 }
 
-fn group_obligations(pending: Vec<(String, String)>) -> (Vec<String>, BTreeMap<String, Vec<String>>) {
+fn group_pending_reports(pending: Vec<(String, String)>) -> (Vec<String>, BTreeMap<String, Vec<String>>) {
     let mut steers = Vec::new();
     let mut calls = BTreeMap::<String, Vec<String>>::new();
     for (cmd, call) in pending {
@@ -1165,7 +1153,7 @@ pub(crate) async fn liveness_notice(st: &HeadState, child: &SessionRow, incident
         return Ok(());
     }
     let prefix = format!("liveness:lost:{}:{incident}:", child.id);
-    // Include only obligations that existed at the observation. In particular,
+    // Include only delivery records that existed at the observation. In particular,
     // retrying an old report must not settle a newly queued continuation.
     let pending = sqlx::query_as(
         "SELECT command_id, call_id FROM remote_delegations WHERE child_id = ?1 AND state = 'waiting' \
@@ -1177,7 +1165,7 @@ pub(crate) async fn liveness_notice(st: &HeadState, child: &SessionRow, incident
     .bind(parent)
     .fetch_all(st.store.pool())
     .await?;
-    let (mut steers, mut calls) = group_obligations(pending);
+    let (mut steers, mut calls) = group_pending_reports(pending);
     if child.remote_template.is_empty() {
         let events = st.store.events_after(&child.id, 0, i64::MAX).await?;
         let tracked: Vec<String> = sqlx::query_scalar(
@@ -1198,7 +1186,7 @@ pub(crate) async fn liveness_notice(st: &HeadState, child: &SessionRow, incident
     }
     if calls.is_empty() {
         // The last command in a multi-waiter report retires all the remaining
-        // obligations. Do not send an extra fallback on replay after commit.
+        // delivery records. Do not send an extra fallback on replay after commit.
         let sent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM commands WHERE substr(id, 1, length(?)) = ?)")
             .bind(&prefix)
             .bind(&prefix)
@@ -1311,52 +1299,6 @@ pub(crate) async fn queue_process_notice(
     status: &str,
     text: String,
 ) -> anyhow::Result<WorkerId> {
-    queue_task_notice(
-        tx,
-        recipient,
-        id,
-        c6_proto::TaskNotice {
-            task_id: task.to_owned(),
-            kind: "liveness".into(),
-            title: "Background process liveness".into(),
-            status: status.to_owned(),
-            wait_command_id: wait.to_owned(),
-            markdown: text,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
-pub(crate) async fn queue_obligation_notice(
-    tx: &mut sqlx::SqliteConnection,
-    recipient: &SessionRow,
-    id: &str,
-    obligation: &str,
-    text: String,
-) -> anyhow::Result<WorkerId> {
-    queue_task_notice(
-        tx,
-        recipient,
-        id,
-        c6_proto::TaskNotice {
-            task_id: obligation.into(),
-            kind: "obligation".into(),
-            title: "Accepted work has not started".into(),
-            status: "blocked".into(),
-            markdown: text,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
-pub(crate) async fn queue_task_notice(
-    tx: &mut sqlx::SqliteConnection,
-    recipient: &SessionRow,
-    id: &str,
-    notice: c6_proto::TaskNotice,
-) -> anyhow::Result<WorkerId> {
     if recipient.incognito {
         return Err(crate::forbidden("cannot queue a durable process notice for an incognito session"));
     }
@@ -1368,8 +1310,16 @@ pub(crate) async fn queue_task_notice(
         kind: Some(session_command::Kind::DelegationEnded(DelegationEnded {
             child_session_id: id.to_owned(),
             reason: TurnEndReason::Completed as i32,
-            report: notice.markdown.clone(),
-            task_notice: Some(notice),
+            task_notice: Some(c6_proto::TaskNotice {
+                task_id: task.to_owned(),
+                kind: "liveness".into(),
+                title: "Background process liveness".into(),
+                status: status.to_owned(),
+                wait_command_id: wait.to_owned(),
+                markdown: text.clone(),
+                ..Default::default()
+            }),
+            report: text,
             wake: true,
             ..Default::default()
         })),
@@ -1618,7 +1568,6 @@ mod tests {
                 .unwrap();
         }
         sqlx::query("UPDATE sessions SET parent_id = 'parent', last_seq = 8 WHERE id = 'child'").execute(st.store.pool()).await.unwrap();
-        crate::obligations::exact::worker_capability(st.store.pool(), worker, true, 0).await.unwrap();
         let inputs = ["input".into(), turn_report_id("child", 8)];
         for id in &inputs {
             st.store.add_remote_delegation(id, "child", "parent", "").await.unwrap();
@@ -1634,40 +1583,19 @@ mod tests {
         let snapshot = st.store.session("child").await.unwrap().unwrap();
         for (command, sent) in [("subagent:child:9:call", true), ("subagent:child:9:notice", false)] {
             assert_eq!(
-                send_turn_reports(
-                    st,
-                    &snapshot,
-                    "parent",
-                    &inputs,
-                    vec![(command.into(), DelegationEnded { child_session_id: "child".into(), ..Default::default() })]
-                )
-                .await
-                .unwrap(),
+                send_turn_reports(st, &snapshot, "parent", &inputs, vec![(command.into(), DelegationEnded::default())]).await.unwrap(),
                 sent
             );
         }
         let commands = st.store.pending_commands(worker, 0).await.unwrap();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].id, "subagent:child:9:call");
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM obligation_report_links").fetch_one(st.store.pool()).await.unwrap(),
-            2,
-            "the grouped relay records exact links for every covered input"
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM obligation_outbox WHERE intent='report'")
-                .fetch_one(st.store.pool())
-                .await
-                .unwrap(),
-            1,
-            "one dispatcher owns the grouped report"
-        );
         head.shutdown().await.unwrap();
     }
 
     #[test]
-    fn one_report_can_retire_multiple_obligations_for_the_same_waiter() {
-        let (steers, calls) = group_obligations(
+    fn one_report_can_retire_multiple_inputs_for_the_same_waiter() {
+        let (steers, calls) = group_pending_reports(
             [("turn-1", ""), ("input-1", "call-a"), ("input-2", "call-b"), ("input-3", "call-a"), ("turn-2", "")]
                 .into_iter()
                 .map(|(input, call)| (input.into(), call.into()))
@@ -1679,8 +1607,8 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_background_steer_has_its_own_report_obligation() {
-        let (steers, calls) = group_obligations(
+    fn a_remote_background_steer_has_its_own_report_record() {
+        let (steers, calls) = group_pending_reports(
             [
                 ("original", message_report_call(false, false, "foreground-call")),
                 ("ordinary-steer", message_report_call(true, false, "unwaited-call")),

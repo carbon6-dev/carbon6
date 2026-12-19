@@ -25,7 +25,7 @@ checks current visibility, scope, and version before handing an update to
 the durable worker command queue. Offline workers resume delivery on reconnect;
 rejections retry with backoff. The non-waking notice appears at the next quiet
 boundary, including for children and Claude Code. Ordinary updates carry an
-excerpt; rules include the entire instruction. No obligation or receipt is created.
+excerpt; rules include the entire instruction. No receipt is created.
 Editable prompts: `session.memory.rules`, `session.memory`, `memory.changed`.
 
 ### Course corrections
@@ -180,7 +180,7 @@ Default `session.memory` guidance:
 > rather than adding another copy. Remove wrong entries with `forget`.
 > Explain why feedback matters and when to apply it. Don't copy code, git
 > history or project instructions. Put progress, SHAs, run IDs and versions
-> in work items, obligations or reports. Remember how to check CI, not the
+> in work items or reports. Remember how to check CI, not the
 > result of the last run.
 
 Run deterministic checks at the head before committing `remember`:

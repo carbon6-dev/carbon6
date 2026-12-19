@@ -32,7 +32,7 @@ Device-code login is an interaction, not a transport credential: subsequent
 connections use scoped, renewable bridge credentials held locally.
 
 Both sides approve the binding. The enrollment screen previews the data classes
-that can flow, policy obligations, retention and allowed operations. Neither
+that can flow, policy requirements, retention and allowed operations. Neither
 sign-on nor discovery of a team grants access to all its realms. Reuse the scope
 and revocation concepts of grants (docs/os.md §3.7), but do not imply that local
 grants automatically authorize a remote read or a further upstream hop.

@@ -58,7 +58,6 @@ mod models;
 pub mod naming;
 pub mod notify;
 pub mod oauth;
-pub mod obligations;
 pub mod operations;
 mod orchestration_upgrade;
 pub mod packages;
@@ -482,7 +481,6 @@ async fn start_bound(
     watchers::spawn(state.clone());
     memory::corrections::spawn(state.clone());
     liveness::spawn(state.clone());
-    obligations::exact::spawn(state.clone());
     tasks.spawn(incognito::run(state.clone()));
     tasks.spawn(memory::push::run(state.clone()));
     {

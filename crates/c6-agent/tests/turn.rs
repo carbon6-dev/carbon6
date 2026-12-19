@@ -925,8 +925,6 @@ fn kind_name(e: &SessionEvent) -> &'static str {
         session_event::Kind::InputDelivered(_) => "input_delivered",
         session_event::Kind::PlaceChanged(_) => "place_changed",
         session_event::Kind::SpecRefreshed(_) => "spec_refreshed",
-        session_event::Kind::WorkStartGate(_) => "work_start_gate",
-        session_event::Kind::SubscriptionWait(_) => "subscription_wait",
     }
 }
 

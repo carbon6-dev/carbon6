@@ -111,7 +111,6 @@ pub fn scope(name: &str) -> Option<Scope> {
     const ADMIN_AREAS: &[&str] = &["workers.", "connections.", "auth.", "system.", "installs.", "packages.", "grants.", "watchers."];
     const REALM_AREAS: &[&str] = &[
         "sessions.",
-        "obligations.",
         "decisions.",
         "attention.",
         "work.",
@@ -465,9 +464,6 @@ fn build() -> Vec<Op> {
         op!("sessions.goal.state", "sessions", "PATCH" "/api/v1/sessions/{id}/goal", Write, Input::Body(schema::<api::GoalPatch>), "Pauses, resumes (state active) or stops a session's goal.", choices = &[("id", "sessions.list")]),
         op!("sessions.goal.clear", "sessions", "DELETE" "/api/v1/sessions/{id}/goal", Destructive, Input::None, "Removes a session's goal.", choices = &[("id", "sessions.list")]),
         op!("sessions.updates.get", "sessions", "GET" "/api/v1/sessions/{id}/updates", Read, Input::None, "Gets the periodic status update schedule, or null if off.", choices = &[("id", "sessions.list")]),
-        op!("sessions.obligations.list", "sessions", "GET" "/api/v1/sessions/{id}/obligations", Read, Input::Query(schema::<api::obligations::ListQuery>), "Evidence-derived open obligations in this session's delegated tree. Stable cursor; counts cover all authorized rows. History is opt-in.", choices = &[("id", "sessions.list")]),
-        op!("projects.obligations.list", "projects", "GET" "/api/v1/projects/{id}/obligations", Read, Input::Query(schema::<api::obligations::ListQuery>), "Evidence-derived obligations captured in this project, with authorized references and aggregate scorecard counts.", choices = &[("id", "projects.list")]),
-        op!("obligations.abandon", "sessions", "POST" "/api/v1/obligations/{id}/abandon", Write, Input::Body(schema::<api::obligations::Abandon>), "User-only: explicitly abandons an obligation at its expected revision with an audited reason. Does not cancel underlying work or invent receipts."),
         op!("sessions.updates.set", "sessions", "PUT" "/api/v1/sessions/{id}/updates", Write, Input::Body(schema::<api::UpdatesSet>), "Sets periodic status updates for a top-level session, every 5–720 minutes.", choices = &[("id", "sessions.list")]),
         op!("sessions.updates.clear", "sessions", "DELETE" "/api/v1/sessions/{id}/updates", Destructive, Input::None, "Turns off periodic status updates.", choices = &[("id", "sessions.list")]),
         op!("sessions.todos.add", "sessions", "POST" "/api/v1/sessions/{id}/todos", Write, Input::Body(schema::<api::work::SessionTodo>), "Notes a to-do on the session's work (new work named after the session if it has none), optionally with a quote of its transcript (session, seq, text). The agent doesn't see it.", choices = &[("id", "sessions.list")]),

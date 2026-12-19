@@ -242,6 +242,21 @@ pub const UPGRADES: c6_core::upgrade::Plan = c6_core::upgrade::Plan {
         },
     ],
     allow: &[
+        // Retired projections, their legacy foreign keys and configuration.
+        c6_core::upgrade::Allow { version: 126, table: "obligations" },
+        c6_core::upgrade::Allow { version: 126, table: "obligation_events" },
+        c6_core::upgrade::Allow { version: 126, table: "obligation_outbox" },
+        c6_core::upgrade::Allow { version: 126, table: "obligation_delegation_keys" },
+        c6_core::upgrade::Allow { version: 126, table: "obligations_backfill" },
+        c6_core::upgrade::Allow { version: 126, table: "obligation_workers" },
+        c6_core::upgrade::Allow { version: 126, table: "obligation_turns" },
+        c6_core::upgrade::Allow { version: 126, table: "obligation_work_inputs" },
+        c6_core::upgrade::Allow { version: 126, table: "obligation_report_links" },
+        c6_core::upgrade::Allow { version: 126, table: "obligation_cleanup" },
+        c6_core::upgrade::Allow { version: 126, table: "principle_receipts" },
+        c6_core::upgrade::Allow { version: 126, table: "principle_deliveries" },
+        c6_core::upgrade::Allow { version: 126, table: "records" },
+        c6_core::upgrade::Allow { version: 126, table: "settings" },
         // Historical measurements are checked above; continuation state and
         // its retired prompt records are deliberately removed.
         c6_core::upgrade::Allow { version: 125, table: "session_idle" },
@@ -389,8 +404,6 @@ impl Store {
         let (pool, report) = c6_core::upgrade::open(path, opts, SqlitePoolOptions::new().max_connections(8), &MIGRATOR, &UPGRADES).await?;
         backfill_notice_holds(&pool).await?;
         reconcile_local_reports(&pool).await?;
-        crate::obligations::backfill(&pool, c6_core::now_ms()).await?;
-        crate::obligations::legacy::cleanup(&pool, c6_core::now_ms()).await?;
         crate::lists::ensure(&pool).await?;
         crate::prompts::seed(&pool).await?;
         crate::claims::seed(&pool).await?;
@@ -928,7 +941,7 @@ impl Store {
         Ok(())
     }
 
-    /// Idle sessions with outstanding report obligations are not running turns.
+    /// Idle sessions with pending reports are not running turns.
     pub async fn running_subagents(&self, root: &str) -> anyhow::Result<Vec<SessionRow>> {
         Ok(sqlx::query_as("SELECT * FROM sessions WHERE root_id = ? AND parent_call_id IS NOT NULL AND status IN ('starting','running')")
             .bind(root)
@@ -936,7 +949,7 @@ impl Store {
             .await?)
     }
 
-    /// Records the report obligation for an input of a remote child.
+    /// Records the report record for an input of a remote child.
     /// `call_id` is empty for a steer without a waiting tool.
     pub async fn add_remote_delegation(&self, command_id: &str, child_id: &str, parent_id: &str, call_id: &str) -> anyhow::Result<()> {
         sqlx::query("INSERT OR REPLACE INTO remote_delegations (command_id, child_id, parent_id, call_id, state, created_at) VALUES (?, ?, ?, ?, 'waiting', ?)")
@@ -950,7 +963,7 @@ impl Store {
         Ok(())
     }
 
-    /// Pending report obligations: (input/turn id, call or empty for a notice).
+    /// Pending reports: (input/turn id, call or empty for a notice).
     pub async fn waiting_delegations(&self, child_id: &str) -> anyhow::Result<Vec<(String, String)>> {
         Ok(sqlx::query_as(
             "SELECT command_id, call_id FROM remote_delegations WHERE child_id = ? AND state = 'waiting' ORDER BY created_at",
@@ -1567,7 +1580,6 @@ impl Store {
                 .await?;
             crate::search::index_event(&mut tx, session_id, &ev).await?;
             crate::analytics::mark(&mut tx, session_id, &ev).await?;
-            crate::obligations::exact::record(&mut tx, session_id, &ev).await?;
             notice_holds_changed |= apply_notice_hold(&mut tx, session_id, &ev).await?;
             last = ev.seq;
             match &ev.kind {
@@ -1693,7 +1705,7 @@ impl Store {
                     // Recovery/cancellation may close a turn without its
                     // outstanding callback. Background waiters outlive it.
                     settle_foreground_local_waits(&mut tx, session_id, None).await?;
-                    // Commit the report obligation with the turn end, not
+                    // Commit the report record with the turn end, not
                     // in its downstream hook. This includes turns resumed
                     // by the child's own task notices, with no waiting call.
                     if remote {
@@ -1781,8 +1793,6 @@ impl Store {
                     .bind(id).bind(session_id).bind(worker_id.to_string()).bind(epoch).execute(&mut *tx).await?;
             }
         }
-        crate::obligations::legacy::settle(&mut tx, Some(session_id), c6_core::now_ms()).await?;
-        crate::obligations::exact::eligible(&mut tx, c6_core::now_ms()).await?;
         tx.commit().await?;
         Ok(Some(Ingested {
             incognito: false,
@@ -2143,8 +2153,7 @@ async fn settle_delivered_local_waits(tx: &mut sqlx::SqliteConnection, child: &s
             }
         }
     }
-    for (input, receipt) in c6_worker::delivered_local_report_receipts(child, &events, &waiting) {
-        crate::obligations::exact::local_receipt(tx, child, &input.command_id, receipt).await?;
+    for input in c6_worker::delivered_local_report_inputs(child, &events, &waiting) {
         sqlx::query(
             "UPDATE remote_delegations SET state = 'reported' WHERE command_id = ? AND child_id = ? AND call_id = ? AND state = 'waiting' \
              AND parent_id = (SELECT parent_id FROM sessions WHERE id = ?)",
@@ -2268,7 +2277,6 @@ pub(crate) async fn insert_command(tx: &mut sqlx::SqliteConnection, c: &NewComma
     .execute(&mut *tx)
     .await
     .map_err(command_insert_error)?;
-    crate::obligations::command(tx, c.id, &c.data, None).await?;
     Ok(())
 }
 
@@ -2347,7 +2355,7 @@ impl Store {
         Ok(idle)
     }
 
-    /// Retiring delivery obligations and queuing their report are one
+    /// Retiring delivery records and queuing their report are one
     /// transaction. A stable report id makes replay safe even after ack.
     pub async fn enqueue_subagent_report(&self, c: &NewCommand<'_>, inputs: &[String]) -> anyhow::Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -2362,7 +2370,7 @@ impl Store {
                 .and_then(|s| s.strip_prefix(':'))
                 .and_then(|s| s.split_once(':'))
                 .ok_or_else(|| anyhow::anyhow!("invalid liveness report ID"))?;
-            // The child can continue after we read the report's obligations
+            // The child can continue after we read the report's delivery records
             // and digest. Check the observation under the same write lock
             // that inserts the report and retires its exact waiters.
             let current: bool = sqlx::query_scalar(
@@ -2389,9 +2397,6 @@ impl Store {
                 .bind(input)
                 .execute(&mut *tx)
                 .await?;
-        }
-        if !exists {
-            crate::obligations::outbox::register(&mut tx, c.id, inputs, c6_core::now_ms()).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -2755,17 +2760,8 @@ impl Store {
     /// Cancels a queued input (the user withdrew it): it is never delivered.
     /// `false` if it is no longer pending.
     pub async fn cancel_pending_command(&self, id: &str) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let session: Option<String> =
-            sqlx::query_scalar("UPDATE commands SET state = 'done' WHERE id = ? AND state = 'pending' RETURNING session_id")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if let Some(session) = &session {
-            crate::obligations::exact::command_cancelled(&mut tx, session, id).await?;
-        }
-        tx.commit().await?;
-        Ok(session.is_some())
+        let r = sqlx::query("UPDATE commands SET state = 'done' WHERE id = ? AND state = 'pending'").bind(id).execute(&self.pool).await?;
+        Ok(r.rows_affected() > 0)
     }
 
     /// A durable UserMessage means the worker already owns this input,
@@ -2813,9 +2809,6 @@ impl Store {
         .await?
         .rows_affected()
             > 0;
-        if retired {
-            crate::obligations::exact::command_cancelled(&mut tx, session_id, command_id).await?;
-        }
         tx.commit().await?;
         Ok(retired)
     }
@@ -2853,6 +2846,33 @@ async fn input_recorded_on(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn migration_126_retires_the_ledger_without_losing_queued_reports() {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let old = sqlx::migrate::Migrator {
+            migrations: MIGRATOR.iter().filter(|m| m.version < 126).cloned().collect(),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        old.run(&pool).await.unwrap();
+        for id in ["obligation:old:start:1", "handoff:old:1:create", "subagent:child:4"] {
+            sqlx::query("INSERT INTO commands(id,session_id,worker_id,data,created_at) VALUES(?,'parent','worker',x'',1)")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO settings(key,value) VALUES('obligations.start_ms@home','300000')").execute(&pool).await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        for sql in [
+            "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'obligation*'",
+            "SELECT count(*) FROM settings WHERE key GLOB 'obligations.*'",
+        ] {
+            assert_eq!(sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap(), 0);
+        }
+        let queued: Vec<String> = sqlx::query_scalar("SELECT id FROM commands WHERE state='pending'").fetch_all(&pool).await.unwrap();
+        assert_eq!(queued, ["subagent:child:4"]);
+    }
 
     pub(crate) async fn assert_parent_walk_plan(sql: &str, bindings: &[Option<&str>]) {
         let dir = tempfile::tempdir().unwrap();
@@ -3073,215 +3093,6 @@ pub(crate) mod tests {
         NewCommand { id, session_id, worker_id, data: id.as_bytes().to_vec(), text }
     }
 
-    async fn exact_input(store: &Store, worker: WorkerId, session: &str, id: &str) {
-        use prost::Message;
-        let data = c6_proto::SessionCommand {
-            command_id: id.into(),
-            session_id: session.into(),
-            kind: Some(c6_proto::session_command::Kind::Input(c6_proto::UserInput { text: "work".into(), ..Default::default() })),
-            ..Default::default()
-        }
-        .encode_to_vec();
-        store.enqueue_command(&NewCommand { id, session_id: session, worker_id: worker, data, text: Some("work") }).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn typed_subscription_projects_exact_outcome_and_receipts_without_settling_its_target() {
-        use c6_proto::{NoticeQueued, SessionEvent, SubscriptionWait, TaskNotice, UserMessage, session_event::Kind};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("head.db");
-        let store = Store::open(&path).await.unwrap();
-        let worker = WorkerId::new();
-        store.create_session(&session("s", worker), &[], false).await.unwrap();
-        store.create_session(&session("other", worker), &[], false).await.unwrap();
-        let wait = SubscriptionWait {
-            registration_id: "registration-a".into(),
-            command_id: "subscription:call".into(),
-            target: "task:run".into(),
-            condition: "progress".into(),
-            expires_at_ms: 900000,
-            ..Default::default()
-        };
-        let event = |seq, kind| SessionEvent { seq, ts_ms: seq as i64, kind: Some(kind) };
-        let attached = event(1, Kind::SubscriptionWait(wait.clone()));
-        store.ingest(worker, "s", std::slice::from_ref(&attached)).await.unwrap();
-        store.ingest(worker, "s", &[attached]).await.unwrap();
-        let initial: (String, Option<i64>, Option<i64>, i64) = sqlx::query_as(
-            "SELECT state,started_at,deadline_at,revision FROM obligations WHERE kind='subscription' AND owner_session_id='s'",
-        )
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(initial.0, "started");
-        assert!(initial.1.is_some());
-        assert_eq!(initial.2, Some(wait.expires_at_ms));
-        let legacy = |seq, call: &str| {
-            event(
-                seq,
-                Kind::ToolResult(c6_proto::ToolResult {
-                    call_id: call.into(),
-                    tool: "wait_for".into(),
-                    output: c6_tools::subscriptions::WAIT_ACCEPTED.into(),
-                    ..Default::default()
-                }),
-            )
-        };
-        let mut conn = store.pool().acquire().await.unwrap();
-        assert!(crate::idle_metrics::subscription_wait(&mut conn, "s", &[legacy(2, "call")]).await.unwrap());
-        assert!(crate::idle_metrics::subscription_wait(&mut conn, "s", &[]).await.unwrap(), "rewind does not erase the typed promise");
-        assert!(!crate::idle_metrics::subscription_wait(&mut conn, "other", &[]).await.unwrap());
-        drop(conn);
-        let result = |wait: SubscriptionWait| {
-            Kind::NoticeQueued(NoticeQueued {
-                command_id: wait.command_id.clone(),
-                task_notice: Some(TaskNotice { subscription: Some(wait), ..Default::default() }),
-                ..Default::default()
-            })
-        };
-        let mut forged = wait.clone();
-        forged.target = "task:unrelated".into();
-        forged.outcome = "matched".into();
-        store.ingest(worker, "s", &[event(2, result(forged))]).await.unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subscription' AND owner_session_id='s'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(state, "started", "a mismatched result cannot settle another registration");
-        let mut matched = wait.clone();
-        matched.outcome = "matched".into();
-        store.ingest(worker, "other", &[event(1, result(matched.clone()))]).await.unwrap();
-        store.ingest(worker, "s", &[event(3, result(matched))]).await.unwrap();
-        let row: (String, String, Option<i64>, Option<i64>) = sqlx::query_as(
-            "SELECT state,outcome,delivered_at,acknowledged_at FROM obligations WHERE kind='subscription' AND owner_session_id='s'",
-        )
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(row, ("finished".into(), "matched".into(), None, None));
-        let mut conn = store.pool().acquire().await.unwrap();
-        assert!(
-            !crate::idle_metrics::subscription_wait(&mut conn, "s", &[legacy(2, "call")]).await.unwrap(),
-            "typed result and legacy queued-result semantics agree"
-        );
-        assert!(crate::idle_metrics::subscription_wait(&mut conn, "s", &[legacy(20, "after-downgrade")]).await.unwrap());
-        let legacy_result =
-            event(21, Kind::NoticeQueued(NoticeQueued { command_id: "subscription:after-downgrade".into(), ..Default::default() }));
-        assert!(!crate::idle_metrics::subscription_wait(&mut conn, "s", &[legacy(20, "after-downgrade"), legacy_result]).await.unwrap());
-        drop(conn);
-        store
-            .ingest(
-                worker,
-                "s",
-                &[event(4, Kind::InputDelivered(c6_proto::InputDelivered { command_id: wait.command_id.clone(), ..Default::default() }))],
-            )
-            .await
-            .unwrap();
-        let row: (String, Option<i64>) = sqlx::query_as("SELECT state,acknowledged_at FROM obligations WHERE kind='subscription'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(row, ("delivered".into(), None));
-        let delivered = event(5, Kind::User(UserMessage { command_id: wait.command_id.clone(), ..Default::default() }));
-        store.ingest(worker, "s", &[delivered]).await.unwrap();
-        let state: String =
-            sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subscription'").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(state, "delivered", "an unbound User record does not prove consumption");
-        let consumed = event(
-            6,
-            Kind::TurnStarted(c6_proto::TurnStarted { turn: 1, command_ids: vec![wait.command_id.clone()], ..Default::default() }),
-        );
-        store.ingest(worker, "s", std::slice::from_ref(&consumed)).await.unwrap();
-        store.ingest(worker, "s", &[consumed]).await.unwrap();
-        store.pool().close().await;
-        let store = Store::open(&path).await.unwrap();
-        let row: (String, String, Option<i64>, i64) = sqlx::query_as(
-            "SELECT state,outcome,acknowledged_at,(SELECT count(*) FROM obligation_events e WHERE e.obligation_id=o.id AND source_event='exact:started') \
-             FROM obligations o WHERE kind='subscription'",
-        ).fetch_one(store.pool()).await.unwrap();
-        assert_eq!(row.0, "acknowledged");
-        assert_eq!(row.1, "matched");
-        assert!(row.2.is_some());
-        assert_eq!(row.3, 1);
-        let n: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM obligations WHERE kind!='subscription'").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(n, 0, "a progress result must not invent or finish an obligation for its target");
-    }
-
-    #[tokio::test]
-    async fn card_projection_keeps_native_dispositions_distinct_and_requires_session_answer_receipts() {
-        use c6_proto::{SessionEvent, TurnStarted, session_event::Kind};
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        store.create_session(&session("s", worker), &[], false).await.unwrap();
-        for (id, reference) in [(1_i64, "native:effect"), (2, "session:s:request-identity"), (3, "session:s")] {
-            sqlx::query("INSERT INTO decisions(id,kind,title,source,created_at,updated_at,realm,state,ref,context) VALUES(?,'question','Synthetic ruling','you',1,1,'home','open',?,json_object('session','s'))")
-                .bind(id).bind(reference).execute(store.pool()).await.unwrap();
-        }
-        sqlx::query("UPDATE decisions SET state='expired',answer=json_object('option','Default'),updated_at=2 WHERE id=1")
-            .execute(store.pool())
-            .await
-            .unwrap();
-        let row: (String, String, Option<i64>) =
-            sqlx::query_as("SELECT state,outcome,acknowledged_at FROM obligations WHERE kind='decision' AND idempotency_key='1'")
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(row, ("acknowledged".into(), "default".into(), Some(2)));
-        sqlx::query("UPDATE decisions SET state='open',answer=NULL,updated_at=7 WHERE id=1").execute(store.pool()).await.unwrap();
-        sqlx::query("UPDATE decisions SET state='expired',answer=json_object('option','Default','_effect_failed',json('true')),updated_at=8 WHERE id=1")
-            .execute(store.pool()).await.unwrap();
-        let row: (String, String, Option<i64>, Option<String>) = sqlx::query_as(
-            "SELECT state,outcome,acknowledged_at,last_error FROM obligations WHERE kind='decision' AND idempotency_key='1'",
-        )
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(row, ("finished".into(), "effect_failed".into(), None, Some("decision_effect_unconfirmed".into())));
-        let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
-        assert!(crate::obligations::cards::prepare_answer(&mut tx, 2, 1, "other", "wrong-answer", "The answer").await.is_err());
-        assert!(!crate::obligations::cards::prepare_answer(&mut tx, 2, 1, "s", "answer-2", "The answer").await.unwrap());
-        tx.commit().await.unwrap();
-        // A destination receipt can beat the card's outcome commit.
-        let consumed = SessionEvent {
-            seq: 1,
-            ts_ms: 1,
-            kind: Some(Kind::TurnStarted(TurnStarted { turn: 1, command_ids: vec!["answer-2".into()], ..Default::default() })),
-        };
-        store.ingest(worker, "s", &[consumed]).await.unwrap();
-        sqlx::query("UPDATE decisions SET state='answered',answer=json_object('option','Yes'),updated_at=3 WHERE id=2")
-            .execute(store.pool())
-            .await
-            .unwrap();
-        let row: (String, String, Option<i64>) =
-            sqlx::query_as("SELECT state,outcome,acknowledged_at FROM obligations WHERE kind='decision' AND idempotency_key='2'")
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!((&row.0[..], &row.1[..]), ("acknowledged", "answered"));
-        assert!(row.2.is_some());
-        sqlx::query("UPDATE decisions SET state='answered',answer=json_object('option','Yes'),updated_at=4 WHERE id=3")
-            .execute(store.pool())
-            .await
-            .unwrap();
-        let row: (String, Option<i64>) =
-            sqlx::query_as("SELECT state,acknowledged_at FROM obligations WHERE kind='decision' AND idempotency_key='3'")
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(row, ("finished".into(), None), "publication or enqueue cannot prove answer consumption");
-        sqlx::query("UPDATE decisions SET state='open',answer=NULL,updated_at=5 WHERE id=2").execute(store.pool()).await.unwrap();
-        let row: (String, i64, Option<i64>, Option<String>) = sqlx::query_as("SELECT state,episode,acknowledged_at,json_extract(subject_refs,'$.answer_command') FROM obligations WHERE kind='decision' AND idempotency_key='2'")
-            .fetch_one(store.pool()).await.unwrap();
-        assert_eq!(row, ("started".into(), 1, None, None));
-        sqlx::query("UPDATE decisions SET state='withdrawn',answer=NULL,updated_at=6 WHERE id=2").execute(store.pool()).await.unwrap();
-        let row: (String, String) = sqlx::query_as("SELECT state,outcome FROM obligations WHERE kind='decision' AND idempotency_key='2'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(row, ("acknowledged".into(), "withdrawn".into()), "withdrawal is a disposition, not an answer");
-    }
-
     #[tokio::test]
     async fn skill_edits_restore_and_replayed_loads_keep_the_original_revision() {
         use crate::{realms::HOME, skills};
@@ -3331,696 +3142,6 @@ pub(crate) mod tests {
         assert_eq!(info["version"], restored);
         assert_eq!(info["skill"]["body"], "one");
         assert_eq!(info["history"][2]["session"], "s");
-    }
-
-    #[tokio::test]
-    async fn status_tick_occurrences_need_public_report_evidence_not_private_thinking_or_turn_end() {
-        use c6_proto::{AssistantMessage, ContentBlock, SessionEvent, TurnEnded, TurnStarted, content_block::Block, session_event::Kind};
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        store.create_session(&session("s", worker), &[], false).await.unwrap();
-        let event = |seq, kind| SessionEvent { seq, ts_ms: seq as i64, kind: Some(kind) };
-        for (turn, command, report) in [(1, "tick-a", None), (2, "tick-b", Some("A public update"))] {
-            let mut tx = store.pool().begin().await.unwrap();
-            crate::obligations::ticks::register(&mut tx, "s", command, 1).await.unwrap();
-            crate::obligations::ticks::register(&mut tx, "s", command, 1).await.unwrap();
-            tx.commit().await.unwrap();
-            let offset = (turn - 1) * 3;
-            let public = report.unwrap_or("");
-            let block = if public.is_empty() { Block::Thinking("Private reasoning".into()) } else { Block::Narration(public.into()) };
-            store
-                .ingest(
-                    worker,
-                    "s",
-                    &[
-                        event(offset + 1, Kind::TurnStarted(TurnStarted { turn, command_ids: vec![command.into()], ..Default::default() })),
-                        event(
-                            offset + 2,
-                            Kind::Assistant(AssistantMessage {
-                                blocks: vec![ContentBlock { block: Some(block), ..Default::default() }],
-                                ..Default::default()
-                            }),
-                        ),
-                        event(offset + 3, Kind::TurnEnded(TurnEnded { turn, ..Default::default() })),
-                    ],
-                )
-                .await
-                .unwrap();
-        }
-        let rows: Vec<(String,String,String,bool,bool)> = sqlx::query_as(
-            "SELECT idempotency_key,state,outcome,delivered_at IS NOT NULL,acknowledged_at IS NOT NULL FROM obligations WHERE kind='status_tick' ORDER BY idempotency_key",
-        ).fetch_all(store.pool()).await.unwrap();
-        assert_eq!(rows.len(), 2, "only actual occurrences exist, not future schedule promises");
-        assert_eq!((&rows[0].1[..], &rows[0].2[..]), ("finished", "ended_without_public_report"));
-        assert_eq!((rows[0].3, rows[0].4), (false, false));
-        assert_eq!((&rows[1].1[..], &rows[1].2[..]), ("acknowledged", "reported"));
-        assert!(rows[1].3 && rows[1].4);
-    }
-
-    #[tokio::test]
-    async fn legacy_command_requires_user_and_boundary_and_later_exact_receipts_win() {
-        use c6_proto::{SessionEvent, TurnEnded, TurnStarted, UserMessage, session_event::Kind};
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        store.create_session(&session("s", worker), &[], false).await.unwrap();
-        for id in ["input", "unrelated"] {
-            exact_input(&store, worker, "s", id).await;
-        }
-        let ev = |seq, kind| SessionEvent { seq, ts_ms: seq as i64, kind: Some(kind) };
-        store
-            .ingest(
-                worker,
-                "s",
-                &[
-                    ev(1, Kind::User(UserMessage { command_id: "input".into(), ..Default::default() })),
-                    ev(2, Kind::TurnStarted(TurnStarted { turn: 1, ..Default::default() })),
-                ],
-            )
-            .await
-            .unwrap();
-        let open = crate::obligations::open_for_session(store.pool(), "home", "s").await.unwrap();
-        assert_eq!(open.len(), 2);
-        store.ingest(worker, "s", &[ev(3, Kind::TurnEnded(TurnEnded { turn: 1, reason: 1 }))]).await.unwrap();
-        let id: String = sqlx::query_scalar("SELECT id FROM obligations WHERE idempotency_key='input' AND state='acknowledged'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        let mut tx = store.pool().begin().await.unwrap();
-        assert_eq!(crate::obligations::legacy::settle(&mut tx, None, 40).await.unwrap(), 0);
-        let n:i64=sqlx::query_scalar("SELECT count(*) FROM obligation_events WHERE obligation_id=? AND evidence_source='legacy' AND stage IN ('started','finished','delivered','acknowledged')").bind(&id).fetch_one(&mut *tx).await.unwrap();
-        assert_eq!(n, 4);
-        sqlx::query("UPDATE obligations SET acknowledged_at=1 WHERE id=?").bind(&id).execute(&mut *tx).await.unwrap();
-        for _ in 0..2 {
-            crate::obligations::exact::record(
-                &mut tx,
-                "s",
-                &ev(4, Kind::TurnStarted(TurnStarted { turn: 2, command_ids: vec!["input".into()], ..Default::default() })),
-            )
-            .await
-            .unwrap();
-            crate::obligations::exact::record(&mut tx, "s", &ev(5, Kind::TurnEnded(TurnEnded { turn: 2, reason: 1 }))).await.unwrap();
-        }
-        let row:(String,bool,i64)=sqlx::query_as("SELECT o.state,o.acknowledged_at!=1,count(*) FROM obligations o JOIN obligation_events e ON e.obligation_id=o.id WHERE o.id=? AND e.stage='acknowledged' AND e.evidence_source='exact' GROUP BY o.id").bind(&id).fetch_one(&mut *tx).await.unwrap();
-        assert_eq!(row, ("acknowledged".into(), true, 1));
-        tx.commit().await.unwrap();
-        assert_eq!(crate::obligations::open_for_session(store.pool(), "home", "s").await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn legacy_cleanup_once_distinguishes_reported_missing_queued_and_stale_epoch() {
-        use crate::obligations::legacy;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        store.create_session(&session("parent", worker), &[], false).await.unwrap();
-        let mut child = session("child", worker);
-        child.parent_id = Some("parent".into());
-        store.create_session(&child, &[], false).await.unwrap();
-        for id in ["gone", "live", "reported", "stale"] {
-            store.add_remote_delegation(id, "child", "parent", id).await.unwrap();
-        }
-        for id in ["reported", "stale"] {
-            store.delegation_reported(id).await.unwrap();
-        }
-        let pool = store.pool();
-        sqlx::query("UPDATE obligations SET owner_epoch=99 WHERE idempotency_key='stale'").execute(pool).await.unwrap();
-        sqlx::query("DELETE FROM remote_delegations WHERE command_id='gone'").execute(pool).await.unwrap();
-        sqlx::query("DELETE FROM obligation_cleanup").execute(pool).await.unwrap();
-        legacy::cleanup(pool, 100).await.unwrap();
-        sqlx::query("DELETE FROM remote_delegations WHERE command_id='live'").execute(pool).await.unwrap();
-        legacy::cleanup(pool, 200).await.unwrap();
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT idempotency_key,coalesce(disposition,state) FROM obligations ORDER BY idempotency_key")
-                .fetch_all(pool)
-                .await
-                .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                ("gone".into(), "unknown".into()),
-                ("live".into(), "created".into()),
-                ("reported".into(), "acknowledged".into()),
-                ("stale".into(), "created".into())
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn shared_report_supersedes_only_covered_task_and_consumed_notice_closes_continuation() {
-        use c6_proto::{SessionEvent, UserMessage, session_event::Kind};
-        use prost::Message;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        store.create_session(&session("parent", worker), &[], false).await.unwrap();
-        let mut child = session("child", worker);
-        child.parent_id = Some("parent".into());
-        store.create_session(&child, &[], false).await.unwrap();
-        for id in ["task", "continuation", "independent"] {
-            store.add_remote_delegation(id, "child", "parent", id).await.unwrap();
-        }
-        for (id, delegated_by, from_session_id) in [("continuation", "call", ""), ("notice", "", "other")] {
-            let data = c6_proto::SessionCommand {
-                command_id: id.into(),
-                session_id: "child".into(),
-                kind: Some(c6_proto::session_command::Kind::Input(c6_proto::UserInput {
-                    delegated_by: delegated_by.into(),
-                    from_session_id: from_session_id.into(),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }
-            .encode_to_vec();
-            store.enqueue_command(&NewCommand { id, session_id: "child", worker_id: worker, data, text: None }).await.unwrap();
-        }
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM obligations WHERE kind='command'").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(n, 0);
-        let report = c6_proto::SessionCommand {
-            command_id: "result".into(),
-            session_id: "parent".into(),
-            kind: Some(c6_proto::session_command::Kind::DelegationEnded(Default::default())),
-            ..Default::default()
-        };
-        store
-            .enqueue_subagent_report(
-                &NewCommand { id: "result", session_id: "parent", worker_id: worker, data: report.encode_to_vec(), text: None },
-                &["task".into(), "continuation".into()],
-            )
-            .await
-            .unwrap();
-        let display: String =
-            sqlx::query_scalar("SELECT disposition FROM obligations WHERE idempotency_key='task'").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(display, "superseded");
-        let ev = |seq, kind| SessionEvent { seq, ts_ms: seq as i64, kind: Some(kind) };
-        store
-            .ingest(
-                worker,
-                "parent",
-                &[
-                    ev(1, Kind::NoticeQueued(c6_proto::NoticeQueued { command_id: "subagent:result".into(), ..Default::default() })),
-                    ev(2, Kind::User(UserMessage { command_id: "subagent:result".into(), ..Default::default() })),
-                ],
-            )
-            .await
-            .unwrap();
-        let rows = crate::obligations::open_for_session(store.pool(), "home", "parent").await.unwrap();
-        assert_eq!(rows.len(), 1);
-        let n:i64=sqlx::query_scalar("SELECT count(*) FROM obligation_events e JOIN obligations o ON o.id=e.obligation_id WHERE o.idempotency_key='continuation' AND e.stage='acknowledged' AND e.evidence_source='legacy'").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(n, 1);
-    }
-
-    #[tokio::test]
-    async fn exact_command_work_ignores_receipts_and_unrelated_turns_and_survives_replay() {
-        use c6_proto::{SessionEvent, TurnEnded, TurnStarted, UserMessage, session_event::Kind};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("head.db");
-        let store = Store::open(&path).await.unwrap();
-        let worker = WorkerId::new();
-        let mut s = session("s", worker);
-        s.status = "idle".into();
-        store.create_session(&s, &[], false).await.unwrap();
-        crate::obligations::exact::worker_capability(store.pool(), worker, true, 0).await.unwrap();
-        exact_input(&store, worker, "s", "a").await;
-        exact_input(&store, worker, "s", "b").await;
-        let event = |seq, kind| SessionEvent { seq, ts_ms: seq as i64, kind: Some(kind) };
-        let events = [
-            event(1, Kind::User(UserMessage { command_id: "a".into(), ..Default::default() })),
-            event(2, Kind::InputDelivered(c6_proto::InputDelivered { command_id: "b".into(), ..Default::default() })),
-            event(3, Kind::TurnStarted(TurnStarted { turn: 1, ..Default::default() })),
-        ];
-        store.ingest(worker, "s", &events).await.unwrap();
-        let rows: Vec<(String, String, Option<i64>)> =
-            sqlx::query_as("SELECT idempotency_key,state,started_at FROM obligations ORDER BY idempotency_key")
-                .fetch_all(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(rows, vec![("a".into(), "created".into(), None), ("b".into(), "created".into(), None)]);
-        let events = [
-            event(4, Kind::TurnEnded(TurnEnded { turn: 1, reason: 1 })),
-            event(5, Kind::TurnStarted(TurnStarted { turn: 2, command_ids: vec!["a".into()], ..Default::default() })),
-            event(6, Kind::TurnEnded(TurnEnded { turn: 2, reason: 1 })),
-        ];
-        store.ingest(worker, "s", &events).await.unwrap();
-        store.ingest(worker, "s", &events).await.unwrap();
-        let rows: Vec<(String, String, Option<i64>)> =
-            sqlx::query_as("SELECT idempotency_key,state,started_at FROM obligations ORDER BY idempotency_key")
-                .fetch_all(store.pool())
-                .await
-                .unwrap();
-        assert_eq!((&rows[0].0, &rows[0].1), (&"a".to_owned(), &"acknowledged".to_owned()));
-        assert!(rows[0].2.is_some());
-        assert_eq!(rows[1], ("b".into(), "created".into(), None));
-        // A denied input has a terminal result without an invented execution.
-        store
-            .ingest(
-                worker,
-                "s",
-                &[event(7, Kind::User(UserMessage { command_id: "b".into(), blocked: "denied".into(), ..Default::default() }))],
-            )
-            .await
-            .unwrap();
-        store.pool().close().await;
-        let store = Store::open(&path).await.unwrap();
-        let row: (String, Option<i64>, String) =
-            sqlx::query_as("SELECT state,started_at,outcome FROM obligations WHERE idempotency_key='b'")
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(row, ("acknowledged".into(), None, "blocked".into()));
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM obligation_events WHERE source_event='exact:started'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(count, 1);
-    }
-
-    #[tokio::test]
-    async fn exact_start_eligibility_retains_old_worker_and_held_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        let mut s = session("s", worker);
-        s.status = "idle".into();
-        store.create_session(&s, &[], false).await.unwrap();
-        exact_input(&store, worker, "s", "old").await;
-        crate::obligations::exact::worker_capability(store.pool(), worker, true, 0).await.unwrap();
-        exact_input(&store, worker, "s", "new").await;
-        let rows: Vec<(String, bool, bool)> =
-            sqlx::query_as("SELECT idempotency_key,exact_capable,deadline_at IS NOT NULL FROM obligations ORDER BY idempotency_key")
-                .fetch_all(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(rows, vec![("new".into(), true, true), ("old".into(), false, false)]);
-        sqlx::query("UPDATE commands SET state='held' WHERE id='new'").execute(store.pool()).await.unwrap();
-        let mut tx = store.pool().begin().await.unwrap();
-        crate::obligations::exact::eligible(&mut tx, 100).await.unwrap();
-        tx.commit().await.unwrap();
-        let deadline: Option<i64> =
-            sqlx::query_scalar("SELECT deadline_at FROM obligations WHERE idempotency_key='new'").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(deadline, None);
-        sqlx::query("UPDATE commands SET state='pending' WHERE id='new'").execute(store.pool()).await.unwrap();
-        let mut tx = store.pool().begin().await.unwrap();
-        crate::obligations::exact::eligible(&mut tx, 200).await.unwrap();
-        tx.commit().await.unwrap();
-        let deadline: Option<i64> =
-            sqlx::query_scalar("SELECT deadline_at FROM obligations WHERE idempotency_key='new'").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(deadline, Some(30200));
-        crate::obligations::exact::worker_capability(store.pool(), worker, false, 300).await.unwrap();
-        let deadline: Option<i64> =
-            sqlx::query_scalar("SELECT deadline_at FROM obligations WHERE idempotency_key='new'").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(deadline, None);
-    }
-
-    #[tokio::test]
-    async fn exact_execution_hold_survives_restart_and_cancelled_input_has_an_outcome_without_start() {
-        use c6_proto::{SessionEvent, WorkStartGate, session_event::Kind};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("head.db");
-        let store = Store::open(&path).await.unwrap();
-        let worker = WorkerId::new();
-        let mut s = session("s", worker);
-        s.status = "idle".into();
-        store.create_session(&s, &[], false).await.unwrap();
-        crate::obligations::exact::worker_capability(store.pool(), worker, true, 0).await.unwrap();
-        for id in ["held-input", "cancel-input"] {
-            exact_input(&store, worker, "s", id).await;
-        }
-        let ev = |seq, kind| SessionEvent { seq, ts_ms: 0, kind: Some(kind) };
-        store.ingest(worker, "s", &[ev(1, Kind::WorkStartGate(WorkStartGate { command_id: "reset".into(), held: true }))]).await.unwrap();
-        store.pool.close().await;
-        let store = Store::open(&path).await.unwrap();
-        store
-            .ingest(worker, "s", &[ev(2, Kind::WorkStartGate(WorkStartGate { command_id: "unrelated-reset".into(), held: false }))])
-            .await
-            .unwrap();
-        let deadlines: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM obligations WHERE deadline_at IS NOT NULL").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(deadlines, 0, "a hold persists until its own control or confirmed reset clears it");
-        assert!(store.take_back_pending_input("s", "cancel-input").await.unwrap());
-        store.ingest(worker, "s", &[ev(3, Kind::Rewound(Default::default()))]).await.unwrap();
-        let cancelled: (String, Option<i64>, String, Option<i64>) =
-            sqlx::query_as("SELECT state,started_at,outcome,deadline_at FROM obligations WHERE idempotency_key='cancel-input'")
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(cancelled, ("acknowledged".into(), None, "cancelled_before_start".into(), None));
-        let due: Option<i64> = sqlx::query_scalar("SELECT deadline_at FROM obligations WHERE idempotency_key='held-input'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert!(due.is_some(), "confirmed reset makes queued input eligible again");
-    }
-
-    #[tokio::test]
-    async fn exact_remote_report_receipts_do_not_confuse_continuations_or_admission_with_ack() {
-        use c6_proto::{SessionEvent, session_event::Kind};
-        use prost::Message;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        store.create_session(&session("parent", worker), &[], false).await.unwrap();
-        let mut child = session("child", worker);
-        child.parent_id = Some("parent".into());
-        store.create_session(&child, &[], false).await.unwrap();
-        store.add_remote_delegation("first", "child", "parent", "same-call").await.unwrap();
-        store.add_remote_delegation("next", "child", "parent", "same-call").await.unwrap();
-        let ev = |seq, kind| SessionEvent { seq, ts_ms: seq as i64, kind: Some(kind) };
-        store
-            .ingest(
-                worker,
-                "child",
-                &[
-                    ev(1, Kind::TurnStarted(c6_proto::TurnStarted { turn: 1, command_ids: vec!["next".into()], ..Default::default() })),
-                    ev(2, Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: 1 })),
-                ],
-            )
-            .await
-            .unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subagent' AND idempotency_key='next'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(state, "started", "turn end alone does not finish a task");
-        let report = c6_proto::SessionCommand {
-            command_id: "report".into(),
-            session_id: "parent".into(),
-            kind: Some(c6_proto::session_command::Kind::DelegationEnded(Default::default())),
-            ..Default::default()
-        };
-        store
-            .enqueue_subagent_report(
-                &NewCommand { id: "report", session_id: "parent", worker_id: worker, data: report.encode_to_vec(), text: None },
-                &["next".into()],
-            )
-            .await
-            .unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subagent' AND idempotency_key='next'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(state, "finished");
-        store
-            .ingest(
-                worker,
-                "parent",
-                &[ev(1, Kind::NoticeQueued(c6_proto::NoticeQueued { command_id: "subagent:report".into(), ..Default::default() }))],
-            )
-            .await
-            .unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subagent' AND idempotency_key='next'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(state, "delivered");
-        store
-            .ingest(
-                worker,
-                "parent",
-                &[ev(
-                    2,
-                    Kind::SubagentReported(c6_proto::SubagentReported {
-                        command_id: "report".into(),
-                        child_session_id: "child".into(),
-                        status: "completed".into(),
-                        ..Default::default()
-                    }),
-                )],
-            )
-            .await
-            .unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subagent' AND idempotency_key='next'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(state, "delivered", "transport report receipt is not consumption");
-        store
-            .ingest(
-                worker,
-                "parent",
-                &[ev(
-                    3,
-                    Kind::SubagentReported(c6_proto::SubagentReported {
-                        command_id: "report".into(),
-                        child_session_id: "child".into(),
-                        status: "completed".into(),
-                        consumed: true,
-                        ..Default::default()
-                    }),
-                )],
-            )
-            .await
-            .unwrap();
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT idempotency_key,state FROM obligations WHERE kind='subagent' ORDER BY idempotency_key")
-                .fetch_all(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(rows, vec![("first".into(), "created".into()), ("next".into(), "acknowledged".into())]);
-        // Replay and a later unrelated turn do not consume the earlier waiter.
-        store
-            .ingest(
-                worker,
-                "parent",
-                &[
-                    ev(4, Kind::TurnStarted(c6_proto::TurnStarted { turn: 2, ..Default::default() })),
-                    ev(5, Kind::TurnEnded(c6_proto::TurnEnded { turn: 2, reason: 1 })),
-                ],
-            )
-            .await
-            .unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subagent' AND idempotency_key='first'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(state, "created");
-        let mut report = report;
-        report.command_id = "first-report".into();
-        store
-            .enqueue_subagent_report(
-                &NewCommand { id: "first-report", session_id: "parent", worker_id: worker, data: report.encode_to_vec(), text: None },
-                &["first".into()],
-            )
-            .await
-            .unwrap();
-        store
-            .ingest(
-                worker,
-                "parent",
-                &[ev(6, Kind::User(c6_proto::UserMessage { command_id: "subagent:first-report".into(), ..Default::default() }))],
-            )
-            .await
-            .unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subagent' AND idempotency_key='first'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(state, "delivered", "notice admission is not execution");
-        store
-            .ingest(
-                worker,
-                "parent",
-                &[
-                    ev(
-                        7,
-                        Kind::TurnStarted(c6_proto::TurnStarted {
-                            turn: 3,
-                            command_ids: vec!["subagent:first-report".into()],
-                            ..Default::default()
-                        }),
-                    ),
-                    ev(8, Kind::Rewound(Default::default())),
-                ],
-            )
-            .await
-            .unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM obligations WHERE kind='subagent' AND idempotency_key='first'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(state, "acknowledged", "actual notice execution consumes the report; rewind does not erase raw proof");
-    }
-
-    #[tokio::test]
-    async fn card_upgrade_preserves_unknown_legacy_effects_and_missing_session_receipts() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("head.db");
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
-            .await
-            .unwrap();
-        let old = sqlx::migrate::Migrator {
-            migrations: std::borrow::Cow::Owned(MIGRATOR.iter().filter(|m| m.version <= 110).cloned().collect()),
-            ..sqlx::migrate::Migrator::DEFAULT
-        };
-        old.run(&pool).await.unwrap();
-        sqlx::query("INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm) VALUES('legacy','offline','Legacy','','c','m','idle',1,1,'home')")
-            .execute(&pool).await.unwrap();
-        for (reference, state, answer) in [
-            ("native:answered", "answered", Some("{\"option\":\"yes\"}")),
-            ("native:expired", "expired", Some("{\"option\":\"yes\"}")),
-            ("session:legacy", "answered", Some("{\"option\":\"yes\"}")),
-            ("session:legacy", "withdrawn", None),
-        ] {
-            let id: i64 = sqlx::query_scalar("INSERT INTO decisions(kind,title,source,ref,created_at,updated_at,realm,state) VALUES('question','Synthetic card','you',?,1,1,'home','open') RETURNING id")
-                .bind(reference).fetch_one(&pool).await.unwrap();
-            sqlx::query("UPDATE decisions SET state=?,answer=?,updated_at=2 WHERE id=?")
-                .bind(state)
-                .bind(answer)
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        let before: Vec<(i64, String, Option<String>)> =
-            sqlx::query_as("SELECT id,state,answer FROM decisions ORDER BY id").fetch_all(&pool).await.unwrap();
-        pool.close().await;
-        let store = Store::open(&path).await.unwrap();
-        let after: Vec<(i64, String, Option<String>)> =
-            sqlx::query_as("SELECT id,state,answer FROM decisions ORDER BY id").fetch_all(store.pool()).await.unwrap();
-        assert_eq!(before, after, "migration must not execute or rewrite card effects");
-        let rows: Vec<(String,String,bool)> = sqlx::query_as("SELECT state,outcome,acknowledged_at IS NOT NULL FROM obligations WHERE kind='decision' ORDER BY CAST(idempotency_key AS INTEGER)")
-            .fetch_all(store.pool()).await.unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                ("acknowledged".into(), "answered".into(), true),
-                ("finished".into(), "legacy_effect_unconfirmed".into(), false),
-                ("finished".into(), "answered".into(), false),
-                ("acknowledged".into(), "withdrawn".into(), true),
-            ]
-        );
-        let commands: i64 = sqlx::query_scalar("SELECT count(*) FROM commands").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(commands, 0);
-    }
-
-    #[tokio::test]
-    async fn obligation_upgrade_pages_legacy_rows_without_dispatch_or_source_changes() {
-        use prost::Message;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("head.db");
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
-            .await
-            .unwrap();
-        let old = sqlx::migrate::Migrator {
-            migrations: std::borrow::Cow::Owned(MIGRATOR.iter().filter(|m| m.version <= 95).cloned().collect()),
-            ..sqlx::migrate::Migrator::DEFAULT
-        };
-        old.run(&pool).await.unwrap();
-        sqlx::query("INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at,realm) VALUES('legacy','offline','Legacy','','c','m','idle',1,1,'home')")
-            .execute(&pool).await.unwrap();
-        for n in 0..130 {
-            let id = format!("input-{n}");
-            let data = c6_proto::SessionCommand {
-                command_id: id.clone(),
-                session_id: "legacy".into(),
-                kind: Some(c6_proto::session_command::Kind::Input(Default::default())),
-                ..Default::default()
-            }
-            .encode_to_vec();
-            sqlx::query("INSERT INTO commands(id,session_id,worker_id,data,text,created_at,state) VALUES(?,'legacy','offline',?,'Synthetic input',1,?)")
-                .bind(id).bind(data).bind(if n % 2 == 0 { "held" } else { "pending" }).execute(&pool).await.unwrap();
-        }
-        for n in 0..70 {
-            sqlx::query("INSERT INTO remote_delegations(command_id,child_id,parent_id,call_id,created_at) VALUES(?,?,'legacy','call',1)")
-                .bind(format!("delegation-{n}"))
-                .bind(format!("child-{n}"))
-                .execute(&pool)
-                .await
-                .unwrap();
-            sqlx::query("INSERT INTO decisions(kind,title,source,created_at,updated_at,realm,state) VALUES('question','Synthetic ruling','you',1,1,'home','open')")
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        let before: Vec<(String, Vec<u8>, String)> =
-            sqlx::query_as("SELECT id,data,state FROM commands ORDER BY seq").fetch_all(&pool).await.unwrap();
-        pool.close().await;
-        let store = Store::open(&path).await.unwrap();
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM obligations").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(count, 270);
-        let after: Vec<(String, Vec<u8>, String)> =
-            sqlx::query_as("SELECT id,data,state FROM commands ORDER BY seq").fetch_all(store.pool()).await.unwrap();
-        assert_eq!(after, before);
-        assert!(crate::obligations::open_for_session(store.pool(), "commons", "legacy").await.unwrap().is_empty());
-        let active: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM obligations WHERE next_action_at IS NOT NULL OR import_grace_until IS NULL")
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(active, 0);
-        let outbox: i64 = sqlx::query_scalar("SELECT count(*) FROM obligation_outbox").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(outbox, 0);
-        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM obligations_backfill").fetch_one(store.pool()).await.unwrap();
-        assert_eq!(remaining, 0);
-        let identities: Vec<String> = sqlx::query_scalar("SELECT id FROM obligations ORDER BY id").fetch_all(store.pool()).await.unwrap();
-        store.pool().close().await;
-        let reopened = Store::open(&path).await.unwrap();
-        let again: Vec<String> = sqlx::query_scalar("SELECT id FROM obligations ORDER BY id").fetch_all(reopened.pool()).await.unwrap();
-        assert_eq!(again, identities);
-    }
-
-    #[tokio::test]
-    async fn obligation_import_and_live_admission_agree_on_held_inputs() {
-        use crate::obligations::{backfill, open_for_session};
-        use prost::Message;
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        let mut input = command("input", "s", worker, Some("hello"));
-        input.data = c6_proto::SessionCommand {
-            command_id: "input".into(),
-            session_id: "s".into(),
-            kind: Some(c6_proto::session_command::Kind::Input(Default::default())),
-            ..Default::default()
-        }
-        .encode_to_vec();
-        store.create_session(&session("s", worker), &[input], true).await.unwrap();
-        let live = open_for_session(store.pool(), "home", "s").await.unwrap();
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].budget_basis, "held");
-        assert_eq!(live[0].deadline_at, None);
-        sqlx::query("DELETE FROM obligations").execute(store.pool()).await.unwrap();
-        sqlx::query("INSERT INTO obligations_backfill VALUES('commands',0)").execute(store.pool()).await.unwrap();
-        backfill(store.pool(), 12).await.unwrap();
-        let imported = open_for_session(store.pool(), "home", "s").await.unwrap();
-        assert_eq!(imported.len(), 1);
-        assert_eq!(imported[0].budget_basis, live[0].budget_basis);
-        assert_eq!(imported[0].state_since, live[0].state_since);
-        store.release_held("s", None).await.unwrap();
-        let released = open_for_session(store.pool(), "home", "s").await.unwrap();
-        assert_eq!(released[0].id, imported[0].id);
-        assert_eq!(released[0].budget_basis, "exact_start_unavailable");
-        assert_eq!(released[0].deadline_at, None);
-    }
-
-    #[tokio::test]
-    async fn obligation_shadow_tracks_delegation_before_child_and_does_not_infer_consumption() {
-        use crate::obligations::open_for_session;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("head.db")).await.unwrap();
-        let worker = WorkerId::new();
-        store.create_session(&session("parent", worker), &[], false).await.unwrap();
-        store.add_remote_delegation("first", "child", "parent", "task").await.unwrap();
-        let first = open_for_session(store.pool(), "home", "parent").await.unwrap();
-        assert_eq!(first.len(), 1);
-        let mut child = session("child", worker);
-        child.parent_id = Some("parent".into());
-        child.parent_call_id = Some("task".into());
-        store.create_session(&child, &[], false).await.unwrap();
-        store.rename_delegation("first", "replacement").await.unwrap();
-        store.add_remote_delegation("second", "child", "parent", "steer").await.unwrap();
-        assert!(store.delegation_reported("replacement").await.unwrap());
-        let rows = open_for_session(store.pool(), "home", "parent").await.unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows.iter().filter(|o| !o.legacy_reported).count(), store.waiting_delegations("child").await.unwrap().len());
-        assert!(rows.iter().any(|o| o.id == first[0].id && o.legacy_reported && o.state == "created"));
-        assert!(open_for_session(store.pool(), "other", "parent").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4081,17 +3202,6 @@ pub(crate) mod tests {
                 ("commands", "SELECT count(*) FROM commands WHERE session_id IN ('private-root', 'private-child')"),
                 ("usage", "SELECT count(*) FROM usage WHERE session_id IN ('private-root', 'private-child')"),
                 ("notice_holds", "SELECT count(*) FROM notice_holds WHERE session_id IN ('private-root', 'private-child')"),
-                ("obligations", "SELECT count(*) FROM obligations WHERE owner_session_id IN ('private-root', 'private-child')"),
-                ("obligation_outbox", "SELECT count(*) FROM obligation_outbox WHERE audience IN ('private-root', 'private-child')"),
-                ("obligation_turns", "SELECT count(*) FROM obligation_turns WHERE session_id IN ('private-root', 'private-child')"),
-                (
-                    "obligation_work_inputs",
-                    "SELECT count(*) FROM obligation_work_inputs WHERE session_id IN ('private-root', 'private-child')",
-                ),
-                (
-                    "obligation_report_links",
-                    "SELECT count(*) FROM obligation_report_links WHERE child_id IN ('private-root', 'private-child') OR parent_id IN ('private-root', 'private-child')",
-                ),
                 ("decisions", "SELECT count(*) FROM decisions WHERE source IN ('session:private-root', 'session:private-child')"),
             ] {
                 let count: i64 = sqlx::query_scalar(query).fetch_one(pool).await.unwrap();
@@ -4191,7 +3301,6 @@ pub(crate) mod tests {
                         child_session_id: "child".into(),
                         call_id: "reused".into(),
                         status: "waiting".into(),
-                        ..Default::default()
                     }),
                 )
             };
@@ -4240,21 +3349,11 @@ pub(crate) mod tests {
             let waits = store.waiting_delegations("child").await.unwrap();
             assert_eq!(waits.len(), 2, "only the delivered window settles (child_first={child_first})");
             assert!(waits.iter().any(|(id, _)| id.ends_with("old:bg1")));
-            let rows: Vec<(String, String, Option<i64>)> =
-                sqlx::query_as("SELECT idempotency_key,state,started_at FROM obligations WHERE kind='subagent' ORDER BY idempotency_key")
-                    .fetch_all(store.pool())
-                    .await
-                    .unwrap();
-            assert!(
-                rows.iter().any(|(id, state, start)| id.ends_with("next:bg2") && state == "acknowledged" && start.is_none()),
-                "a raw report receipt proves completion without inventing an old execution start: {rows:?}"
-            );
-            assert!(rows.iter().any(|(id, state, _)| id.ends_with("old:bg1") && state == "created"), "{rows:?}");
             assert!(waits.iter().any(|(id, _)| id.ends_with("queued:bg3")));
             store.ingest(worker, "child", &[event(7, receipt(3))]).await.unwrap();
             store.ingest(worker, "parent", &markers).await.unwrap();
             assert_eq!(store.waiting_delegations("child").await.unwrap().len(), 1, "replay cannot resurrect a wait");
-            // Reopening repairs obligations left waiting by an older head,
+            // Reopening repairs delivery records left waiting by an older head,
             // using receipts, never the child's terminal status.
             sqlx::query("UPDATE remote_delegations SET state = 'waiting'").execute(store.pool()).await.unwrap();
             store.pool.close().await;
@@ -4527,7 +3626,7 @@ pub(crate) mod tests {
         let written = SessionEvent {
             seq: 1,
             ts_ms: c6_core::now_ms(),
-            kind: Some(Kind::InputDelivered(InputDelivered { command_id: "mid-turn".into(), ..Default::default() })),
+            kind: Some(Kind::InputDelivered(InputDelivered { command_id: "mid-turn".into() })),
         };
         let ing = store.ingest(worker, "s", &[written]).await.unwrap().unwrap();
         assert_eq!(ing.delivered_commands, ["mid-turn"]);
@@ -4980,7 +4079,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_parent_leaves_a_visible_report_failure_and_pending_obligation() {
+    async fn a_missing_parent_leaves_a_visible_report_failure_and_pending_report() {
         recover_report_after_ingest("", "steering-call", true).await;
     }
 
@@ -5033,7 +4132,7 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(i, kind)| SessionEvent { seq: i as u64 + 1, ts_ms: c6_core::now_ms(), kind: Some(kind) })
             .collect();
-        // Precisely the crash boundary: the events (and per-turn obligation)
+        // Precisely the crash boundary: the events (and per-turn delivery record)
         // commit, but sessions::ingest's relay hook has not run.
         head.state.store.ingest(w, "child", &events).await.unwrap().unwrap();
         assert!(!head.state.store.waiting_delegations("child").await.unwrap().is_empty());

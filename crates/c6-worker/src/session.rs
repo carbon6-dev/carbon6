@@ -1886,7 +1886,7 @@ impl SessionManager {
                 warn!(session = %session_id, "resuming for held notices: {e:#}");
             }
         }
-        // Report obligations do not expire while the worker is offline.
+        // Pending reports do not expire while the worker is offline.
         // The tracking boundary excludes pre-upgrade, already-told history.
         for session_id in self.journal.local_subagent_ids().await? {
             let Some((spec, events)) = self.journal.load_session(&session_id).await? else { continue };
@@ -1898,7 +1898,7 @@ impl SessionManager {
             let parent = self.journal.events_after(&delegation.parent_session_id, 0, u32::MAX).await?;
             // Do not recreate tools/MCP processes for completed children
             // whose parents already durably recorded the report. An actor
-            // is needed only for an actual undelivered obligation.
+            // is needed only for an actual undelivered report.
             if has_undelivered_local_report(&session_id, &events, pending, &parent)
                 && let Err(e) = self.actor(&session_id).await
             {
@@ -3509,64 +3509,7 @@ fn rewind_child_history_stopped(id: &str, events: &[SessionEvent], registry: &[c
 /// Publication uses the original call identity, also used by live completion,
 /// so a queued or consumed result is never replaced by a recovery report.
 fn unavailable_subscriptions(events: &[SessionEvent]) -> Vec<(PendingInput, bool)> {
-    // Promises and receipts are not rewindable conversation. Prefer typed
-    // registrations in the raw journal; legacy inference stays effective-only.
-    if let Some((attached_at, wait)) = events.iter().enumerate().rev().find_map(|(i, event)| match &event.kind {
-        Some(session_event::Kind::SubscriptionWait(wait)) => Some((i, wait)),
-        _ => None,
-    }) {
-        if events[attached_at + 1..].iter().any(|event| {
-            matches!(&event.kind,
-            Some(session_event::Kind::ToolResult(r)) if matches!(r.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for")
-            && !r.is_error && r.output.contains(c6_tools::subscriptions::WAIT_ACCEPTED)
-            && !r.output.contains(c6_tools::subscriptions::WAIT_ALREADY)
-            && format!("subscription:{}", r.call_id) != wait.command_id)
-        }) {
-            // A later admission after a capability downgrade owns the wait.
-            return unavailable_subscriptions_in(&c6_agent::effective_events(events));
-        }
-        if events.iter().any(|event| match &event.kind {
-            Some(session_event::Kind::NoticeQueued(n)) => {
-                n.command_id == wait.command_id || n.task_notice.as_ref().is_some_and(|n| n.wait_command_id == wait.command_id)
-            }
-            Some(session_event::Kind::User(u)) => u.command_id == wait.command_id,
-            _ => false,
-        }) {
-            return Vec::new();
-        }
-        let text = "Observer unavailable after worker recovery. The exact registration could not be reattached; this does not mean the observed task failed.".to_owned();
-        let mut result = wait.clone();
-        result.outcome = "observer_unavailable".into();
-        return vec![(
-            PendingInput {
-                command_id: wait.command_id.clone(),
-                command: "task-notification".into(),
-                text: text.clone(),
-                task_notice: Some(c6_proto::TaskNotice {
-                    kind: "task".into(),
-                    title: "Subscription observer unavailable".into(),
-                    status: "observer_unavailable".into(),
-                    markdown: text,
-                    subscription: Some(result),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            true,
-        )];
-    }
     unavailable_subscriptions_in(&c6_agent::effective_events(events))
-}
-
-fn subscription_evidence(e: c6_tools::subscriptions::SubscriptionEvidence) -> c6_proto::SubscriptionWait {
-    c6_proto::SubscriptionWait {
-        registration_id: e.registration_id,
-        command_id: e.command_id,
-        target: e.target,
-        condition: e.condition,
-        expires_at_ms: e.expires_at_ms,
-        outcome: e.outcome,
-    }
 }
 
 fn unavailable_subscriptions_in(events: &[SessionEvent]) -> Vec<(PendingInput, bool)> {
@@ -3812,7 +3755,7 @@ fn notices_of(events: &[SessionEvent]) -> (Vec<i64>, Vec<String>, Vec<(PendingIn
         })
         .collect();
     // Receipt -> requested wake is recoverable even if a crash split their
-    // writes. Include the derived obligation in startup's decision to load the
+    // writes. Include the derived report in startup's decision to load the
     // actor; delivery persists it before admitting any model turn.
     let requested: Vec<_> = pending
         .iter()
@@ -3870,7 +3813,7 @@ fn has_undelivered_local_report(
 }
 
 fn dormant_log(sid: &str, events: &[SessionEvent]) -> bool {
-    // Report obligations and their receipts are durable across rewinds.
+    // Pending reports and their receipts are durable across rewinds.
     dormant_work_log(events) && pending_local_reports(sid, events).is_empty()
 }
 
@@ -3988,15 +3931,6 @@ pub fn delivered_local_report_inputs<'a>(
     events: &'a [SessionEvent],
     pending: &HashSet<String>,
 ) -> Vec<&'a c6_proto::UserMessage> {
-    delivered_local_report_receipts(child, events, pending).into_iter().map(|(input, _)| input).collect()
-}
-
-/// The raw receipt proving each exact input window, including continuations.
-pub fn delivered_local_report_receipts<'a>(
-    child: &str,
-    events: &'a [SessionEvent],
-    pending: &HashSet<String>,
-) -> Vec<(&'a c6_proto::UserMessage, &'a SessionEvent)> {
     let prefix = format!("subagent:local:{child}:");
     let mut delivered = Vec::new();
     let mut remaining = pending.clone();
@@ -4016,12 +3950,7 @@ pub fn delivered_local_report_receipts<'a>(
             continue;
         }
         if let Some((_, _, inputs)) = pending_local_reports(child, &events[..i]).into_iter().find(|(id, _, _)| id == &receipt.command_id) {
-            delivered.extend(
-                inputs
-                    .into_iter()
-                    .filter(|input| !input.delegated_by.is_empty() && remaining.remove(&input.command_id))
-                    .map(|input| (input, event)),
-            );
+            delivered.extend(inputs.into_iter().filter(|input| !input.delegated_by.is_empty() && remaining.remove(&input.command_id)));
             if remaining.is_empty() {
                 break;
             }
@@ -4622,13 +4551,8 @@ async fn forward_tasks(
 
 #[async_trait]
 impl EventSink for TurnSink {
-    fn exact_obligations(&self) -> bool {
-        self.writer.exact_obligations()
-    }
-
     async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64> {
-        if (matches!(&kind, session_event::Kind::TurnEnded(_))
-            || matches!(&kind, session_event::Kind::ToolResult(r) if matches!(r.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for")))
+        if matches!(&kind, session_event::Kind::TurnEnded(_))
             && let Some(fence) = &self.task_fence
         {
             let (ack, ready) = tokio::sync::oneshot::channel();
@@ -5347,15 +5271,10 @@ impl Actor {
                 }
                 self.withdrawn = withdrawn_sources(&events);
                 let mut observation = CacheObservation::default();
-                let mut work_inputs = WorkInputs::default();
                 for event in &events {
                     observation.observe(event);
-                    if let Some(kind) = &event.kind {
-                        work_inputs.observe(kind);
-                    }
                 }
                 *self.writer.cache_observation.lock().unwrap() = observation;
-                *self.writer.work_inputs.lock().unwrap() = work_inputs;
             }
             Err(e) => {
                 error!("loading withdrawn task sources: {e:#}");
@@ -5409,15 +5328,6 @@ impl Actor {
         // Rewinds wait for the running turn to stop. Do not let a retry
         // replace the original receipt while cancellation is still pending.
         let mut rewind_blocked = matches!(&reset, Some((r, 0)) if !r.failure.is_empty());
-        if rewind_blocked && self.writer.exact_obligations() {
-            let command_id = reset.as_ref().expect("blocked reset").0.command_id.clone();
-            if let Err(error) =
-                self.writer.append(session_event::Kind::WorkStartGate(c6_proto::WorkStartGate { command_id, held: true })).await
-            {
-                error!(session = %self.writer.session_id, %error, "recording recovered execution hold");
-                return;
-            }
-        }
         let mut adoption = None::<HeldAdoptionRecovery>;
         let adoption_budget = recovery_budget(self.spec.session_recovery_seconds);
         let adoption_writer = self.writer.clone();
@@ -5855,7 +5765,7 @@ impl Actor {
                         // step: it is with the agent. (A Claude Code turn says so
                         // when it writes it to its process.)
                         if running.is_some() && !self.runs_claude_code() && !stops {
-                            let delivered = c6_proto::InputDelivered { command_id, ..Default::default() };
+                            let delivered = c6_proto::InputDelivered { command_id };
                             if let Err(e) = self.writer.append(session_event::Kind::InputDelivered(delivered)).await {
                                 error!(session = %self.writer.session_id, "recording a delivered input: {e:#}");
                                 return;
@@ -6108,23 +6018,8 @@ impl Actor {
                         let _ = ack.send(());
                     }
                     Some(ActorMsg::Task(ev)) => {
-                        let subscription = ev.subscription.clone().filter(|_| self.writer.link.obligations_waits.load(Ordering::Relaxed))
-                            .map(subscription_evidence);
-                        if let Some(wait) = &ev.subscription {
-                            if wait.outcome.is_empty() {
-                                if let Some(wait) = subscription
-                                    && let Err(e) = self.writer.append(session_event::Kind::SubscriptionWait(wait)).await {
-                                    error!("recording an attached observer: {e:#}");
-                                    return;
-                                }
-                                continue;
-                            }
-                            if wait.outcome == "superseded" && subscription.is_none() {
-                                continue;
-                            }
-                        }
                         if matches!(ev.state, c6_tools::TaskState::Progress | c6_tools::TaskState::Stalled | c6_tools::TaskState::Subscription) {
-                            if ev.notify || subscription.is_some() {
+                            if ev.notify {
                                 let (task_id, settled_status) = match ev.settled_agent {
                                     Some((task_id, state)) => (task_id, Some(match state {
                                         c6_tools::TaskState::Finished => "finished",
@@ -6141,7 +6036,6 @@ impl Actor {
                                     text: format!("Background observation for {}: {}\n{}", ev.id, ev.description, ev.output),
                                     task_notice: Some(c6_proto::TaskNotice {
                                         kind: "task".into(), title: ev.description.clone(),
-                                        subscription,
                                         task_id,
                                         status: settled_status.unwrap_or(match ev.state {
                                             c6_tools::TaskState::Progress => "progress",
@@ -6152,7 +6046,7 @@ impl Actor {
                                     }),
                                     ..Default::default()
                                 };
-                                if let Err(e) = self.notice(input, turn_running, ev.notify).await {
+                                if let Err(e) = self.notice(input, turn_running, true).await {
                                     error!("delivering a background observation: {e:#}");
                                     return;
                                 }
@@ -6888,7 +6782,6 @@ impl Actor {
                     command_id: command_id.clone(),
                     child_session_id: sid.clone(),
                     status: crate::subagent::status_of(outcome.reason, &outcome.report).into(),
-                    consumed: true,
                     ..Default::default()
                 }))
                 .await?;
@@ -6972,9 +6865,8 @@ impl Actor {
         }
         let events = self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await?;
         let mut next = 0;
-        while let Some(mut receipt) = self.remote_receipts.get(next).cloned() {
+        while let Some(receipt) = self.remote_receipts.get(next).cloned() {
             if report_recorded(&events, &receipt.call_id, &receipt.child_session_id, &receipt.status) {
-                receipt.consumed = true;
                 self.writer.append(session_event::Kind::SubagentReported(receipt)).await?;
                 self.remote_receipts.remove(next);
             } else {
@@ -7010,8 +6902,7 @@ impl Actor {
                 .await;
         }
         if ended.task_notice.as_ref().is_some_and(|n| {
-            n.kind == "obligation"
-                || n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "orphan" | "hung" | "budget" | "escalate")
+            n.kind == "liveness" && matches!(n.status.as_str(), "stall" | "deadlock" | "orphan" | "hung" | "budget" | "escalate")
         }) {
             let reported = c6_proto::SubagentReported {
                 command_id: command_id.clone(),
@@ -7042,7 +6933,6 @@ impl Actor {
                     child_session_id: ended.child_session_id,
                     call_id: ended.call_id,
                     status: "withdrawn".into(),
-                    ..Default::default()
                 }))
                 .await?;
             return Ok(());
@@ -7086,7 +6976,6 @@ impl Actor {
                 call_id: String::new(),
                 child_session_id: ended.child_session_id,
                 status: "waiting".into(),
-                ..Default::default()
             };
             self.notice(
                 PendingInput {
@@ -7104,12 +6993,11 @@ impl Actor {
             return Ok(());
         }
         let reason = TurnEndReason::try_from(ended.reason).unwrap_or(TurnEndReason::Unspecified);
-        let mut reported = c6_proto::SubagentReported {
+        let reported = c6_proto::SubagentReported {
             command_id,
             call_id: ended.call_id.clone(),
             child_session_id: ended.child_session_id.clone(),
             status: crate::subagent::status_of(reason, &ended.report).into(),
-            ..Default::default()
         };
         if reported.status == "lost"
             && let Some(incident) = crate::notice_guard::liveness_report_id(&reported.command_id, &reported.child_session_id)
@@ -7143,7 +7031,6 @@ impl Actor {
         if let Some(ended) = unanswered {
             let events = self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await?;
             if report_recorded(&events, &reported.call_id, &reported.child_session_id, &reported.status) {
-                reported.consumed = true;
                 self.writer.append(session_event::Kind::SubagentReported(reported)).await?;
                 return Ok(());
             }
@@ -7752,10 +7639,6 @@ impl Actor {
                 title: event.description,
                 status: "message".into(),
                 markdown: event.output,
-                subscription: event
-                    .subscription
-                    .filter(|_| self.writer.link.obligations_waits.load(Ordering::Relaxed))
-                    .map(subscription_evidence),
                 ..Default::default()
             }),
             ..Default::default()
@@ -7779,7 +7662,7 @@ impl Actor {
             return Ok(());
         }
         if input.command_id.ends_with(":requested-update") && !self.noticed.contains(&input.command_id) {
-            // A replay-derived obligation must be durable before delivery.
+            // A replay-derived report must be durable before delivery.
             return Box::pin(self.notice(input, busy, wake)).await;
         }
         if let Some(child) = progress_child(&input) {
@@ -8168,11 +8051,6 @@ impl Actor {
     /// Rewinds the conversation to before event `to_seq`, restoring files
     /// to the checkpoint taken before it if asked to.
     async fn rewind(&mut self, command_id: String, to_seq: u64, restore_files: bool) -> anyhow::Result<()> {
-        if self.writer.exact_obligations() {
-            self.writer
-                .append(session_event::Kind::WorkStartGate(c6_proto::WorkStartGate { command_id: command_id.clone(), held: true }))
-                .await?;
-        }
         let sid = self.writer.session_id.clone();
         let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
         if self.runs_claude_code() {
@@ -8250,12 +8128,6 @@ impl Actor {
             .await?;
         *next += 1;
         self.writer.logged.store(*next, std::sync::atomic::Ordering::SeqCst);
-        drop(next);
-        if self.writer.exact_obligations() {
-            self.writer
-                .append(session_event::Kind::WorkStartGate(c6_proto::WorkStartGate { command_id: command_id.into(), held: blocked }))
-                .await?;
-        }
         for id in rejected {
             self.link.reject_owned(&self.writer.session_id, &id, &message, self.writer.ownership_epoch);
         }
@@ -9089,9 +8961,7 @@ impl Actor {
         // Claude Code's calls of carbon6's tools are held to the session's policies.
         let policies = self.policies.clone();
         let trim_spec = self.spec.clone();
-        // Main sessions also register observers. A successful wait tool result
-        // must not become durable ahead of its attached-observer callback.
-        let task_fence = Some(self.task_fence.clone());
+        let task_fence = (subagent || self.spec.depth > 0).then(|| self.task_fence.clone());
         let task = tokio::spawn(async move {
             let _build_use = journal.build_folder_lifecycle.clone().read_owned().await;
             let sink: Arc<dyn EventSink> = Arc::new(TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence });
@@ -10298,10 +10168,6 @@ fn builtin_tools(
     tools.push(Arc::new(c6_tools::WaitFor(spec_prompt(spec, "session.background_wait", c6_tools::subscriptions::WAIT_GUIDANCE))));
     // A worker-local subagent has no independent session on the head.
     if spec.delegation.is_none() {
-        if !spec.incognito {
-            tools.push(Arc::new(c6_tools::handoffs::Handoff(profile == ToolProfile::Claude)));
-            tools.push(Arc::new(c6_tools::obligations::ObligationsList(profile == ToolProfile::Claude)));
-        }
         tools.push(Arc::new(c6_tools::updates::Updates::new(
             profile == ToolProfile::Claude,
             spec_prompt(spec, "session.updates_tool", c6_tools::updates::UPDATES_GUIDANCE),
@@ -10781,48 +10647,6 @@ pub(crate) struct Writer {
     cache_observation: Mutex<CacheObservation>,
     cache_capture: Mutex<(bool, u64)>,
     cache_clock: (std::sync::atomic::AtomicI64, tokio::time::Instant),
-    work_inputs: Mutex<WorkInputs>,
-}
-
-/// Raw execution evidence, not rewindable conversation or actor admission.
-/// Mutated only after the corresponding journal transaction commits.
-#[derive(Clone, Default)]
-struct WorkInputs {
-    pending: Vec<String>,
-    active: Option<u64>,
-}
-
-impl WorkInputs {
-    fn prepare(&self, kind: &mut session_event::Kind) {
-        match kind {
-            session_event::Kind::User(input) => {
-                input.started_turn = (input.blocked.is_empty() && !input.command_id.is_empty()).then_some(self.active).flatten();
-            }
-            session_event::Kind::TurnStarted(start) => start.command_ids.clone_from(&self.pending),
-            _ => {}
-        }
-    }
-
-    fn observe(&mut self, kind: &session_event::Kind) {
-        match kind {
-            session_event::Kind::User(input)
-                if input.blocked.is_empty() && !input.command_id.is_empty() && input.started_turn.is_none() =>
-            {
-                if !self.pending.contains(&input.command_id) {
-                    self.pending.push(input.command_id.clone());
-                }
-            }
-            session_event::Kind::TurnStarted(start) => {
-                self.pending.clear();
-                self.active = Some(start.turn);
-            }
-            session_event::Kind::TurnEnded(_) | session_event::Kind::Rewound(_) => {
-                self.pending.clear();
-                self.active = None;
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Rebuilt from the same usage/turn journal that drives accounting. Background
@@ -10936,7 +10760,6 @@ impl Writer {
             cache_observation: Default::default(),
             cache_capture: Mutex::new((true, 50_000)),
             cache_clock: (std::sync::atomic::AtomicI64::new(c6_core::now_ms()), tokio::time::Instant::now()),
-            work_inputs: Default::default(),
         }
     }
 
@@ -11012,21 +10835,8 @@ impl Writer {
 
 #[async_trait]
 impl EventSink for Writer {
-    fn exact_obligations(&self) -> bool {
-        self.link.obligations_exact.load(Ordering::Relaxed)
-    }
-
-    async fn append(&self, mut kind: session_event::Kind) -> anyhow::Result<u64> {
+    async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64> {
         let mut next = self.next_seq.lock().await;
-        if self.link.obligations_exact.load(Ordering::Relaxed) {
-            self.work_inputs.lock().unwrap().prepare(&mut kind);
-        } else {
-            match &mut kind {
-                session_event::Kind::InputDelivered(input) => input.started_turn = None,
-                session_event::Kind::SubagentReported(report) => report.consumed = false,
-                _ => {}
-            }
-        }
         // Streamed text first: it must not arrive after what it streamed.
         self.link.flush_ephemeral();
         let ev = SessionEvent { seq: *next, ts_ms: self.now_ms(), kind: Some(kind) };
@@ -11038,7 +10848,6 @@ impl EventSink for Writer {
             1
         };
         *next += count;
-        self.work_inputs.lock().unwrap().observe(ev.kind.as_ref().expect("event kind"));
         self.cache_observation.lock().unwrap().observe(&ev);
         self.logged.store(*next, std::sync::atomic::Ordering::SeqCst);
         Ok(ev.seq)
@@ -11048,31 +10857,17 @@ impl EventSink for Writer {
         let mut next = self.next_seq.lock().await;
         self.journal_result(self.journal.check_ownership(&self.session_id, self.ownership_epoch).await).await?;
         self.link.flush_ephemeral();
-        let pending_command_ids = if self.link.obligations_exact.load(Ordering::Relaxed) {
-            inputs.iter().filter(|i| !i.command_id.is_empty()).map(|i| i.command_id.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        let kinds = inputs.iter().map(PendingInput::event).chain(std::iter::once(session_event::Kind::TurnStarted(TurnStarted {
-            turn,
-            pending_command_ids,
-            ..Default::default()
-        })));
-        let mut work_inputs = self.work_inputs.lock().unwrap().clone();
+        let kinds = inputs
+            .iter()
+            .map(PendingInput::event)
+            .chain(std::iter::once(session_event::Kind::TurnStarted(TurnStarted { turn, ..Default::default() })));
         let events: Vec<_> = kinds
             .enumerate()
-            .map(|(offset, kind)| {
-                // This is the CLI's pre-launch ownership bundle, not proof
-                // that its process took these inputs. UUID confirmation emits
-                // InputDelivered.started_turn at the actual adapter boundary.
-                work_inputs.observe(&kind);
-                SessionEvent { seq: *next + offset as u64, ts_ms: self.now_ms(), kind: Some(kind) }
-            })
+            .map(|(offset, kind)| SessionEvent { seq: *next + offset as u64, ts_ms: self.now_ms(), kind: Some(kind) })
             .collect();
         self.journal_result(self.journal.append_turn_owned(&self.session_id, &events, self.ownership_epoch).await)
             .await
             .context("worker journal could not record the turn; agent work was not sent")?;
-        *self.work_inputs.lock().unwrap() = work_inputs;
         for event in &events {
             self.cache_observation.lock().unwrap().observe(event);
         }
@@ -11214,8 +11009,6 @@ impl c6_tools::HeadCaller for SessionHead {
                 | "session.decision"
                 | "session.decision_withdraw"
                 | "session.updates"
-                | "session.handoff"
-                | "session.obligations_list"
                 | "session.memory_read"
                 | "session.memory_search"
                 | "session.memory_remember"
@@ -11247,8 +11040,6 @@ fn incognito_head_write(method: &str) -> bool {
             | "memex.knowledge.record"
             | "memex.knowledge.verify"
             | "memex.knowledge.set"
-            | "session.handoff"
-            | "session.obligations_list"
     )
 }
 
@@ -13495,35 +13286,6 @@ mod notice_tests {
     }
 
     #[test]
-    fn typed_wait_recovery_preserves_raw_registration_and_receipts_across_rewind() {
-        let wait = c6_proto::SubscriptionWait {
-            registration_id: "registration".into(),
-            command_id: "subscription:call".into(),
-            target: "bg1".into(),
-            condition: "progress".into(),
-            expires_at_ms: 1000,
-            ..Default::default()
-        };
-        let attached = ev(1, 1, session_event::Kind::SubscriptionWait(wait.clone()));
-        let rewind = ev(2, 2, session_event::Kind::Rewound(c6_proto::Rewound { to_seq: 0, ..Default::default() }));
-        let recovered = unavailable_subscriptions(&[attached.clone(), rewind.clone()]);
-        assert_eq!(recovered.len(), 1);
-        let result = recovered[0].0.task_notice.as_ref().unwrap().subscription.as_ref().unwrap();
-        assert_eq!(result.registration_id, wait.registration_id);
-        assert_eq!(result.outcome, "observer_unavailable");
-        let queued = ev(
-            3,
-            3,
-            session_event::Kind::NoticeQueued(c6_proto::NoticeQueued {
-                command_id: wait.command_id.clone(),
-                task_notice: recovered[0].0.task_notice.clone(),
-                ..Default::default()
-            }),
-        );
-        assert!(unavailable_subscriptions(&[attached, queued, rewind]).is_empty(), "rewind cannot erase a result receipt");
-    }
-
-    #[test]
     fn recovery_uses_the_latest_registration_not_a_duplicate_or_replaced_wait() {
         use c6_tools::subscriptions::{WAIT_ACCEPTED, WAIT_ALREADY};
         let registration = |seq, id: &str, output: String| {
@@ -13619,60 +13381,6 @@ mod notice_tests {
             wake,
             ..Default::default()
         })
-    }
-
-    #[tokio::test]
-    async fn handoff_calls_use_the_actual_child_identity_and_private_calls_never_dispatch() {
-        struct ReviewHead;
-        #[async_trait]
-        impl crate::link::LocalHead for ReviewHead {
-            async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-                assert!(matches!(method, "session.handoff" | "session.obligations_list"));
-                assert_eq!(params["session_id"], "child");
-                Ok(serde_json::json!({"actor":"child"}))
-            }
-            async fn credential(&self, _connection_id: &str) -> c6_proto::CredentialGrant {
-                panic!("handoff never calls a provider")
-            }
-        }
-        struct ParentHead;
-        #[async_trait]
-        impl c6_tools::HeadCaller for ParentHead {
-            async fn call(&self, _method: &str, _params: serde_json::Value) -> Result<serde_json::Value, String> {
-                panic!("handoff must not inherit the parent's helper identity")
-            }
-        }
-        let head = SessionHead {
-            incognito: false,
-            link: Arc::new(HeadLink::local(Arc::new(ReviewHead))),
-            session_id: "child".into(),
-            on_behalf_of: "parent".into(),
-            inherited: Some(Arc::new(ParentHead)),
-        };
-        for method in ["session.handoff", "session.obligations_list"] {
-            let result = c6_tools::HeadCaller::call(&head, method, serde_json::json!({"session_id":"forged"})).await.unwrap();
-            assert_eq!(result["actor"], "child");
-            assert!(incognito_head_write(method));
-        }
-        let private = SessionHead { incognito: true, ..head };
-        for method in ["session.handoff", "session.obligations_list"] {
-            assert!(c6_tools::HeadCaller::call(&private, method, serde_json::json!({})).await.is_err());
-        }
-    }
-
-    #[test]
-    fn handoff_tool_requires_a_persistent_head_session() {
-        for profile in [ToolProfile::Generic, ToolProfile::Claude] {
-            let names = |spec: &CreateSession| {
-                builtin_tools(spec, profile, &[], None).0.into_iter().map(|tool| tool.spec().name.to_ascii_lowercase()).collect::<Vec<_>>()
-            };
-            let root = CreateSession::default();
-            assert!(names(&root).iter().any(|name| name == "handoff"));
-            let private = CreateSession { incognito: true, ..root.clone() };
-            assert!(!names(&private).iter().any(|name| name == "handoff"));
-            let local = CreateSession { delegation: Some(c6_proto::Delegation::default()), ..root };
-            assert!(!names(&local).iter().any(|name| name == "handoff"));
-        }
     }
 
     fn user(id: &str) -> session_event::Kind {
@@ -13871,7 +13579,7 @@ mod notice_tests {
         for (id, kind) in [
             ("waking-notice", queued("message", true)),
             ("unstarted-user", user("next")),
-            ("input-in-flight", Kind::InputDelivered(c6_proto::InputDelivered { command_id: "next".into(), ..Default::default() })),
+            ("input-in-flight", Kind::InputDelivered(c6_proto::InputDelivered { command_id: "next".into() })),
             ("open-turn", turn()),
             ("open-task", Kind::BackgroundTask(BackgroundTask { task_id: "task".into(), state: "started".into(), ..Default::default() })),
             (
@@ -13950,7 +13658,7 @@ mod notice_tests {
                     ..Default::default()
                 }),
             ),
-            ev(4, now, Kind::TurnStarted(TurnStarted { turn: 1, context_window: 0, ..Default::default() })),
+            ev(4, now, Kind::TurnStarted(TurnStarted { turn: 1, context_window: 0 })),
             ev(
                 5,
                 now,
@@ -14071,7 +13779,6 @@ mod notice_tests {
         for phase in ["compile", "test"] {
             actor
                 .send(ActorMsg::Task(c6_tools::TaskEvent {
-                    subscription: None,
                     settled_agent: None,
                     id: "bg1".into(),
                     kind: c6_tools::TaskKind::Shell,
@@ -14335,7 +14042,7 @@ mod notice_tests {
             ev(4, 0, Kind::NoticeQueued(queued)),
         ];
         let (_, _, pending) = notices_of(&events);
-        assert_eq!(pending.len(), 2, "startup must discover the missing waking obligation");
+        assert_eq!(pending.len(), 2, "startup must discover the missing waking notice");
         assert!(!pending[0].1);
         assert!(pending[1].1);
         let derived = &pending[1].0;
@@ -15663,7 +15370,6 @@ mod notice_tests {
         let actor = manager.actor("held").await.unwrap().unwrap();
         let finish = |task: &str, code, output: &str| {
             ActorMsg::Task(c6_tools::TaskEvent {
-                subscription: None,
                 settled_agent: None,
                 id: task.into(),
                 kind: c6_tools::TaskKind::Agent,

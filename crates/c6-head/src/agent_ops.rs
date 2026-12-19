@@ -105,7 +105,6 @@ const READ_OK: &[&str] = &[
 
 /// Yours alone, wherever they are.
 const NEVER: &[&str] = &[
-    "obligations.abandon",
     "voice.transcribe",
     "voice.tidy",
     // Watchers are yours to set and run (docs/watchers.md).
@@ -1002,7 +1001,7 @@ fn lower_first(s: &str) -> String {
 }
 
 /// Called inside the placement enqueue transaction. A human-initiated
-/// command has no approval in scope and no requester notice obligation.
+/// command has no approval in scope and no requirement to notify the requester.
 pub(crate) async fn link_placement_command(tx: &mut sqlx::SqliteConnection, target: &str, command_id: &str) -> anyhow::Result<()> {
     let Ok(id) = PLACEMENT_APPROVAL.try_with(|id| *id) else {
         anyhow::ensure!(
@@ -1574,9 +1573,6 @@ mod tests {
         assert_eq!(c("skills.propose"), Class::Exact);
         assert_eq!(c("skills.restore"), Class::Exact);
         assert_eq!(c("projects.add"), Class::Make);
-        assert_eq!(c("obligations.abandon"), Class::Never);
-        assert_eq!(c("sessions.obligations.list"), Class::Read);
-        assert_eq!(c("projects.obligations.list"), Class::Read);
         assert_eq!(c("projects.work"), Class::Change);
         assert_eq!(c("docs.archive_many"), Class::Make);
         assert_eq!(c(CHANGE_PLACE), Class::Change);

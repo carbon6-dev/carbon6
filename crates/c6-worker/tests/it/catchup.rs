@@ -334,7 +334,7 @@ fn claude_code_log(turns: u64) -> Vec<c6_proto::SessionEvent> {
                 push(Kind::User(user(format!("turn {turn}, please"))));
             }
         }
-        push(Kind::TurnStarted(TurnStarted { turn, context_window: 1_000_000, ..Default::default() }));
+        push(Kind::TurnStarted(TurnStarted { turn, context_window: 1_000_000 }));
         for call in 0..6 {
             let calls: Vec<String> = (0..2).map(|i| format!("toolu_{turn}_{call}_{i}")).collect();
             let blocks = calls
@@ -354,7 +354,7 @@ fn claude_code_log(turns: u64) -> Vec<c6_proto::SessionEvent> {
                 push(Kind::ToolResult(ToolResult { call_id: c, tool: "Bash".into(), output: "clean".into(), ..Default::default() }));
             }
             if call == 2 {
-                push(Kind::InputDelivered(InputDelivered { command_id: id.clone(), ..Default::default() }));
+                push(Kind::InputDelivered(InputDelivered { command_id: id.clone() }));
             }
         }
         let reply = ContentBlock { block: Some(Block::Text(format!("Done with turn {turn}. Nothing else to do."))), ..Default::default() };

@@ -8,6 +8,7 @@ package carbon6.v1;
 // ---------------------------------------------------------------------------
 
 message SessionEvent {
+  reserved 35, 36;
   uint64 seq = 1;
   int64 ts_ms = 2;
   oneof kind {
@@ -36,31 +37,15 @@ message SessionEvent {
     InputDelivered input_delivered = 32;
     PlaceChanged place_changed = 33;
     SpecRefreshed spec_refreshed = 34;
-    WorkStartGate work_start_gate = 35;
-    SubscriptionWait subscription_wait = 36;
   }
 }
 
-// obligations_waits_v1: an attached one-shot observer, not tool-result prose.
-// The same identity travels with its durable result notice. A result settles
-// this registration only, never the observed task or external run.
 message SubscriptionWait {
-  string registration_id = 1;
-  string command_id = 2;
-  string target = 3;
-  string condition = 4;
-  int64 expires_at_ms = 5;
-  // Empty on attachment; matched/task_ended/expired/interrupted/superseded/
-  // observer_unavailable on a result notice.
-  string outcome = 6;
+  reserved 1, 2, 3, 4, 5, 6;
 }
 
-// obligations_exact_v1: an explicit execution hold, not inactivity. A rewind
-// must not send queued model input until its native reset is confirmed. The
-// stable control command owns this gate; successful Rewound clears it too.
 message WorkStartGate {
-  string command_id = 1;
-  bool held = 2;
+  reserved 1, 2;
 }
 
 // Derived configuration only. Session identity, placement, model and history
@@ -105,9 +90,7 @@ message PlaceChanged {
 // head shows it as with the agent rather than queued.
 message InputDelivered {
   string command_id = 1;
-  // obligations_exact_v1: an adapter-confirmed execution boundary, not the
-  // ordinary actor/stdin receipt. CLI UUID confirmation pins the open turn.
-  optional uint64 started_turn = 2;
+  reserved 2;
 }
 
 // The head brought a remote subagent's report (DelegationEnded) to this
@@ -121,10 +104,7 @@ message SubagentReported {
   string child_session_id = 3;
   // completed, interrupted, failed or lost.
   string status = 4;
-  // obligations_exact_v1: the matching result was durably accepted by its
-  // bound tool/task continuation, not merely queued as an unbound fallback
-  // notice. This is a waiter-adapter receipt, not proof the model read it.
-  bool consumed = 5;
+  reserved 5;
 }
 
 // A notice for the agent (a background task's end, a subagent's report)
@@ -389,7 +369,7 @@ message TaskNotice {
   string task_id = 6;
   // A wait settled by this notice, so recovery does not report it missing.
   string wait_command_id = 7;
-  SubscriptionWait subscription = 8;
+  reserved 8;
 }
 
 message UserMessage {
@@ -434,9 +414,7 @@ message UserMessage {
   // Never accepted from UserInput or inferred from user-controlled file data.
   uint32 generated_attachment_count = 17;
   reserved 18;
-  // Negotiated obligations_exact_v1: this input joined this already-open
-  // turn at its execution boundary. A receipt without this is not a start.
-  optional uint64 started_turn = 19;
+  reserved 19;
 }
 
 enum TaskCardOrigin {
@@ -462,12 +440,7 @@ message Attachment {
 message TurnStarted {
   uint64 turn = 1;
   uint64 context_window = 2; // 0 = not recorded
-  // Negotiated obligations_exact_v1. Only the unblocked inputs actually
-  // admitted to this turn; never all pending commands for the session.
-  repeated string command_ids = 3;
-  // The CLI's ownership bundle precedes process confirmation. These inputs
-  // are eligible but NOT started; only a confirmed started_turn starts them.
-  repeated string pending_command_ids = 4;
+  reserved 3, 4;
 }
 
 message AssistantMessage {

@@ -184,18 +184,18 @@ user input clear the streak. There is no default spending pause or fixed
 second-loss stop; an explicitly enabled hourly spending cap still applies.
 
 Before enqueueing a local delegated input, the parent journals its exact
-wait obligation. The head can therefore identify the waiting call even if
+wait record. The head can therefore identify the waiting call even if
 the child's actor wedges before journaling that input. Normal foreground
-results and terminal background callbacks retire their respective obligations.
+results and terminal background callbacks retire their respective delivery records.
 The child's durable local-report receipt also retires the exact consumed input
-obligations covered by that report. This includes SendMessage continuations
+delivery records covered by that report. This includes SendMessage continuations
 and reports after the child's own background work wakes it again, even if the
 parent's original detached callback is no longer available. Report-window
 membership comes from the worker's shared replay logic, not idle/completed
 status, reused tool-call ids or the latest report's sequence alone. An unrelated
 earlier report and a queued later input remain pending. Reconciliation is
 transactional in either journal replication order and repairs saved outstanding
-obligations when the head opens its database.
+delivery records when the head opens its database.
 A marker that syncs after an earlier loss starts a new observation requiring
 fresh evidence, rather than leaving its waiter behind an already-delivered
 incident.
