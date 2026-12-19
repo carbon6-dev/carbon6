@@ -3731,6 +3731,11 @@ fn notices_of(events: &[SessionEvent]) -> (Vec<i64>, Vec<String>, Vec<(PendingIn
         .filter(|id| !taken.contains(*id))
         .filter_map(|id| {
             let n = latest[id.as_str()];
+            // Keep old events and receipt identities, but never restore a
+            // deferred wake from the retired ledger or artifact hand-offs.
+            if n.task_notice.as_ref().is_some_and(|t| matches!(t.kind.as_str(), "obligation" | "handoff")) {
+                return None;
+            }
             let input = PendingInput {
                 command_id: n.command_id.clone(),
                 text: n.text.clone(),
@@ -3896,7 +3901,10 @@ fn backfill_finished(events: &[SessionEvent]) -> bool {
                 results.insert(result.call_id.as_str(), (event.seq, &result.output));
             }
             Some(Kind::NoticeQueued(notice)) => {
-                if notice.task_notice.as_ref().is_some_and(|t| t.kind == "subagent" && matches!(t.status.as_str(), "progress" | "update")) {
+                if notice.task_notice.as_ref().is_some_and(|t| {
+                    matches!(t.kind.as_str(), "obligation" | "handoff")
+                        || t.kind == "subagent" && matches!(t.status.as_str(), "progress" | "update")
+                }) {
                     continue;
                 }
                 collecting.insert(notice.command_id.as_str(), notice.reason.starts_with("collecting reports"));
@@ -13207,6 +13215,31 @@ mod notice_tests {
         }
         let old = c6_proto::UserMessage::decode(&b"\x12\x07Status?"[..]).unwrap();
         assert!(!old.origin_recorded && !old.human_origin && old.api_origin.is_none(), "historical records stay legacy");
+    }
+
+    #[test]
+    fn retired_ledger_notices_are_not_restored_as_pending_inputs() {
+        let events: Vec<_> = ["obligation", "handoff", "subagent"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                ev(
+                    i as u64 + 1,
+                    i as i64 + 1,
+                    session_event::Kind::NoticeQueued(c6_proto::NoticeQueued {
+                        command_id: format!("{kind}:saved"),
+                        wake: true,
+                        reason: "collecting reports".into(),
+                        task_notice: Some(c6_proto::TaskNotice { kind: kind.into(), status: "completed".into(), ..Default::default() }),
+                        ..Default::default()
+                    }),
+                )
+            })
+            .collect();
+        let (_, noticed, pending) = notices_of(&events);
+        assert_eq!(noticed.len(), 3, "retain receipt identities to suppress duplicate delivery");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0.command_id, "subagent:saved");
     }
 
     #[test]

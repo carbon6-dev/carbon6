@@ -1982,7 +1982,9 @@ pub(crate) fn is_subagent_progress(notice: &c6_proto::NoticeQueued) -> bool {
 async fn apply_notice_hold(tx: &mut sqlx::SqliteConnection, session: &str, ev: &c6_proto::SessionEvent) -> anyhow::Result<bool> {
     use c6_proto::session_event::Kind;
     match &ev.kind {
-        Some(Kind::NoticeQueued(n)) if !is_subagent_progress(n) => Ok(sqlx::query(
+        Some(Kind::NoticeQueued(n))
+            if !is_subagent_progress(n)
+                && !n.task_notice.as_ref().is_some_and(|t| matches!(t.kind.as_str(), "obligation" | "handoff")) => Ok(sqlx::query(
             "INSERT INTO notice_holds (session_id, command_id, at, needs_you, event_seq, first_at, first_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?5) \
              ON CONFLICT (session_id, command_id) DO UPDATE SET at = excluded.at, needs_you = excluded.needs_you, \
              event_seq = excluded.event_seq WHERE consumed = 0",
@@ -2043,7 +2045,10 @@ async fn rebuild_notice_holds(tx: &mut sqlx::SqliteConnection, session: &str) ->
     let mut projection = std::collections::HashMap::new();
     for event in c6_agent::effective_events(&events) {
         match event.kind {
-            Some(Kind::NoticeQueued(n)) if !is_subagent_progress(&n) => {
+            Some(Kind::NoticeQueued(n))
+                if !is_subagent_progress(&n)
+                    && !n.task_notice.as_ref().is_some_and(|t| matches!(t.kind.as_str(), "obligation" | "handoff")) =>
+            {
                 let seq = event.seq as i64;
                 let state = projection.entry(n.command_id).or_insert((0, false, false, None, Some(event.ts_ms), Some(seq)));
                 if !state.2 {
@@ -2849,12 +2854,34 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn migration_126_retires_the_ledger_without_losing_queued_reports() {
-        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        use prost::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head-125.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
+            .await
+            .unwrap();
         let old = sqlx::migrate::Migrator {
             migrations: MIGRATOR.iter().filter(|m| m.version < 126).cloned().collect(),
             ..sqlx::migrate::Migrator::DEFAULT
         };
         old.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,worker_id,title,cwd,connection_id,model,status,created_at,updated_at) VALUES('parent','worker','Saved fixture','','connection','mock','idle',1,2)")
+            .execute(&pool).await.unwrap();
+        let event =
+            c6_proto::SessionEvent { seq: 1, kind: Some(c6_proto::session_event::Kind::Started(Default::default())), ..Default::default() }
+                .encode_to_vec();
+        sqlx::query("INSERT INTO events(session_id,seq,ts,data) VALUES('parent',1,1,?)").bind(&event).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO obligations(id,realm,kind,idempotency_key,waiter_type,waiter_id,subject_refs,created_at,state_since,budget_basis) VALUES('old','home','command','input','session','parent','{}',1,1,'legacy')")
+            .execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO obligation_events(obligation_id,source_event,stage,at,evidence_ref) VALUES('old','saved','created',1,'input')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         for id in ["obligation:old:start:1", "handoff:old:1:create", "subagent:child:4"] {
             sqlx::query("INSERT INTO commands(id,session_id,worker_id,data,created_at) VALUES(?,'parent','worker',x'',1)")
                 .bind(id)
@@ -2863,15 +2890,41 @@ pub(crate) mod tests {
                 .unwrap();
         }
         sqlx::query("INSERT INTO settings(key,value) VALUES('obligations.start_ms@home','300000')").execute(&pool).await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("UPDATE commands SET state='held' WHERE id GLOB 'handoff:*'").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO notice_holds(session_id,command_id,at,needs_you,event_seq) VALUES('parent','obligation:old:start:1',2,1,1),('parent','handoff:old:1:create',3,0,1)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("UPDATE sessions SET notice_waiting_at=2,notices_proceeding=1 WHERE id='parent'").execute(&pool).await.unwrap();
+        let report: (Vec<u8>, i64) =
+            sqlx::query_as("SELECT data,created_at FROM commands WHERE id='subagent:child:4'").fetch_one(&pool).await.unwrap();
+        pool.close().await;
+        let saved = dir.path().join("saved-head.db");
+        std::fs::copy(&path, &saved).unwrap();
+        // Exercise the production backup, loss checks and post-migration startup
+        // against a closed, saved head fixture, not only Migrator::run in memory.
+        let store = Store::open(&saved).await.unwrap();
+        let pool = store.pool();
         for sql in [
             "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'obligation*'",
             "SELECT count(*) FROM settings WHERE key GLOB 'obligations.*'",
         ] {
-            assert_eq!(sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap(), 0);
+            assert_eq!(sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await.unwrap(), 0);
         }
-        let queued: Vec<String> = sqlx::query_scalar("SELECT id FROM commands WHERE state='pending'").fetch_all(&pool).await.unwrap();
+        let queued: Vec<String> = sqlx::query_scalar("SELECT id FROM commands WHERE state='pending'").fetch_all(pool).await.unwrap();
         assert_eq!(queued, ["subagent:child:4"]);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM session_notice_attention").fetch_one(pool).await.unwrap(), 0);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notice_holds WHERE consumed=0").fetch_one(pool).await.unwrap(), 0);
+        assert_eq!(
+            sqlx::query_as::<_, (Vec<u8>, i64)>("SELECT data,created_at FROM commands WHERE id='subagent:child:4'")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            report
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM events WHERE session_id='parent' AND seq=1").fetch_one(pool).await.unwrap(),
+            event
+        );
+        pool.close().await;
     }
 
     pub(crate) async fn assert_parent_walk_plan(sql: &str, bindings: &[Option<&str>]) {
@@ -3363,6 +3416,43 @@ pub(crate) mod tests {
             assert!(waits[0].0.ends_with("queued:bg3"));
             reopened.pool.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn retired_ledger_notices_do_not_reenter_attention_on_replay() {
+        use c6_proto::{NoticeQueued, SessionEvent, TaskNotice, session_event::Kind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head.db");
+        let store = Store::open(&path).await.unwrap();
+        let worker = WorkerId::new();
+        store.create_session(&session("s", worker), &[], false).await.unwrap();
+        let events: Vec<_> = ["obligation", "handoff", "subagent"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| SessionEvent {
+                seq: i as u64 + 1,
+                ts_ms: i as i64 + 1,
+                kind: Some(Kind::NoticeQueued(NoticeQueued {
+                    command_id: format!("{kind}:saved"),
+                    reason: "waiting for your next message".into(),
+                    task_notice: Some(TaskNotice { kind: kind.into(), status: "completed".into(), ..Default::default() }),
+                    ..Default::default()
+                })),
+            })
+            .collect();
+        store.ingest(worker, "s", &events[..2]).await.unwrap().unwrap();
+        assert!(store.pending_notices("s").await.unwrap().is_empty());
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM session_notice_attention").fetch_one(store.pool()).await.unwrap(), 0);
+        store.ingest(worker, "s", &events[2..]).await.unwrap().unwrap();
+        assert_eq!(store.pending_notices("s").await.unwrap().len(), 1);
+        sqlx::query("INSERT INTO notice_holds_backfill(session_id) VALUES('s')").execute(store.pool()).await.unwrap();
+        store.pool.close().await;
+        let reopened = Store::open(&path).await.unwrap();
+        let pending = reopened.pending_notices("s").await.unwrap();
+        assert_eq!(pending.len(), 1, "only the ordinary report survives projection rebuild");
+        assert_eq!(reopened.events_after("s", 0, 100).await.unwrap(), events, "historical transcript bytes remain intact");
+        reopened.pool.close().await;
     }
 
     #[tokio::test]
