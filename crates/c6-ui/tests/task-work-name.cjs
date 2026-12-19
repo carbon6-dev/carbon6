@@ -43,7 +43,9 @@ async function check(browser, origin, engine, name, theme) {
     if (process.env.DEBUG_FIXTURE) console.log(await page.locator('[data-tile-motion="2"]').textContent());
     assert.equal(await page.locator('html').evaluate(el => el.classList.contains('dark')), theme === 'dark', 'actual theme');
     if (count > 1) assert((await page.locator('[data-tile-motion="2"] > section').boundingBox()).width < 640, 'real narrow tile');
-    const open = async () => { await page.locator('#decision-91').getByRole('button', { name: 'Save elsewhere…', exact: true }).click(); await chooser.waitFor(); };
+    const destination = page.locator('#decision-91').getByRole('button', { name: before ? 'Save elsewhere…' : 'Choose work', exact: true });
+    if (!before) await page.locator('#decision-91 button[aria-expanded="false"]').first().click();
+    const open = async () => { await destination.click(); await chooser.waitFor(); };
     await open();
     await settle(page);
     await page.screenshot({ path: path.join(evidence, `${before ? 'before' : 'after'}-${engine}-${name}-${theme}-chooser.png`) });
@@ -65,7 +67,7 @@ async function check(browser, origin, engine, name, theme) {
       const r = await input.boundingBox(); assert(r.x >= 0 && r.x + r.width <= width, 'input fits viewport');
       await input.press('Escape'); await chooser.waitFor({ state: 'detached' });
       assert.equal(answers.length, 0, 'Escape never saves');
-      assert(await page.locator('#decision-91').getByRole('button', { name: 'Save elsewhere…', exact: true }).evaluate(el => el === document.activeElement), 'Escape returns focus');
+      assert(await destination.evaluate(el => el === document.activeElement), 'Escape returns focus');
       await open(); await chooser.getByRole('button', { name: 'New work', exact: true }).click();
       assert.equal(await input.inputValue(), title, 'fresh choice reseeds selected card title');
       await input.fill(renamed); await input.press('Enter');

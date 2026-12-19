@@ -16,9 +16,10 @@ async function check(browser, origin, reading) {
     });
   const { page } = f;
   try {
-    await page.locator('#decision-41').waitFor();
+    await page.locator('[data-suggestion-chip]').filter({ hasText: '1 waiting' }).waitFor();
+    assert.equal(await page.locator('[data-follow-content] #decision-41').count(), 0);
     await page.evaluate(() => {
-      let el = document.querySelector('#decision-41');
+      let el = document.querySelector('[data-waiting-messages]');
       while (el && !(el.scrollHeight > el.clientHeight + 300 && getComputedStyle(el).overflowY === 'auto')) el = el.parentElement;
       window.scroller = el;
       el.focus();
@@ -28,7 +29,7 @@ async function check(browser, origin, reading) {
       await settle(page);
       await page.waitForFunction(reading => {
         const gap = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
-        const y = document.querySelector('#decision-41').getBoundingClientRect().top;
+        const y = document.querySelector('[data-waiting-messages]').getBoundingClientRect().top;
         window.still = window.lastY === y ? window.still + 1 : 0;
         window.lastY = y;
         return window.still >= 3 && (reading ? gap > 100 : Math.abs(gap) < 2);
@@ -46,7 +47,7 @@ async function check(browser, origin, reading) {
         const md = [...scroller.querySelectorAll('.md')].find(el => el.textContent.startsWith('Steady start'));
         const rect = el => { const r = el.getBoundingClientRect(); return [r.top, r.height]; };
         const blocks = md ? [...md.querySelectorAll('p,.fv,ul,table')].map(rect) : [];
-        framesSeen.push({ refs: refs.map(rect), card: rect(document.querySelector('#decision-41')), blocks });
+        framesSeen.push({ refs: refs.map(rect), queue: rect(document.querySelector('[data-waiting-messages]')), blocks });
       };
       (function tick() { sample(); requestAnimationFrame(tick); })();
     });
@@ -90,7 +91,7 @@ async function check(browser, origin, reading) {
       assert.deepEqual(frame.refs.map(r => r[1]), frames[0].refs.map(r => r[1]));
       if (i >= end) continue;
       for (const [j, [top, height]] of frame.blocks.entries()) {
-        assert(top < frame.card[0], `reply below decision at frame ${i}`);
+        assert(top < frame.queue[0], `reply below queue at frame ${i}`);
         if (j + 1 < frame.blocks.length) assert.equal(height, frames[swap].blocks[j][1]);
       }
       if (i >= swap) assert.deepEqual(frame, frames[swap], `swap frame ${i}`);

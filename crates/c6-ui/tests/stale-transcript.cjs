@@ -160,10 +160,8 @@ async function check(browser, origin, phone, label, mode) {
     // reply in the visible tail must be present; do not just assert its end.
     const seqs = await page.locator('[id^="parent-e"]').evaluateAll(es => es.map(e => Number(e.id.slice('parent-e'.length))).sort((a, b) => a - b));
     assert.deepEqual(seqs, Array.from({ length: 300 }, (_, i) => 1301 + i), 'the complete 300-event tail has no gap');
-    assert(await page.locator('#decision-41').evaluate(el => {
-      const rows = [...el.closest('[data-follow-content]').querySelectorAll('[id^="parent-e"]')];
-      return !!rows.length && (rows.at(-1).compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
-    }), 'the pending decision belongs after the actual latest reply');
+    await page.locator('[data-suggestion-chip]').filter({ hasText: '1 waiting' }).waitFor();
+    assert.equal(await page.locator('[data-follow-content] #decision-41').count(), 0, 'pending decisions stay out of the tail');
     if (mode === 'latest') {
       for (const kind of ['older', 'matches']) {
         step(`Latest supersedes a delayed ${kind} response`);

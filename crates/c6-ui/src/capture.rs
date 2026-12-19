@@ -10,7 +10,7 @@ use leptos::task::spawn_local;
 
 use crate::api;
 use crate::util::{BUTTON, BUTTON_QUIET, ErrorBox, INPUT};
-use crate::workspace::{Go, How, Target, View, use_column, use_workspace};
+use crate::workspace::{Go, Target, View};
 
 /// How many start together at most (the head's limit).
 const MAX_BATCH: usize = 10;
