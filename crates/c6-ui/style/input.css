@@ -446,6 +446,13 @@ html.dark {
     margin-bottom: calc(-1 * var(--sheet-tail));
   }
 }
+/* In the phone sheet the sheet body is the one scroller. The card list's own
+   overflow (for the desktop overlay) has no height limit there, and its
+   overscroll containment would stop a touch drag from reaching the body. */
+.c6-suggestions-sheet [data-suggestions] > .overflow-y-auto {
+  overflow: visible;
+  overscroll-behavior: auto;
+}
 .c6-sheet[data-open="false"], [data-open="false"] > .c6-sheet {
   translate: calc(var(--sheet-x, 0px) * var(--travel)) calc(var(--sheet-y, 100%) * var(--travel));
   opacity: 0;

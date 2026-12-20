@@ -582,18 +582,23 @@ impl Feed {
             }
             StreamMsg::Event { event } => {
                 placed(&event);
-                streaming.update(|s| logged.update_value(|l| l.event(s, &event)));
-                if let EventKind::TurnEnded { .. } = event.kind {
-                    activity.set(Some(false));
-                }
-                if let EventKind::TurnStarted { .. } = event.kind {
-                    activity.set(Some(true));
-                }
+                let kind = event.clone();
+                // Draw the durable row before the live one it replaces goes:
+                // removing first lets WebKit clamp a following transcript's
+                // scroll to the briefly shorter content, and nothing resizes
+                // afterwards to bring it back to the end.
                 events.update(|evs| {
                     if evs.last().is_none_or(|l| l.seq < event.seq) {
                         evs.push(event)
                     }
                 });
+                streaming.update(|s| logged.update_value(|l| l.event(s, &kind)));
+                if let EventKind::TurnEnded { .. } = kind.kind {
+                    activity.set(Some(false));
+                }
+                if let EventKind::TurnStarted { .. } = kind.kind {
+                    activity.set(Some(true));
+                }
             }
             StreamMsg::Window { from: f } => from.set(f),
             msg @ (StreamMsg::Text { .. } | StreamMsg::Thinking { .. } | StreamMsg::ToolOutput { .. } | StreamMsg::ToolCall { .. }) => {
@@ -894,8 +899,19 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         own_session.with(|s| s.as_ref().is_some_and(|s| s.parent_id.is_none() && s.parent_call_id.is_none() && s.fork_seq.is_none()))
     });
     let liveness_loss = Memo::new(move |_| own_session.with(|s| s.as_ref().and_then(|s| s.liveness_loss.clone())));
-    let archived = Signal::derive(move || own_session.get().is_some_and(|s| s.archived));
-    let incognito = Signal::derive(move || own_session.with(|s| s.as_ref().is_some_and(|s| s.incognito)));
+    // Memos, not derived signals: the session row changes with every stored
+    // event, and anything reading these must only rerun when they change.
+    let archived: Signal<bool> = Memo::new(move |_| own_session.with(|s| s.as_ref().is_some_and(|s| s.archived))).into();
+    let incognito: Signal<bool> = Memo::new(move |_| own_session.with(|s| s.as_ref().is_some_and(|s| s.incognito))).into();
+    // (observed Claude Code subagent, a subagent, over SSH, on the head): see
+    // the composer below. Claude Code runs on the worker itself, not over SSH;
+    // Ask runs it on the head's machine, if it has it.
+    let composer_shape = Memo::new(move |_| {
+        detail.get().and_then(Result::ok).map(|d| {
+            let s = d.session;
+            (s.observed, s.parent_call_id.is_some(), s.ssh.is_some(), s.on_head)
+        })
+    });
     let running = move || {
         liveness_loss.with(Option::is_none)
             && recovery.with(|s| s.as_ref().is_none_or(|s| s.automatic))
@@ -1457,12 +1473,16 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
             <PhoneStatus chrome streaming=feed.streaming latest=Signal::derive(move || feed.to.get().is_none()) />
             <Show when=move || own_session.with(Option::is_some) fallback=|| view! { <p class="px-3 py-2 text-xs text-muted">"Loading session…"</p> }>
             {move || {
+                // Only what decides the composer's shape. Rebuilding it on
+                // every session update remounts the panel and the composer,
+                // which resets the panel's scroll and moves the transcript.
+                let shape = composer_shape.get();
+                let (observed, subagent, no_claude_code, ask) = shape.unwrap_or_default();
                 // Claude Code's own subagents take no messages.
-                if detail.get().and_then(|d| d.ok()).is_some_and(|d| d.session.observed) {
+                if observed {
                     return view! { <div class="relative"><SuggestionChip list=decision_list feed running=Signal::derive(running) session=id_stored.get_value() /></div> }.into_any();
                 }
                 // A subagent's reply box can wake the agent that started it.
-                let subagent = detail.get().and_then(|d| d.ok()).is_some_and(|d| d.session.parent_call_id.is_some());
                 let wake = subagent.then(|| RwSignal::new(false));
                 let files = Signal::derive(move || {
                     // @-completion lists the worker's files: not for SSH sessions.
@@ -1475,11 +1495,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
                         <Composer id=id_stored.get_value() suggestions=decision_list feed running=Signal::derive(running) disabled=Signal::derive(move || status.get() == SessionStatus::Failed) archived incognito=incognito.get() error files wake=w recovery=feed.composer />
                     }.into_any(),
                     None => {
-                        let row = detail.get().and_then(|d| d.ok()).map(|d| d.session);
-                        // Claude Code runs on the worker itself, not over SSH;
-                        // Ask runs it on the head's machine, if it has it.
-                        let no_claude_code = row.as_ref().is_some_and(|s| s.ssh.is_some());
-                        let ask = row.as_ref().is_some_and(|s| s.on_head);
+                        let row = shape.and_then(|_| detail.get_untracked().and_then(|d| d.ok()).map(|d| d.session));
                         let subagents = row.map(|s| {
                             let start = (s.subagent_connection_id, s.subagent_model, s.subagent_effort);
                             (SubagentChoice::follow(events, start), own_session)
@@ -3901,29 +3917,32 @@ fn Transcript(
                 </div>
             })}
             // The next Assistant event replaces this row before the cards.
-            <Show when=move || to.get().is_none() && (has_thinking.get() || has_text.get())>
+            // Tool calls as the model writes them sit in the same row and
+            // spacing as the message that replaces them, drawn like a closed
+            // ToolCard, so the swap changes no height.
+            <Show when=move || to.get().is_none() && (has_thinking.get() || has_text.get() || stream_calls.with(|c| !c.is_empty()))>
                 <div class=format!("c6-transcript-row group relative {}", if can_branch { REPLY_SPACE } else { "" })>
                     <div class="space-y-2">
                         {move || has_thinking.get().then(|| view! { <Thinking text=stream_thinking show=show_thinking /> })}
                         {move || has_text.get().then(|| streaming_reply(stream_text, paths))}
+                        {move || stream_calls.get().into_iter().map(|(_, name, preview)| {
+                            let label = if name.is_empty() { "Tool".to_owned() } else { tool_label(&name).0 };
+                            view! {
+                                <div class="rounded-md border border-zinc-200 text-sm dark:border-zinc-800" role="status" data-live-call="">
+                                    <div class="flex items-center gap-2 px-3 py-1.5">
+                                        <span class="shrink-0 animate-spin text-xs text-blue-500">{icon(Icon::LoaderCircle, Size::S14)}</span>
+                                        <span class="shrink-0 whitespace-nowrap text-xs font-semibold">{label}</span>
+                                        <span class="min-w-0 flex-1 truncate font-mono text-xs text-muted">{preview}</span>
+                                    </div>
+                                </div>
+                            }
+                        }).collect_view()}
                     </div>
                     {move || (times.get() == c6_api::TranscriptTimes::All).then(|| view! {
                         <p class="invisible mt-0.5 text-[10px]" aria-hidden="true">"00:00"</p>
                     })}
                 </div>
             </Show>
-            // Tool calls as the model writes them, before its message is in.
-            {move || (to.get().is_none() && stream_calls.with(|c| !c.is_empty())).then(|| view! {
-                <div class="space-y-1" data-live-calls="true">
-                    {move || stream_calls.get().into_iter().map(|(_, name, preview)| view! {
-                        <div class="flex min-w-0 items-center gap-2 rounded-md border border-default px-3 py-1.5 text-sm" role="status">
-                            <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-blue-500"></span>
-                            <span class="shrink-0 font-medium">{if name.is_empty() { "Tool".to_owned() } else { name }}</span>
-                            <span class="min-w-0 flex-1 truncate font-mono text-xs text-muted">{preview}</span>
-                        </div>
-                    }).collect_view()}
-                </div>
-            })}
             // Keep failed deliveries recoverable.
             {move || queued.get().into_iter().filter_map(|q| q.rejected.map(|reason| view! {
                 <div class="min-w-0 space-y-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200" data-rejected-command=q.command_id>
@@ -4556,8 +4575,10 @@ fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, 
             return;
         }
         if let Some(el) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            // On a phone the panel is a sheet portalled to the body, outside
+            // `root`: a touch in it (to scroll or read) is not outside.
             if root.get_untracked().is_some_and(|node| node.contains(Some(&el)))
-                || el.closest("[data-task-chooser]").ok().flatten().is_some()
+                || el.closest("[data-task-chooser], .c6-suggestions-sheet").ok().flatten().is_some()
             {
                 return;
             }
@@ -4602,7 +4623,7 @@ fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, 
                     view!{<Suggestions tasks refresh=list.refresh waiting notices=other close blockers />}.into_any()
                     };
                     if crate::util::phone() || crate::util::touch_first() {
-                        view!{<leptos::portal::Portal><BottomSheet open label="Waiting and suggested tasks" close_icon=false>{build()}</BottomSheet></leptos::portal::Portal>}.into_any()
+                        view!{<leptos::portal::Portal><BottomSheet open label="Waiting and suggested tasks" close_icon=false class="c6-suggestions-sheet">{build()}</BottomSheet></leptos::portal::Portal>}.into_any()
                     } else {
                         let body = build();
                         let height = root.get_untracked().and_then(|node|node.closest("[data-tile-motion]").ok().flatten()).map(|tile|format!("max-height:{}px",tile.client_height()*3/5));
