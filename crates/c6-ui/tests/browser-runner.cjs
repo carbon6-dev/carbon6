@@ -62,7 +62,7 @@ function acquireLock(env) {
 }
 
 const suites = ['workspace-open', 'motion', 'comment-sheet', 'phone-picker', 'phone-bar', 'theme', 'suggestions-panel',
-  'settings-lists', 'memory-settings', 'resource-lifecycle', 'machines-scroll', 'markdown-html', 'status-row', 'stale-transcript', 'transcript-steady', 'ring-render',
+  'settings-lists', 'memory-settings', 'resource-lifecycle', 'machines-scroll', 'markdown-html', 'status-row', 'stale-transcript', 'transcript-steady', 'live-turn', 'ring-render',
   'transcript-press', 'transcript-times', 'selection-capture', 'message-edit', 'message-origin', 'comments-design', 'session-sheet', 'task-inspection', 'navigation-errors', 'copy-actions', 'session-history', 'decisions-review', 'doc-markdown', 'group-launch', 'liveness-controls'];
 const quick = ['workspace-open', 'motion', 'settings-lists', 'markdown-html', 'transcript-press', 'transcript-times', 'stale-transcript'];
 const words = value => value.trim().split(/[\s,]+/).filter(Boolean);
