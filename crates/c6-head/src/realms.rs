@@ -187,7 +187,8 @@ pub async fn admit(st: &HeadState, caller: &Caller, method: &Method, path: &str)
             Ok(Some(s)) if s.realm == realm => Ok(()),
             _ => Err((StatusCode::NOT_FOUND, "no such session".into())),
         },
-        ["decisions", "count" | "stats" | "review-recommended" | "close-stale"] => Ok(()),
+        // Not decision ids. task-batch checks each card's realm in its handler.
+        ["decisions", "count" | "stats" | "review-recommended" | "close-stale" | "task-batch"] => Ok(()),
         ["decisions", id, ..] => owned("decisions", "decision", (*id).to_owned()).await,
         ["memories", "search" | "cleanup"] | ["memories", "cleanup", _, "undo"] => Ok(()),
         ["memories", id, ..] => owned("memories", "note", (*id).to_owned()).await,
@@ -452,6 +453,39 @@ mod tests {
             let response = request(browser).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "worker availability still applies after admission, browser={browser}");
         }
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn realm_pages_reach_task_batch_and_its_handler_checks_each_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        // A realm page is a realm-scoped caller: "task-batch" is not a decision id.
+        let path = "/api/v1/decisions/task-batch";
+        assert!(admit(st, &Caller::in_realm("home"), &Method::POST, path).await.is_ok());
+        // The handler still refuses cards the caller's realm does not own.
+        for (id, realm) in [(1, "home"), (2, "lab")] {
+            sqlx::query(
+                "INSERT INTO decisions (id, kind, title, document, context, source, priority, grp, state, sessions, count, created_at, updated_at, realm, options, ref) \
+                 VALUES (?, 'task', 'T', '', '{}', 'session:s', 'normal', '', 'open', '[]', 1, 0, 0, ?, '[]', 'task:s:x')",
+            )
+            .bind(id)
+            .bind(realm)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        }
+        let err = crate::decisions::task_batch(st, &[1, 2], "here", &Caller::in_realm("home"), "carbon6").await.unwrap_err();
+        assert!(err.to_string().contains("no task card #2"), "{err:#}");
         head.shutdown().await.unwrap();
     }
 
