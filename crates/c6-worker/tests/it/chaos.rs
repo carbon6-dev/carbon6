@@ -156,7 +156,9 @@ async fn queued_input_follows_worker_turns_while_upload_is_frozen() {
     .await;
     assert_eq!(turns().await, 1);
     gate.notify_one();
-    eventually("next turn drains both inputs", async || (turns().await == 3).then_some(())).await;
+    // Inputs that reach a running turn join it at the next model-request
+    // boundary (c6_agent::run_turn), so the second turn consumes both.
+    eventually("the running turn takes both inputs", async || (turns().await == 2 && env.mock.requests().len() == 3).then_some(())).await;
     let last = log().await.last().unwrap().seq;
     assert!(head.store.events_after(&id, 0, 1).await.unwrap().is_empty());
     expire.notify_one();

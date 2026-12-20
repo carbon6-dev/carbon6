@@ -576,7 +576,7 @@ fn SuggestionRow(d: Decision, selection: Selection, children: Children) -> impl 
     let why = crate::markdown::to_html(&d.document);
     view! {
         <section id=card_id(id) class=move || format!("flex gap-2 rounded-lg border px-3 py-2 text-xs [overflow-wrap:anywhere] {}", if checked() {"border-sky-300 bg-sky-50 dark:bg-sky-950"} else if shown() {"border-amber-300 bg-amber-50 dark:bg-amber-950"} else {"border-zinc-200 dark:border-zinc-700"})>
-            <input type="checkbox" class="mt-0.5 size-4 shrink-0" aria-label=format!("Tick {}",d.title) disabled=move || busy.get() prop:checked=checked on:change=move |_| toggle() />
+            <input type="checkbox" class=format!("mt-0.5 {}", crate::components::CHECKBOX) aria-label=format!("Tick {}",d.title) disabled=move || busy.get() prop:checked=checked on:change=move |_| toggle() />
             <div class="min-w-0 flex-1">
                 <button class="flex w-full items-start justify-between gap-1 text-left text-[13px] font-semibold" disabled=move || busy.get() aria-expanded=move || shown().to_string()
                     on:click=move |_| if compact() {toggle()} else {expanded.update(|e| *e=(*e!=Some(id)).then_some(id))}>
@@ -1244,7 +1244,7 @@ fn discussion_failed(
 }
 
 fn discussion_toggle(id: i64, expanded: Signal<bool>, toggle: Callback<()>) -> impl IntoView {
-    discussion_button(id, expanded, toggle, "Discuss")
+    discussion_button(id, expanded, toggle, "Ask")
 }
 
 fn discussion_button(id: i64, expanded: Signal<bool>, toggle: Callback<()>, label: &'static str) -> impl IntoView {

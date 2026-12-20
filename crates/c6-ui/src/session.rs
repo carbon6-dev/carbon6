@@ -4587,6 +4587,7 @@ fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, 
             {move || toast.get().map(|text|view!{<div role="status" class="pointer-events-none absolute bottom-full right-1 z-30 mb-2 max-w-full rounded-lg bg-zinc-900 px-3 py-2 text-xs text-white shadow-lg">{text}</div>})}
             <Show when=move ||open.get()>
                 {move || {
+                    let build = move || {
                     let waiting = view! {
                         <SessionDecisions session=id.get_value() list />
                         <RecoveryBanner recovery session_id=id.get_value() />
@@ -4598,10 +4599,12 @@ fn SuggestionChip(list: crate::decisions::SessionDecisionList, session: String, 
                             <WaitingNotices events now session_id=id.get_value() snapshot=feed.notices blocked=notice_blocked />
                         </div>
                     </Show>}.into_any();
-                    let body = view!{<Suggestions tasks refresh=list.refresh waiting notices=other close blockers />};
+                    view!{<Suggestions tasks refresh=list.refresh waiting notices=other close blockers />}.into_any()
+                    };
                     if crate::util::phone() || crate::util::touch_first() {
-                        view!{<BottomSheet open label="Waiting and suggested tasks" close_icon=false>{body}</BottomSheet>}.into_any()
+                        view!{<leptos::portal::Portal><BottomSheet open label="Waiting and suggested tasks" close_icon=false>{build()}</BottomSheet></leptos::portal::Portal>}.into_any()
                     } else {
+                        let body = build();
                         let height = root.get_untracked().and_then(|node|node.closest("[data-tile-motion]").ok().flatten()).map(|tile|format!("max-height:{}px",tile.client_height()*3/5));
                         view!{<div role="dialog" aria-label="Waiting and suggested tasks" class="absolute inset-x-0 bottom-full z-40 mb-2 flex max-h-[60dvh] flex-col overflow-hidden rounded-xl border border-zinc-300 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900" style=height>{body}</div>}.into_any()
                     }
@@ -9015,7 +9018,7 @@ mod tests {
                     "background_task_id": "bg10", "description": "Original delegation"
                 }),
             )]);
-            let mut child = session("worker", false);
+            let mut child = session("00000000-0000-0000-0000-000000000001", false);
             child.title = "Review deployment".into();
             provide_context(Subagents::new(events, Memo::new(move |_| vec![child.clone()])));
             let end = logged(
