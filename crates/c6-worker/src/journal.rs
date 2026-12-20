@@ -1043,6 +1043,10 @@ impl Journal {
         sqlx::migrate!("./migrations").run(&pool).await.context("journal migrations")?;
         let private_pool = SqlitePoolOptions::new()
             .max_connections(1)
+            // SQLx drops a connection if acquire is cancelled during its ping.
+            // Losing this one destroys the in-memory DB and breaks unacked()
+            // even for durable sessions. Keep checkout free of async hooks too.
+            .test_before_acquire(false)
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_with(SqliteConnectOptions::from_str("sqlite::memory:")?.pragma("temp_store", "MEMORY"))
@@ -2548,6 +2552,30 @@ mod ownership_tests {
         assert!(error.downcast_ref::<sqlx::Error>().is_some());
         assert_eq!(sqlx::query_scalar::<_, i64>(generation).fetch_one(&mut reader).await.unwrap(), 1);
         assert!(journal.holders_summary().contains("no tracked holders"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_private_checkout_preserves_upload_cursors() {
+        use super::{CreateSession, Journal, SessionEvent, session_event};
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("journal.db")).await.unwrap();
+        let started = SessionEvent { seq: 1, ts_ms: 1, kind: Some(session_event::Kind::Started(Default::default())) };
+        for (id, incognito) in [("public", false), ("private", true)] {
+            journal.create_session(id, &CreateSession { incognito, ..Default::default() }, &started).await.unwrap();
+        }
+
+        // An uploader can be aborted at any Pending. Once the sole connection
+        // is idle, checkout must not yield with it removed from the pool.
+        c6_testkit::eventually("private connection returned", async || (journal.private_pool.num_idle() == 1).then_some(())).await;
+        {
+            let acquire = journal.private_pool.acquire();
+            tokio::pin!(acquire);
+            let _ = futures::poll!(acquire);
+        }
+        assert_eq!(journal.unacked().await.unwrap().len(), 2);
+        // Guard the setting even when the SQLite thread won the ping race.
+        assert!(!journal.private_pool.options().get_test_before_acquire());
     }
 
     #[tokio::test]
