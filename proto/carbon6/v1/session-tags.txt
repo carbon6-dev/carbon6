@@ -531,3 +531,11 @@ carbon6.v1.CapabilityObservation 4 reserved -
 carbon6.v1.CreateSession 54 reserved -
 carbon6.v1.CreateSession 55 reserved -
 carbon6.v1.CreateSession 64 reserved -
+carbon6.v1.EphemeralEvent 9 ToolCallStream tool_call
+carbon6.v1.EphemeralEvent 10 LiveStatus status
+carbon6.v1.LiveStatus 1 string text
+carbon6.v1.ToolCallStream 1 uint64 turn
+carbon6.v1.ToolCallStream 2 string call_id
+carbon6.v1.ToolCallStream 3 string name
+carbon6.v1.ToolCallStream 4 string args
+carbon6.v1.ToolCallStream 5 uint64 seq
