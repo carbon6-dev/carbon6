@@ -787,8 +787,8 @@ impl Feed {
         self.to.set(None);
     }
 
-    /// Back to the last [`TAIL`] events or so (from one of your messages),
-    /// once the window has grown to twice that.
+    /// Back to the last [`TAIL`] events or so (from one of your messages,
+    /// else an assistant message), once the window has grown to twice that.
     pub(crate) fn trim(self) {
         if self.to.get_untracked().is_none() {
             self.cut(2 * TAIL);
@@ -803,7 +803,14 @@ impl Feed {
                 return None;
             }
             let at = shown.len() - TAIL as usize;
-            shown[..=at].iter().rev().find(|e| matches!(e.kind, EventKind::User { .. })).map(|e| e.seq).filter(|&s| s > from)
+            let before = &shown[..=at];
+            let latest = |boundary: fn(&EventKind) -> bool| before.iter().rposition(|e| e.seq > from && boundary(&e.kind));
+            // Prefer one of your messages; a long autonomous turn has none
+            // within reach, so cut before an assistant message instead (its
+            // tool calls stay with their results). The head's own window
+            // starts mid-turn the same way when it finds no message.
+            let user = latest(|k| matches!(k, EventKind::User { .. })).filter(|&i| at - i <= TAIL as usize);
+            user.or_else(|| latest(|k| matches!(k, EventKind::Assistant { .. }))).map(|i| before[i].seq)
         });
         let Some(cut) = cut else { return };
         self.events.update(|evs| evs.retain(|e| e.seq >= cut || e.kind.summary()));
