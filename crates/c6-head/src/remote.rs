@@ -1256,16 +1256,31 @@ fn local_pending_calls(
         .collect()
 }
 
-/// A wakeable, ordinary notice, not a failed child or a completed dependency.
-/// Use a reserved synthetic source (not a real child or the parent itself)
-/// so the notice never satisfies a Task group or competes for a tool waiter.
+pub(crate) async fn recovered_notice(st: &HeadState, child: &SessionRow, incident: &str) -> anyhow::Result<()> {
+    let (Some(parent), Some(_)) = (child.parent_id.as_deref(), child.parent_call_id.as_deref()) else { return Ok(()) };
+    if child.incognito || st.store.is_incognito(parent) {
+        return Ok(());
+    }
+    let template = crate::prompts::get(st, "session.liveness_recovered", &child.realm).await;
+    let text = api::prompts::fill(&template, &[("child", &child.id)]);
+    let id = format!("liveness:recovered:{}:{incident}", child.id);
+    informational_notice(st, parent, id, "Worker reconnected", "recovered", text).await
+}
+
 pub(crate) async fn silence_notice(st: &HeadState, parent: &SessionRow, incident: &str, pending: &str) -> anyhow::Result<()> {
     let template = crate::prompts::get(st, "session.liveness_silence", &parent.realm).await;
     let text = api::prompts::fill(&template, &[("pending", pending)]);
     let id = format!("liveness:silence:{}:{incident}", parent.id);
+    informational_notice(st, &parent.id, id, "Pending subagents", "waiting", text).await
+}
+
+/// A wakeable, ordinary notice, not a failed child or a completed dependency.
+/// Use a reserved synthetic source (not a real child or the parent itself)
+/// so the notice never satisfies a Task group or competes for a tool waiter.
+async fn informational_notice(st: &HeadState, parent: &str, id: String, title: &str, status: &str, text: String) -> anyhow::Result<()> {
     send(
         st,
-        &parent.id,
+        parent,
         &id,
         &[],
         DelegationEnded {
@@ -1275,8 +1290,8 @@ pub(crate) async fn silence_notice(st: &HeadState, parent: &SessionRow, incident
             reason: TurnEndReason::Completed as i32,
             task_notice: Some(c6_proto::TaskNotice {
                 kind: "liveness".into(),
-                title: "Pending subagents".into(),
-                status: "waiting".into(),
+                title: title.into(),
+                status: status.into(),
                 markdown: text.clone(),
                 ..Default::default()
             }),

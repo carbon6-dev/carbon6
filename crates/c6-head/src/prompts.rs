@@ -198,6 +198,11 @@ pub const DEFAULTS: &[Prompt] = &[
         default: "Subagent {{child}} is lost: {{reason}}. Do not wait for a report that cannot arrive. Its last recorded work follows:\n{{progress}}\nContinue it with SendMessage using its session id, or restart the work after checking whether its old process is still alive. A loss is not permission to run duplicate work.",
     },
     Prompt {
+        name: "session.liveness_recovered",
+        description: "Parent correction after a disconnected worker returns. Substitution: {{child}}.",
+        default: "Worker connection recovered for subagent {{child}}. The earlier disconnect no longer applies. This does not confirm completion or restore a closed wait. Check its progress before starting duplicate work.",
+    },
+    Prompt {
         name: "session.liveness_silence",
         description: "Notice when a pending subagent tree has made no progress. Substitutions: {{pending}}.",
         default: "Your pending subagents have made no recorded progress for the configured silence window. Check what is blocking them rather than waiting indefinitely. Still pending:\n{{pending}}",

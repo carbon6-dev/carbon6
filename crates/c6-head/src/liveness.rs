@@ -234,6 +234,7 @@ async fn sweep_since(st: &HeadState, started: i64, now: i64) -> anyhow::Result<(
         .await?
         .into_iter()
         .collect();
+    reconcile_reconnects(st, now).await?;
     // Continued work resolves an earlier observation, never an unrelated
     // metadata edit or another heartbeat from the same dead incarnation.
     // Most sweeps have nothing open: don't take the write lock for them.
@@ -432,7 +433,7 @@ async fn sweep_since(st: &HeadState, started: i64, now: i64) -> anyhow::Result<(
     }
     // Retry durable incidents whose parent could not be queued last time.
     let undelivered = sqlx::query(
-        "SELECT i.id, i.session_id, i.kind, i.cause FROM liveness_incidents i JOIN sessions s ON s.id = i.session_id \
+        "SELECT i.id, i.session_id, i.kind, i.cause, i.reconnect_pending FROM liveness_incidents i JOIN sessions s ON s.id = i.session_id \
          WHERE i.process_incident_id IS NULL AND i.delivered = 0 AND i.resolved_at IS NULL AND (i.kind <> 'lost' OR \
            (i.last_seq = s.last_seq AND (i.worker_id IS NULL OR (i.worker_id = s.worker_id AND i.ownership_epoch = s.ownership_epoch))))",
     )
@@ -440,10 +441,46 @@ async fn sweep_since(st: &HeadState, started: i64, now: i64) -> anyhow::Result<(
     .await?;
     for row in undelivered {
         let Some(s) = sessions.iter().find(|s| s.id == row.get::<String, _>("session_id")) else { continue };
+        // Attach can win after record_loss commits but before delivery.
+        if row.get::<bool, _>("reconnect_pending") && st.registry.connection_stamp(s.worker_id.parse()?).live.is_some() {
+            reconcile_reconnects(st, now).await?;
+            continue;
+        }
         deliver(st, s, &row.get::<String, _>("id"), &row.get::<String, _>("kind"), &row.get::<String, _>("cause")).await?;
     }
     crate::status_updates::sweep(st, now).await?;
     crate::idle_metrics::sweep_at(st, now).await?;
+    Ok(())
+}
+
+// A live link refutes a disconnect, not an actor failure. Even a gated model
+// turn with no new journal entries can recover. Sweeps serialize retries.
+async fn reconcile_reconnects(st: &HeadState, now: i64) -> anyhow::Result<()> {
+    let rows =
+        sqlx::query("SELECT id, session_id, worker_id, ownership_epoch, delivered FROM liveness_incidents WHERE reconnect_pending = 1")
+            .fetch_all(st.store.pool())
+            .await?;
+    for row in rows {
+        let worker: String = row.get("worker_id");
+        let child = st.store.session(&row.get::<String, _>("session_id")).await?;
+        let same_owner = child.filter(|s| s.worker_id == worker && s.ownership_epoch == row.get::<i64, _>("ownership_epoch"));
+        let id: String = row.get("id");
+        if let Some(child) = same_owner {
+            if st.registry.connection_stamp(worker.parse()?).live.is_none() {
+                continue;
+            }
+            if row.get::<bool, _>("delivered") {
+                crate::remote::recovered_notice(st, &child, &id).await?;
+            }
+        }
+        sqlx::query("UPDATE liveness_incidents SET resolved_at = COALESCE(resolved_at, ?), reconnect_pending = 0 WHERE id = ?")
+            .bind(now)
+            .bind(id)
+            .execute(st.store.pool())
+            .await?;
+        st.registry.bump();
+        st.attention.changed();
+    }
     Ok(())
 }
 
@@ -699,9 +736,9 @@ async fn record_loss(st: &HeadState, s: &SessionRow, fence: LossFence<'_>, cause
     // A same-millisecond local registration may have committed after the
     // report but not yet published its runtime generation. Wait for new evidence.
     let result = sqlx::query(
-        "INSERT INTO liveness_incidents (id, session_id, kind, cause, observed_at, last_seq, worker_id, ownership_epoch) \
-         SELECT ?, id, 'lost', ?, ?, last_seq, worker_id, ownership_epoch FROM sessions \
-         WHERE id = ? AND worker_id = ? AND ownership_epoch = ? AND last_seq = ? AND archived = 0 AND observed = 0 \
+        "INSERT INTO liveness_incidents (id, session_id, kind, cause, observed_at, last_seq, worker_id, ownership_epoch, reconnect_pending) \
+         SELECT ?, id, 'lost', ?, ?, last_seq, worker_id, ownership_epoch, ?9 FROM sessions \
+         WHERE id = ?4 AND worker_id = ?5 AND ownership_epoch = ?6 AND last_seq = ?7 AND archived = 0 AND observed = 0 \
          AND (?8 IS NULL OR NOT EXISTS (SELECT 1 FROM remote_delegations d WHERE d.child_id = sessions.id \
          AND d.parent_id = sessions.parent_id AND d.state = 'waiting' AND d.command_id LIKE 'subagent:local-wait:delegation:%' AND d.created_at >= ?8)) \
          AND NOT EXISTS (SELECT 1 FROM liveness_incidents WHERE session_id = sessions.id AND kind = 'lost' AND resolved_at IS NULL)",
@@ -714,6 +751,7 @@ async fn record_loss(st: &HeadState, s: &SessionRow, fence: LossFence<'_>, cause
     .bind(s.ownership_epoch)
     .bind(s.last_seq)
     .bind(fence.evidence.map(|e| e.received))
+    .bind(fence.stamp.live.is_none())
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() == 0 {

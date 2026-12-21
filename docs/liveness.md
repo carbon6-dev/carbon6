@@ -165,6 +165,13 @@ error policy. Silence alone never cancels an in-flight model request.
 
 ## Parents and notices
 
+A new connection generation resets disconnect grace even if no sweep saw
+the link live between two drops. Reattachment clears a disconnect incident
+without waiting for a heartbeat or a new journal entry. If the loss was
+already delivered, the parent gets one `recovered` correction per incident
+(`session.liveness_recovered`), not a completion or a restored waiter.
+This says only that the worker returned, not that its actor survived.
+
 A lost child yields a failure notice through the existing durable notice path.
 The notice carries its session id, last message and progress, and the editable
 prompt tells the parent to continue it with SendMessage or restart, not wait.
