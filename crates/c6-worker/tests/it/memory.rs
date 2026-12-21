@@ -89,12 +89,23 @@ async fn memory_carries_across_sessions() {
     assert_eq!(new["scope"], "client:acme");
     assert!(new["session_id"].is_string(), "remembers who wrote it");
 
-    // The next session starts with it.
+    // The next session starts with it. Find its request by its prompt, not
+    // by position: nothing else may call the model meanwhile, though.
     mock.push(Reply::Text("ok".into()));
     start("next").await;
-    eventually("second session", async || (mock.requests().len() == 3).then_some(())).await;
-    let system = mock.requests()[2]["messages"][0]["content"].as_str().unwrap().to_owned();
+    let next = eventually("second session", async || {
+        mock.requests().into_iter().find(|r| {
+            r["messages"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.ends_with("\nnext"))))
+        })
+    })
+    .await;
+    let system = next["messages"][0]["content"].as_str().unwrap().to_owned();
     assert!(system.contains("Where the database listens") && !system.contains("port 5433"), "{system}");
+    // The session that wrote the note isn't told about its own change: no
+    // extra model call besides the new session's.
+    assert_eq!(mock.requests().len(), 3, "the writer made no further call");
 
     stop.cancel();
     head.shutdown().await.unwrap();
