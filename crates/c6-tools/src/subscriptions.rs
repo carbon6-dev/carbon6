@@ -451,6 +451,21 @@ impl Subscriptions {
         self.subscribe_as(target, until, timeout, None).map(|_| ())
     }
 
+    /// Reinstall an accepted wait, not a new tool call. Its original turn
+    /// already yielded; don't end the next turn when the result arrives.
+    pub fn restore_wait(
+        self: &Arc<Self>,
+        target: &str,
+        until: &str,
+        remaining: Duration,
+        call_id: &str,
+        expected_seconds: Option<u64>,
+    ) -> Result<(), String> {
+        self.subscribe_expected(target, until, remaining, Some(call_id), expected_seconds)?;
+        self.take_yield();
+        Ok(())
+    }
+
     fn subscribe_as(self: &Arc<Self>, target: &str, until: &str, timeout: Duration, call_id: Option<&str>) -> Result<Registration, String> {
         self.subscribe_expected(target, until, timeout, call_id, None)
     }

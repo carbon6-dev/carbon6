@@ -169,6 +169,7 @@ fn duration_ms(duration: Duration) -> u64 {
 }
 
 pub struct BackgroundProc {
+    restored_agent: bool,
     expected_seconds: Option<u64>,
     pub command: String,
     pub kind: TaskKind,
@@ -228,6 +229,7 @@ impl Buf {
 impl BackgroundProc {
     fn new(command: &str, kind: TaskKind, notify: bool, pgid: Option<Pid>, cancel: Option<CancellationToken>) -> Self {
         Self {
+            restored_agent: false,
             expected_seconds: None,
             command: command.to_owned(),
             kind,
@@ -1249,6 +1251,22 @@ impl Background {
         self.procs.lock().unwrap().insert(id.clone(), proc.clone());
         emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
         (id, cancel)
+    }
+
+    /// Recreate the task and its observer without emitting a duplicate start.
+    /// The worker's durable report route replaces the original tool future.
+    pub fn restore_agent(&self, id: &str, description: &str, notify: bool) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        let mut proc = BackgroundProc::new(description, TaskKind::Agent, notify, None, Some(cancel.clone()));
+        proc.restored_agent = true;
+        let proc = Arc::new(proc);
+        self.procs.lock().unwrap().insert(id.to_owned(), proc.clone());
+        self.sink.restore(proc_event(&self.secrets, id, &proc, TaskState::Started));
+        cancel
+    }
+
+    pub fn needs_agent_report(&self, id: &str) -> bool {
+        self.get(id).is_some_and(|p| p.restored_agent && p.status.lock().unwrap().is_none())
     }
 
     /// Whether `id` is a background shell command (not a subagent).
