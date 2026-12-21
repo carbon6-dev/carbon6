@@ -11488,6 +11488,43 @@ mod route_tool_tests {
     use prost::Message;
 
     #[tokio::test]
+    async fn skill_bodies_survive_loader_refresh_but_not_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+        let mut spec = spec();
+        spec.skills_json = r#"[{"name":"one","version":1,"body":"First"}]"#.into();
+        let started = SessionEvent { seq: 1, kind: Some(session_event::Kind::Started(SessionStarted::default())), ..Default::default() };
+        journal.create_session("s", &spec, &started).await.unwrap();
+        let ctx = c6_tools::ToolCtx {
+            session: Arc::new(SessionTools::new(dir.path().into())),
+            cancel: CancellationToken::new(),
+            output: Arc::new(|_| {}),
+            call_id: "skill".into(),
+        };
+        let sink = TurnSink {
+            writer: Arc::new(Writer::new("s".into(), journal, Arc::new(HeadLink::default()), 2)),
+            session_tools: ctx.session.clone(),
+            inbox: Arc::default(),
+            task_fence: None,
+        };
+        let input = serde_json::json!({"name":"one"});
+        let loader = |tools: Vec<Arc<dyn Tool>>| tools.into_iter().find(|t| t.spec().name == "load_skill").unwrap();
+        let tool = loader(builtin_tools(&spec, ToolProfile::Generic, &[], None).0);
+        assert_eq!(tool.call(&ctx, input.clone()).await.content, "# Skill: one (version 1)\n\nFirst");
+        let repeat = tool.call(&ctx, input.clone()).await.content;
+        assert!(repeat.contains("already loaded") && !repeat.contains("First") && !repeat.starts_with("# Skill:"));
+        let bridge = loader(claude_code_extras(&spec, &[], None));
+        assert_eq!(bridge.call(&ctx, input.clone()).await.content, repeat);
+
+        spec.skills_json = r#"[{"name":"one","version":2,"body":"Second"}]"#.into();
+        let refreshed = loader(claude_code_extras(&spec, &[], None));
+        let body = "# Skill: one (version 2)\n\nSecond";
+        assert_eq!(refreshed.call(&ctx, input.clone()).await.content, body);
+        sink.append(session_event::Kind::Compaction(Default::default())).await.unwrap();
+        assert_eq!(refreshed.call(&ctx, input).await.content, body);
+    }
+
+    #[tokio::test]
     async fn named_child_refresh_preserves_original_instructions_after_catalog_removal() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
