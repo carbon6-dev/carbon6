@@ -979,6 +979,8 @@ pub const NOT_OPERATIONS: &[(&str, &str, &str, Scope)] = &[
     ("POST", "/api/v1/memories/proposals/{id}", "human-only memory proposal answer", Scope::Realm),
     ("GET", "/api/v1/live", "a live WebSocket for the UI", Scope::Realm),
     ("POST", "/api/v1/ui/error", "the web UI reporting that it broke, for the head's log", Scope::Device),
+    ("POST", "/api/v1/system/responsiveness", "browser latency sample for Activity", Scope::Admin),
+    ("GET", "/api/v1/system/responsiveness", "latest browser latency samples by build", Scope::Admin),
     ("GET", "/api/v1/docs/{id}/exports/{export}/file", "an export's file, to download (docs.exports gives its address)", Scope::Realm),
     ("GET", "/api/v1/docs/{id}/files/{blob}", "a document's picture or file (an image or file embed names it)", Scope::Realm),
     ("GET", "/api/v1/head/fs/list", "the head's own files, for the UI's file picker only", Scope::Admin),

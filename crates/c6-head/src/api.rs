@@ -273,6 +273,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/system/backups/test", post(test_backups))
         .route("/api/v1/system/updates", get(get_updates))
         .route("/api/v1/system/activity", get(get_activity))
+        .route("/api/v1/system/responsiveness", get(get_responsiveness).post(post_responsiveness))
         .route("/api/v1/system/activity/counts", get(get_activity_counts))
         .route("/api/v1/system/activity/calls/{id}", get(get_activity_call))
         .route("/api/v1/liveness", get(get_liveness))
@@ -3558,6 +3559,74 @@ async fn get_version() -> Json<serde_json::Value> {
     Json(serde_json::json!({"version": c6_core::build()}))
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BrowserSample {
+    build: String,
+    n: u32,
+    p50: u32,
+    p95: u32,
+    max: u32,
+    over100: u32,
+    over200: u32,
+    worst: Vec<SlowInteraction>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct SlowInteraction {
+    target: String,
+    total: u32,
+    scripts: Vec<FrameScript>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FrameScript {
+    #[serde(rename = "sourceURL")]
+    source_url: String,
+    source_function_name: String,
+    invoker: String,
+    duration: u32,
+}
+
+async fn post_responsiveness(State(st): State<Arc<HeadState>>, Json(sample): Json<BrowserSample>) -> ApiResult<StatusCode> {
+    let report = serde_json::to_string(&sample).map_err(anyhow::Error::from)?;
+    if report.len() > 16384
+        || sample.build.is_empty()
+        || sample.build.len() > 128
+        || sample.worst.len() > 3
+        || sample.worst.iter().any(|r| r.scripts.len() > 3)
+        || sample.n == 0
+        || sample.over200 > sample.over100
+        || sample.over100 > sample.n
+        || sample.p50 > sample.p95
+        || sample.p95 > sample.max
+    {
+        return Err(ApiErr(StatusCode::BAD_REQUEST, "invalid responsiveness sample".into()));
+    }
+    let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
+    sqlx::query("INSERT OR REPLACE INTO ui_responsiveness(build,received,report) VALUES (?,?,?)")
+        .bind(sample.build)
+        .bind(now_ms())
+        .bind(report)
+        .execute(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+    sqlx::query("DELETE FROM ui_responsiveness WHERE rowid IN (SELECT rowid FROM ui_responsiveness ORDER BY received DESC, rowid DESC LIMIT -1 OFFSET 32)")
+        .execute(&mut *tx).await.map_err(anyhow::Error::from)?;
+    tx.commit().await.map_err(anyhow::Error::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_responsiveness(State(st): State<Arc<HeadState>>) -> ApiResult<Json<Vec<BrowserSample>>> {
+    let rows = sqlx::query_scalar::<_, String>("SELECT report FROM ui_responsiveness ORDER BY received DESC, rowid DESC")
+        .fetch_all(&st.store.pool)
+        .await
+        .map_err(anyhow::Error::from)?;
+    Ok(Json(rows.iter().map(|r| serde_json::from_str(r)).collect::<Result<_, _>>().map_err(anyhow::Error::from)?))
+}
+
 async fn get_activity(State(st): State<Arc<HeadState>>) -> ApiResult<Json<serde_json::Value>> {
     let activity = crate::activity::get(&st).await?;
     Ok(Json(activity))
@@ -6840,6 +6909,41 @@ mod tests {
 
         drop(conn);
         assert_eq!(get(file, "home").header("cookie", cookie).send().await.unwrap().status(), StatusCode::CONFLICT);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn responsiveness_is_admin_only_and_keeps_latest_per_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        let path = "/api/v1/system/responsiveness";
+        let url = format!("http://127.0.0.1:{}{path}", head.ui_addrs[0].port());
+        let root = st.store.create_api_token("console", None).await.unwrap().token.unwrap();
+        let home = st.store.create_api_token("home", Some("home")).await.unwrap().token.unwrap();
+        let http = reqwest::Client::new();
+        let mut sample = json!({"build":"a","n":2,"p50":56,"p95":112,"max":112,"over100":1,"over200":0,
+            "worst":[{"target":"chip","total":112,"scripts":[]}]});
+        for method in [axum::http::Method::GET, axum::http::Method::POST] {
+            let res = http.request(method, &url).bearer_auth(&home).json(&sample).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+        for build in ["a", "b", "a"] {
+            sample["build"] = json!(build);
+            let res = http.post(&url).bearer_auth(&root).json(&sample).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        }
+        let rows = http.get(&url).bearer_auth(&root).send().await.unwrap().json::<Vec<serde_json::Value>>().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], sample);
         head.shutdown().await.unwrap();
     }
 
