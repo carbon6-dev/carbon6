@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::bail;
 use c6_worker::{ConnState, Identity, conn, enroll, identity};
@@ -156,10 +157,29 @@ async fn run() -> anyhow::Result<()> {
             let token = stop.clone();
             // Ctrl-C, or SIGTERM from systemd, launchd or `docker stop`.
             let mut term = signal(SignalKind::terminate())?;
+            let sessions = worker.sessions.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
+                    _ = async {
+                        term.recv().await;
+                        // Keep the link up while waiting on the same work as an update.
+                        // Both systemd units allow 30s; reserve 15s for connection
+                        // cleanup and the runtime's 10s shutdown. A second TERM forces stop.
+                        let quiet = async {
+                            while !sessions.holding().is_empty() {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                        };
+                        tokio::select! {
+                            _ = term.recv() => {}
+                            result = tokio::time::timeout(Duration::from_secs(15), quiet) => {
+                                if result.is_err() {
+                                    eprintln!("SIGTERM: worker still busy after 15s; stopping");
+                                }
+                            }
+                        }
+                    } => {}
                 }
                 token.cancel();
             });
