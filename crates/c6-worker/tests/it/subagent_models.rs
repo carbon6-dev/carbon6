@@ -199,6 +199,152 @@ impl RestartableWorker {
     }
 }
 
+#[tokio::test]
+async fn restart_preserves_local_task_continuation_and_wait() {
+    let env = Env::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    env.enroll(state.path()).await;
+    let worker = RestartableWorker::start(state.path()).await;
+    // Both children run locally, on a separate mock so the parent's requests
+    // cannot consume their gates. First establish an idle SendMessage target.
+    let task = |prompt: &str, background: bool| {
+        Reply::ToolCalls(vec![(
+            "task".into(),
+            json!({
+                "description": prompt, "prompt": prompt, "connection": "other", "model": "small", "run_in_background": background
+            })
+            .to_string(),
+        )])
+    };
+    env.main.push(task("Prepare the inventory", false));
+    env.other.push(Reply::Text("Inventory ready.".into()));
+    env.main.push(Reply::Text("Prepared.".into()));
+    let parent = env.create(&worker.worker, project.path(), "Prepare a helper.").await;
+    let opening = env.after_turns(&parent, 1).await;
+    let helper = env.turn_child(&parent, &opening).await.id;
+
+    let _continue_gate = env.other.push_gated(Reply::Text("Never delivered.".into()));
+    env.main.push(Reply::ToolCalls(vec![(
+        "send_message".into(),
+        json!({
+            "to": helper, "message": "Count the inventory", "run_in_background": true
+        })
+        .to_string(),
+    )]));
+    env.main.push(Reply::Text("Counting.".into()));
+    let input = env.say(&parent, "Continue the helper.").await;
+    let sent = env.input_turn(&parent, &input).await;
+    let continuation = sent
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::BackgroundTask { task_id, state, .. } if state == "started" => Some(task_id.clone()),
+            _ => None,
+        })
+        .expect("background SendMessage started");
+    env.other.request_headers(1).await;
+
+    let _task_gate = env.other.push_gated(Reply::Text("Never delivered either.".into()));
+    env.main.push(task("Inspect the shelves", true));
+    env.main.push(Reply::Text("Inspecting.".into()));
+    let input = env.say(&parent, "Start a second helper.").await;
+    let spawned = env.input_turn(&parent, &input).await;
+    let (inspector, background) = spawned
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::SubagentSpawned { child_session_id, background_task_id, .. } => {
+                Some((child_session_id.clone(), background_task_id.clone()))
+            }
+            _ => None,
+        })
+        .expect("background Task started");
+    assert_ne!(background, continuation);
+    env.other.request_headers(2).await;
+
+    env.main
+        .push(Reply::ToolCalls(vec![("wait_for".into(), json!({"task": background, "until": "finished", "timeout": 900}).to_string())]));
+    let input = env.say(&parent, "Wait for the inspection.").await;
+    let waited = env.input_turn(&parent, &input).await;
+    let receipt = waited
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolResult { tool, call_id, is_error: false, output, .. }
+                if tool == "wait_for"
+                    && output.contains(c6_tools::subscriptions::WAIT_ACCEPTED)
+                    && !output.contains(c6_tools::subscriptions::WAIT_ALREADY) =>
+            {
+                Some(format!("subscription:{call_id}"))
+            }
+            _ => None,
+        })
+        .expect("a pending wait on the second helper");
+    let floor = waited.last().unwrap().seq;
+    worker.stop(&env).await;
+
+    // The original runtime is gone. Only recovered actors can finish the work.
+    env.other.push_about("Count the inventory", Reply::Text("Inventory counted.".into()));
+    env.other.push_about("Inspect the shelves", Reply::Text("Shelves inspected.".into()));
+    for _ in 0..3 {
+        env.main.push(Reply::Text("Result received.".into()));
+    }
+    let worker = RestartableWorker::start(state.path()).await;
+    let reached = format!("{background} reached finished");
+    c6_testkit::eventually_or(
+        "both original tasks and the original wait to finish normally",
+        async || {
+            let events = env.events(&parent).await;
+            let mut finished = Vec::new();
+            let mut wakes = 0;
+            for e in events.iter().filter(|e| e.seq > floor) {
+                match &e.kind {
+                    EventKind::BackgroundTask { task_id, state, .. } if state != "started" => {
+                        assert_eq!(state, "finished", "{e:?}");
+                        finished.push(task_id.clone());
+                    }
+                    EventKind::User { command_id, text, task_notice, .. } => {
+                        assert!(!text.to_lowercase().contains("unavailable") && !text.to_lowercase().contains("lost"), "{e:?}");
+                        if let Some(n) = task_notice {
+                            assert_ne!(n.status, "lost", "{e:?}");
+                        }
+                        if command_id == &receipt {
+                            assert!(text.contains(&reached), "{e:?}");
+                            wakes += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wakes == 0 || !finished.contains(&background) || !finished.contains(&continuation) {
+                return None;
+            }
+            assert_eq!((finished.len(), wakes), (2, 1));
+            Some(())
+        },
+        || env.trace(&[]),
+    )
+    .await;
+    for (child, report) in [(helper, "Inventory counted."), (inspector, "Shelves inspected.")] {
+        eventually("the resumed child to complete with its own report", async || {
+            let events = env.events(&child).await;
+            let reply = events.iter().find(|e| match &e.kind {
+                EventKind::Assistant { blocks, .. } => {
+                    blocks.iter().any(|b| matches!(b, c6_api::ContentBlock::Text { text, .. } if text.contains(report)))
+                }
+                _ => false,
+            })?;
+            events.iter().filter(|e| e.seq > reply.seq).find_map(|e| match e.kind {
+                EventKind::TurnEnded { reason, .. } => {
+                    assert_eq!(reason, TurnEndReason::Completed);
+                    Some(())
+                }
+                _ => None,
+            })
+        })
+        .await;
+    }
+    worker.stop(&env).await;
+}
+
 fn tool_names(req: &Value) -> Vec<String> {
     req["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect()
 }
