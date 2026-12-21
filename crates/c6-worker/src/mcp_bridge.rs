@@ -150,7 +150,7 @@ impl Registration {
 
 // Fingerprint the actual wire description, including alwaysLoad. The head's
 // derived spec alone doesn't describe tools compiled into the worker.
-fn tool_list(tools: &[Arc<dyn Tool>], core: &[String]) -> Vec<Value> {
+pub(crate) fn tool_list(tools: &[Arc<dyn Tool>], core: &[String]) -> Vec<Value> {
     tools
         .iter()
         .map(|t| {

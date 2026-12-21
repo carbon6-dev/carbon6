@@ -296,10 +296,7 @@ simple_tool!(
             "branch": {"type": "string", "description": "Exact destination branch name"},
             "sha": {"type": "string", "description": "Full commit SHA, not a ref or abbreviation"}
         }, "required": ["repository", "branch", "sha"], "additionalProperties": false}
-    }, "oneOf": [
-        {"required": ["question", "situation", "impact", "default_if_unanswered", "recommendation"], "not": {"required": ["push_approval"]}},
-        {"required": ["push_approval"], "maxProperties": 1}
-    ], "additionalProperties": false}),
+    }, "additionalProperties": false}),
     Concurrency::Shared,
     |ctx, input| {
         let push = !input["push_approval"].is_null();

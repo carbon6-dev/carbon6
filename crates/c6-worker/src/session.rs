@@ -12431,6 +12431,40 @@ mod claude_code_tools_tests {
     /// Claude Code is offered carbon6's own tools, not copies of those it
     /// keeps, with the defaults first; carbon6's web fetch, as its own is off.
     #[test]
+    fn tool_schemas_have_object_roots() {
+        let spec = CreateSession {
+            skills_json: r#"[{"name":"catalog","body":""}]"#.into(),
+            web_search_json: r#"{"provider":"brave"}"#.into(),
+            memex_tools: true,
+            memex_mail: true,
+            memex_chat: true,
+            memex_calendar: true,
+            ..Default::default()
+        };
+        let check = |name: &str, schema: &serde_json::Value| {
+            assert_eq!(schema["type"], "object", "{name}");
+            for key in ["oneOf", "anyOf", "allOf"] {
+                assert!(schema.get(key).is_none(), "{name}: top-level {key}");
+            }
+        };
+        let mut tools = claude_code_subagent_tools(&spec, &[]);
+        for profile in [ToolProfile::Generic, ToolProfile::Claude, ToolProfile::Codex] {
+            let (builtins, _) = builtin_tools(&spec, profile, &[], Some(PathBuf::new()));
+            for tool in &builtins {
+                let s = tool.spec();
+                check(&s.name, &s.parameters);
+            }
+            tools.extend(builtins);
+        }
+        for t in crate::mcp_bridge::tool_list(&tools, &[]) {
+            check(t["name"].as_str().unwrap(), &t["inputSchema"]);
+        }
+        for &name in crate::browser_tools::METHODS {
+            check(name, &crate::browser_tools::schema(name));
+        }
+    }
+
+    #[test]
     fn claude_code_is_offered_carbon6s_own_tools() {
         let names: Vec<String> = claude_code_tool_names().into_iter().map(|(n, _)| n).collect();
         assert_eq!(&names[..CLAUDE_CODE_DEFAULT_TOOLS.len()], CLAUDE_CODE_DEFAULT_TOOLS);

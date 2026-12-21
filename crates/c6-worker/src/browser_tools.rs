@@ -74,7 +74,7 @@ struct BrowserTool {
     description: String,
 }
 
-fn schema(name: &str) -> Value {
+pub(crate) fn schema(name: &str) -> Value {
     let mut props = json!({"tabId":{"type":"integer"}});
     let mut required = vec!["tabId"];
     let actions: &[&str] = match name {
