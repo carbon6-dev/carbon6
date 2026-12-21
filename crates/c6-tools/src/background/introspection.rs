@@ -1243,9 +1243,12 @@ mod tests {
         let path = physical_path(dir.path()).unwrap().join("native.log");
         fs::write(&path, "fixture output\n").unwrap();
         let marker = format!("fixture-{}-{}", std::process::id(), path.display());
-        // The file is open (fd 3, kept across exec) before the fixture says
-        // ready, so one inspection after that line must find it: no polling.
-        let command = format!("# {MARKER_PREFIX}{marker}\nexec 3>>native.log\necho ready\nexec /bin/cat >&3");
+        // The shell itself holds the file as its output and says ready on
+        // the pipe, then waits on stdin. It never execs: macOS hides the
+        // environment of Apple binaries such as cat, so only the shell's
+        // marker comment identifies the group. One inspection after the
+        // line must find the file: no polling.
+        let command = format!("# {MARKER_PREFIX}{marker}\nexec 3>&1 >>native.log\necho ready >&3\nexec 3>&-\nread -r _");
         let child = Command::new("/bin/sh")
             .args(["-c", &command])
             .current_dir(dir.path())
