@@ -4,6 +4,9 @@
 set -eu
 dist=${1:-${TRUNK_STAGING_DIR:-crates/c6-ui/dist}}
 [ -d "$dist" ] || exit 0
+if [ "${TRUNK_PROFILE:-}" = release ]; then
+    python3 "$(dirname "$0")/ui-profile-names.py" "$dist"
+fi
 if ! command -v brotli >/dev/null 2>&1; then
     echo 'UI precompression needs brotli (brew install brotli / apt-get install brotli)' >&2
     exit 1

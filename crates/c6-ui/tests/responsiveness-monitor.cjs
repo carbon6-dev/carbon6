@@ -39,8 +39,18 @@ async function run() {
       assert(diagnostic.total >= 40 && diagnostic.context.wasmBytes > 0 && diagnostic.context.elements > 0);
       assert(!JSON.stringify(diagnostic).includes('private'));
       const request = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/system/responsiveness'));
-      await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
-      const report = (await request).postDataJSON();
+      // WebKit's network interception does not expose Beacon Blob bodies.
+      const report = await page.evaluate(async () => {
+        const send = navigator.sendBeacon.bind(navigator);
+        let payload;
+        navigator.sendBeacon = (url, blob) => {
+          payload = blob.text();
+          return send(url, blob);
+        };
+        window.dispatchEvent(new Event('pagehide'));
+        return JSON.parse(await payload);
+      });
+      await request;
       assert(report.worst.some(w => w.target === 'chip'));
       assert(report.p50 <= report.p95 && report.p95 <= report.max);
     } else {
