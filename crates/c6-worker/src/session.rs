@@ -6272,9 +6272,10 @@ impl Actor {
                             Ok(false) => {},
                             Err(e) => { error!("checking turn continuation: {e:#}"); return; }
                         }
-                        // A subagent's parent decides (its call got what it did);
-                        // a held Claude Code process carries on by itself.
-                        if self.spec.delegation.is_some() || (self.runs_claude_code() && self.claude.is_some()) {
+                        // Restart leaves the delegation open until the child
+                        // finishes. Only actual failures go back to its parent
+                        // for a decision. Held Claude processes resume themselves.
+                        if (failed && self.spec.delegation.is_some()) || (self.runs_claude_code() && self.claude.is_some()) {
                             continue;
                         }
                         let (command_id, text) = if failed {
