@@ -354,7 +354,7 @@ impl Drop for ShellGate {
 async fn worker_disconnect_only_becomes_a_loss_after_grace() {
     let env = Env::new().await;
     let parent_worker = Node::start(&env, "stays-online").await;
-    let node = Node::start(&env, "gone").await;
+    let mut node = Node::start(&env, "gone").await;
     let project = tempfile::tempdir().unwrap();
     let prompt = "GONE: Leave this model turn open.";
     let _gate = env.mock.push_gated_about(&user_prompt_scope(prompt), Reply::Text(String::new()));
@@ -381,6 +381,50 @@ async fn worker_disconnect_only_becomes_a_loss_after_grace() {
     assert_eq!(env.detail(&id).await.unwrap().session.liveness_loss.as_deref(), Some(rows[0].1.as_str()));
     assert_eq!(env.events(&id).await, before, "the head must not invent worker journal events");
     assert_parent_notified(&env, &parent, &id, "worker disconnected").await;
+
+    // No child journal progress: restoring the link alone corrects the loss.
+    env.mock.push_about_all(&[&id, "Worker connection recovered"], Reply::Text("I will check before retrying.".into()));
+    node.reconnect().await;
+    eventually("the head to register the reattachment", async || head(&env).registry.get(node.worker.identity.meta.worker_id)).await;
+    sweep(&env, expired + 5_000).await;
+    sweep(&env, expired + 6_000).await;
+    assert!(env.detail(&id).await.unwrap().session.liveness_loss.is_none());
+    eventually("the parent's recovery correction", async || {
+        env.events(&parent).await.into_iter().find_map(|e| match e.kind {
+            EventKind::User { text, task_notice: Some(n), .. } if n.status == "recovered" && text.contains(&id) => Some(()),
+            _ => None,
+        })
+    })
+    .await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM commands WHERE session_id = ? AND id LIKE 'liveness:recovered:%'")
+        .bind(&parent)
+        .fetch_one(head(&env).store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn brief_subagent_disconnect_does_not_fail_the_parent_wait() {
+    let env = Env::new().await;
+    let parent_worker = Node::start(&env, "online").await;
+    let mut node = Node::start(&env, "brief").await;
+    let project = tempfile::tempdir().unwrap();
+    let prompt = "BRIEF: Leave this model turn open.";
+    let _gate = env.mock.push_gated_about(&user_prompt_scope(prompt), Reply::Text(String::new()));
+    let (parent, id) = remote_task(&env, &parent_worker, "brief", project.path(), prompt, true).await;
+    model_requested(&env, &id, prompt).await;
+    node.disconnect(&env).await;
+    let now = c6_core::now_ms();
+    sweep(&env, now).await;
+    sweep(&env, now + 5_000).await;
+    node.reconnect().await;
+    eventually("the head to register the reattachment", async || head(&env).registry.get(node.worker.identity.meta.worker_id)).await;
+    sweep(&env, past(now, DEFAULT_LIVENESS_WORKER_GRACE_SECONDS)).await;
+    assert_no_incident(&env, &id).await;
+    assert!(!head(&env).store.waiting_delegations(&id).await.unwrap().is_empty());
+    assert!(!env.events(&parent).await.iter().any(|e| matches!(&e.kind,
+        EventKind::User { task_notice: Some(n), .. } if n.status == "lost")));
 }
 
 #[tokio::test]
