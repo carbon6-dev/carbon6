@@ -55,8 +55,8 @@ for line in sys.stdin:
         emit(type='user', parent_tool_use_id=None, message=dict(content=[dict(type='tool_result', tool_use_id='task1', content='ready')]))
         emit(type='assistant', parent_tool_use_id=None, message=dict(content=[dict(type='tool_use', id='send1', name='mcp__carbon6__SendMessage', input=dict(to=child, message='CHILD_HOLD'))], stop_reason='tool_use'))
         answer('Parent waiting for restart.')
-        # The worker restart destroys the foreground waiter, not the held child.
-        # Its eventual report must use subagent:local, not a background handle.
+        # SendMessage returns a background handle. Its report must reach
+        # this held process through that same task after the restart.
         try: post('tools/call', dict(name='SendMessage', arguments=dict(to=child, message='CHILD_HOLD')), 3)
         except Exception: pass
         emit(type='user', parent_tool_use_id=None, message=dict(content=[dict(type='tool_result', tool_use_id='send1', content='worker restarted')]))
@@ -123,6 +123,14 @@ for line in sys.stdin:
         says(&child_events, "Child waiting.").then_some(())
     })
     .await;
+    let task = eventually("the SendMessage task to be durable", async || {
+        events().await.into_iter().find_map(|event| match event.kind {
+            EventKind::BackgroundTask { task_id, state, .. } if state == "started" => Some(task_id),
+            _ => None,
+        })
+    })
+    .await;
+    let receipt = format!("task:{task}:finished");
     eprintln!("phantom-turn fixture: parent and held child ready for restart");
     let second = first.restart().await;
     eprintln!("phantom-turn fixture: replacement worker attached");
@@ -180,13 +188,15 @@ for line in sys.stdin:
         let final_report = ev.iter().any(|event| {
             matches!(&event.kind,
             EventKind::User { command_id, text, .. }
-                if command_id.starts_with("subagent:local:") && text.contains("Child final report."))
+                if command_id == &receipt && text.contains("Child final report."))
         });
         (final_report && says(&ev, "Parent received report.") && detail["session"]["status"] == "idle").then_some(())
     })
     .await;
     let ev = events().await;
-    assert!(ev.iter().any(|e| matches!(&e.kind, EventKind::User { command_id, .. } if command_id.starts_with("subagent:local:"))));
+    assert!(
+        ev.iter().any(|e| matches!(&e.kind, EventKind::BackgroundTask { task_id, state, .. } if task_id == &task && state == "finished"))
+    );
     let launches: Vec<Value> = std::fs::read_to_string(project.path().join("launches.jsonl"))
         .unwrap()
         .lines()

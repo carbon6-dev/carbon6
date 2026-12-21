@@ -326,6 +326,7 @@ async fn a_worker_restart_keeps_the_subagents_log() {
     .await
     .unwrap_or_else(|why| panic!("before the worker restart: {why}\n{}", diagnostics()));
 
+    wait_for_gated_bash_result(&env).await;
     // The child resumes first; its durable report then wakes the parent.
     env.mock.push(Reply::Text("Finished digging.".into()));
     env.mock.push(Reply::Text("Carried on.".into()));
@@ -452,6 +453,7 @@ async fn a_restarted_background_subagent_is_reported_with_its_work() {
     )
     .await;
 
+    wait_for_gated_bash_result(&env).await;
     stop_first.cancel();
     c6_testkit::within("the worker connection to stop", first_conn).await.unwrap().unwrap();
     eventually("the head to see the worker offline", async || env.head.state.registry.get(worker_id).is_none().then_some(())).await;
@@ -469,6 +471,15 @@ async fn a_restarted_background_subagent_is_reported_with_its_work() {
     assert!(notice.contains(&child_id) && !notice.contains("lost"), "{notice}");
     assert!(!notice.contains("output is gone"), "{notice}");
     stop_second.cancel();
+}
+
+// The old actor must have consumed the gated reply before the replacement
+// can request the same tool result, or the resumed turn can hit the gate.
+async fn wait_for_gated_bash_result(env: &Env) {
+    eventually("the original child to reach the gated model request", async || {
+        env.mock.requests().iter().any(|r| request_text(r).contains(r#""tool_call_id":"call_0_bash""#)).then_some(())
+    })
+    .await;
 }
 
 fn user_messages(events: &[Event]) -> Vec<(String, String, String)> {
