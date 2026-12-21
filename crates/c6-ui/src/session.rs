@@ -10209,7 +10209,7 @@ mod tests {
         };
         let evs: Vec<_> = (1..=2000).map(|seq| if seq % 5 == 0 { reply(seq, "step") } else { tool(seq) }).collect();
         let to = bound(&evs, 100).expect("an assistant message bounds the next page without any message of yours");
-        assert!(to >= 100 + TAIL && to <= 100 + TAIL + 5, "{to}");
+        assert!((100 + TAIL..=100 + TAIL + 5).contains(&to), "{to}");
         assert!(boundary(&evs[to as usize - 1].kind));
     }
 
