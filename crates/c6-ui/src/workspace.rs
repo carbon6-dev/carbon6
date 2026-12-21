@@ -1319,6 +1319,26 @@ fn load<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
 let workspaceMotion;
+let pendingAddress, addressScheduled = false;
+function flushAddress() {
+    const href = pendingAddress;
+    pendingAddress = undefined;
+    if (href && href !== location.href && history.state !== 'c6-back') {
+        try { history.replaceState(history.state, '', href); } catch (_) { /* navigation already committed */ }
+    }
+}
+window.addEventListener('pagehide', flushAddress);
+window.addEventListener('beforeunload', flushAddress);
+export function showAddress(path) {
+    const href = new URL(path, location.href).href;
+    pendingAddress = href === location.href ? undefined : href;
+    if (!pendingAddress || addressScheduled) return;
+    addressScheduled = true;
+    requestAnimationFrame(() => setTimeout(() => {
+        addressScheduled = false;
+        flushAddress();
+    }, 0));
+}
 const tileEaseMove = 'cubic-bezier(.3,0,0,1)';
 function tileMotionMode() {
     const motion = window.c6Motion;
@@ -1328,7 +1348,7 @@ function tileMotionMode() {
 function tileMotionNodes(root) {
     const nodes = [];
     for (const tile of root.children) {
-        if (!tile.hasAttribute('data-tile-motion')) continue;
+        if (!tile.hasAttribute('data-tile-motion') || tile.hasAttribute('data-covered')) continue;
         nodes.push(tile);
         // TileView's section ends with the pane host. Walk just these roots,
         // not the potentially very large transcript/content trees inside them.
@@ -1363,9 +1383,7 @@ function tileMotionAnimate(state, el, frames, duration, easing, done = () => {})
         done();
     };
 }
-function tileMotionReveal(state, tile, duration) {
-    const surface = tile.firstElementChild;
-    if (!surface) return;
+function tileMotionReveal(state, surface, background, duration) {
     // Fade an empty veil OFF the final, opaque surface, never fade the tile
     // itself. Text reflows once at full size, with no outgoing text underneath.
     // Prepending preserves the final pane-host child used by tileMotionNodes.
@@ -1374,7 +1392,7 @@ function tileMotionReveal(state, tile, duration) {
     veil.setAttribute('aria-hidden', 'true');
     Object.assign(veil.style, {
         position: 'absolute', inset: '0', zIndex: '20', pointerEvents: 'none',
-        borderRadius: 'inherit', background: getComputedStyle(surface).backgroundColor,
+        borderRadius: 'inherit', background,
     });
     surface.prepend(veil);
     tileMotionAnimate(state, veil, [{ opacity: 1 }, { opacity: 0 }], duration, 'linear', () => veil.remove());
@@ -1443,10 +1461,14 @@ export function tileMotionPrepare() {
             if (reduced) reveals.add(tile);
             else moves.push({ el: item.el, tile, dx, dy });
         }
+        // Snapshot every colour before inserting the first veil: interleaving
+        // getComputedStyle with prepend/animate flushes style for every tile.
+        const surfaces = Array.from(reveals, tile => tile.firstElementChild).filter(Boolean)
+            .map(surface => [surface, getComputedStyle(surface).backgroundColor]);
         // Last reads are complete. Tile contents NEVER scale, including entry,
         // restore and neighbours growing back. A reveal keeps the background
         // opaque throughout; it cannot double-expose text from another tile.
-        for (const tile of reveals) tileMotionReveal(state, tile, reduced ? 80 : 100);
+        for (const [surface, colour] of surfaces) tileMotionReveal(state, surface, colour, reduced ? 80 : 100);
         for (const { el, tile, dx, dy } of moves) if (!reveals.has(tile)) {
             tileMotionAnimate(state, el, [
                 { transform: `translate(${dx}px,${dy}px)` }, { transform: 'none' },
@@ -1456,6 +1478,8 @@ export function tileMotionPrepare() {
 }
 "#)]
 extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = showAddress)]
+    fn show_address(href: &str);
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = tileMotionPrepare)]
     fn tile_motion_prepare(layout: &str);
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = tileMotionStop)]
@@ -2657,12 +2681,8 @@ pub fn arrange(tiles: &[(usize, u64)]) -> Vec<Rect> {
 const PAGE_ENTRY: &str = "c6-page";
 const BACK_ENTRY: &str = "c6-back";
 
-/// Shows `href` in the address bar, keeping the entry's marker.
-fn show_address(href: &str) {
-    if let Ok(h) = window().history() {
-        let _ = h.replace_state_with_url(&h.state().unwrap_or(wasm_bindgen::JsValue::NULL), "", Some(href));
-    }
-}
+#[cfg(not(target_arch = "wasm32"))]
+fn show_address(_: &str) {}
 
 /// The browser's Back goes back where you are: on a phone from an item to
 /// its list, else back in the focused tile's history (as its ← does), else
@@ -2939,6 +2959,9 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
     let focused = Memo::new(move |_| ws.layout.with(|l| l.tiles.get(l.focus).map(|t| t.key) == Some(key)));
     // Focus mode: this tile alone, or hidden behind the one that is.
     let full = Memo::new(move |_| ws.layout.with(|l| l.full));
+    // display:none discards the browser's entire layout tree even though the
+    // keyed Leptos panes survive. Keep covered desktop tiles laid out instead.
+    let covered = Memo::new(move |_| !phone.get() && full.get() && !focused.get());
     let many = Memo::new(move |_| ws.layout.with(|l| l.tiles.iter().filter(|t| !t.minimized).count() > 1 && !l.full));
     let minimized = Memo::new(move |_| ws.layout.with(|l| l.tile(key).is_some_and(|t| t.minimized)));
     let tile = Memo::new(move |_| ws.layout.with(|l| l.tile(key).cloned()));
@@ -3059,10 +3082,12 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
     view! {
         <div
             data-tile-motion=key
+            data-covered=move || covered.get().then_some("")
+            inert=move || covered.get()
             class=move || format!(
                 "min-h-0 min-w-0 flex-1 md:absolute md:left-(--l) md:top-(--t) md:h-(--h) md:w-(--w) md:p-1 {} {}",
                 if focused.get() && !minimized.get() { "flex" } else { "hidden" },
-                if minimized.get() || (full.get() && !focused.get()) { "md:hidden" } else { "md:flex" },
+                if minimized.get() { "md:hidden" } else if covered.get() { "md:flex invisible" } else { "md:flex" },
             )
             style=move || { let r = rect.get(); format!("--l:{:.4}%;--t:{:.4}%;--w:{:.4}%;--h:{:.4}%", r.left * 100.0, r.top * 100.0, r.width * 100.0, r.height * 100.0) }
             node_ref=drop_area

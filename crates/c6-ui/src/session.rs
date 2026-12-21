@@ -3669,10 +3669,15 @@ fn Transcript(
     let stream_calls = Memo::new(move |_| {
         streaming.with(|s| s.calls.iter().map(|(id, name, args)| (id.clone(), name.clone(), call_preview(args))).collect::<Vec<_>>())
     });
-    let show_thinking = crate::settings::show_thinking();
+    // One subscriber per transcript on each application-wide setting. Rows
+    // subscribe locally and keep their keyed DOM when a preference changes.
+    let thinking_setting = crate::settings::show_thinking();
+    let show_thinking = Memo::new(move |_| thinking_setting.get());
     // When each entry's previous one was: days and long pauses are marked
     // between entries.
-    let times = crate::settings::transcript_times();
+    let time_setting = crate::settings::transcript_times();
+    let times = Memo::new(move |_| time_setting.get());
+    let display = EventDisplay { paths, show_thinking };
     let before = Memo::new(move |_| {
         events.with(|evs| {
             let mut m = HashMap::new();
@@ -3827,7 +3832,7 @@ fn Transcript(
                                             </div>
                                         }.into_any()
                                     }
-                                    None => (!(side && matches!(e.kind, EventKind::Started { .. }))).then(|| render_event(&id.get_value(), &e, results, decided, streaming, usage, paths)).into_any(),
+                                    None => (!(side && matches!(e.kind, EventKind::Started { .. }))).then(|| render_event(&id.get_value(), &e, results, decided, streaming, usage, display)).into_any(),
                                 }}
                                 {move || if captioned() {
                                     view! {
@@ -6270,6 +6275,12 @@ fn reply_text(text: &str, citations: &[c6_api::citations::UrlCitation], paths: O
     reply_body(text.to_owned().into(), view! { <div class="md" on:click=move |ev| if let Some(ws) = ws { crate::mentions::follow_link(&ev, col, ws); } inner_html=markdown::session_html(text, citations, paths)></div> }.into_any())
 }
 
+#[derive(Clone, Copy)]
+struct EventDisplay {
+    paths: Memo<Option<markdown::Paths>>,
+    show_thinking: Memo<bool>,
+}
+
 fn render_event(
     session: &str,
     e: &Event,
@@ -6277,8 +6288,9 @@ fn render_event(
     decided: Memo<std::collections::HashSet<String>>,
     streaming: RwSignal<Streaming>,
     usage: Memo<UsageStats>,
-    paths: Memo<Option<markdown::Paths>>,
+    display: EventDisplay,
 ) -> AnyView {
+    let EventDisplay { paths, show_thinking } = display;
     match &e.kind {
         EventKind::Started { system_prompt, tools, .. } => view! {
             <details class="text-xs text-muted">
@@ -6377,7 +6389,7 @@ fn render_event(
                             <p class="flex items-center gap-2 text-xs text-muted"><span>{crate::icons::search()}</span><span class="font-mono">{label.clone()}</span></p>
                         }.into_any(),
                         ContentBlock::Text { text, citations } => reply_text(text, citations, paths.get_untracked().as_ref()),
-                        ContentBlock::Thinking { text } => view! { <Thinking text=text.clone() show=crate::settings::show_thinking() /> }.into_any(),
+                        ContentBlock::Thinking { text } => view! { <Thinking text=text.clone() show=show_thinking /> }.into_any(),
                         ContentBlock::Narration { text } => view! { <SummarizedUpdate text=text.clone() reply /> }.into_any(),
                         ContentBlock::ToolUse { id, name, input_json } => {
                             // Memos: a card redraws for its own result and output, not
