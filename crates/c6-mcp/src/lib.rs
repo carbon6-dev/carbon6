@@ -15,7 +15,7 @@ use rmcp::model::{CallToolRequestParams, ContentBlock};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tracing::{info, warn};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -133,13 +133,15 @@ impl McpSet {
                 Ok(tools) => {
                     for t in tools {
                         let name = format!("mcp__{}__{}", sanitize(server), sanitize(&t.name));
-                        let spec = ToolSpec {
-                            name,
-                            description: t.description.map(|d| d.into_owned()).unwrap_or_default(),
-                            parameters: Value::Object((*t.input_schema).clone()),
-                        };
+                        let (parameters, wrapped) = normalize_schema(Value::Object((*t.input_schema).clone()));
+                        if wrapped {
+                            warn!(tool = %name, "wrapped incompatible MCP input schema under arguments");
+                        } else if !t.input_schema.contains_key("type") {
+                            warn!(tool = %name, "added missing object type to MCP input schema");
+                        }
+                        let spec = ToolSpec { name, description: t.description.map(|d| d.into_owned()).unwrap_or_default(), parameters };
                         let read_only = t.annotations.as_ref().and_then(|a| a.read_only_hint).unwrap_or(false);
-                        out.push(Arc::new(McpTool { spec, remote_name: t.name.into_owned(), client: client.clone(), read_only }));
+                        out.push(Arc::new(McpTool { spec, wrapped, remote_name: t.name.into_owned(), client: client.clone(), read_only }));
                     }
                 }
                 Err(e) => warn!(%server, "listing MCP tools failed: {e}"),
@@ -178,7 +180,32 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
 }
 
+// Keep variant constraints intact, but off the root for Anthropic. MCP
+// arguments are objects even when a server omits the explicit type.
+fn normalize_schema(mut schema: Value) -> (Value, bool) {
+    if schema.get("type").is_none() {
+        schema["type"] = json!("object");
+    }
+    if schema["type"] == "object" && ["oneOf", "anyOf", "allOf"].iter().all(|key| schema.get(*key).is_none()) {
+        return (schema, false);
+    }
+    let mut outer = json!({"type":"object", "required":["arguments"], "additionalProperties":false});
+    // Local references such as #/$defs/Filter still resolve from the root.
+    for key in ["$defs", "definitions"] {
+        if let Some(defs) = schema.as_object_mut().and_then(|m| m.remove(key)) {
+            outer[key] = defs;
+        }
+    }
+    outer["properties"] = json!({"arguments":schema});
+    (outer, true)
+}
+
+fn remote_input(mut input: Value, wrapped: bool) -> Value {
+    if wrapped { input["arguments"].take() } else { input }
+}
+
 struct McpTool {
+    wrapped: bool,
     spec: ToolSpec,
     remote_name: String,
     client: Arc<Client>,
@@ -197,7 +224,10 @@ impl Tool for McpTool {
 
     async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
         let mut params = CallToolRequestParams::new(self.remote_name.clone());
-        params.arguments = match input {
+        if self.wrapped && !input["arguments"].is_object() {
+            return ToolOutput::err("arguments must be a JSON object");
+        }
+        params.arguments = match remote_input(input, self.wrapped) {
             Value::Object(m) => Some(m),
             Value::Null => None,
             _ => return ToolOutput::err("input must be a JSON object"),
@@ -236,6 +266,26 @@ impl Tool for McpTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incompatible_roots_round_trip_without_changing_remote_arguments() {
+        for key in ["oneOf", "anyOf", "allOf"] {
+            let mut schema = json!({"$defs":{"item":{"type":"object"}}});
+            schema[key] = json!([{"$ref":"#/$defs/item"}]);
+            let (root, wrapped) = normalize_schema(schema.clone());
+            assert!(wrapped);
+            assert_eq!(root["type"], "object");
+            assert!(root.get(key).is_none());
+            assert_eq!(root["$defs"], schema["$defs"]);
+            assert_eq!(root["properties"]["arguments"][key], schema[key]);
+            assert_eq!(remote_input(json!({"arguments":{"a":1}}), wrapped), json!({"a":1}));
+        }
+        let schema = json!({"type":"object","properties":{"arguments":{"anyOf":[{"type":"string"}]}}});
+        assert_eq!(normalize_schema(schema.clone()), (schema, false));
+        let input = json!({"arguments":"hello"});
+        assert_eq!(remote_input(input.clone(), false), input);
+        assert_eq!(normalize_schema(json!({})), (json!({"type":"object"}), false));
+    }
 
     #[test]
     fn secrets_fill_in_configs() {
