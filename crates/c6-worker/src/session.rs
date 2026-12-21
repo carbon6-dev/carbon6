@@ -1908,8 +1908,8 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Results for the calls of a session's open turn that wait on a
-    /// subagent (foreground, no result yet): the subagent's digest, lost.
+    /// Close interrupted foreground calls. A surviving child will wake the
+    /// parent with its report; only a missing child gets a loss digest.
     async fn lost_delegations(&self, session_id: &str) -> anyhow::Result<Vec<c6_proto::ToolResult>> {
         let Some((spec, events)) = self.journal.load_session(session_id).await? else { return Ok(Vec::new()) };
         let answered: HashSet<&str> = events
@@ -4304,14 +4304,29 @@ impl InlineChildReport {
 
     // The child retries its durable report until it sees our task receipt.
     // Match the call AND task: several continuations can share one child.
-    fn finish_restored(&self, events: &[SessionEvent], background: &c6_tools::Background, text: &str) -> bool {
+    fn finish_restored(
+        &self,
+        events: &[SessionEvent],
+        background: &c6_tools::Background,
+        text: &str,
+        notice: Option<&c6_proto::TaskNotice>,
+    ) -> bool {
         let mut routed = false;
         for call in &self.calls {
             let Some(task) = call.task.as_deref() else { continue };
             if background.needs_agent_report(task)
                 && background_report_owner(events.iter(), &call.id, task) == Ok(Some(self.child.as_str()))
             {
-                let result = if self.status.starts_with("completed") { Ok(text.to_owned()) } else { Err(text.to_owned()) };
+                // The fallback envelope describes an unsolicited report. A
+                // restored Task instead owns the same reply as a live waiter.
+                let result = if self.status == "completed" {
+                    let report = notice.map_or(text, |n| n.markdown.as_str());
+                    Ok(format!("{report}\n\n[subagent session {}]", self.child))
+                } else if self.status == "completed with no output" {
+                    Ok(text.to_owned())
+                } else {
+                    Err(text.to_owned())
+                };
                 background.finish_agent(task, result);
                 routed = true;
             }
@@ -5975,7 +5990,7 @@ impl Actor {
                     Some(ActorMsg::ChildReport { command_id, text, wake, task_notice, inline, recorded }) => {
                         if let Some(inline) = inline {
                             match self.journal.events_after(&self.writer.session_id, inline.after, u32::MAX).await {
-                                Ok(events) if inline.finish_restored(&events, &self.session_tools.background, &text) => {
+                                Ok(events) if inline.finish_restored(&events, &self.session_tools.background, &text, task_notice.as_ref()) => {
                                     // The normal task callback records the notice. Don't
                                     // acknowledge the child until that receipt is durable.
                                     continue;
