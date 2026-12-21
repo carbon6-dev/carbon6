@@ -469,7 +469,18 @@ async fn reconcile_reconnects(st: &HeadState, now: i64) -> anyhow::Result<()> {
             if st.registry.connection_stamp(worker.parse()?).live.is_none() {
                 continue;
             }
-            if row.get::<bool, _>("delivered") {
+            // A crash can split the parent command commit from delivered=1.
+            let prefix = format!("liveness:lost:{}:{id}:", child.id);
+            if row.get::<bool, _>("delivered")
+                || sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM commands WHERE session_id = ? AND substr(id, 1, length(?)) = ?)",
+                )
+                .bind(&child.parent_id)
+                .bind(&prefix)
+                .bind(&prefix)
+                .fetch_one(st.store.pool())
+                .await?
+            {
                 crate::remote::recovered_notice(st, &child, &id).await?;
             }
         }
@@ -737,21 +748,21 @@ async fn record_loss(st: &HeadState, s: &SessionRow, fence: LossFence<'_>, cause
     // report but not yet published its runtime generation. Wait for new evidence.
     let result = sqlx::query(
         "INSERT INTO liveness_incidents (id, session_id, kind, cause, observed_at, last_seq, worker_id, ownership_epoch, reconnect_pending) \
-         SELECT ?, id, 'lost', ?, ?, last_seq, worker_id, ownership_epoch, ?9 FROM sessions \
-         WHERE id = ?4 AND worker_id = ?5 AND ownership_epoch = ?6 AND last_seq = ?7 AND archived = 0 AND observed = 0 \
-         AND (?8 IS NULL OR NOT EXISTS (SELECT 1 FROM remote_delegations d WHERE d.child_id = sessions.id \
-         AND d.parent_id = sessions.parent_id AND d.state = 'waiting' AND d.command_id LIKE 'subagent:local-wait:delegation:%' AND d.created_at >= ?8)) \
+         SELECT ?, id, 'lost', ?, ?, last_seq, worker_id, ownership_epoch, ? FROM sessions \
+         WHERE id = ? AND worker_id = ? AND ownership_epoch = ? AND last_seq = ? AND archived = 0 AND observed = 0 \
+         AND (?9 IS NULL OR NOT EXISTS (SELECT 1 FROM remote_delegations d WHERE d.child_id = sessions.id \
+         AND d.parent_id = sessions.parent_id AND d.state = 'waiting' AND d.command_id LIKE 'subagent:local-wait:delegation:%' AND d.created_at >= ?9)) \
          AND NOT EXISTS (SELECT 1 FROM liveness_incidents WHERE session_id = sessions.id AND kind = 'lost' AND resolved_at IS NULL)",
     )
     .bind(uuid::Uuid::now_v7().to_string())
     .bind(cause)
     .bind(now)
+    .bind(fence.stamp.live.is_none())
     .bind(&s.id)
     .bind(&s.worker_id)
     .bind(s.ownership_epoch)
     .bind(s.last_seq)
     .bind(fence.evidence.map(|e| e.received))
-    .bind(fence.stamp.live.is_none())
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() == 0 {
