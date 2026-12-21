@@ -1228,9 +1228,9 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn native_backend_inspects_only_the_marked_fixture_group() {
+        use std::io::BufRead;
         use std::os::unix::process::CommandExt;
         use std::process::{Child, Command, Stdio};
-        use std::time::{Duration, Instant};
 
         struct Fixture(Child);
         impl Drop for Fixture {
@@ -1243,31 +1243,32 @@ mod tests {
         let path = physical_path(dir.path()).unwrap().join("native.log");
         fs::write(&path, "fixture output\n").unwrap();
         let marker = format!("fixture-{}-{}", std::process::id(), path.display());
-        let command = format!("# {MARKER_PREFIX}{marker}\nexec /bin/cat >> native.log");
+        // The file is open (fd 3, kept across exec) before the fixture says
+        // ready, so one inspection after that line must find it: no polling.
+        let command = format!("# {MARKER_PREFIX}{marker}\nexec 3>>native.log\necho ready\nexec /bin/cat >&3");
         let child = Command::new("/bin/sh")
             .args(["-c", &command])
             .current_dir(dir.path())
             .env("C6_TASK_INSPECTION", &marker)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
             .unwrap();
         let mut fixture = Fixture(child);
+        let mut ready = String::new();
+        std::io::BufReader::new(fixture.0.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n", "fixture exited before opening its file");
         let pgid = fixture.0.id() as i32;
         let options = InspectOptions { processes: true, files: true, tail: None };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            assert!(fixture.0.try_wait().unwrap().is_none(), "fixture exited before inspection");
-            let result = inspect(Some(pgid), "", None, &crate::Secrets::default(), &options, Some(&marker)).unwrap();
-            if result.files.iter().any(|file| file.source == "open_now" && file.path == labeled(&path)) {
-                assert!(result.processes.iter().any(|process| process.pid == pgid));
-                break;
-            }
-            assert!(Instant::now() < deadline, "marked fixture's writable file was not discovered");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let result = inspect(Some(pgid), "", None, &crate::Secrets::default(), &options, Some(&marker)).unwrap();
+        assert!(
+            result.files.iter().any(|file| file.source == "open_now" && file.path == labeled(&path)),
+            "marked fixture's writable file was not discovered: {:?}",
+            result.files
+        );
+        assert!(result.processes.iter().any(|process| process.pid == pgid));
         let result = inspect(Some(pgid), "", None, &crate::Secrets::default(), &options, Some("different-launch")).unwrap();
         assert!(result.processes.is_empty());
         assert!(result.files.is_empty());
