@@ -541,6 +541,8 @@ pub struct SkillTool {
 }
 
 impl SkillTool {
+    pub const REPEAT_NOTE: &str = "Skill {{name}}{{version}} is already loaded earlier in this conversation; use that copy.";
+
     pub fn new(claude: bool, skills: Arc<Vec<Skill>>) -> Self {
         Self { claude, skills }
     }
@@ -566,11 +568,16 @@ impl Tool for SkillTool {
         Concurrency::Shared
     }
 
-    async fn call(&self, _ctx: &ToolCtx, input: Value) -> ToolOutput {
+    async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
         let name = input["skill"].as_str().or(input["name"].as_str()).unwrap_or_default();
         match self.skills.iter().find(|s| s.name == name) {
             Some(s) => {
                 let version = if s.version == 0 { String::new() } else { format!(" (version {})", s.version) };
+                if !ctx.session.loaded_skills.lock().unwrap().insert((s.name.clone(), s.version)) {
+                    // Only a body gets the heading that the head counts as a skill load.
+                    let note = ctx.session.skill_repeat_note.lock().unwrap();
+                    return ToolOutput::ok(note.replace("{{version}}", &version).replace("{{name}}", name));
+                }
                 let mut out = format!("# Skill: {}{version}\n\n{}", s.name, s.body);
                 if let Some(d) = &s.dir {
                     out.push_str(&format!("\n\n(This skill's files are in {d}.)"));

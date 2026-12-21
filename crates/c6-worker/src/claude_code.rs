@@ -5762,6 +5762,11 @@ impl Mapper {
                 sink.ephemeral(ephemeral_event::Kind::Status(LiveStatus { text: format!("Running {name} · {}", elapsed(secs)) }));
             }
             "system" => {
+                if v["subtype"] == "compact_boundary"
+                    && let Some(observer) = &self.observer
+                {
+                    observer.tools.reset_loaded_skills();
+                }
                 if let Some(text) = system_status(v) {
                     sink.ephemeral(ephemeral_event::Kind::Status(LiveStatus { text }));
                 }

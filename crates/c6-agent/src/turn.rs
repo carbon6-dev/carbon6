@@ -430,6 +430,7 @@ impl Turn<'_> {
             let mut estimate = self.estimate_request(&conv.history, &self.specs);
             let mut next = next_tokens(conv.context_tokens, estimate, reported);
             if let Some(after) = self.trim_for_request(conv, estimate, next).await? {
+                session_tools.reset_loaded_skills();
                 reported = None;
                 estimate = after;
                 next = after;

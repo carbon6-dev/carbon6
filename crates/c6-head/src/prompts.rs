@@ -104,6 +104,11 @@ pub const DEFAULTS: &[Prompt] = &[
         default: c6_tools::updates::UPDATES_GUIDANCE,
     },
     Prompt {
+        name: "session.skill_already_loaded",
+        description: "Repeat skill load: {{name}} and {{version}} (formatted suffix or empty). Reserve the # Skill: heading for full loads.",
+        default: c6_tools::SkillTool::REPEAT_NOTE,
+    },
+    Prompt {
         name: "session.polling_detected",
         description: "One-time feedback when a shell command looks like a polling loop or an adjacent repeated read-only status command.",
         default: c6_tools::subscriptions::POLLING_NOTE,

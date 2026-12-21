@@ -30,7 +30,7 @@ pub mod updates;
 mod util;
 mod web;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -192,6 +192,9 @@ pub trait HeadCaller: Send + Sync {
 pub struct SessionTools {
     pub polling: Mutex<subscriptions::PollingDetector>,
     polling_note: Mutex<String>,
+    // SkillTool instances are rebuilt on catalog refresh and for each Claude Code bridge.
+    loaded_skills: Mutex<HashSet<(String, i64)>>,
+    skill_repeat_note: Mutex<String>,
     cwd: Mutex<PathBuf>,
     pub background: Background,
     subagents: Mutex<Option<Arc<dyn Subagents>>>,
@@ -232,6 +235,8 @@ impl SessionTools {
         Self {
             polling: Mutex::default(),
             polling_note: Mutex::new(subscriptions::POLLING_NOTE.into()),
+            loaded_skills: Mutex::default(),
+            skill_repeat_note: Mutex::new(SkillTool::REPEAT_NOTE.into()),
             cwd: Mutex::new(cwd),
             seen: Mutex::default(),
             background: Background::with_secrets(secrets.clone(), ssh.clone()),
@@ -282,6 +287,14 @@ impl SessionTools {
 
     pub(crate) fn delegation_messages(&self) -> tokio::sync::watch::Receiver<u64> {
         self.delegation_messages.subscribe()
+    }
+
+    pub fn reset_loaded_skills(&self) {
+        self.loaded_skills.lock().unwrap().clear();
+    }
+
+    pub fn set_skill_repeat_note(&self, note: String) {
+        *self.skill_repeat_note.lock().unwrap() = note;
     }
 
     pub fn set_polling_note(&self, note: String) {

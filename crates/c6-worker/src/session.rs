@@ -4526,6 +4526,7 @@ type TaskFenceSender = mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
 /// Both turn implementations also accept inputs mid-turn through callbacks.
 struct TurnSink {
     writer: Arc<Writer>,
+    session_tools: Arc<SessionTools>,
     inbox: Arc<Mutex<Inbox>>,
     task_fence: Option<TaskFenceSender>,
 }
@@ -4572,11 +4573,16 @@ impl EventSink for TurnSink {
             ready.await?;
         }
         self.writer.observe_activity(&kind);
+        let compacted = matches!(&kind, session_event::Kind::Compaction(_));
         let input = match &kind {
             session_event::Kind::User(u) => Some(u.command_id.clone()),
             _ => None,
         };
         let seq = self.writer.append(kind).await?;
+        // Includes automatic compaction between model calls within one turn.
+        if compacted {
+            self.session_tools.reset_loaded_skills();
+        }
         if let Some(id) = input {
             self.inbox.lock().unwrap().recorded(&id);
         }
@@ -5202,6 +5208,7 @@ impl Actor {
             events = self.journal.events_after(&sid, 0, u32::MAX).await?;
         }
         self.conv = Some(conversation_from_log(&mut spec, &events));
+        self.session_tools.reset_loaded_skills();
         self.spec = spec;
         self.writer.set_keep_warm_capture(&self.spec);
         configure_subscriptions(&self.session_tools, &self.spec);
@@ -8057,6 +8064,7 @@ impl Actor {
         self.tools = built.tools;
         events.push(SessionEvent { seq, ts_ms: c6_core::now_ms(), kind: Some(kind) });
         self.conv = Some(conversation_from_log(&mut self.spec, &events));
+        self.session_tools.reset_loaded_skills();
         Ok(())
     }
 
@@ -8108,6 +8116,7 @@ impl Actor {
         self.deferred.retain(|(i, _)| !withdrawn_input(withdrawn, i));
         self.inbox.lock().unwrap().queue.retain(|(i, _)| !withdrawn_input(withdrawn, i));
         self.conv = Some(conversation_from_log(&mut self.spec, &events));
+        self.session_tools.reset_loaded_skills();
         Ok(())
     }
 
@@ -8751,6 +8760,7 @@ impl Actor {
         // The conversation from here: the transcript, then what follows.
         let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
         self.conv = Some(conversation_from_log(&mut self.spec, &events));
+        self.session_tools.reset_loaded_skills();
         Ok(())
     }
 
@@ -8976,7 +8986,8 @@ impl Actor {
         let task_fence = (subagent || self.spec.depth > 0).then(|| self.task_fence.clone());
         let task = tokio::spawn(async move {
             let _build_use = journal.build_folder_lifecycle.clone().read_owned().await;
-            let sink: Arc<dyn EventSink> = Arc::new(TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence });
+            let sink: Arc<dyn EventSink> =
+                Arc::new(TurnSink { writer: writer.clone(), session_tools: session_tools.clone(), inbox: inbox.clone(), task_fence });
             if !claude_code {
                 cfg.context_window = link.context_window(&on_behalf_of, &model).await;
                 // As the window the connection says, not the model's default.
@@ -9205,7 +9216,7 @@ impl ClaudeTrim {
 
     /// Only after confirmed whole-group absence. Shutdown may flush native
     /// metadata, so re-read rather than publishing the pre-shutdown snapshot.
-    async fn apply(&self, path: &Path, sink: &Arc<dyn EventSink>) -> anyhow::Result<()> {
+    async fn apply(&self, path: &Path, sink: &Arc<dyn EventSink>, tools: &SessionTools) -> anyhow::Result<()> {
         match crate::claude_trim::prepare(path, &self.stub).and_then(|candidate| {
             let Some(candidate) = candidate else { return Ok(None) };
             let after = self.tokens.saturating_mul(candidate.after as u64) / candidate.before.max(1) as u64;
@@ -9214,6 +9225,7 @@ impl ClaudeTrim {
             Ok(Some((count, after)))
         }) {
             Ok(Some((count, after))) => {
+                tools.reset_loaded_skills();
                 sink.append(session_event::Kind::Notice(c6_proto::Notice {
                     title: format!("Trimmed {count} old tool outputs from Claude Code's context"),
                     command_id: String::new(),
@@ -9316,7 +9328,7 @@ async fn maintain_claude_context(
         return Ok(None);
     }
     if let Some((trim, path)) = trim.zip(path) {
-        trim.apply(&path, sink).await?;
+        trim.apply(&path, sink, &observer.tools).await?;
     }
     if cancel.is_cancelled() {
         return Ok(None);
@@ -9476,7 +9488,7 @@ async fn claude_turn(
             }
         }
         if worth_trimming && let Some((path, trim)) = trim_path.as_ref().zip(trim.as_ref()) {
-            trim.apply(path, sink).await?;
+            trim.apply(path, sink, &observer.tools).await?;
         }
     }
     if cold_resume
@@ -9495,7 +9507,7 @@ async fn claude_turn(
             if admission.is_none() {
                 return Ok(None);
             }
-            trim.apply(&path, sink).await?;
+            trim.apply(&path, sink, &observer.tools).await?;
         }
     }
     let inputs = inbox.lock().unwrap().drain();
@@ -9712,6 +9724,7 @@ async fn claude_turn(
         observer.report_auth(p.credential_revision().to_owned(), true).await;
     }
     if idle_input.is_some() && end.reason == Some(TurnEndReason::Completed) {
+        observer.tools.reset_loaded_skills();
         sink.append(session_event::Kind::Notice(c6_proto::Notice {
             title: "Compacted while idle".into(),
             command_id: String::new(),
@@ -10143,6 +10156,7 @@ fn configure_subscriptions(tools: &SessionTools, spec: &CreateSession) {
     let settings = spec.background_progress_json.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     tools.background.subscriptions().configure(settings);
     tools.set_polling_note(spec_prompt(spec, "session.polling_detected", c6_tools::subscriptions::POLLING_NOTE));
+    tools.set_skill_repeat_note(spec_prompt(spec, "session.skill_already_loaded", SkillTool::REPEAT_NOTE));
 }
 
 pub(crate) fn applicable_skills(spec: &CreateSession, labels: &[String]) -> Vec<Skill> {
@@ -18490,7 +18504,12 @@ mod writer_tests {
         let background = c6_tools::Background::default();
         background.set_sink(Some(task_tx));
         let (task_id, _) = background.start_agent("nested work", true);
-        let sink = TurnSink { writer: writer.clone(), inbox: Arc::default(), task_fence: Some(fence) };
+        let sink = TurnSink {
+            writer: writer.clone(),
+            session_tools: Arc::new(SessionTools::new(dir.path().into())),
+            inbox: Arc::default(),
+            task_fence: Some(fence),
+        };
         sink.start_turn(1, &[]).await.unwrap();
         let end = tokio::spawn(async move {
             sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 })).await
@@ -18525,7 +18544,12 @@ mod writer_tests {
         let input =
             PendingInput { command_id: "journal-full".into(), text: "synthetic unwritable journal input".into(), ..Default::default() };
         inbox.lock().unwrap().in_flight.push_back(input.clone());
-        let sink = TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence: None };
+        let sink = TurnSink {
+            writer: writer.clone(),
+            session_tools: Arc::new(SessionTools::new(dir.path().into())),
+            inbox: inbox.clone(),
+            task_fence: None,
+        };
         // Real SQLITE_FULL returned by SQLite, without exhausting the host.
         journal.inject_append_error("synthetic unwritable journal input", 13).await;
         let error =
@@ -18560,7 +18584,12 @@ mod writer_tests {
                 inbox.lock().unwrap().push(input.clone(), None);
             }
             assert_eq!(inbox.lock().unwrap().drain(), inputs);
-            let sink = TurnSink { writer: writer.clone(), inbox: inbox.clone(), task_fence: None };
+            let sink = TurnSink {
+                writer: writer.clone(),
+                session_tools: Arc::new(SessionTools::new(dir.path().into())),
+                inbox: inbox.clone(),
+                task_fence: None,
+            };
             let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
             let mut fault = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
             let trigger = if fail_boundary {
