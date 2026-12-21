@@ -383,6 +383,14 @@ pub(crate) struct Feed {
     /// later ones as you scroll down. None: to the end.
     pub(crate) to: RwSignal<Option<u64>>,
     loading: RwSignal<bool>,
+    /// Model calls at or before this seq are counted in `folded`: a page
+    /// fetched again must not count them twice.
+    folded_through: StoredValue<u64>,
+    /// Events after the window were dropped to keep the feed bounded: the
+    /// head has them, Later messages and Latest fetch them again.
+    ahead: RwSignal<bool>,
+    /// The newest event seen live.
+    newest: StoredValue<u64>,
     /// Latest cancels historical paging and reveals still in flight.
     navigation: RwSignal<u64>,
     id: StoredValue<String>,
@@ -571,6 +579,9 @@ impl Feed {
             from: RwSignal::new(0),
             to: RwSignal::new(None),
             loading: RwSignal::new(false),
+            folded_through: StoredValue::new(0),
+            ahead: RwSignal::new(false),
+            newest: StoredValue::new(0),
             navigation: RwSignal::new(0),
             id: StoredValue::new(id.clone()),
         };
@@ -604,11 +615,14 @@ impl Feed {
                 // removing first lets WebKit clamp a following transcript's
                 // scroll to the briefly shorter content, and nothing resizes
                 // afterwards to bring it back to the end.
+                feed.newest.update_value(|n| *n = (*n).max(event.seq));
                 events.update(|evs| {
                     if evs.last().is_none_or(|l| l.seq < event.seq) {
                         evs.push(event)
                     }
                 });
+                // Every feed stays bounded, on screen or not.
+                feed.bound();
                 streaming.update(|s| logged.update_value(|l| l.event(s, &kind)));
                 if let EventKind::TurnEnded { .. } = kind.kind {
                     activity.set(Some(false));
@@ -682,9 +696,16 @@ impl Feed {
                         }
                     });
                     folded.update(|f| f.merge(&trimmed));
+                    if start > 1 {
+                        feed.folded_through.update_value(|t| *t = (*t).max(start - 1));
+                    }
+                    if let Some(last) = events.with_untracked(|evs| evs.last().map(|e| e.seq)) {
+                        feed.newest.update_value(|n| *n = (*n).max(last));
+                    }
                 }
                 again.set_value(false);
                 synced.set(true);
+                feed.bound();
                 stream_failed.set(false);
             }
             StreamMsg::Secret { call_id, title, value, note } => secrets.update(|s| s.push(SecretCard { call_id, title, value, note })),
@@ -732,6 +753,9 @@ impl Feed {
                     again.set_value(true);
                 }
                 let last = replay.with_value(|r| r.last().map(|e| e.seq)).or_else(|| events.with_untracked(|e| e.last().map(|e| e.seq)));
+                // Events may have been dropped to keep the feed bounded:
+                // resume after the newest seen, not the newest still held.
+                let last = last.map(|l| l.max(feed.newest.get_value()));
                 match (last, window) {
                     (Some(n), _) => format!("after={n}"),
                     (None, Window::All) => "after=0".into(),
@@ -780,9 +804,15 @@ impl Feed {
                 return;
             };
             let start = page.first().map_or(1, |e| e.seq);
-            // In place of the summary's events from there.
+            // In place of the summary's events from there. A model call
+            // already folded into the totals isn't counted again, unless it
+            // was still held (and so goes with the range being replaced).
+            let through = self.folded_through.get_value();
             self.events.update(|evs| {
                 let (a, b) = (evs.partition_point(|e| e.seq < start), evs.partition_point(|e| e.seq < before));
+                let held: HashSet<u64> = evs[a..b].iter().filter(|e| matches!(e.kind, EventKind::Usage { .. })).map(|e| e.seq).collect();
+                let page =
+                    page.into_iter().filter(|e| !matches!(e.kind, EventKind::Usage { .. }) || e.seq > through || held.contains(&e.seq));
                 evs.splice(a..b, page);
             });
             // A jump: drawn from there (not if the session has gone meanwhile).
@@ -807,10 +837,35 @@ impl Feed {
     /// Drawn further down: about [`TAIL`] more events, dropping as many from
     /// the top so the page keeps about twice that.
     pub(crate) fn later(self) {
-        if let Some(to) = self.to.get_untracked() {
+        let Some(to) = self.to.get_untracked() else { return };
+        if !self.ahead.get_untracked() {
             self.to.set(self.events.with_untracked(|evs| bound(evs, to)));
             self.keep_from_end();
+            return;
         }
+        if self.loading.get_untracked() {
+            return;
+        }
+        // Dropped while you read above: fetch what follows the window.
+        self.loading.set(true);
+        let navigation = self.navigation.get_untracked();
+        spawn_local(async move {
+            let page = api::session_events_after(self.id.get_value(), to.saturating_sub(1)).await;
+            self.loading.try_set(false);
+            let Ok(page) = page else { return };
+            if self.navigation.try_get_untracked() != Some(navigation) {
+                return;
+            }
+            let reached = page.last().is_none_or(|e| e.seq >= self.newest.get_value());
+            let through = self.folded_through.get_value();
+            self.events.update(|evs| merge_page(evs, page, through));
+            if reached {
+                self.ahead.set(false);
+            }
+            self.to.set(self.events.with_untracked(|evs| bound(evs, to)));
+            self.keep_from_end();
+            self.bound();
+        });
     }
 
     /// While you read well above the end, what arrives is held, not drawn:
@@ -865,14 +920,65 @@ impl Feed {
         let mut folded = Tokens::default();
         self.events.update(|evs| folded = compact_before(evs, cut));
         self.folded.update(|f| f.merge(&folded));
+        self.folded_through.update_value(|t| *t = (*t).max(cut.saturating_sub(1)));
         self.from.set(cut);
+    }
+
+    /// No feed holds more than about twice [`TAIL`] events beyond its
+    /// window's start: while it follows the end the top goes; while you read
+    /// above the end, what arrives below the window is dropped (keeping the
+    /// summary records) and fetched again from the head when you go on.
+    pub(crate) fn bound(self) {
+        match self.to.get_untracked() {
+            None => self.trim(),
+            Some(to) => {
+                let held = self.events.with_untracked(|evs| evs.len() - evs.partition_point(|e| e.seq < to));
+                if held > 2 * TAIL as usize {
+                    // Keep only the summary records, compactly; model calls
+                    // fold into the totals (and are skipped when fetched).
+                    let mut folded = Tokens::default();
+                    self.events.update(|evs| {
+                        evs.retain(|e| e.seq < to || e.kind.summary());
+                        folded = compact_range(evs, to, u64::MAX);
+                    });
+                    self.folded.update(|f| f.merge(&folded));
+                    self.folded_through.update_value(|t| *t = (*t).max(self.newest.get_value()));
+                    self.ahead.set(true);
+                }
+            }
+        }
     }
 
     /// Back to the end: the last [`TAIL`] events or so.
     pub(crate) fn latest(self) {
         self.navigation.update(|n| *n = n.wrapping_add(1));
-        self.cut(0);
+        if !self.ahead.get_untracked() {
+            self.cut(0);
+            self.to.set(None);
+            return;
+        }
+        // The end was dropped while you read above: fetch its last page.
+        // Draw to the end at once, so following starts now (a window end
+        // still set would stop it) and takes the page in when it arrives.
         self.to.set(None);
+        let navigation = self.navigation.get_untracked();
+        let newest = self.newest.get_value();
+        spawn_local(async move {
+            let Ok(page) = api::session_events_before(self.id.get_value(), newest + 1, TAIL, None).await else { return };
+            if self.navigation.try_get_untracked() != Some(navigation) {
+                return;
+            }
+            let start = page.first().map_or(newest, |e| e.seq);
+            let through = self.folded_through.get_value();
+            self.events.update(|evs| {
+                evs.retain(|e| e.seq >= start || e.kind.summary());
+                merge_page(evs, page, through);
+            });
+            self.ahead.set(false);
+            self.from.set(start);
+            self.to.set(None);
+            self.cut(0);
+        });
     }
 
     /// Back to the last [`TAIL`] events or so (from one of your messages,
@@ -1123,6 +1229,27 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
             None => reveal_when_rendered(root, anchor, terms, feed.navigation),
         }
     }
+    // The row you're reading, while you aren't following the end. When the
+    // window's start moves (the feed keeps itself bounded), keep that row
+    // where it was: Chromium anchors scrolling itself, WebKit does not.
+    let reading = StoredValue::new_local(None::<(web_sys::Element, f64)>);
+    Effect::new(move |was: Option<u64>| {
+        let from = feed.from.get();
+        if was.is_some_and(|w| from > w)
+            && !stick.get_untracked()
+            && let (Some(sc), Some((row, top))) = (scroller.get_untracked(), reading.get_value())
+        {
+            request_animation_frame(move || {
+                if row.is_connected() {
+                    let moved = row.get_bounding_client_rect().top() - top;
+                    if moved.abs() >= 1.0 {
+                        sc.set_scroll_top(sc.scroll_top() + moved.round() as i32);
+                    }
+                }
+            });
+        }
+        from
+    });
     Effect::new(move || {
         events.track();
         if stick.get() {
@@ -1485,6 +1612,9 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         <ScrollBox node_ref=scroller follow=stick class="overflow-x-hidden" on_scroll=Callback::new(move |()| {
             if let Some(el) = scroller.get_untracked() {
                 far.set(el.scroll_height() - el.scroll_top() - el.client_height() > el.client_height());
+                if !stick.get_untracked() {
+                    reading.set_value(first_visible_row(&el));
+                }
             }
         })>
         // The transcript at its reading width and, when the session is wide,
@@ -5718,6 +5848,19 @@ fn bound(evs: &[Event], at: u64) -> Option<u64> {
         .map(|e| e.seq)
 }
 
+/// Adds a fetched page to `evs` in seq order, skipping events already there
+/// and model calls already counted in the folded totals.
+fn merge_page(evs: &mut Vec<Event>, page: Vec<Event>, folded_through: u64) {
+    for e in page {
+        if matches!(e.kind, EventKind::Usage { .. }) && e.seq <= folded_through {
+            continue;
+        }
+        if let Err(at) = evs.binary_search_by_key(&e.seq, |x| x.seq) {
+            evs.insert(at, e);
+        }
+    }
+}
+
 /// Where a window may start or end: your message or an assistant message.
 fn boundary(kind: &EventKind) -> bool {
     matches!(kind, EventKind::User { .. } | EventKind::Assistant { .. })
@@ -5728,10 +5871,16 @@ fn boundary(kind: &EventKind) -> bool {
 /// call, and the other summary records. Older model calls are returned, to
 /// stay in the totals; everything else loads again from the head.
 fn compact_before(evs: &mut Vec<Event>, cut: u64) -> Tokens {
-    let split = evs.partition_point(|e| e.seq < cut);
+    compact_range(evs, 0, cut)
+}
+
+/// [`compact_before`] for the events in `lo..hi`: other events are untouched.
+fn compact_range(evs: &mut Vec<Event>, lo: u64, hi: u64) -> Tokens {
+    let first = evs.partition_point(|e| e.seq < lo);
+    let split = evs.partition_point(|e| e.seq < hi);
     let (mut usage, mut start, mut end) = (None, None, None);
     let mut tasks = HashMap::new();
-    for (i, e) in evs[..split].iter().enumerate() {
+    for (i, e) in evs.iter().enumerate().take(split).skip(first) {
         match &e.kind {
             EventKind::Usage { .. } => usage = Some(i),
             EventKind::TurnStarted { .. } => start = Some(i),
@@ -5748,7 +5897,8 @@ fn compact_before(evs: &mut Vec<Event>, cut: u64) -> Tokens {
     evs.retain(|e| {
         let at = i;
         i += 1;
-        at >= split
+        at < first
+            || at >= split
             || match &e.kind {
                 EventKind::Usage { .. } if Some(at) != usage => {
                     folded.add(&e.kind);
@@ -10207,6 +10357,30 @@ mod tests {
         let mut kept = UsageStats::from_events(&evs).total;
         kept.merge(&folded);
         assert_eq!(kept, all, "totals survive trimming");
+    }
+
+    #[test]
+    fn fetched_pages_skip_events_present_and_model_calls_already_counted() {
+        let usage = |seq| {
+            logged(
+                seq,
+                serde_json::json!({"type": "usage", "model": "m", "keep_warm": false, "input_tokens": 10, "output_tokens": 1,
+                "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0, "context_window": 100}),
+            )
+        };
+        let mut evs = vec![reply(5, "kept"), reply(9, "end")];
+        merge_page(&mut evs, vec![usage(3), reply(5, "again"), usage(7), reply(8, "new")], 4);
+        assert_eq!(evs.iter().map(|e| e.seq).collect::<Vec<_>>(), [5, 7, 8, 9], "usage 3 is counted already; 5 was here");
+        // Compacting a range leaves what's outside it alone.
+        let task = |seq| {
+            logged(
+                seq,
+                serde_json::json!({"type": "background_task", "task_id": "bg", "kind": "shell", "description": "t", "state": "started"}),
+            )
+        };
+        let mut evs = vec![task(1), task(2), reply(3, "x"), task(4), task(5)];
+        compact_range(&mut evs, 4, u64::MAX);
+        assert_eq!(evs.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3, 5]);
     }
 
     #[test]

@@ -70,6 +70,10 @@ async function check(browser, origin, engine) {
     console.log(engine, count, 'rows,', elements, 'elements');
     // About 600 rows per visible tile at most, however much has arrived.
     if (!process.env.BEFORE) assert(count <= VISIBLE * 700, `${count} rows kept across ${VISIBLE} tiles`);
+    // Nor does any feed hold everything that arrived (it would be ~2600).
+    const feeds = await page.evaluate(() => Array.from(document.querySelectorAll('[data-feed-size]'), el => Number(el.dataset.feedSize)));
+    console.log(engine, 'feed sizes', feeds.join(' '));
+    if (!process.env.BEFORE) assert(feeds.every(n => n <= 1600), `feeds ${feeds}`);
     async function measure(name, locator) {
       await page.evaluate(reply => {
         window.elapsed = new Promise(resolve => {

@@ -673,6 +673,11 @@ pub async fn create_side_chat(parent: String, req: c6_api::CreateSideChat) -> Re
 
 /// About `limit` events before event `before`, from the start of a turn
 /// (or back to `at`).
+/// The events after `after`, a page of them (the head caps its size).
+pub async fn session_events_after(id: String, after: u64) -> Result<Vec<c6_api::Event>, String> {
+    get_json(format!("/api/v1/sessions/{id}/events?after={after}")).await
+}
+
 pub async fn session_events_before(id: String, before: u64, limit: u64, at: Option<u64>) -> Result<Vec<c6_api::Event>, String> {
     let at = at.map(|a| format!("&at={a}")).unwrap_or_default();
     get_json(format!("/api/v1/sessions/{id}/events?before={before}&limit={limit}{at}")).await
