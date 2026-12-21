@@ -522,11 +522,18 @@ window.c6GlideToEnd = (() => {
       // Replacing the live reply can clamp WebKit's scrollTop even when the
       // final height is identical, so no content resize will correct it.
       // This watch is disconnected by stop, including during a held press.
-      if (added) window.c6GlideToEnd(element);
+      if (added) restoreEnd(element);
     });
     visit(element, row => sizes.observe(row));
     changes.observe(element, { childList: true, subtree: true });
     rowWatches.set(element, dispose);
+  };
+  // Leave actual growth/shrink to ResizeObserver after layout has settled.
+  const restoreEnd = scroller => {
+    const end = settled.get(scroller);
+    if (scroller.scrollTop < end && scroller.scrollHeight - scroller.clientHeight === end) {
+      scroller.scrollTo({ top: end, behavior: 'instant' });
+    }
   };
   const offsetAt = (state, time) => {
     if (state.curve.length === 2) return state.curve[0].value * (1 - ease(Math.min(1, Math.max(0, time / duration))));
@@ -577,7 +584,6 @@ window.c6GlideToEnd = (() => {
     const from = element.scrollTop;
     const height = element.scrollHeight;
     const viewport = element.clientHeight;
-    if (!viewport) return;
     const target = Math.max(0, height - viewport);
     const state = active.get(element);
     // Remember the prior end even after finishing: browser clamping can
