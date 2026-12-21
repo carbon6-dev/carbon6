@@ -42,7 +42,7 @@ struct ToolResultView {
 }
 
 /// Token usage summed over model calls.
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Tokens {
     pub(crate) calls: u64,
     input: u64,
@@ -53,6 +53,15 @@ pub(crate) struct Tokens {
 }
 
 impl Tokens {
+    fn merge(&mut self, other: &Tokens) {
+        self.calls += other.calls;
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.output += other.output;
+        self.reasoning += other.reasoning;
+    }
+
     fn add(&mut self, kind: &EventKind) {
         if let EventKind::Usage { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, .. } = kind {
             self.calls += 1;
@@ -346,6 +355,8 @@ pub(crate) struct Feed {
     pub(crate) events: RwSignal<Vec<Event>>,
     /// Shared by the header, details and transcript; scan the log only once.
     usage: Memo<UsageStats>,
+    /// Model calls trimmed from `events`, still counted in `usage`.
+    folded: RwSignal<Tokens>,
     /// Only a new child changes the tree's membership, not every tool result.
     spawns: Memo<usize>,
     pub(crate) streaming: RwSignal<Streaming>,
@@ -537,9 +548,15 @@ impl Feed {
     /// Follows the session's stream until the calling scope is cleaned up.
     pub(crate) fn open(id: String, window: Window) -> Self {
         let events = RwSignal::new(Vec::<Event>::new());
+        let folded = RwSignal::new(Tokens::default());
         let feed = Feed {
             events,
-            usage: Memo::new(move |_| events.with(|evs| UsageStats::from_events(evs))),
+            usage: Memo::new(move |_| {
+                let mut usage = events.with(|evs| UsageStats::from_events(evs));
+                folded.with(|f| usage.total.merge(f));
+                usage
+            }),
+            folded,
             spawns: child_spawns(events),
             streaming: RwSignal::new(Streaming::default()),
             queued: RwSignal::new(Vec::new()),
@@ -768,16 +785,76 @@ impl Feed {
             request_animation_frame(move || {
                 if self.navigation.try_get_untracked() == Some(navigation) {
                     then();
+                    // After the caller's scroll correction: only rows below
+                    // you stop being drawn, so nothing you see moves.
+                    self.keep_from_start();
                 }
             });
         });
     }
 
-    /// Drawn further down: about [`TAIL`] more events.
+    /// Drawn further down: about [`TAIL`] more events, dropping as many from
+    /// the top so the page keeps about twice that.
     pub(crate) fn later(self) {
         if let Some(to) = self.to.get_untracked() {
             self.to.set(self.events.with_untracked(|evs| bound(evs, to)));
+            self.keep_from_end();
         }
+    }
+
+    /// While you read well above the end, what arrives is held, not drawn:
+    /// the window keeps its end (Later messages and Latest reach it), so a
+    /// transcript you've scrolled up in stops growing.
+    pub(crate) fn hold(self) {
+        if self.to.get_untracked().is_none()
+            && self.synced.get_untracked()
+            && let Some(last) = self.events.with_untracked(|evs| evs.last().map(|e| e.seq))
+        {
+            self.to.set(Some(last + 1));
+        }
+    }
+
+    /// The drawn window, as indexes into `events`.
+    fn drawn(self) -> (usize, usize) {
+        let (from, to) = (self.from.get_untracked(), self.to.get_untracked());
+        self.events.with_untracked(|evs| {
+            (evs.partition_point(|e| e.seq < from.max(1)), to.map_or(evs.len(), |t| evs.partition_point(|e| e.seq < t)))
+        })
+    }
+
+    /// At most about twice [`TAIL`] drawn, keeping the end: the top goes
+    /// (from a message boundary); scrolling up loads it again.
+    fn keep_from_end(self) {
+        let (start, end) = self.drawn();
+        if end - start <= 2 * TAIL as usize {
+            return;
+        }
+        let cut = self.events.with_untracked(|evs| evs[end - 2 * TAIL as usize..end].iter().find(|e| boundary(&e.kind)).map(|e| e.seq));
+        if let Some(cut) = cut.filter(|&c| c > self.from.get_untracked()) {
+            self.drop_before(cut);
+        }
+    }
+
+    /// At most about twice [`TAIL`] drawn, keeping the start: the bottom
+    /// stops being drawn (Later messages and Latest reach it again).
+    fn keep_from_start(self) {
+        let (start, end) = self.drawn();
+        if end - start <= 2 * TAIL as usize {
+            return;
+        }
+        let to = self.events.with_untracked(|evs| evs[start + 2 * TAIL as usize..end].iter().find(|e| boundary(&e.kind)).map(|e| e.seq));
+        if to.is_some() {
+            self.to.set(to);
+        }
+    }
+
+    /// Events before `cut` leave the window: only what totals and the model
+    /// need stays (compactly), the rest loads again from the head.
+    fn drop_before(self, cut: u64) {
+        let mut folded = Tokens::default();
+        self.events.update(|evs| folded = compact_before(evs, cut));
+        self.folded.update(|f| f.merge(&folded));
+        self.from.set(cut);
     }
 
     /// Back to the end: the last [`TAIL`] events or so.
@@ -813,8 +890,7 @@ impl Feed {
             user.or_else(|| latest(|k| matches!(k, EventKind::Assistant { .. }))).map(|i| before[i].seq)
         });
         let Some(cut) = cut else { return };
-        self.events.update(|evs| evs.retain(|e| e.seq >= cut || e.kind.summary()));
-        self.from.set(cut);
+        self.drop_before(cut);
     }
 
     /// A turn is in progress (live activity, or an unclosed turn in the log).
@@ -1041,6 +1117,9 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         if stick.get() {
             // Back at the end: what you scrolled back to goes again.
             feed.trim();
+        } else if far.get_untracked() {
+            // Reading well above the end: new events wait below the window.
+            feed.hold();
         }
     });
 
@@ -3469,7 +3548,23 @@ fn Transcript(
             earlier();
         }
     });
-    on_sight(bottom, move || feed.later());
+    on_sight(bottom, move || {
+        // Later drops rows above you: keep the row you're reading where it
+        // is (Chromium anchors scrolling itself; WebKit does not reliably).
+        let sc = bottom.get_untracked().and_then(|el| scroll_parent(&el));
+        let anchor = sc.as_ref().and_then(first_visible_row);
+        feed.later();
+        if let (Some(sc), Some((row, top))) = (sc, anchor) {
+            request_animation_frame(move || {
+                if row.is_connected() {
+                    let moved = row.get_bounding_client_rect().top() - top;
+                    if moved.abs() >= 1.0 {
+                        sc.set_scroll_top(sc.scroll_top() + moved.round() as i32);
+                    }
+                }
+            });
+        }
+    });
     let decided = Memo::new(move |_| events.with(|evs| decided_calls(evs)));
     let results = Memo::new(move |_| events.with(|evs| tool_results(&id.get_value(), evs)));
     // Where you left off, while you catch up.
@@ -5599,13 +5694,79 @@ fn FindBar(session: String, initial: String, open: RwSignal<bool>, force_open: F
 /// [`TAIL`] events on; None: at the end.
 fn bound(evs: &[Event], at: u64) -> Option<u64> {
     let i = evs.partition_point(|e| e.seq < at) + TAIL as usize;
-    evs.get(i..)?.iter().find(|e| matches!(e.kind, EventKind::User { .. })).map(|e| e.seq)
+    let rest = evs.get(i..)?;
+    // One of your messages within reach, else (a long autonomous turn) an
+    // assistant message, so its tool calls stay with their results, else
+    // your next message wherever it is.
+    let user = |e: &&Event| matches!(e.kind, EventKind::User { .. });
+    rest.iter()
+        .take(2 * TAIL as usize)
+        .find(user)
+        .or_else(|| rest.iter().find(|e| matches!(e.kind, EventKind::Assistant { .. })))
+        .or_else(|| rest.iter().find(user))
+        .map(|e| e.seq)
+}
+
+/// Where a window may start or end: your message or an assistant message.
+fn boundary(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::User { .. } | EventKind::Assistant { .. })
+}
+
+/// Before `cut`, keep only what totals and the model need, compactly: each
+/// background task's latest state, the last turn start, turn end and model
+/// call, and the other summary records. Older model calls are returned, to
+/// stay in the totals; everything else loads again from the head.
+fn compact_before(evs: &mut Vec<Event>, cut: u64) -> Tokens {
+    let split = evs.partition_point(|e| e.seq < cut);
+    let (mut usage, mut start, mut end) = (None, None, None);
+    let mut tasks = HashMap::new();
+    for (i, e) in evs[..split].iter().enumerate() {
+        match &e.kind {
+            EventKind::Usage { .. } => usage = Some(i),
+            EventKind::TurnStarted { .. } => start = Some(i),
+            EventKind::TurnEnded { .. } => end = Some(i),
+            EventKind::BackgroundTask { task_id, .. } => {
+                tasks.insert(task_id.clone(), i);
+            }
+            _ => {}
+        }
+    }
+    let tasks: HashSet<usize> = tasks.into_values().collect();
+    let mut folded = Tokens::default();
+    let mut i = 0;
+    evs.retain(|e| {
+        let at = i;
+        i += 1;
+        at >= split
+            || match &e.kind {
+                EventKind::Usage { .. } if Some(at) != usage => {
+                    folded.add(&e.kind);
+                    false
+                }
+                EventKind::TurnStarted { .. } => Some(at) == start,
+                EventKind::TurnEnded { .. } => Some(at) == end,
+                EventKind::BackgroundTask { .. } => tasks.contains(&at),
+                kind => kind.summary(),
+            }
+    });
+    folded
 }
 
 /// The session's worker is away, so it can't run there now. Never for one
 /// the head runs itself (the assistant): it has no worker.
 pub(crate) fn worker_offline(s: &Session, workers: &[c6_api::Worker]) -> bool {
     !s.on_head && !workers.iter().any(|w| w.id == s.worker_id && w.status == c6_api::WorkerStatus::Online)
+}
+
+/// The first transcript row showing at the top of `sc`, and where it is.
+fn first_visible_row(sc: &web_sys::Element) -> Option<(web_sys::Element, f64)> {
+    use wasm_bindgen::JsCast;
+    let top = sc.get_bounding_client_rect().top();
+    let rows = sc.query_selector_all(".c6-transcript-row[id]").ok()?;
+    (0..rows.length()).filter_map(|i| rows.item(i)?.dyn_into::<web_sys::Element>().ok()).find_map(|row| {
+        let r = row.get_bounding_client_rect();
+        (r.height() > 0.0 && r.bottom() > top).then(|| (row, r.top()))
+    })
 }
 
 /// The nearest ancestor that scrolls.
@@ -10000,6 +10161,56 @@ mod tests {
         assert!(!l.has(4, 0), "the turn running now");
         assert!(!Logged::default().has(1, 0), "no turn has ended yet");
         assert!(!l.has(0, 0), "a stream that names no turn is shown");
+    }
+
+    #[test]
+    fn trimming_keeps_totals_and_latest_task_states_but_not_every_old_record() {
+        let usage = |seq| {
+            logged(
+                seq,
+                serde_json::json!({"type": "usage", "model": "m", "keep_warm": false, "input_tokens": 10, "output_tokens": 1,
+                "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0, "context_window": 100}),
+            )
+        };
+        let task = |seq, state: &str| {
+            logged(
+                seq,
+                serde_json::json!({"type": "background_task", "task_id": "bg1", "kind": "shell", "description": "t", "state": state}),
+            )
+        };
+        let turn = |seq, ty: &str| logged(seq, serde_json::json!({"type": ty, "turn": seq, "reason": "completed", "context_window": 100}));
+        let mut evs = vec![
+            turn(1, "turn_started"),
+            usage(2),
+            task(3, "started"),
+            reply(4, "old"),
+            usage(5),
+            task(6, "finished"),
+            turn(7, "turn_ended"),
+            turn(8, "turn_started"),
+            reply(9, "kept"),
+        ];
+        let all = UsageStats::from_events(&evs).total;
+        let folded = compact_before(&mut evs, 9);
+        assert_eq!(evs.iter().map(|e| e.seq).collect::<Vec<_>>(), [5, 6, 7, 8, 9], "latest of each, not the old reply");
+        let mut kept = UsageStats::from_events(&evs).total;
+        kept.merge(&folded);
+        assert_eq!(kept, all, "totals survive trimming");
+    }
+
+    #[test]
+    fn a_long_turn_still_has_window_bounds() {
+        let tool = |seq| {
+            logged(
+                seq,
+                serde_json::json!({"type": "tool_result", "call_id": "c", "tool": "shell", "output": "", "is_error": false,
+            "truncated": false, "duration_ms": 0, "images": 0}),
+            )
+        };
+        let evs: Vec<_> = (1..=2000).map(|seq| if seq % 5 == 0 { reply(seq, "step") } else { tool(seq) }).collect();
+        let to = bound(&evs, 100).expect("an assistant message bounds the next page without any message of yours");
+        assert!(to >= 100 + TAIL && to <= 100 + TAIL + 5, "{to}");
+        assert!(boundary(&evs[to as usize - 1].kind));
     }
 
     fn logged(seq: u64, kind: serde_json::Value) -> Event {
