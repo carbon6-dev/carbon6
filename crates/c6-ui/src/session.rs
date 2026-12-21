@@ -670,7 +670,18 @@ impl Feed {
                     }
                 }
                 if !r.is_empty() {
-                    events.update(|evs| evs.extend(r));
+                    // The head sends every summary record from the session's
+                    // start (a busy coordinator: tens of thousands). Keep
+                    // them compact from the outset, not only once trimmed.
+                    let start = from.get_untracked();
+                    let mut trimmed = Tokens::default();
+                    events.update(|evs| {
+                        evs.extend(r);
+                        if start > 1 {
+                            trimmed = compact_before(evs, start);
+                        }
+                    });
+                    folded.update(|f| f.merge(&trimmed));
                 }
                 again.set_value(false);
                 synced.set(true);
