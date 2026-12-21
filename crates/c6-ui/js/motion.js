@@ -511,10 +511,18 @@ window.c6GlideToEnd = (() => {
     };
     const changes = new MutationObserver(records => {
       if (!element.isConnected) { dispose(); return; }
+      let added = false;
       for (const record of records) {
         for (const node of record.removedNodes) visit(node, row => sizes.unobserve(row));
-        for (const node of record.addedNodes) visit(node, row => sizes.observe(row));
+        for (const node of record.addedNodes) visit(node, row => {
+          sizes.observe(row);
+          added = true;
+        });
       }
+      // Replacing the live reply can clamp WebKit's scrollTop even when the
+      // final height is identical, so no content resize will correct it.
+      // This watch is disconnected by stop, including during a held press.
+      if (added) window.c6GlideToEnd(element);
     });
     visit(element, row => sizes.observe(row));
     changes.observe(element, { childList: true, subtree: true });
@@ -569,6 +577,7 @@ window.c6GlideToEnd = (() => {
     const from = element.scrollTop;
     const height = element.scrollHeight;
     const viewport = element.clientHeight;
+    if (!viewport) return;
     const target = Math.max(0, height - viewport);
     const state = active.get(element);
     // Remember the prior end even after finishing: browser clamping can
@@ -603,8 +612,10 @@ window.c6GlideToEnd = (() => {
       sum + motion.offset * (1 - ease(Math.min(1, (motion.age + time) / duration))), 0) }));
     const keyframes = next.curve.map(point => ({ offset: point.time / duration, transform: `translateY(${point.value}px)` }));
     if (previous?.currentTime === null) { previous.effect.setKeyframes(keyframes); return; }
+    // Hold zero until clear cancels the effect. Without forwards fill WebKit
+    // can sample the initial inverse again in the last millisecond.
     const animation = content.animate(keyframes, {
-      duration, easing: next.motions.length === 1 ? 'cubic-bezier(.2,0,0,1)' : 'linear', composite: 'replace',
+      duration, fill: 'forwards', easing: next.motions.length === 1 ? 'cubic-bezier(.2,0,0,1)' : 'linear', composite: 'replace',
     });
     next.animation = animation;
     if (previous) { previous.onfinish = previous.oncancel = null; previous.cancel(); }

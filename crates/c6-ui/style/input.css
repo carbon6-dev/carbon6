@@ -356,7 +356,8 @@ html.dark {
   from { opacity: 0; transform: translateY(calc(6px * var(--travel))); }
   to { opacity: 1; transform: none; }
 }
-.c6-arrive { animation: c6-arrive var(--dur-arrive) var(--ease-out); }
+/* Keep the settled frame: WebKit can otherwise replay the initial offset at the end. */
+.c6-arrive { animation: c6-arrive var(--dur-arrive) var(--ease-out) forwards; }
 
 /* Keep off-screen event rows in the DOM (anchors/search/selection still
    work), but let the browser skip their layout and paint. Remember measured

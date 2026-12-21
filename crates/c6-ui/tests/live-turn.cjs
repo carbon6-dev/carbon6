@@ -205,10 +205,7 @@ async function main() {
   } finally { server.close(); }
   console.log(JSON.stringify(reports, null, 1));
   if (!process.env.REPORT_ONLY) for (const r of reports) {
-    // WebKit still steps a following transcript back at some swaps: an open
-    // issue in the follow glide, tracked separately. Reading must never move.
-    if (r.engine === 'webkit' && !r.name.includes('reading')) console.warn(`KNOWN webkit ${r.name}: ${r.problemCount} backward moves`);
-    else assert.equal(r.problemCount, 0, `${r.engine} ${r.name}: transcript moved ${JSON.stringify(r.problems)}`);
+    assert.equal(r.problemCount, 0, `${r.engine} ${r.name}: transcript moved ${JSON.stringify(r.problems)}`);
     if (r.panel) {
       assert.equal(r.panel.closed, 0, `${r.name}: panel closed`);
       assert.equal(r.panel.remounted, 0, `${r.name}: panel rebuilt`);
