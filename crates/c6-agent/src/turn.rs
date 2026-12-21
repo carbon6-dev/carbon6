@@ -54,6 +54,24 @@ const MODEL_RETRY_MAX_WAIT_SECS: u64 = 60;
 fn transient(e: &LlmError) -> bool {
     matches!(e, LlmError::Network(_) | LlmError::Protocol(_)) || e.retryable()
 }
+
+// Resolve provider paths against this request, not the unfiltered tool registry.
+fn explain_schema_error(mut error: LlmError, tools: &[ToolSpec]) -> LlmError {
+    if let LlmError::Http { status: 400, body, .. } = &mut error
+        && (body.contains("parameters") || body.contains("schema"))
+    {
+        let indexed = body.split_once("tools.").or_else(|| body.split_once("tools[")).and_then(|(_, path)| {
+            let index = path.split(['.', ']']).next()?.parse::<usize>().ok()?;
+            tools.get(index)
+        });
+        let named = || tools.iter().find(|t| body.contains(&format!("'{}'", t.name)) || body.contains(&format!("\"{}\"", t.name)));
+        if let Some(tool) = indexed.or_else(named) {
+            *body = format!("The provider rejected the input schema for {}. Fix or disable this tool before retrying. {body}", tool.name);
+        }
+    }
+    error
+}
+
 const COMPACT_MAX_OUTPUT: u32 = 16_000;
 const COMPACT_MIN_OUTPUT: u32 = 256;
 const COMPACT_FRAMING: u64 = 64;
@@ -325,7 +343,7 @@ impl Turn<'_> {
             _ = self.cancel.cancelled() => {
                 return Ok(Response { message: None, usage: Default::default(), account: None, stop_reason: String::new(), interrupted: true, error: None });
             }
-            r = self.client.stream(req) => r?,
+            r = self.client.stream(req) => r.map_err(|e| explain_schema_error(e, &req.tools))?,
         };
         let mut acc = Accumulator::default();
         let mut error = None;
@@ -340,7 +358,7 @@ impl Turn<'_> {
             match ev {
                 None => break,
                 Some(Err(e)) => {
-                    error = Some(e);
+                    error = Some(explain_schema_error(e, &req.tools));
                     break;
                 }
                 Some(Ok(ev)) => {
@@ -1064,6 +1082,23 @@ fn clip(s: &str, max: usize) -> String {
 mod compact_tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn schema_rejections_name_the_requested_tool() {
+        let tools = ["Read", "DecisionRequest"].map(|name| ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            parameters: serde_json::json!({"type":"object"}),
+        });
+        let explain =
+            |body: &str| explain_schema_error(LlmError::Http { status: 400, body: body.into(), retry_after: None }, &tools).to_string();
+        for path in ["tools.1.custom.input_schema", "tools[1].function.parameters", "Invalid schema for function 'DecisionRequest'"] {
+            let message = explain(path);
+            assert!(message.contains("DecisionRequest") && message.contains("disable") && message.contains(path));
+        }
+        assert_eq!(explain("tools.9.input_schema"), "HTTP 400: tools.9.input_schema");
+        assert_eq!(explain("tools.1.name"), "HTTP 400: tools.1.name");
+    }
 
     #[derive(Default)]
     struct Journal(Mutex<Vec<session_event::Kind>>);
