@@ -1,5 +1,23 @@
 # UI responsiveness investigation — November 6, 2026
 
+### Capturing a slowdown
+
+Open **Console → Activity → Responsiveness** in the same tab. Monitoring is
+on by default; uncheck it there to stop observation and clear local samples.
+The tab keeps the last 256 observed interactions (Event Timing ≥40 ms),
+showing the slowest twelve. Percentiles describe that window, not all inputs.
+Browsers without Event Timing can still read head reports.
+
+Use **Copy diagnostic** on a row. High input delay suggests an already busy
+main thread; compare processing and presentation time with overlapping long
+frame scripts (where supported). Check feed sizes, tile and DOM element counts,
+heap and WASM bytes against a fresh tab. Frame overlap is not proof of cause.
+Review the JSON before sharing. No typed text or transcript contents are collected.
+Every five minutes and on page hide, changed summaries (including the three
+worst targets and script attribution, not local context) go to the head.
+Activity shows the latest browser sample for each of 32 recent builds, not
+a pooled percentile across browsers. Reopen the panel to refresh.
+
 ### Transcript follow (December 2026)
 
 The live answer occupies the next assistant row before decision and recovery
