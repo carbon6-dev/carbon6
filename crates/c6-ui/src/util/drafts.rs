@@ -63,6 +63,15 @@ thread_local! {
 
 pub(super) fn text(key: &str) -> RwSignal<String> {
     let key = super::placed_key(&format!("c6.draft.{key}"));
+    // A targeted transcript can mount its replacement before the previous
+    // composer cleans up. Don't read past that composer's debounced edit.
+    TEXT_SAVES.with_borrow(|saves| {
+        if let Some(previous) = saves.get(&key) {
+            for save in previous.iter().filter_map(Weak::upgrade) {
+                save.borrow_mut().flush(&key);
+            }
+        }
+    });
     let initial = super::storage_get_global(&key).unwrap_or_default();
     let text = RwSignal::new(initial.clone());
     let save = Rc::new(RefCell::new(TextSave { last: initial, ..Default::default() }));
