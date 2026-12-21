@@ -135,7 +135,7 @@
     return el;
   }
   function stats(s) {
-    return `${s.n} observations · p50 ${s.p50} / p95 ${s.p95} / max ${s.max} ms · ≥100: ${s.over100} · ≥200: ${s.over200}`;
+    return `${s.n} observations · p50 ${s.p50} / p95 ${s.p95} / max ${s.max} ms · over 100 ms: ${s.over100} · over 200 ms: ${s.over200}`;
   }
 
   customElements.define('c6-responsiveness', class extends HTMLElement {
@@ -175,7 +175,7 @@
       this.local.replaceChildren();
       if (!enabled) return;
       if (!types.includes('event')) return line(this.local, 'Event Timing unavailable in this browser.');
-      line(this.local, `This tab (≥40 ms) · ${stats(summary())}`);
+      line(this.local, `This tab, interactions over 40 ms · ${stats(summary())}`);
       for (const row of [...recent.values()].sort((a,b) => b.total - a.total).slice(0, 12)) {
         const box = line(this.local, '', 'div');
         box.className = 'border-t py-2 break-words';
