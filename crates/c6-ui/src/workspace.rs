@@ -1348,7 +1348,7 @@ function tileMotionMode() {
 function tileMotionNodes(root) {
     const nodes = [];
     for (const tile of root.children) {
-        if (!tile.hasAttribute('data-tile-motion') || tile.hasAttribute('data-covered')) continue;
+        if (!tile.hasAttribute('data-tile-motion')) continue;
         nodes.push(tile);
         // TileView's section ends with the pane host. Walk just these roots,
         // not the potentially very large transcript/content trees inside them.
@@ -1481,13 +1481,13 @@ extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = showAddress)]
     fn show_address(href: &str);
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = tileMotionPrepare)]
-    fn tile_motion_prepare(layout: &str);
+    fn tile_motion_prepare();
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = tileMotionStop)]
     fn tile_motion_stop();
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
-#[derive(PartialEq, Serialize)]
+#[derive(PartialEq)]
 struct MotionTile {
     key: u64,
     rect: [f64; 4],
@@ -1529,8 +1529,17 @@ impl Workspace {
             #[cfg(target_arch = "wasm32")]
             {
                 let after = motion_layout(layout);
-                if before != after {
-                    tile_motion_prepare(&serde_json::to_string(&after).unwrap_or_default());
+                // A click in another composer changes phone visibility, but
+                // on desktop it need not read a single bounding rectangle.
+                if before != after
+                    && (crate::util::phone()
+                        || before.len() != after.len()
+                        || before.into_iter().zip(&after).any(|(mut a, b)| {
+                            a.phone = b.phone;
+                            a != *b
+                        }))
+                {
+                    tile_motion_prepare();
                 }
             }
         });
@@ -2796,7 +2805,7 @@ pub fn Tiles() -> impl IntoView {
         <div class="flex min-h-0 min-w-0 flex-1 bg-zinc-100 dark:bg-black md:p-1">
             <div data-workspace-motion class="relative flex min-h-0 min-w-0 flex-1">
                 <For each=move || keys.get() key=|k| *k let:key>
-                    <TileView key rect=Signal::derive(move || rects.with(|r| r.get(&key).copied().unwrap_or_default())) />
+                    <TileView key rect=Signal::from(Memo::new(move |_| rects.with(|r| r.get(&key).copied().unwrap_or_default()))) />
                 </For>
                 <Show when=move || crate::aspects::tile_bars_shown(facets.tile_bars.get(), loading.one_pane.get())>
                     <crate::aspects::TileMarks keys />
@@ -2959,11 +2968,11 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
     let focused = Memo::new(move |_| ws.layout.with(|l| l.tiles.get(l.focus).map(|t| t.key) == Some(key)));
     // Focus mode: this tile alone, or hidden behind the one that is.
     let full = Memo::new(move |_| ws.layout.with(|l| l.full));
-    // display:none discards the browser's entire layout tree even though the
-    // keyed Leptos panes survive. Keep covered desktop tiles laid out instead.
-    let covered = Memo::new(move |_| !phone.get() && full.get() && !focused.get());
     let many = Memo::new(move |_| ws.layout.with(|l| l.tiles.iter().filter(|t| !t.minimized).count() > 1 && !l.full));
     let minimized = Memo::new(move |_| ws.layout.with(|l| l.tile(key).is_some_and(|t| t.minimized)));
+    // Keep keyed panes mounted. A desktop focus change outside full mode
+    // changes only the surface highlight, not visibility or layout.
+    let tile_visible = Memo::new(move |_| !minimized.get() && ((!phone.get() && !full.get()) || focused.get()));
     let tile = Memo::new(move |_| ws.layout.with(|l| l.tile(key).cloned()));
     let cols = Memo::new(move |_| tile.get().map(|t| t.columns.iter().map(|c| c.key).collect::<Vec<_>>()).unwrap_or_default());
     let current = Memo::new(move |_| tile.get().and_then(|t| t.columns.get(t.cursor).cloned()));
@@ -3082,12 +3091,9 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
     view! {
         <div
             data-tile-motion=key
-            data-covered=move || covered.get().then_some("")
-            inert=move || covered.get()
             class=move || format!(
-                "min-h-0 min-w-0 flex-1 md:absolute md:left-(--l) md:top-(--t) md:h-(--h) md:w-(--w) md:p-1 {} {}",
-                if focused.get() && !minimized.get() { "flex" } else { "hidden" },
-                if minimized.get() { "md:hidden" } else if covered.get() { "md:flex invisible" } else { "md:flex" },
+                "min-h-0 min-w-0 flex-1 md:absolute md:left-(--l) md:top-(--t) md:h-(--h) md:w-(--w) md:p-1 {}",
+                if tile_visible.get() { "flex" } else { "hidden" },
             )
             style=move || { let r = rect.get(); format!("--l:{:.4}%;--t:{:.4}%;--w:{:.4}%;--h:{:.4}%", r.left * 100.0, r.top * 100.0, r.width * 100.0, r.height * 100.0) }
             node_ref=drop_area
