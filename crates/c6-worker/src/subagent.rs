@@ -1185,6 +1185,9 @@ pub(crate) fn local_report_windows(
                 turn_inputs.push(u);
             }
             Some(Kind::TurnStarted(_)) => foreground = true,
+            // Recovery closes the journal turn before resuming it. This
+            // synthetic boundary must not consume the original delegation.
+            Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::WorkerRestarted as i32 => {}
             Some(Kind::TurnEnded(_)) => {
                 foreground = false;
                 // A SendMessage owns its consuming turn, not the lifetime of
@@ -1563,7 +1566,7 @@ fn clip(s: &str, max: usize) -> String {
 
 /// A remote subagent's turn as its parent's call returns it: its report,
 /// or (as `Err`) what it did and how to continue it.
-fn remote_outcome(spec: &CreateSession, e: &c6_proto::DelegationEnded, stopped_here: bool) -> Result<String, String> {
+pub(crate) fn remote_outcome(spec: &CreateSession, e: &c6_proto::DelegationEnded, stopped_here: bool) -> Result<String, String> {
     let reason = TurnEndReason::try_from(e.reason).unwrap_or(TurnEndReason::Unspecified);
     if reason == TurnEndReason::Completed {
         return Ok(if e.report.trim().is_empty() {

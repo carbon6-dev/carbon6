@@ -394,8 +394,6 @@ pub(crate) enum ActorMsg {
     },
     /// Stop a background task (the user asked).
     StopTask(String),
-    /// Task ids up to bg{n} were used before a restart.
-    Reserve(u64),
     /// The agent published a file.
     Published(c6_tools::Published),
     /// The agent changed a memory note.
@@ -1829,9 +1827,9 @@ impl SessionManager {
             // A subagent the turn was waiting on: its call gets what it did.
             let mut seq = last_seq;
             let lost = self.lost_delegations(&session_id).await?;
-            // A turn that waited on a subagent working elsewhere is woken by
+            // A turn that waited on a surviving subagent is woken by
             // its report; the others go on now (docs/restarts.md §4).
-            if !lost.iter().any(|r| r.output.contains("status=\"running\" on=")) {
+            if !lost.iter().any(|r| !r.is_error) {
                 cut_short.push((session_id.clone(), turn));
             }
             for result in lost {
@@ -1870,8 +1868,7 @@ impl SessionManager {
                 warn!(session = %session_id, "taking up its Claude Code process: {e:#}");
             }
         }
-        // Background tasks died with the previous process: resuming those
-        // sessions reports them as lost.
+        // Rebuild observers even for idle parents before replaying reports.
         for session_id in self.journal.sessions_with_open_tasks().await? {
             if let Err(e) = self.load_with_task_loss(&session_id, TaskLossCause::WorkerRestart).await {
                 warn!(session = %session_id, "resuming for lost background tasks: {e:#}");
@@ -1944,6 +1941,15 @@ impl SessionManager {
                         call_id: sp.call_id.clone(),
                         tool: tool_of(&sp.call_id).unwrap_or_else(|| "Task".into()),
                         output: format!("<subagent id=\"{}\" status=\"running\" on=\"{}\"/>\n{note}", sp.child_session_id, r.worker_name),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                if self.journal.has_session(&sp.child_session_id).await? {
+                    out.push(c6_proto::ToolResult {
+                        call_id: sp.call_id.clone(),
+                        tool: tool_of(&sp.call_id).unwrap_or_else(|| "Task".into()),
+                        output: format!("<subagent id=\"{}\" status=\"running\"/>", sp.child_session_id),
                         ..Default::default()
                     });
                     continue;
@@ -2455,7 +2461,7 @@ impl SessionManager {
         }
         info!(session = %session_id, cwd = %cwd.display(), %profile, "session created");
         let conv = Conversation { history: history_from_events(&seed_events(&spec)), context_tokens: 0 };
-        self.spawn(session_id, spec, started, conv, next_seq, 0, Some(session_tools), 0)
+        self.spawn(session_id, spec, started, conv, next_seq, 0, Some(session_tools), 0, None)
             .await
             .map_err(|e| format!("worker error: {e:#}"))?;
         Ok(())
@@ -2702,18 +2708,29 @@ impl SessionManager {
         }
         let turns = events.iter().filter(|e| matches!(e.kind, Some(session_event::Kind::TurnStarted(_)))).count() as u64;
         let mut spec = spec;
-        let local_child = spec.delegation.is_some();
         let state = self.session_state(session_id)?;
         crate::attachments::restore(&state, session_id, &mut spec.seed, !started.ssh_target.is_empty()).await;
         crate::attachments::restore(&state, session_id, &mut events, !started.ssh_target.is_empty()).await;
         let conv = conversation_from_log(&mut spec, &events);
-        let handle = self.spawn(session_id, spec, started, conv, next_seq, turns, None, epoch).await?;
-        let tx = handle.tx.clone();
+        let handle = self.spawn(session_id, spec, started, conv, next_seq, turns, None, epoch, Some((&events, cause))).await?;
+        Ok(Some(handle))
+    }
+
+    async fn restore_tasks(
+        &self,
+        session_id: &str,
+        handle: &Handle,
+        events: &[SessionEvent],
+        cause: TaskLossCause,
+        local_child: bool,
+    ) -> anyhow::Result<()> {
+        let tx = &handle.tx;
+        let background = &handle.tools.background;
         // Recover held tasks; otherwise report an open task whose outcome
         // is missing. A lazy load need not mean the worker restarted.
         let mut open: Vec<c6_proto::BackgroundTask> = Vec::new();
         let mut highest = 0u64;
-        for e in &events {
+        for e in events {
             if let Some(session_event::Kind::BackgroundTask(t)) = &e.kind {
                 highest = highest.max(t.task_id.trim_start_matches("bg").parse().unwrap_or(0));
                 open.retain(|o| o.task_id != t.task_id);
@@ -2722,25 +2739,55 @@ impl SessionManager {
                 }
             }
         }
-        let _ = tx.send(ActorMsg::Reserve(highest));
-        // Notices no turn took are delivered again.
-        let (_, noticed, mut pending) = notices_of(&events);
-        pending.extend(unavailable_subscriptions(&events));
-        let _ = tx.send(ActorMsg::Reloaded { noticed, pending });
-        if local_child && !pending_local_reports(session_id, &events).is_empty() {
-            let _ = tx.send(ActorMsg::RecoverReport);
-        }
+        background.reserve_ids(highest);
+        let mut missing = Vec::new();
         for t in open {
-            let (child, remote) = events
+            if t.kind == "shell" && background.adopt(&t.task_id) {
+                continue;
+            }
+            let (child, remote, call) = events
                 .iter()
+                .rev()
                 .find_map(|e| match &e.kind {
                     Some(session_event::Kind::SubagentSpawned(sp)) if sp.background_task_id == t.task_id => {
-                        Some((sp.child_session_id.clone(), sp.remote.is_some()))
+                        Some((sp.child_session_id.clone(), sp.remote.is_some(), sp.call_id.clone()))
                     }
                     _ => None,
                 })
                 .unwrap_or_default();
-            let _ = tx.send(ActorMsg::Lost {
+            if t.kind == "agent" && !child.is_empty() && (remote || self.journal.has_session(&child).await?) {
+                let cancel = background.restore_agent(&t.task_id, &t.description, t.notify);
+                if !remote {
+                    let command = events.iter().rev().find_map(|e| match &e.kind {
+                        Some(session_event::Kind::SubagentReported(r)) if r.child_session_id == child && r.call_id == call => r
+                            .command_id
+                            .strip_prefix("subagent:local-wait:")
+                            .filter(|id| id.ends_with(&format!(":{}", t.task_id)))
+                            .map(str::to_owned),
+                        _ => None,
+                    });
+                    if let Some(command) = command {
+                        let manager = self.clone();
+                        let retired = handle.retired.clone();
+                        let task = t.task_id;
+                        let tools = handle.tools.clone();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = retired.cancelled() => return,
+                                _ = cancel.cancelled() => {}
+                            }
+                            if let Ok(Some(tx)) = manager.actor_for(&child).await {
+                                let _ = tx.send(ActorMsg::InterruptDelegation(Some(command), None));
+                            }
+                            if tools.background.needs_agent_report(&task) {
+                                tools.background.finish_agent(&task, Err(String::new()));
+                            }
+                        });
+                    }
+                }
+                continue;
+            }
+            missing.push(ActorMsg::Lost {
                 cause,
                 task_id: t.task_id,
                 kind: t.kind,
@@ -2752,7 +2799,21 @@ impl SessionManager {
                 remote,
             });
         }
-        Ok(Some(handle))
+        let (_, noticed, mut pending) = notices_of(events);
+        let unavailable = unavailable_subscriptions(events);
+        if let Some((wait, _)) = unavailable.first()
+            && !restore_subscription(events, &wait.command_id, background)
+        {
+            pending.extend(unavailable);
+        }
+        let _ = tx.send(ActorMsg::Reloaded { noticed, pending });
+        for msg in missing {
+            let _ = tx.send(msg);
+        }
+        if local_child && !pending_local_reports(session_id, events).is_empty() {
+            let _ = tx.send(ActorMsg::RecoverReport);
+        }
+        Ok(())
     }
 
     /// Starts a subagent: journals its session (`spec.delegation` set) and
@@ -2779,7 +2840,7 @@ impl SessionManager {
             )
             .await?;
         let conv = Conversation { history: Vec::new(), context_tokens: 0 };
-        Ok(self.spawn(session_id, spec, started, conv, 3, 0, Some(tools), 0).await?.tx)
+        Ok(self.spawn(session_id, spec, started, conv, 3, 0, Some(tools), 0, None).await?.tx)
     }
 
     /// The shared tool state of a subagent's parent, starting the parent's
@@ -2831,6 +2892,7 @@ impl SessionManager {
         turns: u64,
         tools: Option<Vec<Arc<dyn Tool>>>,
         epoch: u64,
+        reload: Option<(&[SessionEvent], TaskLossCause)>,
     ) -> anyhow::Result<Handle> {
         let (tx, rx) = mpsc::unbounded_channel();
         let relay = ActorRelay::new(&tx);
@@ -3101,6 +3163,11 @@ impl SessionManager {
             inbox: actor.inbox.clone(),
         };
         self.journal.check_ownership(session_id, epoch).await?;
+        // Install all task identities and the wait before publishing this
+        // handle: a child may already be retrying a completed report.
+        if let Some((events, cause)) = reload {
+            self.restore_tasks(session_id, &handle, events, cause, actor.spec.delegation.is_some()).await?;
+        }
         // Register under the same lock as SpecsReady: an actor created during
         // attach must either receive its marker or observe the released gate.
         let mut actors = self.actors.lock().unwrap();
@@ -3507,6 +3574,34 @@ fn rewind_child_history_stopped(id: &str, events: &[SessionEvent], registry: &[c
         }
     }
     Ok(())
+}
+
+// The accepted result identifies the registration (not a later duplicate).
+// Recover its arguments from that invocation and charge time spent offline.
+fn restore_subscription(events: &[SessionEvent], command: &str, background: &c6_tools::Background) -> bool {
+    let Some(call) = command.strip_prefix("subscription:") else { return false };
+    let events = c6_agent::effective_events(events);
+    let Some(i) = events.iter().rposition(|e| matches!(&e.kind, Some(session_event::Kind::ToolResult(r)) if r.call_id == call)) else {
+        return false;
+    };
+    let Some(args) = events[..i].iter().rev().find_map(|e| {
+        let Some(session_event::Kind::Assistant(a)) = &e.kind else { return None };
+        a.blocks.iter().rev().find_map(|b| match &b.block {
+            Some(c6_proto::content_block::Block::ToolUse(t)) if t.id == call => {
+                serde_json::from_str::<serde_json::Value>(&t.input_json).ok()
+            }
+            _ => None,
+        })
+    }) else {
+        return false;
+    };
+    let (Some(task), Some(until), Some(timeout)) = (args["task"].as_str(), args["until"].as_str(), args["timeout"].as_u64()) else {
+        return false;
+    };
+    let Ok(target) = background.subscription_target(task) else { return false };
+    let elapsed = c6_core::now_ms().saturating_sub(events[i].ts_ms).max(0) as u64;
+    let remaining = std::time::Duration::from_secs(timeout).saturating_sub(std::time::Duration::from_millis(elapsed));
+    background.subscriptions().restore_wait(&target, until, remaining, call, args["expected_seconds"].as_u64()).is_ok()
 }
 
 /// A recovered session must not silently forget an accepted one-shot wait.
@@ -4207,6 +4302,23 @@ impl InlineChildReport {
         self.calls.iter().any(|call| call.recorded(events, &self.child, self.status))
     }
 
+    // The child retries its durable report until it sees our task receipt.
+    // Match the call AND task: several continuations can share one child.
+    fn finish_restored(&self, events: &[SessionEvent], background: &c6_tools::Background, text: &str) -> bool {
+        let mut routed = false;
+        for call in &self.calls {
+            let Some(task) = call.task.as_deref() else { continue };
+            if background.needs_agent_report(task)
+                && background_report_owner(events.iter(), &call.id, task) == Ok(Some(self.child.as_str()))
+            {
+                let result = if self.status.starts_with("completed") { Ok(text.to_owned()) } else { Err(text.to_owned()) };
+                background.finish_agent(task, result);
+                routed = true;
+            }
+        }
+        routed
+    }
+
     fn background_pending(&self, events: &[SessionEvent], retained: impl Fn(&str) -> bool) -> bool {
         self.calls.iter().any(|call| {
             let Some(task) = call.task.as_deref() else { return false };
@@ -4224,11 +4336,14 @@ impl InlineChildReport {
         }
         let events = &evidence.events;
         if self.background_pending(events, |task| {
-            !evidence.finished_tasks.contains(task) && parent.tools.background.snapshot(task).is_some_and(|t| t.kind == "agent")
+            !evidence.finished_tasks.contains(task)
+                && !parent.tools.background.needs_agent_report(task)
+                && parent.tools.background.snapshot(task).is_some_and(|t| t.kind == "agent")
         }) || events.iter().any(|e| {
             matches!(&e.kind, Some(session_event::Kind::SubagentSpawned(s))
                 if s.child_session_id == self.child && self.calls.iter().any(|call| call.task.is_none() && call.id == s.call_id)
                 && !s.background_task_id.is_empty()
+                && !parent.tools.background.needs_agent_report(&s.background_task_id)
                 && parent.tools.background.snapshot(&s.background_task_id).is_some_and(|t| t.running))
         }) {
             return true;
@@ -5860,6 +5975,11 @@ impl Actor {
                     Some(ActorMsg::ChildReport { command_id, text, wake, task_notice, inline, recorded }) => {
                         if let Some(inline) = inline {
                             match self.journal.events_after(&self.writer.session_id, inline.after, u32::MAX).await {
+                                Ok(events) if inline.finish_restored(&events, &self.session_tools.background, &text) => {
+                                    // The normal task callback records the notice. Don't
+                                    // acknowledge the child until that receipt is durable.
+                                    continue;
+                                }
                                 Ok(events) if inline.recorded(&events) => {
                                     let _ = recorded.send(());
                                     continue;
@@ -6159,12 +6279,6 @@ impl Actor {
                         }
                     }
                     Some(ActorMsg::Lost { cause, task_id, kind, description, native_type, notify, pgid, child, remote }) => {
-                        // A held shell command kept running: take it up again,
-                        // and its end reaches the agent as usual.
-                        if kind == "shell" && self.session_tools.background.adopt(&task_id) {
-                            info!(session = %self.writer.session_id, task = %task_id, "took up a background command after session reload");
-                            continue;
-                        }
                         // It may outlive the worker (its own process group):
                         // stop it, since nothing reads its output any more.
                         stop_orphan(pgid, &description);
@@ -6203,7 +6317,6 @@ impl Actor {
                             }
                         }
                     }
-                    Some(ActorMsg::Reserve(n)) => self.session_tools.background.reserve_ids(n),
                     Some(ActorMsg::Approval(e)) => {
                         let a = c6_proto::Approval { call_id: e.call_id, state: e.state.into(), tool: e.tool, input: e.input, policy: e.policy, message: e.message };
                         if let Err(e) = self.writer.append(session_event::Kind::Approval(a)).await {
@@ -7049,6 +7162,22 @@ impl Actor {
         };
         if let Some(ended) = unanswered {
             let events = self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await?;
+            if !ended.call_id.is_empty()
+                && let Some(task) = events.iter().rev().find_map(|event| match &event.kind {
+                    Some(session_event::Kind::SubagentSpawned(s))
+                        if s.child_session_id == ended.child_session_id
+                            && s.call_id == ended.call_id
+                            && self.session_tools.background.needs_agent_report(&s.background_task_id) =>
+                    {
+                        Some(&s.background_task_id)
+                    }
+                    _ => None,
+                })
+            {
+                self.session_tools.background.finish_agent(task, crate::subagent::remote_outcome(&self.spec, &ended, false));
+                self.remote_receipts.push(reported);
+                return Ok(());
+            }
             if report_recorded(&events, &reported.call_id, &reported.child_session_id, &reported.status) {
                 self.writer.append(session_event::Kind::SubagentReported(reported)).await?;
                 return Ok(());

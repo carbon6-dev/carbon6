@@ -326,7 +326,8 @@ async fn a_worker_restart_keeps_the_subagents_log() {
     .await
     .unwrap_or_else(|why| panic!("before the worker restart: {why}\n{}", diagnostics()));
 
-    // The parent goes on after the restart (docs/restarts.md §4): its reply.
+    // The child resumes first; its durable report then wakes the parent.
+    env.mock.push(Reply::Text("Finished digging.".into()));
     env.mock.push(Reply::Text("Carried on.".into()));
     stop_first.cancel();
     c6_testkit::within("the worker connection to stop", first_conn).await.unwrap().unwrap();
@@ -356,7 +357,7 @@ async fn a_worker_restart_keeps_the_subagents_log() {
     }
     let ev = env.events(&child_id).await;
     assert!(ev.iter().any(|e| matches!(&e.kind, EventKind::ToolResult { output, .. } if output.contains("partial"))));
-    // The parent's call got the digest, not a generic placeholder.
+    // The parent's call identifies the surviving child, not a lost task.
     let parent = env.events(&id).await;
     let out = parent
         .iter()
@@ -365,7 +366,15 @@ async fn a_worker_restart_keeps_the_subagents_log() {
             _ => None,
         })
         .unwrap();
-    assert!(out.contains(&format!("<subagent id=\"{child_id}\" status=\"lost\"")), "{out}");
+    assert!(out.contains(&format!("<subagent id=\"{child_id}\" status=\"running\"")), "{out}");
+    eventually("the foreground report to wake the parent", async || {
+        env.events(&id)
+            .await
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::User {text, ..} if text.contains("Finished digging.")))
+            .then_some(())
+    })
+    .await;
     stop_second.cancel();
 }
 
@@ -405,10 +414,9 @@ async fn a_failed_subagent_reports_its_changes() {
     stop.cancel();
 }
 
-/// A background subagent lost to a restart: the parent hears about it with
-/// what it did, not that its output is gone.
+/// A background subagent reports the resumed turn through the original task.
 #[tokio::test]
-async fn a_lost_background_subagent_is_reported_with_its_work() {
+async fn a_restarted_background_subagent_is_reported_with_its_work() {
     let env = Env::new().await;
     let state = tempfile::tempdir().unwrap();
     env.enroll(state.path()).await;
@@ -448,16 +456,17 @@ async fn a_lost_background_subagent_is_reported_with_its_work() {
     c6_testkit::within("the worker connection to stop", first_conn).await.unwrap().unwrap();
     eventually("the head to see the worker offline", async || env.head.state.registry.get(worker_id).is_none().then_some(())).await;
     drop(first);
-    env.mock.push_about(&format!(r#"<subagent id=\"{child_id}\" status=\"lost\""#), Reply::Text("I will continue it.".into()));
+    env.mock.push(Reply::Text("Finished digging.".into()));
+    env.mock.push(Reply::Text("Result received.".into()));
     let (_second, stop_second) = run_worker(state.path()).await;
     let notice = eventually("the parent is told", async || {
         env.events(&id).await.into_iter().find_map(|e| match e.kind {
-            EventKind::User { command, text, .. } if command == "task-notification" && text.contains("lost") => Some(text),
+            EventKind::User { command, text, .. } if command == "task-notification" && text.contains("Finished digging.") => Some(text),
             _ => None,
         })
     })
     .await;
-    assert!(notice.contains(&format!("<subagent id=\"{child_id}\" status=\"lost\"")), "{notice}");
+    assert!(notice.contains(&child_id) && !notice.contains("lost"), "{notice}");
     assert!(!notice.contains("output is gone"), "{notice}");
     stop_second.cancel();
 }
