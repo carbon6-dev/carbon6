@@ -5,7 +5,7 @@
   const endpoint = '/api/v1/system/responsiveness';
   const key = 'c6.responsiveness';
   const types = window.PerformanceObserver?.supportedEntryTypes || [];
-  const recent = new Map(), frames = [], observers = [];
+  const recent = new Map(), frames = [], observers = [], panels = new Set();
   let enabled = true, dirty = false, timer, build = 'unknown';
   try { enabled = localStorage.getItem(key) !== '0'; } catch {}
 
@@ -126,7 +126,7 @@
   window.addEventListener('storage', e => { if (e.key === key) configure(e.newValue !== '0'); });
 
   function refresh() {
-    document.querySelectorAll('c6-responsiveness').forEach(el => el.render?.());
+    for (const panel of panels) panel.render();
   }
   function line(parent, text, name = 'p') {
     const el = document.createElement(name);
@@ -139,7 +139,9 @@
   }
 
   customElements.define('c6-responsiveness', class extends HTMLElement {
+    disconnectedCallback() { panels.delete(this); }
     connectedCallback() {
+      panels.add(this);
       if (this.panel) return;
       this.panel = line(this, '', 'details');
       this.panel.className = 'rounded-lg border p-3 text-sm space-y-2';
@@ -147,6 +149,7 @@
       const label = line(this.panel, ' Monitor slow interactions in this browser', 'label');
       this.toggle = document.createElement('input');
       this.toggle.type = 'checkbox';
+      this.toggle.checked = enabled;
       label.prepend(this.toggle);
       this.toggle.onchange = () => {
         configure(this.toggle.checked);
