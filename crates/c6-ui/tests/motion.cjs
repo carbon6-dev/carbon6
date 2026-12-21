@@ -107,7 +107,9 @@ async function serve() {
     }
     const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
       '.wasm': 'application/wasm', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' };
-    res.writeHead(200, { 'content-type': mime[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+    res.writeHead(200, { 'content-type': mime[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store',
+      // As the head serves the page: it may sample its own stacks.
+      ...(path.extname(file) === '.html' ? { 'document-policy': 'js-profiling' } : {}) });
     fs.createReadStream(file).pipe(res);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

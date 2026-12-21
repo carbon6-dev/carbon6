@@ -67,6 +67,11 @@ fn asset_response(path: &str, method: &Method, headers: &HeaderMap, file: Embedd
     response_headers.insert(header::CACHE_CONTROL, cache.parse().unwrap());
     response_headers.insert(header::VARY, header::HeaderValue::from_static("Accept-Encoding"));
     response_headers.insert(header::ETAG, etag.parse().unwrap());
+    if path == "index.html" {
+        // Lets the page sample its own call stacks (Chromium's JS
+        // Self-Profiling) so slow-interaction diagnostics name functions.
+        response.headers_mut().insert("document-policy", header::HeaderValue::from_static("js-profiling"));
+    }
     if compressed && response.status() != StatusCode::PRECONDITION_FAILED {
         response.headers_mut().insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("br"));
     }
@@ -234,6 +239,7 @@ mod tests {
             }
         }
         let original = asset_response("index.html", &Method::GET, &headers(None), file(b"original"), Some(file(b"compressed")));
+        assert_eq!(original.headers()["document-policy"], "js-profiling", "the page may profile itself");
         let mut request = headers(Some("br"));
         request.insert(header::IF_NONE_MATCH, original.headers()[header::ETAG].clone());
         assert_eq!(

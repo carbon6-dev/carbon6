@@ -11,6 +11,15 @@ async function run() {
     const f = await fixture(browser, origin, { width: 1600, height: 1000 }, 'dark',
       { choice: 'system', effective: 'full', os: 'no-preference' }, () => {});
     const { page } = f;
+    // A diagnostic kept from an older release, as the tab carries them.
+    // Seeded as the next page starts (the page being left saves its own).
+    await page.addInitScript(() => {
+      if (sessionStorage.getItem('seeded')) return;
+      sessionStorage.setItem('seeded', '1');
+      sessionStorage.setItem('c6.responsiveness', JSON.stringify([{ build: 'old-release', at: 1, start: 0,
+        target: 'focus toggle', event: 'click', total: 900, input: 1, processing: 890, presentation: 9,
+        context: { tiles: 1, feeds: [], elements: 1, heapBytes: null, wasmBytes: null }, scripts: [] }]));
+    });
     await page.goto(origin + '/admin/activity', { waitUntil: 'domcontentloaded' });
     const view = page.locator('c6-responsiveness').first();
     await view.locator('summary').click();
@@ -38,6 +47,16 @@ async function run() {
       assert.equal(diagnostic.target, 'chip');
       assert(diagnostic.total >= 40 && diagnostic.context.wasmBytes > 0 && diagnostic.context.elements > 0);
       assert(!JSON.stringify(diagnostic).includes('private'));
+      // Each release has its own section, copied as a whole.
+      const current = view.locator('section[data-release]').filter({ hasText: '(this one)' });
+      const old = view.locator('section[data-release="old-release"]');
+      await old.waitFor();
+      await current.getByText('Copy all').click();
+      const all = await page.evaluate(() => window.copied);
+      assert(Array.isArray(all) && all.some(r => r.target === 'chip') && all.every(r => r.build !== 'old-release'));
+      await old.getByText('Copy all').click();
+      const older = await page.evaluate(() => window.copied);
+      assert.deepEqual(older.map(r => [r.build, r.target, r.total]), [['old-release', 'focus toggle', 900]]);
       const request = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/system/responsiveness'));
       // WebKit's network interception does not expose Beacon Blob bodies.
       const report = await page.evaluate(async () => {

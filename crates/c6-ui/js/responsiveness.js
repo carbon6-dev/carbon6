@@ -6,7 +6,7 @@
   const key = 'c6.responsiveness';
   const types = window.PerformanceObserver?.supportedEntryTypes || [];
   const recent = new Map(), frames = [], observers = [], panels = new Set();
-  let enabled = true, dirty = false, timer, build = 'unknown';
+  let enabled = true, dirty = false, timer, rolling, build = 'unknown';
   try { enabled = localStorage.getItem(key) !== '0'; } catch {}
 
   function tag(target) {
@@ -29,6 +29,52 @@
     };
   }
 
+  // Chromium's JS Self-Profiling (the head sends Document-Policy:
+  // js-profiling): a rolling 10 ms sampler. A slow interaction gets the
+  // functions sampled during it, Rust ones by name; nothing else is kept.
+  let profiler = null;
+  function startProfiler() {
+    if (!enabled || profiler || typeof window.Profiler !== 'function') return;
+    try { profiler = new window.Profiler({ sampleInterval: 10, maxBufferSize: 10000 }); } catch { profiler = null; }
+  }
+  function stopProfiler() {
+    const p = profiler;
+    profiler = null;
+    return p ? p.stop().catch(() => null) : Promise.resolve(null);
+  }
+  async function sample(rows) {
+    const trace = await stopProfiler();
+    startProfiler();
+    if (!trace) return;
+    for (const row of rows) {
+      const profile = summarize(trace, row.start, row.start + row.total);
+      if (profile.inclusive.length) row.profile = profile;
+    }
+    refresh();
+  }
+  function frameName(trace, id) {
+    const f = trace.frames[id] || {};
+    const resource = f.resourceId == null ? '' : String(trace.resources[f.resourceId] || '');
+    const file = resource.split(/[?#]/)[0].match(/([\w.-]+\.(?:js|wasm))$/)?.[1] || '';
+    return `${(f.name || '(anonymous)').slice(0, 160)}${file ? ` (${file.slice(-60)})` : ''}`;
+  }
+  function summarize(trace, from, to) {
+    const own = new Map(), within = new Map();
+    let samples = 0;
+    for (const s of trace.samples) {
+      if (s.timestamp < from || s.timestamp > to || s.stackId == null) continue;
+      samples++;
+      const seen = new Set();
+      for (let id = s.stackId, leaf = true; id != null; id = trace.stacks[id].parentId, leaf = false) {
+        const name = frameName(trace, trace.stacks[id].frameId);
+        if (leaf) own.set(name, (own.get(name) || 0) + 1);
+        if (!seen.has(name)) { seen.add(name); within.set(name, (within.get(name) || 0) + 1); }
+      }
+    }
+    const top = (m, n) => [...m].sort((a, b) => b[1] - a[1]).slice(0, n).map(([name, count]) => ({ name, ms: count * 10 }));
+    return { samples, self: top(own, 6), inclusive: top(within, 12) };
+  }
+
   function frame(entry) {
     const scripts = Array.from(entry.scripts || [], s => ({
       // Only static UI asset names, never paths, query strings or fragments.
@@ -48,14 +94,14 @@
   }
 
   function events(entries) {
-    let snapshot;
+    let snapshot, slow;
     for (const e of entries) {
       if (!e.interactionId || e.duration < 40) continue;
       // One latency per interaction: pointerdown/up and click often share an id.
       const old = recent.get(e.interactionId);
       if (old && old.total >= e.duration) continue;
       const row = {
-        at: Math.round(performance.timeOrigin + e.startTime), start: e.startTime,
+        build, at: Math.round(performance.timeOrigin + e.startTime), start: e.startTime,
         target: tag(e.target), event: e.name, total: e.duration,
         input: Math.round(e.processingStart - e.startTime),
         processing: Math.round(e.processingEnd - e.processingStart),
@@ -63,10 +109,12 @@
         context: snapshot ??= context(), scripts: [],
       };
       for (const f of frames) attach(row, f);
+      if (row.total >= 200) (slow ??= []).push(row);
       recent.set(e.interactionId, row);
       if (recent.size > 256) recent.delete(recent.keys().next().value);
       dirty = true;
     }
+    if (slow) sample(slow);
     refresh();
   }
 
@@ -91,6 +139,8 @@
     enabled = on;
     for (const observer of observers.splice(0)) observer.disconnect();
     clearInterval(timer);
+    clearInterval(rolling);
+    stopProfiler();
     if (!on) {
       recent.clear(); frames.length = 0; dirty = false;
       try { sessionStorage.removeItem(key); } catch {}
@@ -107,6 +157,9 @@
         observers.push(loaf);
       }
       timer = setInterval(flush, 300000);
+      startProfiler();
+      // Keep the buffer to the last minute or so (it stops when full).
+      rolling = setInterval(() => { stopProfiler(); startProfiler(); }, 60000);
     }
     refresh();
   }
@@ -176,24 +229,59 @@
       if (!enabled) return;
       if (!types.includes('event')) return line(this.local, 'Event Timing unavailable in this browser.');
       line(this.local, `This tab, interactions over 40 ms · ${stats(summary())}`);
-      for (const row of [...recent.values()].sort((a,b) => b.total - a.total).slice(0, 12)) {
-        const box = line(this.local, '', 'div');
-        box.className = 'border-t py-2 break-words';
-        line(box, `${new Date(row.at).toLocaleString()} · ${row.target} (${row.event}) · ${row.total} ms — input ${row.input}, processing ${row.processing}, presentation ${row.presentation} ms`);
-        const c = row.context;
-        line(box, `Tiles ${c.tiles} · feed sizes ${c.feeds.join(', ')} · DOM ${c.elements} · heap ${c.heapBytes ?? '—'} / WASM ${c.wasmBytes ?? '—'} bytes`);
-        for (const s of row.scripts) line(box, `${s.duration} ms ${s.sourceURL} ${s.sourceFunctionName} ${s.invoker}`);
-        const button = line(box, 'Copy diagnostic', 'button');
-        button.className = 'underline';
-        button.onclick = async () => {
+      // One section per release, this one first: older releases' numbers
+      // stay apart, and each section copies as a whole.
+      const releases = new Map();
+      for (const row of recent.values()) {
+        const name = row.build || 'unknown';
+        if (!releases.has(name)) releases.set(name, []);
+        releases.get(name).push(row);
+      }
+      const order = [...releases.keys()].sort((a, b) => (b === build) - (a === build)
+        || Math.max(...releases.get(b).map(r => r.at)) - Math.max(...releases.get(a).map(r => r.at)));
+      for (const name of order) {
+        const rows = releases.get(name).sort((a, b) => b.total - a.total);
+        const section = line(this.local, '', 'section');
+        section.className = 'border-t pt-2 space-y-1';
+        section.dataset.release = name;
+        const head = line(section, '', 'div');
+        head.className = 'flex flex-wrap items-baseline gap-2';
+        line(head, `Release ${name}${name === build ? ' (this one)' : ''} · ${rows.length} interactions`, 'strong');
+        const all = line(head, 'Copy all', 'button');
+        all.className = 'underline';
+        all.onclick = async () => {
           try {
-            await navigator.clipboard.writeText(JSON.stringify({build, ...row}, null, 2));
-            button.textContent = 'Copied';
-          } catch { button.textContent = 'Clipboard unavailable'; }
+            await navigator.clipboard.writeText(JSON.stringify(rows.map(r => ({ build: name, ...r })), null, 2));
+            all.textContent = `Copied ${rows.length}`;
+          } catch { all.textContent = 'Clipboard unavailable'; }
         };
+        for (const row of rows.slice(0, 12)) {
+          const box = line(section, '', 'div');
+          box.className = 'border-t py-2 break-words';
+          line(box, `${new Date(row.at).toLocaleString()} · ${row.target} (${row.event}) · ${row.total} ms — input ${row.input}, processing ${row.processing}, presentation ${row.presentation} ms`);
+          const c = row.context;
+          line(box, `Tiles ${c.tiles} · feed sizes ${c.feeds.join(', ')} · DOM ${c.elements} · heap ${c.heapBytes ?? '—'} / WASM ${c.wasmBytes ?? '—'} bytes`);
+          for (const s of row.scripts) line(box, `${s.duration} ms ${s.sourceURL} ${s.sourceFunctionName} ${s.invoker}`);
+          if (row.profile?.samples) {
+            line(box, `Sampled ${row.profile.samples * 10} ms · most time in:`);
+            for (const f of row.profile.inclusive.slice(0, 8)) line(box, `${f.ms} ms  ${f.name}`).className = 'font-mono text-xs';
+          }
+          const button = line(box, 'Copy diagnostic', 'button');
+          button.className = 'underline';
+          button.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(JSON.stringify({ build: name, ...row }, null, 2));
+              button.textContent = 'Copied';
+            } catch { button.textContent = 'Clipboard unavailable'; }
+          };
+        }
       }
     }
   });
   configure(enabled);
-  if (enabled) fetch('/api/v1/version').then(r => r.json()).then(v => { build = v.version; }).catch(() => {});
+  if (enabled) fetch('/api/v1/version').then(r => r.json()).then(v => {
+    build = v.version;
+    for (const row of recent.values()) if (!row.build || row.build === 'unknown') row.build = build;
+    refresh();
+  }).catch(() => {});
 })();
