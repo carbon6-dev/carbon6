@@ -61,6 +61,7 @@ pub fn ActivityPage() -> impl IntoView {
         <main class="mx-auto max-w-6xl space-y-6 px-4 py-5">
             <header class="space-y-1">
                 <h1 class="text-xl font-semibold">"Activity"</h1>
+                <c6-responsiveness></c6-responsiveness>
                 <p class="text-sm text-muted">"See model calls as they happen, running sessions, session liveness incidents, and connector syncs. The head keeps the last 200 model calls in memory; liveness incidents survive a restart."</p>
             </header>
             {move || data.get().and_then(Result::err).map(|e| view! { <ErrorBox message=e /> })}

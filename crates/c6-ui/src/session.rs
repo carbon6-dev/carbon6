@@ -1360,7 +1360,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
     let own_strip = move || col.is_none_or(|c| !c.in_bar());
     view! {
         // Measured: the glance is a column only when the session is wide.
-        <div node_ref=pane_el class="@container relative flex min-h-0 flex-1 flex-col">
+        <div node_ref=pane_el data-feed-size=move || feed.events.with(Vec::len) class="@container relative flex min-h-0 flex-1 flex-col">
         {move || like_this.get().map(|seed| view! { <sessions::NewSessionDialog seed on_close=move |()| like_this.set(None) /> })}
         {move || as_template.get().map(|seed| view! { <sessions::SaveTemplateDialog seed on_close=move |()| as_template.set(None) /> })}
         {move || details.get().then(|| view! { <crate::details::SessionDetails session=id_stored.get_value() usage on_close=move |()| details.set(false) /> })}

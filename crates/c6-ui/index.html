@@ -24,6 +24,7 @@
     <link data-trunk rel="copy-dir" href="js" />
     <script defer src="/js/crash.js"></script>
     <script defer src="/js/motion.js"></script>
+    <script defer src="/js/responsiveness.js"></script>
     <script defer src="/js/header.js"></script>
     <script defer src="/js/terminal.js"></script>
     <script defer src="/js/voice.js"></script>
@@ -33,7 +34,7 @@
     <script defer src="/js/viewers.js"></script>
     <script defer src="/js/viewer-controls.js"></script>
     <script defer src="/js/push.js"></script>
-    <link data-trunk rel="rust" data-cargo-profile-release="ui-release" data-wasm-opt="z" />
+    <link data-trunk rel="rust" data-cargo-profile-release="ui-release" data-wasm-opt="z" data-wasm-opt-params="-g" />
   </head>
   <body class="bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100 antialiased"></body>
 </html>

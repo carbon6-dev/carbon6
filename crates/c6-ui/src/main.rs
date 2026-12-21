@@ -104,6 +104,8 @@ fn main() {
     // Each page is one realm's app or the console (docs/realms-ux.md).
     if place::resolve() {
         #[cfg(target_arch = "wasm32")]
+        let _ = js_sys::Reflect::set(&window(), &"c6WasmMemory".into(), &wasm_bindgen::memory());
+        #[cfg(target_arch = "wasm32")]
         file_viewers::init();
         leptos::mount::mount_to_body(App);
     }
