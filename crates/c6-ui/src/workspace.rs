@@ -761,6 +761,20 @@ impl Layout {
     /// The tiles in reading order: the columns left to right, each top to
     /// bottom. Minimized tiles keep their places in it (and so their
     /// numbers: ⌘1–9, the dock's).
+    /// Each session shown in a tile: the number of the first tile it is
+    /// in, in reading order (from 1).
+    pub fn tile_numbers(&self) -> HashMap<String, usize> {
+        let mut numbers = HashMap::new();
+        for (n, ti) in self.reading_order().into_iter().enumerate() {
+            for c in &self.tiles[ti].columns {
+                if let View::Session { id, .. } = &c.view {
+                    numbers.entry(id.clone()).or_insert(n + 1);
+                }
+            }
+        }
+        numbers
+    }
+
     pub fn reading_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.tiles.len()).collect();
         order.sort_by_key(|&i| self.tiles[i].stack.unwrap_or(0));
@@ -1279,6 +1293,11 @@ pub struct Workspace {
     live: LiveFeed,
     notice: crate::util::Notice,
     pub layout: RwSignal<Layout>,
+    /// The number of the tile each open session is in, computed once per
+    /// layout change. Rows (the rail's, the dock's, possibly thousands) read
+    /// this, not the layout: a focus or tile click then wakes none of them,
+    /// and none pays to leave the layout's subscribers.
+    tile_numbers: Memo<HashMap<String, usize>>,
     /// Explicit target visits, including a second click on the same target.
     /// Transient: restoring a layout does not replay another pane's visit.
     navigation: RwSignal<(u64, u64)>,
@@ -1563,10 +1582,12 @@ impl Workspace {
                 l
             }
         };
+        let layout = RwSignal::new(layout);
         let ws = Workspace {
             live: api::live(),
             notice: crate::util::Notice::get(),
-            layout: RwSignal::new(layout),
+            layout,
+            tile_numbers: Memo::new(move |_| layout.with(Layout::tile_numbers)),
             navigation: RwSignal::new((0, 0)),
             brief_request: RwSignal::new(request),
             chrome: RwSignal::new(HashMap::new()),
@@ -1866,13 +1887,12 @@ impl Workspace {
     /// The number of the tile a session is open in (1 for the first in
     /// reading order), if it is.
     pub fn tile_number(&self, id: &str) -> Option<usize> {
-        self.layout
-            .with(|l| {
-                l.reading_order()
-                    .iter()
-                    .position(|&ti| l.tiles[ti].columns.iter().any(|c| matches!(&c.view, View::Session { id: x, .. } if x == id)))
-            })
-            .map(|n| n + 1)
+        self.tile_numbers.with(|m| m.get(id).copied())
+    }
+
+    /// Every open session's tile number (tracked).
+    pub fn tile_numbers(&self) -> Memo<HashMap<String, usize>> {
+        self.tile_numbers
     }
 
     /// Minimized tiles in reading order: (key, number, what it shows).
@@ -4670,6 +4690,20 @@ mod tests {
         assert_eq!(l.reading_order(), [1, 0, 2], "left column first, then top to bottom");
         l.minimize(0);
         assert_eq!(l.reading_order(), [1, 0, 2], "a minimized tile keeps its number");
+    }
+
+    #[test]
+    fn each_open_session_has_its_first_tile_number() {
+        let mut l = Layout::new(View::session("a"));
+        l.open_tile(View::session("b"));
+        l.open_tile(View::session("a"));
+        l.open_tile(View::home());
+        l.tiles[0].stack = Some(1);
+        l.tiles[1].stack = Some(0);
+        let numbers = l.tile_numbers();
+        assert_eq!(numbers.len(), 2);
+        assert_eq!(numbers["b"], 1, "the left column comes first");
+        assert_eq!(numbers["a"], 2, "the first of its tiles in reading order");
     }
 
     #[test]

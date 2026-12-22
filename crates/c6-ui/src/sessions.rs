@@ -1029,7 +1029,14 @@ pub fn SessionsRail(open: RwSignal<bool>) -> impl IntoView {
                 if list.is_empty() {
                     return view! { <p class="px-2 py-2 text-xs text-muted">"No sessions match."</p> }.into_any();
                 }
-                grouped(list, &grouping.levels.get(), String::new(), folded, &move |s| view! { <RailRow s hover /> }.into_any(), true, like_this)
+                // Rows are rebuilt with the list: each takes its tile number
+                // as it is now, rather than every row subscribing.
+                let numbers = use_workspace().tile_numbers().get();
+                let row = move |s: Session| {
+                    let number = numbers.get(&s.id).copied();
+                    view! { <RailRow s hover number /> }.into_any()
+                };
+                grouped(list, &grouping.levels.get(), String::new(), folded, &row, true, like_this)
             }}
         </div>
         </Show>
@@ -1138,13 +1145,8 @@ fn SessionPreview(hover: Hover, like_this: RwSignal<Option<SessionSeed>>) -> imp
 }
 
 #[component]
-fn RailRow(s: Session, hover: Hover) -> impl IntoView {
+fn RailRow(s: Session, hover: Hover, number: Option<usize>) -> impl IntoView {
     let id = s.id.clone();
-    let ws = use_workspace();
-    let number = {
-        let id = id.clone();
-        Memo::new(move |_| ws.tile_number(&id))
-    };
     let colour = crate::marks::of(&s);
     let glyphs = s.clone();
     let state = if s.needs_you() {
@@ -1172,7 +1174,7 @@ fn RailRow(s: Session, hover: Hover) -> impl IntoView {
                 <span class="min-w-0 flex-1 truncate">{s.title.clone()}</span>
                 <span class="flex shrink-0 items-center gap-0.5"><crate::aspects::AspectGlyphs s=glyphs /></span>
                 <span class=state></span>
-                {move || number.get().map(crate::activity::tile_badge)}
+                {number.map(crate::activity::tile_badge)}
             </Go>
             <PreviewButton id=s.id.clone() hover />
             </div>
