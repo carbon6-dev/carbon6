@@ -32,7 +32,7 @@
   // Chromium's JS Self-Profiling (the head sends Document-Policy:
   // js-profiling): a rolling 10 ms sampler. A slow interaction gets the
   // functions sampled during it, Rust ones by name; nothing else is kept.
-  let profiler = null;
+  let profiler = null, previous = null;
   function startProfiler() {
     if (!enabled || profiler || typeof window.Profiler !== 'function') return;
     try { profiler = new window.Profiler({ sampleInterval: 10, maxBufferSize: 10000 }); } catch { profiler = null; }
@@ -42,13 +42,20 @@
     profiler = null;
     return p ? p.stop().catch(() => null) : Promise.resolve(null);
   }
-  async function sample(rows) {
-    const trace = await stopProfiler();
+  // A long task can straddle the rolling restart: the minute before is
+  // kept and searched too.
+  function roll() {
+    previous = stopProfiler();
     startProfiler();
-    if (!trace) return;
+  }
+  async function sample(rows) {
+    const traces = (await Promise.all([previous, stopProfiler()])).filter(Boolean);
+    startProfiler();
     for (const row of rows) {
-      const profile = summarize(trace, row.start, row.start + row.total);
-      if (profile.inclusive.length) row.profile = profile;
+      for (const trace of traces) {
+        const profile = summarize(trace, row.start, row.start + row.total);
+        if (profile.inclusive.length) { row.profile = profile; break; }
+      }
     }
     refresh();
   }
@@ -59,20 +66,24 @@
     return `${(f.name || '(anonymous)').slice(0, 160)}${file ? ` (${file.slice(-60)})` : ''}`;
   }
   function summarize(trace, from, to) {
-    const own = new Map(), within = new Map();
+    const own = new Map(), within = new Map(), ours = new Map();
     let samples = 0;
     for (const s of trace.samples) {
       if (s.timestamp < from || s.timestamp > to || s.stackId == null) continue;
       samples++;
-      const seen = new Set();
+      const seen = new Set(), path = [];
       for (let id = s.stackId, leaf = true; id != null; id = trace.stacks[id].parentId, leaf = false) {
         const name = frameName(trace, trace.stacks[id].frameId);
         if (leaf) own.set(name, (own.get(name) || 0) + 1);
         if (!seen.has(name)) { seen.add(name); within.set(name, (within.get(name) || 0) + 1); }
+        // Which of carbon6's own functions led there (the library frames
+        // above don't say which component it was).
+        if (path.length < 4 && /c6_ui::/.test(name) && path.at(-1) !== name) path.push(name);
       }
+      if (path.length) { const key = path.join(' < '); ours.set(key, (ours.get(key) || 0) + 1); }
     }
     const top = (m, n) => [...m].sort((a, b) => b[1] - a[1]).slice(0, n).map(([name, count]) => ({ name, ms: count * 10 }));
-    return { samples, self: top(own, 6), inclusive: top(within, 12) };
+    return { samples, self: top(own, 6), inclusive: top(within, 12), ours: top(ours, 8) };
   }
 
   function frame(entry) {
@@ -159,7 +170,7 @@
       timer = setInterval(flush, 300000);
       startProfiler();
       // Keep the buffer to the last minute or so (it stops when full).
-      rolling = setInterval(() => { stopProfiler(); startProfiler(); }, 60000);
+      rolling = setInterval(roll, 60000);
     }
     refresh();
   }
@@ -212,6 +223,7 @@
       this.history = line(this.panel, '', 'div');
       this.panel.ontoggle = async () => {
         if (!this.panel.open) return;
+        this.drawn = null;
         this.render();
         try {
           const reports = await (await fetch(endpoint)).json();
@@ -224,6 +236,11 @@
     }
     render() {
       if (!this.panel?.open) return;
+      // Redrawn only when what it shows changed: every long frame calls
+      // this, and a redraw would pull a button out from under a click.
+      const drawn = JSON.stringify([enabled, build, Array.from(recent.values(), r => [r.at, r.total, r.build, r.scripts?.length, !!r.profile])]);
+      if (drawn === this.drawn) return;
+      this.drawn = drawn;
       this.toggle.checked = enabled;
       this.local.replaceChildren();
       if (!enabled) return;
@@ -265,6 +282,8 @@
           if (row.profile?.samples) {
             line(box, `Sampled ${row.profile.samples * 10} ms · most time in:`);
             for (const f of row.profile.inclusive.slice(0, 8)) line(box, `${f.ms} ms  ${f.name}`).className = 'font-mono text-xs';
+            if (row.profile.ours?.length) line(box, 'From carbon6 code:');
+            for (const f of row.profile.ours || []) line(box, `${f.ms} ms  ${f.name}`).className = 'font-mono text-xs';
           }
           const button = line(box, 'Copy diagnostic', 'button');
           button.className = 'underline';
