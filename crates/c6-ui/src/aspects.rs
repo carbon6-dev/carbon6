@@ -309,37 +309,45 @@ fn AspectCard(a: Aspect, session: Session, #[prop(into)] on_done: Callback<()>) 
 /// rail and the dock).
 #[component]
 pub fn AspectGlyphs(s: Session, #[prop(default = 8)] size: u32) -> impl IntoView {
-    let session = StoredValue::new(s);
-    move || {
-        session
-            .with_value(shown)
-            .into_iter()
-            .map(|a| {
-                let k = a.key.clone();
-                view! {
-                    <span class="inline-flex" title=format!("{}: {}", a.what(), a.label)>
-                        <Glyph mark=Signal::derive(move || live_mark(&k)) shape=a.shape() size />
-                    </span>
-                }
-            })
-            .collect_view()
-    }
+    // Drawn once, with no effects: these rows are rebuilt with their lists,
+    // and an effect dropped with its row stays in the subscribers of every
+    // signal it read until that signal next changes (rarely, for these).
+    // The lists track `track_drawn()` and redraw instead.
+    untrack(|| shown(&s))
+        .into_iter()
+        .map(|a| {
+            let mark = untrack(|| live_mark(&a.key));
+            view! {
+                <span class="inline-flex" title=format!("{}: {}", a.what(), a.label)>
+                    <crate::marks::StaticGlyph mark shape=a.shape() size />
+                </span>
+            }
+        })
+        .collect_view()
+}
+
+/// What `AspectGlyphs` and `AspectChips` read, for the lists that draw
+/// them to track once (they redraw their rows when it changes).
+pub fn track_drawn() {
+    use_facets().shown.track();
+    api::realm().track();
+    api::live().marks.track();
 }
 
 /// A session's shown aspects as named chips (the sessions list, cards).
 #[component]
 pub fn AspectChips(s: Session) -> impl IntoView {
-    let session = StoredValue::new(s);
-    move || {
-        let list = session.with_value(shown);
+    // Drawn once, like `AspectGlyphs`.
+    {
+        let list = untrack(|| shown(&s));
         (!list.is_empty()).then(|| {
             view! {
                 <span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
                     {list.into_iter().map(|a| {
-                        let k = a.key.clone();
+                        let mark = untrack(|| live_mark(&a.key));
                         view! {
                             <span class="inline-flex min-w-0 items-center gap-1 text-xs text-muted" title=a.what()>
-                                <Glyph mark=Signal::derive(move || live_mark(&k)) shape=a.shape() size=9 />
+                                <crate::marks::StaticGlyph mark shape=a.shape() size=9 />
                                 <span class="max-w-40 truncate">{a.label.clone()}</span>
                             </span>
                         }

@@ -265,6 +265,7 @@ pub fn SessionsPage() -> impl IntoView {
 
             <div class="divide-y divide-zinc-200 overflow-hidden rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
                 {move || {
+                    crate::aspects::track_drawn();
                     let q = query.get().to_lowercase();
                     let show = choices.show.get();
                     let wanted = choices.labels.get();
@@ -1026,6 +1027,7 @@ pub fn SessionsRail(open: RwSignal<bool>) -> impl IntoView {
         <div class="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3" on:scroll=move |_| hover.hide_now()>
             {move || {
                 let list = sessions.get();
+                crate::aspects::track_drawn();
                 if list.is_empty() {
                     return view! { <p class="px-2 py-2 text-xs text-muted">"No sessions match."</p> }.into_any();
                 }

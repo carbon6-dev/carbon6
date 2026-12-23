@@ -219,6 +219,7 @@ fn DockActivity(open: RwSignal<bool>, fold: &'static str, kept: RwSignal<bool>, 
                 }))}
                 {move || {
                     let items = items.get();
+                    crate::aspects::track_drawn();
                     if items.is_empty() && hidden.with(Vec::is_empty) {
                         let msg = if filter.with(Vec::is_empty) {
                             view! { "Running sessions, ones that finish while you're elsewhere, and ones you pin ("<span class="inline-flex align-text-bottom">{crate::icons::star(false)}</span>") show here." }.into_any()

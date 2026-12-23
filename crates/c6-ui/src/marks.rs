@@ -158,6 +158,16 @@ pub fn Glyph(#[prop(into)] mark: Signal<String>, shape: Shape, #[prop(default = 
     }
 }
 
+/// A `Glyph` drawn once, without an effect.
+#[component]
+pub fn StaticGlyph(mark: String, shape: Shape, #[prop(default = 12)] size: u32) -> impl IntoView {
+    view! {
+        <span class="inline-flex shrink-0 drop-shadow-[0_0_0.6px_rgb(0_0_0/0.5)] dark:drop-shadow-[0_0_0.7px_rgb(255_255_255/0.55)]">
+            <span class="block" style=format!("{};{}", shape.css(size), fill(&mark))></span>
+        </span>
+    }
+}
+
 /// A value's mark (by key, `work:<id>`) in its aspect's shape.
 #[component]
 pub fn ValueGlyph(#[prop(into)] key: String, #[prop(default = 10)] size: u32) -> impl IntoView {
