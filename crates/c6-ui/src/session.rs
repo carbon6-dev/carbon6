@@ -8479,6 +8479,7 @@ fn Composer(
                     <div class="relative">
                     <textarea
                         node_ref=area
+                        data-reply-box=""
                         class=move || format!("block w-full bg-transparent px-3 pb-1.5 pt-2 text-sm outline-none {} {}", crate::util::GROWS, match (shown_next().is_some(), touch) { (true, true) => "pr-11 placeholder:italic", (true, false) => "placeholder:italic", _ => "" })
                         rows="1"
                         enterkeyhint=if touch { "enter" } else { "send" }

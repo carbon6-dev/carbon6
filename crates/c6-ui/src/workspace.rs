@@ -2979,6 +2979,48 @@ pub(crate) fn ComposerPopover(
     }
 }
 
+/// After a mouse click in a tile, type into its reply box: you clicked
+/// this session, so the box of another one you typed in before is not
+/// where your next keys belong. Not while selecting text, not from a
+/// field or editable text, and not when the click gave focus to
+/// something else (a menu's search, a dialog).
+fn reply_box_after_click(ev: &web_sys::MouseEvent) {
+    // Leptos delegates clicks: the tile is the target's, not the listener's.
+    let Some(target) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+    let Some(tile) = target.closest("[data-tile-surface]").ok().flatten() else { return };
+    let editing = "textarea, input, select, [contenteditable]:not([contenteditable=false]), a[href]";
+    // Controls open menus and popups that keep their own focus; only
+    // those marked (Focus) hand typing back to the reply box.
+    let control = "button, summary, label, [role=button], [role=menuitem], [role=tab], [role=option]";
+    let closest = |selector| target.closest(selector).ok().flatten();
+    if closest(editing).is_some()
+        || (closest(control).is_some() && closest("[data-returns-typing]").is_none())
+        || window().get_selection().ok().flatten().is_some_and(|s| !s.is_collapsed())
+    {
+        return;
+    }
+    request_animation_frame(move || {
+        // The click may have focused the transcript's scroller or a bar
+        // button: those are not for typing. A field it opened, or a menu
+        // portalled outside the tile, keeps its focus.
+        if let Some(active) = document().active_element()
+            && document().body().is_none_or(|body| *body != active)
+            && (!tile.contains(Some(&active)) || active.matches(editing).unwrap_or(true))
+        {
+            return;
+        }
+        let Ok(boxes) = tile.query_selector_all("textarea[data-reply-box]") else { return };
+        let reply = (0..boxes.length())
+            .filter_map(|i| boxes.item(i)?.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+            .find(|area| !area.disabled() && area.offset_width() > 0);
+        if let Some(area) = reply {
+            let options = web_sys::FocusOptions::new();
+            options.set_prevent_scroll(true);
+            let _ = area.focus_with_options(&options);
+        }
+    });
+}
+
 #[component]
 fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
     let ws = use_workspace();
@@ -3151,6 +3193,13 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                 if focused.get() && many.get() { "md:border-blue-400 md:ring-1 md:ring-blue-400/40 dark:md:border-blue-500" } else { "md:border-zinc-200 dark:md:border-zinc-800" },
             )
             on:pointerdown=move |_| ws.focus_tile_key(key)
+            // Pointer up, not click: its bar's buttons stop their clicks.
+            // A mouse only: a touch would open a phone's keyboard.
+            on:pointerup=move |ev: web_sys::PointerEvent| {
+                if ev.pointer_type() == "mouse" && ev.button() == 0 {
+                    reply_box_after_click(&ev);
+                }
+            }
             on:click=move |_| ws.grow(key)
         >
             {move || hint().map(|at| view! {
@@ -3226,6 +3275,7 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                     on:click=move |ev| menu_at.set(if menu_at.get_untracked().is_some() { None } else { Some(below(&ev, 240.0)) })>{crate::icons::ellipsis()}</button>
                 <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title=move || if full.get() { "Defocus: back to the tiles" } else { "Focus: this tile fills the screen" }
                     aria-label=move || if full.get() { "Defocus" } else { "Focus" }
+                    data-returns-typing=""
                     on:click=move |ev| { ev.stop_propagation(); ws.set_full(if full.get_untracked() { None } else { Some(key) }) }>
                     {move || if full.get() { crate::icons::minimize() } else { crate::icons::maximize() }}
                 </button>
