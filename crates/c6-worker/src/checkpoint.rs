@@ -20,6 +20,14 @@ const EXCLUDES: &str =
     "node_modules/\ntarget/\n.venv/\nvenv/\n__pycache__/\n.mypy_cache/\n.pytest_cache/\ndist/\nbuild/\n.next/\n.DS_Store\n";
 const TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Waits a moment for other processes (another instance's lock, a Git
+/// child, an exec in progress) on the blocking pool. Their progress is
+/// real time, not a session timer, so a paused runtime clock must not
+/// stop the next look.
+async fn other_processes() {
+    let _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(25))).await;
+}
+
 pub struct Checkpoints {
     git_dir: PathBuf,
     work_tree: PathBuf,
@@ -59,10 +67,10 @@ impl Checkpoints {
                                     }
                                 }
                             }
-                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            other_processes().await;
                         }
                     }
-                    Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    Err(TryLockError::WouldBlock) => other_processes().await,
                     Err(TryLockError::Error(e)) => return Err(e.into()),
                 }
             }
