@@ -26,7 +26,8 @@ const layout = { tiles: [...sessions.map((s, i) => ({ key: i * 2 + 2,
   columns: [{ key: i * 2 + 3, view: { view: 'session', id: s.id } }], cursor: 0, active: i * 2 + 3,
   used: i * 2 + 3, back: [], forward: [], stack: 0, minimized: false })),
 { key: 8, columns: [{ key: 9, view: { view: 'settings', section: 'appearance' } }], cursor: 0,
-  active: 9, used: 9, back: [], forward: [], stack: 0, minimized: false }], focus: 0, next: 10, full: false };
+  // Its own column: three tiles fit one before extra ones become tabs.
+  active: 9, used: 9, back: [], forward: [], stack: 1, minimized: false }], focus: 0, next: 10, full: false };
 
 async function serve() {
   assert(fs.existsSync(path.join(ROOT, 'index.html')), 'Build the UI before running this check');
@@ -252,8 +253,9 @@ async function check(browser, origin, label) {
       const core = geometry.controls.filter(c => /Open session sheet/.test(c.label) || ['Actions', 'Focus', 'Close this tile'].includes(c.label));
       assert.deepEqual(core.map(c => /Open session sheet/.test(c.label) ? 'Session sheet' : c.label),
         ['Session sheet', 'Actions', 'Focus', 'Close this tile'], `core order at ${width}`);
-      assert.deepEqual(geometry.controls.slice(-3).map(c => c.label), ['Actions', 'Focus', 'Close this tile'],
-        `Maximize immediately precedes Close at ${width}`);
+      // Window-control order: park (minimize), focus (maximize), close.
+      assert.deepEqual(geometry.controls.slice(-4).map(c => c.label), ['Actions', 'Park', 'Focus', 'Close this tile'],
+        `Park, then Maximize immediately before Close at ${width}`);
       for (const c of core) {
         assert.equal(c.box.width, expectedSlot(width)); assert.equal(c.box.height, expectedSlot(width));
         assert(c.icon, `${c.label} keeps its icon at ${width}`);

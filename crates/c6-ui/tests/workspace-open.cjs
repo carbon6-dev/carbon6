@@ -267,19 +267,31 @@ async function check(browser, origin, viewport, label, platform) {
       await parent().locator('[id="parent-e20"]').waitFor({ state: 'attached' });
       await within('live socket ready', () => lives.size ? Promise.resolve() : new Promise(resolve => liveWaiters.add(resolve)));
       let rev = 1;
+      const send = (by, what) => {
+        for (const socket of lives) socket.send(JSON.stringify({ type: 'doc', change: {
+          id: DOC, realm: 'home', rev: ++rev, by: `session:${by}`, what } }));
+      };
       const write = async (by, what) => {
         // Wait for the actual document refresh, not a timer that could let
         // an unhandled/late changed event falsely pass the focus assertion.
         const refreshed = page.waitForResponse(response =>
           new URL(response.url()).pathname.endsWith(`/docs/${DOC}`) && response.request().method() === 'GET');
-        for (const socket of lives) socket.send(JSON.stringify({ type: 'doc', change: {
-          id: DOC, realm: 'home', rev: ++rev, by: `session:${by}`, what } }));
+        send(by, what);
         await refreshed;
         await settle(page);
       };
-      await write('parent', 'created');
+      // A document a session creates stays where it is: no tile of its
+      // own, no refocus, no history. Its link in the transcript opens it.
+      const writersOnly = await snapshot(page);
+      for (const by of ['parent', 'secondary']) {
+        send(by, 'created');
+        await settle(page);
+        assert.deepEqual(await snapshot(page), writersOnly, `${by}'s new document must not open a tile`);
+      }
+      // Opened by hand beside them, it refreshes as both sessions edit it.
+      await seed({ ...writers, tiles: [...writers.tiles, tile(10, [{ key: 11, view: { view: 'docs', id: DOC } }])], focus: 2, next: 12 }, `/docs/${DOC}`);
       await waitView(page, 'docs', undefined, 3);
-      const opened = await snapshot(page), docTile = opened.tiles[opened.focus], docKey = docTile.columns[0].key;
+      const opened = await snapshot(page), docKey = 11;
       const autoDoc = page.locator(`#col-${docKey}`);
       await autoDoc.locator('[data-block="block.1"] p').first().dblclick({ position: { x: 4, y: 4 } });
       const draft = autoDoc.locator('[data-block="block.1"] textarea');
@@ -297,17 +309,14 @@ async function check(browser, origin, viewport, label, platform) {
         assert.deepEqual(await snapshot(page), before, `${by}'s streaming edit must refresh, not open/refocus or rewrite history`);
         assert(await autoDoc.locator('[data-block="block.1"]').evaluate(el => el === window.__autoDocNode));
       }
-      // Repeated creation notifications use OwnTile and find the existing
-      // pane, even when the notification comes from the other session.
-      for (const by of ['parent', 'secondary', 'parent']) {
+      // A creation notice for an open document changes nothing either.
+      for (const by of ['parent', 'secondary']) {
         await press('1');
+        const before = await snapshot(page);
         await write(by, 'created');
-        await waitView(page, 'docs', undefined, 3);
-        const after = await snapshot(page);
-        assert.equal(after.tiles[after.focus].key, docTile.key);
-        assert.deepEqual(after.tiles.map(t => t.columns.map(c => c.key)), opened.tiles.map(t => t.columns.map(c => c.key)));
-        assert.deepEqual(after.tiles.map(t => [t.back, t.forward]), opened.tiles.map(t => [t.back, t.forward]));
+        assert.deepEqual(await snapshot(page), before);
       }
+      assert.deepEqual(opened.tiles.length, 3);
       assert.deepEqual(f.errors, [], 'two-session document creation/edit refresh must be panic-free');
       if (process.env.ONLY === 'autoDocs') { console.log(`PASS workspace-open ${label} autoDocs`); return; }
       await seed({ tiles: [tile(2, [{ key: 3, view: { view: 'session', id: 'parent' } }])], focus: 0, next: 4, full: false }, '/sessions/parent');
@@ -445,9 +454,12 @@ async function check(browser, origin, viewport, label, platform) {
     phase('incoming session-created document');
     await links();
     await within('live socket ready', () => lives.size ? Promise.resolve() : new Promise(resolve => liveWaiters.add(resolve)));
+    // A session's new document no longer opens or refocuses anything.
+    const beforeCreated = await snapshot(page);
     for (const socket of lives) socket.send(JSON.stringify({ type: 'doc', change: {
       id: DOC, realm: 'home', rev: 2, by: 'session:parent', what: 'created' } }));
-    await waitView(page, 'docs', 'block.3', 2);
+    await settle(page);
+    assert.deepEqual(await snapshot(page), beforeCreated, 'a created document leaves the workspace as it was');
 
     // An ordinary session-turn link navigates its already-open transcript.
     phase('session turn target remount');

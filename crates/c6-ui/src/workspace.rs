@@ -3462,16 +3462,16 @@ fn TileView(key: u64, position: Signal<Option<(Rect, bool)>>) -> AnyView {
                 </Show>
                 <button class=btn title="Actions: session actions, history and tile controls" aria-label="Actions"
                     on:click=move |ev| menu_at.set(if menu_at.get_untracked().is_some() { None } else { Some(below(&ev, 240.0)) })>{crate::icons::ellipsis()}</button>
+                <Show when=move || many.get()>
+                    <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title="Park: bring this tile back with one click from Parked" aria-label="Park"
+                        on:click=move |ev| { ev.stop_propagation(); ws.minimize(key); }>{crate::icons::minus()}</button>
+                </Show>
                 <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title=move || if full.get() { "Defocus: back to the tiles" } else { "Focus: this tile fills the screen" }
                     aria-label=move || if full.get() { "Defocus" } else { "Focus" }
                     data-returns-typing=""
                     on:click=move |ev| { ev.stop_propagation(); ws.set_full(if full.get_untracked() { None } else { Some(key) }) }>
                     {move || if full.get() { crate::icons::minimize() } else { crate::icons::maximize() }}
                 </button>
-                <Show when=move || many.get()>
-                    <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title="Park: bring this tile back with one click from Parked" aria-label="Park"
-                        on:click=move |ev| { ev.stop_propagation(); ws.minimize(key); }>{crate::icons::minus()}</button>
-                </Show>
                 <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title=close_label aria-label=close_label on:click=move |_| ws.close_tile(key)>{crate::icons::x()}</button>
                 <crate::activity::SessionsPicker />
             </div>
