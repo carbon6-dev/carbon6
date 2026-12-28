@@ -574,17 +574,37 @@ pub struct Tile {
 }
 
 /// How far back a tile remembers.
-const HISTORY: usize = 30;
+const HISTORY: usize = 20;
+const FOCUS_TRAIL: usize = 30;
 
 impl Tile {
-    /// Shows `columns` instead, remembering what it showed.
-    fn go(&mut self, columns: Vec<Column>) {
-        let before = std::mem::replace(&mut self.columns, columns);
-        self.back.push(before);
+    fn same_views(a: &[Column], b: &[Column]) -> bool {
+        a.iter().map(|c| &c.view).eq(b.iter().map(|c| &c.view))
+    }
+
+    fn remember(&mut self, before: Vec<Column>) {
+        self.back.retain(|cs| !Self::same_views(cs, &before) && !Self::same_views(cs, &self.columns));
+        if !Self::same_views(&before, &self.columns) {
+            self.back.push(before);
+        }
         if self.back.len() > HISTORY {
             self.back.remove(0);
         }
-        self.forward.clear();
+    }
+
+    fn prune_history(&mut self) {
+        for snapshot in std::mem::take(&mut self.back) {
+            self.remember(snapshot);
+        }
+    }
+
+    /// Shows `columns` instead, remembering what it showed.
+    fn go(&mut self, columns: Vec<Column>) {
+        let before = std::mem::replace(&mut self.columns, columns);
+        if !Self::same_views(&before, &self.columns) {
+            self.remember(before);
+            self.forward.clear();
+        }
         self.settle();
     }
 
@@ -916,6 +936,9 @@ impl Layout {
                 }
             }
         }
+        for tile in &mut self.tiles {
+            tile.prune_history();
+        }
         self.tiles.retain(|t| !t.columns.is_empty() || !t.back.is_empty() || !t.forward.is_empty());
         self.focus = self.tiles.iter().position(|t| t.key == focused).unwrap_or(0);
         self.place();
@@ -1070,7 +1093,7 @@ impl Layout {
             }
         } else if let Some(next) = t.forward.pop() {
             let now = std::mem::replace(&mut t.columns, next);
-            t.back.push(now);
+            t.remember(now);
             t.settle();
         }
         // Old snapshots can themselves contain two copies in one tile.
@@ -1647,7 +1670,7 @@ impl Workspace {
                 ws.trail.update_value(|t| {
                     t.retain(|k| *k != before);
                     t.push(before);
-                    if t.len() > HISTORY {
+                    if t.len() > FOCUS_TRAIL {
                         t.remove(0);
                     }
                 });
@@ -4093,6 +4116,41 @@ mod tests {
                 assert!(l.valid());
             }
         }
+    }
+
+    #[test]
+    fn restored_history_keeps_the_latest_keys_and_skips_the_current_views() {
+        let mut l = Layout::new(View::Inbox);
+        let snapshot = |key, view| vec![Column { key, view }];
+        l.tiles[0].back =
+            vec![snapshot(10, View::Workers), snapshot(11, View::Sessions), snapshot(12, View::Workers), snapshot(13, View::Inbox)];
+        l.restore_single_copies();
+        assert_eq!(l.tiles[0].back, vec![snapshot(11, View::Sessions), snapshot(12, View::Workers)]);
+    }
+
+    #[test]
+    fn tile_history_keeps_the_last_twenty_visits() {
+        let mut l = Layout::new(View::Inbox);
+        for i in 1..=25 {
+            let key = l.key();
+            l.tiles[0].go(vec![Column { key, view: View::session(i.to_string()) }]);
+        }
+        assert_eq!(l.tiles[0].back.len(), 20);
+        assert_eq!(l.tiles[0].back[0][0].view, View::session("5"));
+    }
+
+    #[test]
+    fn back_and_forward_visit_distinct_views_despite_new_keys() {
+        let mut l = Layout::new(View::Inbox);
+        for view in [View::Workers, View::Inbox, View::Inbox] {
+            let key = l.key();
+            l.tiles[0].go(vec![Column { key, view }]);
+        }
+        l.step(-1);
+        assert_eq!(l.focused_view(), Some(&View::Workers));
+        assert!(l.tiles[0].back.is_empty());
+        l.step(1);
+        assert_eq!(l.focused_view(), Some(&View::Inbox));
     }
 
     #[test]
