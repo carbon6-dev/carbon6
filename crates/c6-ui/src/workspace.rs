@@ -3279,6 +3279,10 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                     on:click=move |ev| { ev.stop_propagation(); ws.set_full(if full.get_untracked() { None } else { Some(key) }) }>
                     {move || if full.get() { crate::icons::minimize() } else { crate::icons::maximize() }}
                 </button>
+                <Show when=move || many.get()>
+                    <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title="Park: bring this tile back with one click from Parked" aria-label="Park"
+                        on:click=move |ev| { ev.stop_propagation(); ws.minimize(key); }>{crate::icons::minus()}</button>
+                </Show>
                 <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title=close_label aria-label=close_label on:click=move |_| ws.close_tile(key)>{crate::icons::x()}</button>
                 <crate::activity::SessionsPicker />
             </div>
@@ -3328,7 +3332,7 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                         <button class=crate::session::MENU_ITEM on:click=move |_| { ws.detach(key); menu_at.set(None); }>{crate::icons::square_arrow_out()}"Into its own tile"</button>
                     </Show>
                     <Show when=move || many.get()>
-                        <button class=crate::session::MENU_ITEM on:click=move |_| { ws.minimize(key); menu_at.set(None); }>{crate::icons::minus()}"Minimize"</button>
+                        <button class=crate::session::MENU_ITEM title="Bring this tile back with one click from Parked" on:click=move |_| { ws.minimize(key); menu_at.set(None); }>{crate::icons::minus()}"Park"</button>
                     </Show>
                     <Show when=move || colour.get().is_some() && !incognito()>
                         <button class=crate::session::MENU_ITEM on:click=move |ev| { palette_at.set(Some(below(&ev, 380.0))); menu_at.set(None); }>{crate::icons::circle()}"Session mark"</button>
