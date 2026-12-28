@@ -193,6 +193,7 @@ pub fn SettingsPage(note: Option<String>, section: String) -> impl IntoView {
                     "appearance" => view! {
                         <AppearanceSetting />
                         <SessionBarSetting />
+                        <ParkingSetting />
                         <TranscriptSetting />
                         <crate::aspects::FacetsSetting />
                     }.into_any(),
@@ -606,6 +607,27 @@ fn SessionBarSetting() -> impl IntoView {
                 hint="On: a coloured stripe along the bar. Off: Dot only, with a neutral bar." />
             <p class="text-xs text-muted">"Aspect marks keep their colours. Existing hover behaviour and click actions stay the same. Kept in carbon6 across realms and devices."</p>
             {move || display.error.get().map(|e| view! { <ErrorBox message=e /> })}
+        </section>
+    }
+}
+
+#[component]
+fn ParkingSetting() -> impl IntoView {
+    let ws = crate::workspace::use_workspace();
+    view! {
+        <section class="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+            <h2 class="font-medium">"Park idle tiles"</h2>
+            <label class="flex items-center gap-2 text-sm">"Days since you last looked"
+                <input class=format!("{INPUT} w-24") type="number" min="0" step="1" prop:value=move || ws.auto_park_days.get().to_string()
+                    on:change=move |ev| {
+                        if let Ok(days) = event_target_value(&ev).parse() {
+                            ws.set_auto_park_days(days);
+                        } else {
+                            ws.auto_park_days.set(ws.auto_park_days.get_untracked());
+                        }
+                    } />
+            </label>
+            <p class="text-xs text-muted">"Set to 0 to turn off automatic parking in this browser. Automatically parked tiles come back when a session needs you. Tiles you park yourself stay parked."</p>
         </section>
     }
 }
