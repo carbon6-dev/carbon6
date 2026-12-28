@@ -160,7 +160,7 @@ fn DockActivity(open: RwSignal<bool>, fold: &'static str, kept: RwSignal<bool>, 
     let filter = crate::labels::use_filter().0;
     let all = Memo::new(move |_| ws.tracked(&live));
     let hidden = Memo::new(move |_| ws.minimized());
-    // A minimized session shows in Minimized, not again below.
+    // A parked session shows in Parked, not again below.
     let minimized_sessions = Memo::new(move |_| {
         hidden.with(|h| {
             h.iter()
@@ -214,7 +214,7 @@ fn DockActivity(open: RwSignal<bool>, fold: &'static str, kept: RwSignal<bool>, 
             })}
             <div class="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3">
                 {move || hidden.with(|h| (!h.is_empty()).then(|| view! {
-                    <div class="px-2 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wide text-muted">"Minimized"</div>
+                    <div class="px-2 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wide text-muted" title="Bring a parked tile back with one click">"Parked"</div>
                     {h.iter().map(|(key, n, views)| view! { <MinimizedItem key=*key n=*n views=views.clone() /> }).collect_view()}
                 }))}
                 {move || {
@@ -292,9 +292,9 @@ fn MinimizedItem(key: u64, n: usize, views: Vec<View>) -> impl IntoView {
                 {move || session.get().and_then(|s| crate::marks::card_dot(ws,&s.id))}
             </span>
             <span class=move || state().map_or("h-2 w-2 shrink-0", |(_, d, _)| d)></span>
-            <button class="min-w-0 flex-1 text-left" title=tile_title(n, "Bring it back") on:click=move |_| ws.show_tile(key)>
+            <button class="min-w-0 flex-1 text-left" title=tile_title(n, "Bring it back with one click") on:click=move |_| ws.show_tile(key)>
                 <div class="truncate text-sm">{label}</div>
-                <div class="truncate text-[11px] text-muted">{move || state().map_or("minimized", |(_, _, w)| w)}</div>
+                <div class="truncate text-[11px] text-muted">{move || state().map_or("parked", |(_, _, w)| w)}</div>
             </button>
             {tile_badge(n)}
             <button class="row-action flex h-8 w-6 shrink-0 items-center justify-center text-xs text-muted hover:text-zinc-900 dark:hover:text-zinc-100"

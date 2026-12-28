@@ -571,6 +571,9 @@ pub struct Tile {
     /// and its place in it for when it comes back.
     #[serde(default)]
     pub minimized: bool,
+    /// Only tiles parked for inactivity come back when they need you.
+    #[serde(default)]
+    pub auto_parked: bool,
 }
 
 /// How far back a tile remembers.
@@ -652,6 +655,7 @@ impl Layout {
             forward: Vec::new(),
             stack: None,
             minimized: false,
+            auto_parked: false,
         }
     }
 
@@ -826,6 +830,7 @@ impl Layout {
             return;
         }
         self.tiles[ti].minimized = true;
+        self.tiles[ti].auto_parked = false;
         if self.focus == ti {
             self.full = false;
         }
@@ -836,6 +841,7 @@ impl Layout {
     fn show(&mut self, ti: usize) {
         if let Some(t) = self.tiles.get_mut(ti) {
             t.minimized = false;
+            t.auto_parked = false;
             self.focus = ti;
             self.touch(ti);
         }
@@ -852,6 +858,7 @@ impl Layout {
         match last(false).or_else(|| last(true)) {
             Some(i) => {
                 self.tiles[i].minimized = false;
+                self.tiles[i].auto_parked = false;
                 self.focus = i;
             }
             None => self.focus = 0,
@@ -1165,6 +1172,42 @@ impl Layout {
         out
     }
 
+    /// Changes to (tile index, parked), without moving focus. In focus mode
+    /// the tile filling the screen is also `self.focus`.
+    fn parking_changes(&self, sessions: &[Session], looked: &crate::catchup::Looked, days: u32, now: i64) -> Vec<(usize, bool)> {
+        let cutoff = now.saturating_sub(i64::from(days) * 86_400_000);
+        let rows: HashMap<_, _> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+        let session = |c: &Column| match &c.view {
+            View::Session { id, .. } => rows.get(id.as_str()).copied(),
+            _ => None,
+        };
+        let mut changes = Vec::new();
+        for (i, t) in self.tiles.iter().enumerate() {
+            if t.minimized {
+                if t.auto_parked && t.columns.iter().filter_map(session).any(Session::needs_you) {
+                    changes.push((i, false));
+                }
+            } else if days != 0
+                && i != self.focus
+                && !t.columns.is_empty()
+                && t.columns.iter().all(|c| {
+                    session(c).is_some_and(|s| {
+                        s.display_status() != SessionStatus::Running
+                            && !s.needs_you()
+                            && s.subagents_running == 0
+                            && s.side_chats_running == 0
+                            && s.tasks_running == 0
+                            && s.servers_running == 0
+                            && looked.get(&s.id).is_some_and(|at| at <= cutoff)
+                    })
+                })
+            {
+                changes.push((i, true));
+            }
+        }
+        changes
+    }
+
     pub fn focused_view(&self) -> Option<&View> {
         let t = self.tiles.get(self.focus)?;
         t.columns.iter().find(|c| c.key == t.active).or_else(|| t.columns.get(t.cursor)).map(|c| &c.view)
@@ -1343,6 +1386,7 @@ pub struct Workspace {
     pub catchups: RwSignal<HashMap<String, crate::catchup::Card>>,
     /// When this page last had each session on screen.
     pub looked: StoredValue<crate::catchup::Looked>,
+    pub auto_park_days: RwSignal<u32>,
     /// Counts the views the head has taken (recently viewed loads again).
     pub viewed: RwSignal<u32>,
     /// The tiles focused before this one, the latest last (for the
@@ -1623,6 +1667,7 @@ impl Workspace {
             viewed: RwSignal::new(0),
             catchups: RwSignal::new(HashMap::new()),
             looked: StoredValue::new(crate::catchup::Looked::restore()),
+            auto_park_days: RwSignal::new(load("c6.auto-park-days").unwrap_or(3)),
             trail: StoredValue::new(Vec::new()),
             returning: StoredValue::new(false),
         };
@@ -2017,6 +2062,11 @@ impl Workspace {
         self.looked.update_value(|l| l.note(ids, now, save));
     }
 
+    pub fn set_auto_park_days(&self, days: u32) {
+        storage_set("c6.auto-park-days", &days.to_string());
+        self.auto_park_days.set(days);
+    }
+
     pub fn dismiss(&self, id: &str) {
         self.attention.update(|a| a.retain(|x| x != id));
     }
@@ -2153,6 +2203,19 @@ impl Workspace {
         let in_view = StoredValue::new(HashSet::<String>::new());
         Effect::new(move || {
             let sessions = live.sessions.get();
+            // Decide before the first snapshot marks restored panes as seen.
+            let days = ws.auto_park_days.get();
+            let changes = ws
+                .layout
+                .with_untracked(|l| ws.looked.with_value(|looked| l.parking_changes(&sessions, looked, days, crate::util::now_ms())));
+            if !changes.is_empty() {
+                ws.update_layout(|l| {
+                    for (i, parked) in changes {
+                        l.tiles[i].minimized = parked;
+                        l.tiles[i].auto_parked = parked;
+                    }
+                });
+            }
             let visible = ws.layout.with(Layout::visible_sessions);
             if !page.get() {
                 // Out of sight: on screen until now.
@@ -3302,6 +3365,10 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                     on:click=move |ev| { ev.stop_propagation(); ws.set_full(if full.get_untracked() { None } else { Some(key) }) }>
                     {move || if full.get() { crate::icons::minimize() } else { crate::icons::maximize() }}
                 </button>
+                <Show when=move || many.get()>
+                    <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title="Park: bring this tile back with one click from Parked" aria-label="Park"
+                        on:click=move |ev| { ev.stop_propagation(); ws.minimize(key); }>{crate::icons::minus()}</button>
+                </Show>
                 <button class=format!("{btn} hidden md:@min-[14rem]/tile:flex") title=close_label aria-label=close_label on:click=move |_| ws.close_tile(key)>{crate::icons::x()}</button>
                 <crate::activity::SessionsPicker />
             </div>
@@ -3351,7 +3418,7 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                         <button class=crate::session::MENU_ITEM on:click=move |_| { ws.detach(key); menu_at.set(None); }>{crate::icons::square_arrow_out()}"Into its own tile"</button>
                     </Show>
                     <Show when=move || many.get()>
-                        <button class=crate::session::MENU_ITEM on:click=move |_| { ws.minimize(key); menu_at.set(None); }>{crate::icons::minus()}"Minimize"</button>
+                        <button class=crate::session::MENU_ITEM title="Bring this tile back with one click from Parked" on:click=move |_| { ws.minimize(key); menu_at.set(None); }>{crate::icons::minus()}"Park"</button>
                     </Show>
                     <Show when=move || colour.get().is_some() && !incognito()>
                         <button class=crate::session::MENU_ITEM on:click=move |ev| { palette_at.set(Some(below(&ev, 380.0))); menu_at.set(None); }>{crate::icons::circle()}"Session mark"</button>
@@ -3502,6 +3569,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn parking_fixture() -> (Layout, Vec<Session>, crate::catchup::Looked) {
+        let mut l = Layout::new(View::Sessions);
+        let mut tile = l.new_tile(View::session("a"));
+        tile.columns.push(Column { key: l.key(), view: View::session("b") });
+        l.tiles.push(tile);
+        let rows: Vec<Session> = ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "worker_id": "00000000-0000-0000-0000-000000000001", "title": id,
+                    "cwd": "", "connection_id": "c", "model": "m", "status": "idle", "archived": false,
+                    "error": null, "created_at": 0, "updated_at": 0, "last_seq": 0
+                }))
+                .unwrap()
+            })
+            .collect();
+        let mut looked = crate::catchup::Looked::default();
+        looked.note(rows.iter().map(|s| &s.id), 10, false);
+        (l, rows, looked)
+    }
+
+    #[test]
+    fn parking_requires_known_old_views_in_every_pane_and_never_takes_focus() {
+        let (mut l, rows, mut looked) = parking_fixture();
+        let now = 3 * 86_400_000 + 10;
+        assert_eq!(l.parking_changes(&rows, &looked, 3, now), [(1, true)]);
+        assert!(l.parking_changes(&rows, &looked, 0, now).is_empty());
+        assert!(l.parking_changes(&rows, &looked, 3, now - 1).is_empty());
+        assert!(l.parking_changes(&rows[..1], &looked, 3, now).is_empty());
+        assert!(l.parking_changes(&rows, &Default::default(), 3, now).is_empty());
+        l.focus = 1;
+        for full in [true, false] {
+            l.full = full;
+            assert!(l.parking_changes(&rows, &looked, 3, now).is_empty());
+        }
+        l.focus = 0;
+        l.tiles[1].columns[1].view = View::Sessions;
+        assert!(l.parking_changes(&rows, &looked, 3, now).is_empty());
+        l.tiles[1].columns[1].view = View::session("b");
+        looked.note([&rows[1].id], 11, false);
+        assert!(l.parking_changes(&rows, &looked, 3, now).is_empty());
+    }
+
+    #[test]
+    fn parking_waits_for_all_work_and_only_auto_parked_tiles_return() {
+        let (mut l, mut rows, looked) = parking_fixture();
+        let now = 4 * 86_400_000;
+        let busy: [fn(&mut Session); 6] = [
+            |s| s.status = SessionStatus::Running,
+            |s| s.notices_proceeding = true,
+            |s| s.subagents_running = 1,
+            |s| s.side_chats_running = 1,
+            |s| s.tasks_running = 1,
+            |s| s.servers_running = 1,
+        ];
+        for start in busy {
+            let mut working = rows.clone();
+            start(&mut working[1]);
+            assert!(l.parking_changes(&working, &looked, 3, now).is_empty());
+        }
+        rows[1].awaiting_approval = true;
+        assert!(l.parking_changes(&rows, &looked, 3, now).is_empty());
+        l.minimize(1);
+        assert!(l.parking_changes(&rows, &looked, 3, now).is_empty());
+        l.tiles[1].auto_parked = true;
+        assert_eq!(l.parking_changes(&rows, &looked, 3, now), [(1, false)]);
+        rows[1].awaiting_approval = false;
+        assert!(l.parking_changes(&rows, &looked, 3, now).is_empty());
+        l.show(1);
+        assert!(!l.tiles[1].auto_parked);
+        l.minimize(1);
+        rows[0].awaiting_approval = true;
+        assert!(l.parking_changes(&rows, &looked, 3, now).is_empty());
     }
 
     #[test]

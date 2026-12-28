@@ -381,7 +381,7 @@ async function genericTileActions(f, prefix) {
     return l.tiles.length === 2 && l.tiles.every(t => t.columns.length === 1);
   });
   await openActions(page);
-  await action(page, 'Minimize').click();
+  await action(page, 'Park').click();
   await page.waitForFunction(() => JSON.parse(localStorage.getItem('c6.home.workspace.v2')).tiles.some(t => t.minimized));
   await capture(f, prefix, 'detached-minimized');
   await bar(page).getByRole('button', { name: 'Actions', exact: true }).waitFor();

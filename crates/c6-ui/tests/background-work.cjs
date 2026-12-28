@@ -250,7 +250,7 @@ async function main() {
       // experiment failed its screen and is not in the retained implementation.
       const work = page.locator('[data-tile-motion="4"]');
       await work.getByRole('button', { name: 'Actions', exact: true }).click();
-      await page.getByRole('button', { name: 'Minimize', exact: true }).click();
+      await page.locator('button').filter({ hasText: /^Park$/ }).click();
       await page.waitForFunction(() => JSON.parse(localStorage.getItem('c6.home.workspace.v2')).tiles.find(t => t.key === 4).minimized);
       await settle(page);
       assert.equal(await polls(), visiblePolls - 1, 'minimizing Work pauses its owned fallback interval');
