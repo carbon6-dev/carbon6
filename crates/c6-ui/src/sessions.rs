@@ -271,7 +271,7 @@ pub fn SessionsPage() -> impl IntoView {
                     let wanted = choices.labels.get();
                     let realm = api::realm().get();
                     let viewed: Vec<(String, i64)> = recent.with(|r| r.iter().map(|(s, at)| (s.id.clone(), *at)).collect());
-                    let sessions: Vec<Session> = live
+                    let mut sessions: Vec<Session> = live
                         .sessions
                         .get()
                         .into_iter()
@@ -290,8 +290,10 @@ pub fn SessionsPage() -> impl IntoView {
                         let msg = if wanted.is_empty() && q.is_empty() && show.is_empty() { "No sessions yet." } else { "No sessions match." };
                         view! { <p class="px-4 py-8 text-center text-sm text-muted">{msg}</p> }.into_any()
                     } else {
+                        let toggle = choices.grouping.filter_agents(&mut sessions);
                         let sessions = sorted(sessions, choices.sort.get(), &viewed);
-                        grouped(sessions, &choices.grouping.levels.get(), String::new(), folded, &|s| view! { <SessionRow s now hover /> }.into_any(), false, like_this)
+                        let rows = grouped(sessions, &choices.grouping.levels.get(), String::new(), folded, &|s| view! { <SessionRow s now hover /> }.into_any(), false, like_this);
+                        (rows, toggle).into_any()
                     }
                 }}
             </div>
@@ -580,9 +582,12 @@ pub(crate) fn recent_state(s: &Session) -> (&'static str, &'static str) {
 #[derive(Clone, Copy)]
 pub struct Grouping {
     levels: RwSignal<Vec<String>>,
+    show_agents: RwSignal<bool>,
 }
 
 impl Grouping {
+    const AGENTS: &str = "c6.sessions.show_agents";
+
     /// Loads it from the head (once, for the page: see [`use_grouping`]).
     pub fn load() -> Self {
         let levels = RwSignal::new(Vec::new());
@@ -593,7 +598,36 @@ impl Grouping {
                 levels.set(g.levels);
             }
         });
-        Grouping { levels }
+        Grouping { levels, show_agents: RwSignal::new(storage_get(Self::AGENTS).as_deref() == Some("1")) }
+    }
+
+    /// Count only rows the toggle controls, after search and label filtering.
+    fn filter_agents(self, sessions: &mut Vec<Session>) -> impl IntoView + use<> {
+        let show = self.show_agents.get();
+        let mut count = 0;
+        use_workspace().tile_numbers().with(|numbers| {
+            sessions.retain(|s| {
+                if s.labels.iter().chain(&s.auto_labels).any(|l| l.starts_with("started-by:"))
+                    && !s.needs_you()
+                    && !numbers.contains_key(&s.id)
+                {
+                    count += 1;
+                    return show;
+                }
+                true
+            });
+        });
+        (count > 0).then(|| {
+            view! {
+                <button class="block px-2 py-1 text-xs text-muted hover:underline" aria-expanded=show.to_string()
+                    on:click=move |_| {
+                        storage_set(Self::AGENTS, if show { "0" } else { "1" });
+                        self.show_agents.set(!show);
+                    }>
+                    {if show { "Hide " } else { "" }}{count}" started by agents"
+                </button>
+            }
+        })
     }
 
     fn save(&self, levels: Vec<String>) -> impl std::future::Future<Output = Result<(), String>> + use<> {
@@ -970,7 +1004,7 @@ fn SessionRow(s: Session, now: RwSignal<i64>, hover: Hover) -> impl IntoView {
     }
 }
 
-/// The rail's sessions: every session (in this realm, with the label
+/// The rail's sessions: visible sessions (in this realm, with the label
 /// filter's labels), grouped as the sessions list is, one narrow row each.
 /// Hovering a row pops out its details, with its colour and "New like
 /// this"; clicking reveals it, or opens it (⌘/Ctrl-click: a new tile if unopened).
@@ -1026,11 +1060,12 @@ pub fn SessionsRail(open: RwSignal<bool>) -> impl IntoView {
         </div>
         <div class="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3" on:scroll=move |_| hover.hide_now()>
             {move || {
-                let list = sessions.get();
+                let mut list = sessions.get();
                 crate::aspects::track_drawn();
                 if list.is_empty() {
                     return view! { <p class="px-2 py-2 text-xs text-muted">"No sessions match."</p> }.into_any();
                 }
+                let toggle = grouping.filter_agents(&mut list);
                 // Rows are rebuilt with the list: each takes its tile number
                 // as it is now, rather than every row subscribing.
                 let numbers = use_workspace().tile_numbers().get();
@@ -1038,7 +1073,8 @@ pub fn SessionsRail(open: RwSignal<bool>) -> impl IntoView {
                     let number = numbers.get(&s.id).copied();
                     view! { <RailRow s hover number /> }.into_any()
                 };
-                grouped(list, &grouping.levels.get(), String::new(), folded, &row, true, like_this)
+                let rows = grouped(list, &grouping.levels.get(), String::new(), folded, &row, true, like_this);
+                (rows, toggle).into_any()
             }}
         </div>
         </Show>
