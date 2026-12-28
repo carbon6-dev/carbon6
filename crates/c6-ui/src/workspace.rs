@@ -837,6 +837,7 @@ impl Layout {
 
     /// Where each tile shown goes. Columns only minimized tiles hold take
     /// no room; in focus mode the focused tile takes all of it.
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub fn rects(&self) -> HashMap<u64, Rect> {
         self.placement().0
     }
@@ -1239,6 +1240,9 @@ impl Layout {
                             && s.side_chats_running == 0
                             && s.tasks_running == 0
                             && s.servers_running == 0
+                            // Quiet as well as unvisited: nothing it did
+                            // (a turn, a notice, a report) since the cutoff.
+                            && s.updated_at <= cutoff
                             && looked.get(&s.id).is_some_and(|at| at <= cutoff)
                     })
                 })
@@ -3730,6 +3734,13 @@ mod tests {
             start(&mut working[1]);
             assert!(l.parking_changes(&working, &looked, 3, now).is_empty());
         }
+        // Running or recently active, however long since it was viewed.
+        let mut unviewed = rows.clone();
+        unviewed[1].status = SessionStatus::Running;
+        assert!(l.parking_changes(&unviewed, &looked, 3, now).is_empty());
+        unviewed[1].status = rows[1].status;
+        unviewed[1].updated_at = now - 86_400_000;
+        assert!(l.parking_changes(&unviewed, &looked, 3, now).is_empty());
         rows[1].awaiting_approval = true;
         assert!(l.parking_changes(&rows, &looked, 3, now).is_empty());
         l.minimize(1);
@@ -4961,9 +4972,9 @@ mod tests {
         assert_eq!(rects[&keys[1]].top, 0.0);
         assert_eq!(rects[&keys[3]].top, 0.25);
         assert_eq!(rects[&keys[4]].top, 0.75);
-        for i in 0..keys.len() {
+        for (i, key) in keys.iter().enumerate() {
             l.focus = i;
-            assert!(l.rects().contains_key(&keys[i]), "focus wins even before touch");
+            assert!(l.rects().contains_key(key), "focus wins even before touch");
         }
         l.show(2);
         assert_eq!(l.placement().1, [vec![keys[0], keys[4], keys[5]]]);
