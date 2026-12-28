@@ -577,6 +577,14 @@ pub struct Tile {
 const HISTORY: usize = 30;
 
 impl Tile {
+    fn desktop_title(&self, live: &LiveFeed) -> String {
+        if self.columns.is_empty() {
+            "History".into()
+        } else {
+            self.columns.iter().map(|c| c.view.label(live)).collect::<Vec<_>>().join("  ›  ")
+        }
+    }
+
     /// Shows `columns` instead, remembering what it showed.
     fn go(&mut self, columns: Vec<Column>) {
         let before = std::mem::replace(&mut self.columns, columns);
@@ -606,6 +614,8 @@ pub struct Layout {
     #[serde(default)]
     pub full: bool,
 }
+
+const SHOWN_PER_STACK: usize = 3;
 
 impl Layout {
     fn new(view: View) -> Self {
@@ -781,10 +791,37 @@ impl Layout {
         order
     }
 
+    // Rank within a column without changing reading order. Earlier tiles
+    // win ties in layouts saved before we tracked use.
+    fn tabbed(&self, i: usize) -> bool {
+        let t = &self.tiles[i];
+        !self.full
+            && !t.minimized
+            && i != self.focus
+            && self
+                .tiles
+                .iter()
+                .enumerate()
+                .filter(|&(j, other)| {
+                    !other.minimized
+                        && other.stack.unwrap_or(0) == t.stack.unwrap_or(0)
+                        && (j == self.focus || other.used > t.used || (other.used == t.used && j < i))
+                })
+                .nth(SHOWN_PER_STACK - 1)
+                .is_some()
+    }
+
     /// Where each tile shown goes. Columns only minimized tiles hold take
     /// no room; in focus mode the focused tile takes all of it.
     pub fn rects(&self) -> HashMap<u64, Rect> {
-        let shown: Vec<&Tile> = self.tiles.iter().filter(|t| !t.minimized).collect();
+        self.placement().0
+    }
+
+    // One list of overflow keys per occupied column, left to right.
+    fn placement(&self) -> (HashMap<u64, Rect>, Vec<Vec<u64>>) {
+        let (tabs, shown): (Vec<_>, Vec<_>) =
+            self.tiles.iter().enumerate().filter(|(_, t)| !t.minimized).partition(|&(i, _)| self.tabbed(i));
+        let shown: Vec<_> = shown.into_iter().map(|(_, t)| t).collect();
         let mut columns: Vec<usize> = shown.iter().map(|t| t.stack.unwrap_or(0)).collect();
         columns.sort_unstable();
         columns.dedup();
@@ -796,7 +833,11 @@ impl Layout {
         {
             rects.insert(t.key, Rect { left: 0.0, top: 0.0, width: 1.0, height: 1.0 });
         }
-        rects
+        let mut strips = vec![Vec::new(); columns.len()];
+        for (_, t) in tabs {
+            strips[columns.binary_search(&t.stack.unwrap_or(0)).unwrap()].push(t.key);
+        }
+        (rects, strips)
     }
 
     /// Hides tile `ti`, unless it is the last one shown; the focus goes to
@@ -1132,7 +1173,7 @@ impl Layout {
     /// Session ids shown now (in any tile's panes).
     pub fn visible_sessions(&self) -> HashSet<String> {
         let mut out = HashSet::new();
-        for t in self.tiles.iter().filter(|t| !t.minimized) {
+        for (_, t) in self.tiles.iter().enumerate().filter(|(i, t)| !t.minimized && !self.tabbed(*i)) {
             for c in &t.columns {
                 if let View::Session { id, .. } = &c.view {
                     out.insert(id.clone());
@@ -1183,7 +1224,7 @@ impl Layout {
         let Some(ti) = self.tiles.iter().position(|t| t.key == tile) else { return false };
         let t = &self.tiles[ti];
         let Some(ci) = t.columns.iter().position(|c| c.key == col) else { return false };
-        !t.minimized && (!self.full || self.focus == ti) && (!one_pane || t.cursor == ci)
+        !t.minimized && (!self.full || self.focus == ti) && (if one_pane { t.cursor == ci } else { !self.tabbed(ti) })
     }
 
     /// Brings pane `col` of tile `tile` forward: its tile shown and focused,
@@ -1528,7 +1569,7 @@ fn motion_layout(layout: &Layout) -> Vec<MotionTile> {
             MotionTile {
                 key: tile.key,
                 rect: [rect.left, rect.top, rect.width, rect.height],
-                desktop: !tile.minimized && (!layout.full || layout.focus == i),
+                desktop: rects.contains_key(&tile.key) && (!layout.full || layout.focus == i),
                 phone: !tile.minimized && layout.focus == i,
                 panes: tile.columns.iter().enumerate().map(|(i, col)| (col.key, tile.cursor == i)).collect(),
                 even: tile.columns.len() == 2 && layout.bar_column(tile.key) == Some(tile.columns[0].key),
@@ -2817,7 +2858,8 @@ pub fn Tiles() -> impl IntoView {
     let keys = Memo::new(move |_| ws.layout.with(|l| l.tiles.iter().map(|t| t.key).collect::<Vec<_>>()));
     // In focus mode the focused tile takes the whole workspace (the others
     // keep their places, hidden).
-    let rects = Memo::new(move |_| ws.layout.with(Layout::rects));
+    let placement = Memo::new(move |_| ws.layout.with(Layout::placement));
+    let strips = Memo::new(move |_| placement.with(|(_, strips)| strips.clone()));
     // Tiles are cards with room between them, placed by `arrange` (so one
     // moving to another column keeps what it shows); on a phone, one fills
     // the screen.
@@ -2825,8 +2867,17 @@ pub fn Tiles() -> impl IntoView {
         <div class="flex min-h-0 min-w-0 flex-1 bg-zinc-100 dark:bg-black md:p-1">
             <div data-workspace-motion class="relative flex min-h-0 min-w-0 flex-1">
                 <For each=move || keys.get() key=|k| *k let:key>
-                    <TileView key rect=Signal::from(Memo::new(move |_| rects.with(|r| r.get(&key).copied().unwrap_or_default()))) />
+                    <TileView key position=Signal::from(Memo::new(move |_| placement.with(|(rects, strips)| {
+                        let r = *rects.get(&key)?;
+                        let column = (r.left * strips.len() as f64).round() as usize;
+                        Some((r, !strips[column].is_empty()))
+                    }))) />
                 </For>
+                {move || strips.get().into_iter().enumerate().filter(|(_, keys)| !keys.is_empty()).map(|(column, keys)| {
+                    let width = 100.0 / strips.with(Vec::len) as f64;
+                    let left = column as f64 * width;
+                    view! { <ColumnTabs left width keys /> }
+                }).collect_view()}
                 <Show when=move || crate::aspects::tile_bars_shown(facets.tile_bars.get(), loading.one_pane.get())>
                     <crate::aspects::TileMarks keys />
                 </Show>
@@ -3021,8 +3072,55 @@ fn reply_box_after_click(ev: &web_sys::MouseEvent) {
     });
 }
 
+const STRIP_REM: f64 = 2.0;
+
 #[component]
-fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
+fn ColumnTabs(left: f64, width: f64, keys: Vec<u64>) -> impl IntoView {
+    let ws = use_workspace();
+    let live = api::live();
+    view! {
+        <div data-column-tabs class="absolute top-0 hidden gap-1 overflow-x-auto px-1 pt-1 text-xs md:flex"
+            style=format!("left:{left:.4}%;width:{width:.4}%;height:{STRIP_REM}rem")>
+            {keys.into_iter().map(|key| {
+                let title = Signal::derive(move || ws.layout.with(|l| l.tile(key).map(|t| t.desktop_title(&live)).unwrap_or_default()));
+                let session = Memo::new(move |_| ws.layout.with(|l| {
+                    let col = l.bar_column(key)?;
+                    match &l.tile(key)?.columns.iter().find(|c| c.key == col)?.view {
+                        View::Session { id, .. } => live.session(id),
+                        _ => None,
+                    }
+                }));
+                view! {
+                    <div data-column-tab=key class="flex min-w-24 max-w-56 flex-1 items-center rounded-md bg-white dark:bg-zinc-900"
+                        on:mouseup=move |ev: web_sys::MouseEvent| { if ev.button() == 1 { ws.close_tile(key); } }>
+                        <button class="flex h-full min-w-0 flex-1 items-center gap-2 px-2" title=title
+                            on:click=move |_| ws.update_layout(|l| {
+                                if let Some(i) = l.tiles.iter().position(|t| t.key == key) { l.show(i); }
+                            })>
+                            {move || session.get().map(|s| view! {
+                                <span class="relative flex shrink-0">
+                                    <crate::marks::Glyph mark=Signal::derive(move || crate::marks::of(&s)) shape=crate::marks::Shape::Circle size=10 />
+                                </span>
+                            })}
+                            <span class="truncate">{title}</span>
+                            {move || session.get().and_then(|s| {
+                                if s.needs_you() {
+                                    Some(view! { <span class="size-2 shrink-0 rounded-full bg-amber-600" title="Waiting for you"></span> }.into_any())
+                                } else {
+                                    crate::marks::card_dot(ws, &s.id).map(|dot| view! { <span class="relative mr-1">{dot}</span> }.into_any())
+                                }
+                            })}
+                        </button>
+                        <button class="shrink-0 p-1" aria-label="Close tile" title="Close tile" on:click=move |_| ws.close_tile(key)>{crate::icons::x()}</button>
+                    </div>
+                }
+            }).collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn TileView(key: u64, position: Signal<Option<(Rect, bool)>>) -> AnyView {
     let ws = use_workspace();
     let phone = expect_context::<TileLoading>().one_pane;
     let bar_colour = expect_context::<crate::settings::SessionBarDisplay>().colour;
@@ -3032,9 +3130,9 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
     let full = Memo::new(move |_| ws.layout.with(|l| l.full));
     let many = Memo::new(move |_| ws.layout.with(|l| l.tiles.iter().filter(|t| !t.minimized).count() > 1 && !l.full));
     let minimized = Memo::new(move |_| ws.layout.with(|l| l.tile(key).is_some_and(|t| t.minimized)));
-    // Keep keyed panes mounted. A desktop focus change outside full mode
-    // changes only the surface highlight, not visibility or layout.
-    let tile_visible = Memo::new(move |_| !minimized.get() && ((!phone.get() && !full.get()) || focused.get()));
+    // Keep keyed panes mounted while minimized or behind a tab.
+    let tile_visible =
+        Memo::new(move |_| !minimized.get() && (if phone.get() || full.get() { focused.get() } else { position.get().is_some() }));
     let tile = Memo::new(move |_| ws.layout.with(|l| l.tile(key).cloned()));
     let cols = Memo::new(move |_| tile.get().map(|t| t.columns.iter().map(|c| c.key).collect::<Vec<_>>()).unwrap_or_default());
     let current = Memo::new(move |_| tile.get().and_then(|t| t.columns.get(t.cursor).cloned()));
@@ -3045,11 +3143,7 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                 if phone.get() {
                     return t.columns.get(t.cursor).map(|c| c.view.label(&live)).unwrap_or_else(|| "History".into());
                 }
-                if t.columns.is_empty() {
-                    "History".to_owned()
-                } else {
-                    t.columns.iter().map(|c| c.view.label(&live)).collect::<Vec<_>>().join("  ›  ")
-                }
+                t.desktop_title(&live)
             })
             .unwrap_or_default()
     });
@@ -3157,7 +3251,12 @@ fn TileView(key: u64, rect: Signal<Rect>) -> AnyView {
                 "min-h-0 min-w-0 flex-1 md:absolute md:left-(--l) md:top-(--t) md:h-(--h) md:w-(--w) md:p-1 {}",
                 if tile_visible.get() { "flex" } else { "hidden" },
             )
-            style=move || { let r = rect.get(); format!("--l:{:.4}%;--t:{:.4}%;--w:{:.4}%;--h:{:.4}%", r.left * 100.0, r.top * 100.0, r.width * 100.0, r.height * 100.0) }
+            style=move || {
+                let (r, strip) = position.get().unwrap_or_default();
+                let h = if strip { STRIP_REM } else { 0.0 };
+                format!("--l:{:.4}%;--t:calc({:.4}% + {}rem);--w:{:.4}%;--h:calc({:.4}% - {}rem)",
+                    r.left * 100.0, r.top * 100.0, (1.0 - r.top) * h, r.width * 100.0, r.height * 100.0, r.height * h)
+            }
             node_ref=drop_area
             on:dragover=move |ev: web_sys::DragEvent| {
                 if ws.dragging.get_untracked().is_some() {
@@ -4645,6 +4744,44 @@ mod tests {
             l.open_tile(View::home());
         }
         l
+    }
+
+    #[test]
+    fn crowded_column_keeps_recent_tiles_in_reading_order() {
+        let mut l = opened(6);
+        for (t, used) in l.tiles.iter_mut().zip([1, 5, 2, 6, 4, 3]) {
+            t.stack = Some(0);
+            t.used = used;
+        }
+        let keys: Vec<_> = l.tiles.iter().map(|t| t.key).collect();
+        l.focus = 3;
+        let (rects, strips) = l.placement();
+        assert_eq!(strips, [vec![keys[0], keys[2], keys[5]]]);
+        assert_eq!(rects.len(), 3);
+        assert_eq!(rects[&keys[1]].top, 0.0);
+        assert_eq!(rects[&keys[3]].top, 0.25);
+        assert_eq!(rects[&keys[4]].top, 0.75);
+        for i in 0..keys.len() {
+            l.focus = i;
+            assert!(l.rects().contains_key(&keys[i]), "focus wins even before touch");
+        }
+        l.show(2);
+        assert_eq!(l.placement().1, [vec![keys[0], keys[4], keys[5]]]);
+    }
+
+    #[test]
+    fn three_tiles_share_the_whole_column() {
+        let mut l = opened(4);
+        for t in &mut l.tiles {
+            t.stack = Some(0);
+        }
+        l.focus = 2;
+        l.tiles[3].minimized = true;
+        let (rects, strips) = l.placement();
+        assert!(strips[0].is_empty());
+        let visible = &l.tiles[..3];
+        let placed: Vec<_> = visible.iter().map(|t| (0, t.used)).collect();
+        assert_eq!(visible.iter().map(|t| rects[&t.key]).collect::<Vec<_>>(), arrange(&placed));
     }
 
     fn placed(l: &Layout) -> Vec<(usize, u64)> {
