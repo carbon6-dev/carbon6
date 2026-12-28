@@ -1024,12 +1024,6 @@ impl Feed {
     }
 }
 
-/// A session-authored creation brings its document forward. Edits only
-/// refresh already-open views: streaming block writes must not steal focus.
-fn opens_document(change: &c6_api::docs::DocChange, by: &str) -> bool {
-    change.what == "created" && change.by == by
-}
-
 /// A session in a workspace column. `target`: a place to reveal once it
 /// loads (from search).
 #[component]
@@ -1039,21 +1033,6 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
     // Keyboard shortcuts only act in the active column.
     let active = move || col.is_none_or(|c| c.active.try_get_untracked() == Some(true));
     let root = col.map(|c| c.root_id()).unwrap_or_default();
-    // A document this session creates opens in its existing pane
-    // or a tile of its own (the session stays), so you watch it being written.
-    {
-        let by = format!("session:{id}");
-        let seen = live.doc.get_untracked();
-        Effect::new(move |_| {
-            let Some(c) = live.doc.get() else { return };
-            if opens_document(&c, &by)
-                && Some(&c) != seen.as_ref()
-                && let Some(col) = col
-            {
-                col.open(View::Docs { id: c.id.clone(), target: None }, crate::workspace::How::OwnTile);
-            }
-        });
-    }
     let pane_data = crate::resources::session(id.clone());
     let detail = pane_data.detail;
     // Reopening a transcript still checks its detail; simultaneous panes
@@ -9431,18 +9410,6 @@ mod tests {
         .unwrap();
         let EventKind::User { task_notice, .. } = old.kind else { panic!("user event") };
         assert!(task_notice.is_none(), "old events need no migration or fabricated attribution");
-    }
-
-    #[test]
-    fn only_session_authored_creation_brings_documents_forward_not_streaming_edits() {
-        for by in ["session:one", "session:two"] {
-            for what in ["created", "changed", "deleted", "commented", "exported"] {
-                let change = c6_api::docs::DocChange { id: "shared".into(), by: by.into(), what: what.into(), ..Default::default() };
-                assert_eq!(opens_document(&change, by), what == "created");
-                assert!(!opens_document(&change, "session:someone-else"));
-                assert!(!opens_document(&change, "you"));
-            }
-        }
     }
 
     #[test]
