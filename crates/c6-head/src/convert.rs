@@ -353,6 +353,39 @@ pub fn queued(c: &CommandRow) -> api::QueuedInput {
     }
 }
 
+fn failure(f: &c6_proto::Failure) -> api::Failure {
+    api::Failure {
+        code: match f.code() {
+            c6_proto::FailureCode::Auth => api::FailureCode::Auth,
+            c6_proto::FailureCode::RateLimit => api::FailureCode::RateLimit,
+            c6_proto::FailureCode::Quota => api::FailureCode::Quota,
+            c6_proto::FailureCode::ContextOverflow => api::FailureCode::ContextOverflow,
+            c6_proto::FailureCode::ProviderError => api::FailureCode::ProviderError,
+            c6_proto::FailureCode::Network => api::FailureCode::Network,
+            c6_proto::FailureCode::StreamCut => api::FailureCode::StreamCut,
+            c6_proto::FailureCode::EmptyReply => api::FailureCode::EmptyReply,
+            c6_proto::FailureCode::ToolError => api::FailureCode::ToolError,
+            c6_proto::FailureCode::WorkerRestarted => api::FailureCode::WorkerRestarted,
+            c6_proto::FailureCode::Cancelled => api::FailureCode::Cancelled,
+            c6_proto::FailureCode::Limit => api::FailureCode::Limit,
+            c6_proto::FailureCode::Internal => api::FailureCode::Internal,
+            c6_proto::FailureCode::Unspecified => api::FailureCode::Internal,
+        },
+        effect: match f.effect() {
+            c6_proto::FailureEffect::Unknown => api::FailureEffect::Unknown,
+            c6_proto::FailureEffect::NotSent => api::FailureEffect::NotSent,
+            c6_proto::FailureEffect::NothingRan => api::FailureEffect::NothingRan,
+            c6_proto::FailureEffect::ResultsSaved => api::FailureEffect::ResultsSaved,
+            c6_proto::FailureEffect::MayHaveRun => api::FailureEffect::MayHaveRun,
+        },
+        step: f.step,
+        provider: f.provider.clone(),
+        model: f.model.clone(),
+        retry_after: f.retry_after,
+        detail: f.detail.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,37 +592,5 @@ mod tests {
         assert_eq!(citations.len(), 1);
         assert_eq!(citations[0].url, "https://source.test");
         assert_eq!(citations[0].title, "Source");
-    }
-}
-fn failure(f: &c6_proto::Failure) -> api::Failure {
-    api::Failure {
-        code: match f.code() {
-            c6_proto::FailureCode::Auth => api::FailureCode::Auth,
-            c6_proto::FailureCode::RateLimit => api::FailureCode::RateLimit,
-            c6_proto::FailureCode::Quota => api::FailureCode::Quota,
-            c6_proto::FailureCode::ContextOverflow => api::FailureCode::ContextOverflow,
-            c6_proto::FailureCode::ProviderError => api::FailureCode::ProviderError,
-            c6_proto::FailureCode::Network => api::FailureCode::Network,
-            c6_proto::FailureCode::StreamCut => api::FailureCode::StreamCut,
-            c6_proto::FailureCode::EmptyReply => api::FailureCode::EmptyReply,
-            c6_proto::FailureCode::ToolError => api::FailureCode::ToolError,
-            c6_proto::FailureCode::WorkerRestarted => api::FailureCode::WorkerRestarted,
-            c6_proto::FailureCode::Cancelled => api::FailureCode::Cancelled,
-            c6_proto::FailureCode::Limit => api::FailureCode::Limit,
-            c6_proto::FailureCode::Internal => api::FailureCode::Internal,
-            c6_proto::FailureCode::Unspecified => api::FailureCode::Internal,
-        },
-        effect: match f.effect() {
-            c6_proto::FailureEffect::Unknown => api::FailureEffect::Unknown,
-            c6_proto::FailureEffect::NotSent => api::FailureEffect::NotSent,
-            c6_proto::FailureEffect::NothingRan => api::FailureEffect::NothingRan,
-            c6_proto::FailureEffect::ResultsSaved => api::FailureEffect::ResultsSaved,
-            c6_proto::FailureEffect::MayHaveRun => api::FailureEffect::MayHaveRun,
-        },
-        step: f.step,
-        provider: f.provider.clone(),
-        model: f.model.clone(),
-        retry_after: f.retry_after,
-        detail: f.detail.clone(),
     }
 }
