@@ -726,22 +726,57 @@ async fn create_side_chat_with_origin(
         Some(session_event::Kind::Started(s)) => s.cwd.clone(),
         _ => return Err(bad_request("the session has not started yet")),
     };
-    let now = now_ms();
     let row = SessionRow {
+        title: default_title(Some(prompt)),
+        connection_id: req.connection_id,
+        model: req.model.trim().to_owned(),
+        effort,
+        ..fork_row(&parent, cwd, req.anchor_seq)
+    };
+    let seed = fork_seed(st, &parent, req.anchor_seq).await?;
+    let spec = session_spec(st, &row, seed, None).await?;
+    let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
+    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, false).await
+}
+
+/// Only Create carries the worker's context. The new log references its
+/// parent; it receives neither historical events nor a first input.
+pub async fn rewind_successor(st: &HeadState, id: &str, to_seq: u64) -> anyhow::Result<api::Session> {
+    let parent = st.store.session(id).await?.ok_or_else(|| not_found("no such session"))?;
+    if parent.parent_call_id.is_some() || parent.incognito || parent.status == "failed" {
+        return Err(bad_request("this session cannot be branched"));
+    }
+    let events = st.store.effective_events(id).await?;
+    let Some(session_event::Kind::Started(start)) = events.first().and_then(|e| e.kind.as_ref()) else {
+        return Err(bad_request("the session has not started yet"));
+    };
+    check_rewind_target(events.iter().find(|e| e.seq == to_seq), to_seq)?;
+    let anchor = to_seq.checked_sub(1).ok_or_else(|| bad_request("invalid message sequence"))?;
+    let cwd = if parent.folder.is_empty() { &start.cwd } else { &parent.folder };
+    let row = fork_row(&parent, cwd.clone(), anchor);
+    let mut seed = fork_ancestors(st, &parent).await?;
+    seed.extend(fork_events(events, anchor));
+    let spec = session_spec(st, &row, seed, None).await?;
+    insert(st, row, spec, None, String::new(), None, false).await
+}
+
+fn fork_row(parent: &SessionRow, cwd: String, anchor: u64) -> SessionRow {
+    let now = now_ms();
+    SessionRow {
         id: Uuid::now_v7().to_string(),
         incognito: false,
         worker_id: parent.worker_id.clone(),
         ownership_epoch: 0,
-        title: default_title(Some(prompt)),
+        title: format!("Rewind: {}", parent.title),
         cwd,
-        connection_id: req.connection_id.clone(),
-        model: req.model.trim().to_owned(),
+        connection_id: parent.connection_id.clone(),
+        model: parent.model.clone(),
         status: "starting".into(),
         error: None,
-        effort,
+        effort: parent.effort.clone(),
         parent_id: Some(parent.id.clone()),
         parent_call_id: None,
-        fork_seq: Some(req.anchor_seq as i64),
+        fork_seq: Some(anchor as i64),
         created_at: now,
         updated_at: now,
         last_seq: 0,
@@ -771,11 +806,7 @@ async fn create_side_chat_with_origin(
         // A side chat has its parent's colour.
         colour: parent.colour.clone(),
         remote_template: String::new(),
-    };
-    let seed = fork_seed(st, &parent, req.anchor_seq).await?;
-    let spec = session_spec(st, &row, seed, None).await?;
-    let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
-    insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, false).await
+    }
 }
 
 fn check_effort(effort: Option<String>) -> anyhow::Result<Option<String>> {
@@ -1278,15 +1309,19 @@ fn subagent_target(row: &SessionRow, connections: &[crate::store::ConnectionRow]
 /// the session's own seed (its ancestors), then its events up to `upto`,
 /// plus the results of tool calls made by then, so every call is answered.
 async fn fork_seed(st: &HeadState, session: &SessionRow, upto: u64) -> anyhow::Result<Vec<SessionEvent>> {
-    let mut seed = match (&session.parent_id, session.fork_seq) {
-        (Some(p), Some(f)) => {
-            let parent = st.store.session(p).await?.ok_or_else(|| not_found("a parent session is missing"))?;
-            Box::pin(fork_seed(st, &parent, f as u64)).await?
-        }
-        _ => Vec::new(),
-    };
+    let mut seed = fork_ancestors(st, session).await?;
     seed.extend(fork_events(st.store.effective_events(&session.id).await?, upto));
     Ok(seed)
+}
+
+async fn fork_ancestors(st: &HeadState, session: &SessionRow) -> anyhow::Result<Vec<SessionEvent>> {
+    match (&session.parent_id, session.fork_seq) {
+        (Some(p), Some(f)) => {
+            let parent = st.store.session(p).await?.ok_or_else(|| not_found("a parent session is missing"))?;
+            Box::pin(fork_seed(st, &parent, f as u64)).await
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// Slice only after applying the parent's complete rewind history. A
@@ -1315,6 +1350,39 @@ fn fork_events(events: Vec<SessionEvent>, upto: u64) -> Vec<SessionEvent> {
 #[cfg(test)]
 mod effective_context_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn successor_only_creates_a_fork_with_effective_context_before_the_prompt() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ?, folder = '/current' WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let events = crate::store::tests::rewind_history();
+        crate::store::tests::insert_events(&st.store, "session", &events).await;
+        for seq in [0, 4, 6, 999] {
+            assert!(rewind_successor(st, "session", seq).await.is_err());
+        }
+        let child = rewind_successor(st, "session", 13).await.unwrap();
+        let row = st.store.session(&child.id).await.unwrap().unwrap();
+        assert_eq!(row.parent_id.as_deref(), Some("session"));
+        assert_eq!(row.fork_seq, Some(12));
+        assert!(st.store.events_after(&child.id, 0, i64::MAX).await.unwrap().is_empty());
+        assert_eq!(st.store.events_after("session", 0, i64::MAX).await.unwrap(), events);
+        let commands = st.store.pending_commands(worker, 0).await.unwrap();
+        assert_eq!(commands.len(), 1);
+        let command = SessionCommand::decode(commands[0].data.as_slice()).unwrap();
+        assert_eq!(command.session_id, child.id);
+        let Some(session_command::Kind::Create(spec)) = command.kind else { panic!("expected only Create") };
+        assert!(!spec.worktree);
+        assert_eq!(spec.cwd, "/current");
+        let text = c6_agent::transcript_text(&spec.seed);
+        assert!(text.contains("KEEP_ANSWER") && !text.contains("PRIVATE") && !text.contains("replacement"), "{text}");
+        assert!(spec.seed.iter().all(|e| e.seq < 13));
+    }
 
     #[tokio::test]
     async fn nested_fork_seeds_apply_each_complete_rewind_log_before_the_anchor() {
@@ -2928,6 +2996,18 @@ pub(crate) async fn change_place(st: &HeadState, session: &SessionRow, req: &Pla
     Ok(id)
 }
 
+fn check_rewind_target(target: Option<&SessionEvent>, seq: u64) -> anyhow::Result<()> {
+    // Unknown provenance is not evidence against the person. Only positive
+    // nonhuman provenance (including agent notices) prevents rewind.
+    if !matches!(target.filter(|e| e.seq == seq).and_then(|e| e.kind.as_ref()), Some(session_event::Kind::User(u))
+        if u.api_origin.is_none() && u.from_session_id.is_empty() && u.delegated_by.is_empty()
+            && !matches!(u.command.as_str(), "task-notification" | "stop-hook"))
+    {
+        return Err(bad_request("can only rewind to before one of your messages"));
+    }
+    Ok(())
+}
+
 /// Queues a rewind (applied after a running turn is interrupted). Commands
 /// keep their order, so a message sent right after lands on the rewound
 /// conversation.
@@ -2943,15 +3023,7 @@ pub async fn rewind(st: &HeadState, session_id: &str, req: &api::RewindRequest) 
         return Err(bad_request("subagent sessions cannot be rewound"));
     }
     let target = st.store.events_after(session_id, req.to_seq.saturating_sub(1), 1).await?;
-    // Unknown provenance is not evidence against the person. Only positive
-    // nonhuman provenance (including agent notices) prevents rewind.
-    if !matches!(target.first().and_then(|e| e.kind.as_ref()), Some(session_event::Kind::User(u))
-        if u.api_origin.is_none() && u.from_session_id.is_empty() && u.delegated_by.is_empty()
-            && !matches!(u.command.as_str(), "task-notification" | "stop-hook"))
-        || target[0].seq != req.to_seq
-    {
-        return Err(bad_request("can only rewind to before one of your messages"));
-    }
+    check_rewind_target(target.first(), req.to_seq)?;
     // A handoff to or from Claude Code cannot be taken back: the other
     // runtime's conversation would not follow.
     let since = st.store.events_after(session_id, req.to_seq.saturating_sub(1), i64::MAX).await?;

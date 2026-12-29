@@ -4977,6 +4977,16 @@ fn rewind_error(error: RwSignal<Option<String>>) -> AnyView {
     view! { {move || error.get().map(|e| view! { <ErrorBox message=e /> })} }.into_any()
 }
 
+// Hand off to the new session's ordinary draft signals, not the parent's.
+// The first composer to mount for that id consumes the handoff exactly once.
+thread_local! {
+    static SUCCESSOR_DRAFTS: std::cell::RefCell<HashMap<String, (String, Vec<c6_api::AttachmentUpload>)>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn take_successor_draft(id: &str) -> Option<(String, Vec<c6_api::AttachmentUpload>)> {
+    SUCCESSOR_DRAFTS.with_borrow_mut(|drafts| drafts.remove(id))
+}
+
 /// Explicit confirmation only; this panel never sends a replacement message.
 #[component]
 fn RewindPanel(
@@ -5085,10 +5095,48 @@ fn RewindPanel(
             }
         });
     };
+    let col = use_column();
+    let successor = Callback::new(move |()| {
+        if busy.get_untracked() || !ready.get_untracked() {
+            return;
+        }
+        let Some((text, _, _)) = original.get_value() else { return };
+        let Some(col) = col else {
+            error.set(Some("Open the session in the workspace to rewind in a new session.".into()));
+            return;
+        };
+        busy.set(true);
+        error.set(None);
+        let files = files.get_value();
+        let id = session.get_value();
+        spawn_local(async move {
+            let result = match files.await {
+                Ok(uploads) if !busy.is_disposed() => api::rewind_successor(id, seq).await.map(|s| (s.id, uploads)),
+                Ok(_) => return,
+                Err(e) => Err(format!("Could not recover this message's attachments. {e}")),
+            };
+            if busy.is_disposed() {
+                return;
+            }
+            match result {
+                Ok((id, uploads)) => {
+                    SUCCESSOR_DRAFTS.with_borrow_mut(|drafts| drafts.insert(id.clone(), (text, uploads)));
+                    on_done.run(true);
+                    col.open(View::Session { id, target: None }, crate::workspace::How::Beside);
+                }
+                Err(e) => {
+                    error.set(Some(e));
+                    busy.set(false);
+                }
+            }
+        });
+    });
     let blocked = Signal::derive(move || busy.get() || !ready.get());
     view! {
         <div class="space-y-2 rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-sm dark:border-amber-900 dark:bg-amber-950/30">
-            <p class="text-zinc-700 dark:text-zinc-300">"Rewind the conversation to before this message? The messages after it stop counting (they stay visible, folded)."</p>
+            <p>"Open a new session with this message ready to edit, not sent. The original conversation and files stay unchanged."</p>
+            {rewind_action("Rewind to before this message", successor, blocked, false)}
+            <p class="text-zinc-700 dark:text-zinc-300">"Or rewind in place. This message and later messages stop counting (they stay visible, folded)."</p>
             <div class="flex flex-wrap items-center gap-3">
                 <label class="flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-400" title="Files in the session's folder go back to how they were before this message. Other sessions in the same folder see the change too.">
                     <input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || restore.get() on:change=move |ev| restore.set(event_target_checked(&ev)) />
@@ -5096,7 +5144,7 @@ fn RewindPanel(
                 </label>
                 <span class="flex-1"></span>
                 {rewind_action("Cancel", Callback::new(move |_| on_done.run(false)), busy.into(), true)}
-                {rewind_action("Rewind", Callback::new(move |_| go()), blocked, false)}
+                {rewind_action("Rewind in place", Callback::new(move |_| go()), blocked, false)}
             </div>
             {rewind_error(error)}
         </div>
@@ -7918,6 +7966,10 @@ fn Composer(
     }
     let text = if incognito { RwSignal::new(String::new()) } else { crate::util::draft(&id) };
     let (attachments, draft_note, draft_ready) = crate::util::draft_attachments((!incognito).then_some(id.as_str()));
+    if let Some((prompt, files)) = take_successor_draft(&id) {
+        text.set(prompt);
+        attachments.set(files);
+    }
     // What you'd likely type next (docs/suggestions.md): fetched when a turn
     // ends, shown faintly while the box is empty, taken with a tap or Tab.
     let next = RwSignal::new(None::<c6_api::Suggestion>);
@@ -9060,6 +9112,14 @@ mod tests {
             other[field] = "another-agent".into();
             assert!(!own_message(&serde_json::from_value(other).unwrap()));
         }
+    }
+
+    #[test]
+    fn successor_draft_is_unsent_and_consumed_only_by_the_new_composer() {
+        SUCCESSOR_DRAFTS.with_borrow_mut(|drafts| drafts.insert("new".into(), ("  edit me\n".into(), Vec::new())));
+        assert!(take_successor_draft("original").is_none());
+        assert_eq!(take_successor_draft("new").unwrap().0, "  edit me\n");
+        assert!(take_successor_draft("new").is_none());
     }
 
     #[test]

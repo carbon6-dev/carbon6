@@ -1455,6 +1455,10 @@ pub async fn session_matches(id: String, q: String) -> Result<c6_api::SessionMat
     json(Request::get(&format!("/api/v1/sessions/{id}/matches")).query([("q", q)]).send().await).await
 }
 
+pub async fn rewind_successor(id: String, to_seq: u64) -> Result<Session, String> {
+    send_json(Request::post(&format!("/api/v1/sessions/{id}/rewind-successor")), &c6_api::RewindSuccessorRequest { to_seq }).await
+}
+
 pub async fn rewind(id: String, to_seq: u64, restore_files: bool) -> Result<(), String> {
     empty(
         Request::post(&format!("/api/v1/sessions/{id}/rewind"))
