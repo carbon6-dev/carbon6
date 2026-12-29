@@ -1,6 +1,6 @@
 # Backups
 
-Status: decided with you (2026-11-04); being built.
+Status: see [ledger](ledger.md) BACKUPS — Built
 
 The head keeps everything on its own disk: its database, the knowledge store and each realm's, the blobs, the CA and the master key. You want it on a local SSD, with copies on a NAS (an NFS mount) and in S3 that stay current, can't be read by whoever holds the storage, and cost little while nothing changes. Copying 30 GB of databases every hour, or restic over a `VACUUM INTO` copy, reads and writes everything each time and only goes back to the last run.
 

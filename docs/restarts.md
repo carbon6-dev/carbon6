@@ -1,6 +1,6 @@
 # Restarts that waste no work
 
-Status: decided with you (2026-11-09): build all three layers.
+Status: see [ledger](ledger.md) RESTARTS — Built
 
 Workers update themselves on every green main commit (docs/updates.md). An update waits for a session's turn to end, then restarts the worker. That restart kills work still under way after the turn ended:
 - background shell commands;

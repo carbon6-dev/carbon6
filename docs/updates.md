@@ -1,6 +1,6 @@
 # Updating carbon6 from GitHub releases — Design
 
-Status: built (2026-10-17). Decided: ask by default, signed releases, busy workers forced after 24 h. Not yet released: the first release with it is the first a machine can update *from*; updating *to* it is by hand.
+Status: see [ledger](ledger.md) UPDATES — Built
 
 ## 1. Goals
 

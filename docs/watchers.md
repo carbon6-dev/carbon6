@@ -1,6 +1,6 @@
 # Watchers
 
-Status: decided with you (2026-11-05), being built. Decisions are in §9.
+Status: see [ledger](ledger.md) WATCHERS — Built
 
 Some sessions run for days. Learning from them (retrospectives), reviewing them, and keeping them consistent with each other can't wait for them to end. A **watcher** is a standing agent with its own agenda. It follows one session, a set of sessions, or everything, and acts on what it sees as things happen. carbon6 already has a few watchers in all but name: the work item's note, suggested next messages, session names and catch-ups each read sessions and react. Watchers make that one mechanism.
 

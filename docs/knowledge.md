@@ -1,6 +1,6 @@
 # Knowledge in the head — Design
 
-Status: being built (2026-10-16); §13 records what is built and where it differs. It goes with docs/apps.md: that doc says who owns and changes data, this one says where knowledge is kept and what becomes of the memex. It replaces docs/memex.md §2 (architecture), §4.4 (storage) and §6.1–6.5 (Google accounts and sync) as §11 lists; the rest of memex.md (what knowledge is, the pipelines' work, the mail client's behaviour) still holds.
+Status: see [ledger](ledger.md) KNOWLEDGE — Built
 
 ## 1. The idea
 
