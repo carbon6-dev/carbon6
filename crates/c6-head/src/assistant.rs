@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use c6_agent::{Conversation, EventSink, PendingInput, TurnConfig, context_tokens_from_events, history_from_events, run_turn};
+use c6_agent::{Conversation, EventSink, PendingInput, TurnConfig, run_turn};
 use c6_api as api;
 use c6_core::{WorkerId, now_ms};
 use c6_llm::{Message, Provider, Role, ToolSpec, model_info};
@@ -304,40 +304,87 @@ struct Actor {
     claude: Arc<tokio::sync::Mutex<c6_worker::hosted::HostedClaude>>,
 }
 
+// Command deduplication, configuration and turn numbering follow the audit
+// log. Only model context follows rewinds. Keep pointers, not prompt copies.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Recovery {
+    start: Option<u64>,
+    model: Option<u64>,
+    applied: std::collections::HashSet<String>,
+    turns: u64,
+    cuts: crate::history_fold::Cuts,
+    compactions: Vec<u64>,
+}
+
+async fn restore(st: &HeadState, id: &str) -> anyhow::Result<(u64, Recovery, Conversation)> {
+    use session_event::Kind;
+    let (through, meta) = st
+        .store
+        .checkpoint(id, "assistant:1", false, |m: &mut Recovery, e| {
+            m.cuts.observe(&e);
+            match e.kind {
+                Some(Kind::Started(s)) => {
+                    m.start = Some(e.seq);
+                    if s.model.is_some() {
+                        m.model = Some(e.seq);
+                    }
+                    m.applied.insert(s.command_id);
+                }
+                Some(Kind::ModelSwitched(s)) if s.model.is_some() => m.model = Some(e.seq),
+                Some(Kind::User(u)) => {
+                    m.applied.insert(u.command_id);
+                }
+                Some(Kind::TurnStarted(_)) => m.turns += 1,
+                Some(Kind::Compaction(_)) => m.compactions.push(e.seq),
+                Some(Kind::Rewound(r)) => m.compactions.retain(|&seq| seq < r.to_seq || Some(seq) < m.start),
+                _ => {}
+            }
+        })
+        .await?;
+    let after = meta.compactions.last().map_or(0, |seq| seq - 1);
+    let mut replay = c6_agent::ConversationReplay::default();
+    st.store
+        .scan_log(id, after, through, |e| {
+            if meta.cuts.keeps(&e) {
+                replay.feed(&e);
+            }
+        })
+        .await?;
+    Ok((through, meta, replay.finish()))
+}
+
 impl Actor {
     async fn run(st: Arc<HeadState>, session_id: String, mut rx: mpsc::UnboundedReceiver<SessionCommand>) -> anyhow::Result<()> {
         let head_id = st.assistant.head_id().ok_or_else(|| anyhow::anyhow!("the assistant is not started"))?;
         let row = st.store.session(&session_id).await?.ok_or_else(|| anyhow::anyhow!("no session {session_id}"))?;
         // What the log says so far (after a restart of the head).
-        let events = st.store.events_after(&session_id, 0, i64::MAX).await?;
+        let (through, meta, conv) = restore(&st, &session_id).await?;
         let mut model = c6_proto::ModelSpec { connection_id: row.connection_id.clone(), model: row.model.clone(), ..Default::default() };
         let mut system_prompt = String::new();
-        let mut started = false;
-        let mut applied = std::collections::HashSet::new();
-        let mut turns = 0;
-        for e in &events {
-            match &e.kind {
-                Some(session_event::Kind::Started(s)) => {
-                    started = true;
-                    system_prompt = s.system_prompt.clone();
-                    if let Some(m) = &s.model {
-                        model = m.clone();
+        let started = meta.start.is_some();
+        let applied = meta.applied;
+        let turns = meta.turns;
+        for seq in [meta.start, meta.model.filter(|&seq| Some(seq) != meta.start)].into_iter().flatten() {
+            st.store
+                .scan_log(&session_id, seq - 1, seq, |e| match e.kind {
+                    Some(session_event::Kind::Started(s)) => {
+                        if Some(seq) == meta.start {
+                            system_prompt = s.system_prompt;
+                        }
+                        if let Some(m) = s.model {
+                            model = m;
+                        }
                     }
-                    applied.insert(s.command_id.clone());
-                }
-                Some(session_event::Kind::ModelSwitched(m)) => {
-                    if let Some(m) = &m.model {
-                        model = m.clone();
+                    Some(session_event::Kind::ModelSwitched(m)) => {
+                        if let Some(m) = m.model {
+                            model = m;
+                        }
                     }
-                }
-                Some(session_event::Kind::User(u)) => {
-                    applied.insert(u.command_id.clone());
-                }
-                Some(session_event::Kind::TurnStarted(_)) => turns += 1,
-                _ => {}
-            }
+                    _ => {}
+                })
+                .await?;
         }
-        let last_seq = events.last().map(|e| e.seq).unwrap_or(0).max(row.last_seq as u64);
+        let last_seq = through.max(row.last_seq as u64);
         let sink = Arc::new(Sink::new(st.clone(), session_id.clone(), head_id, last_seq));
         let env = Arc::new(Env {
             st: st.clone(),
@@ -347,7 +394,6 @@ impl Actor {
             labels: row.all_labels(),
             realm: row.realm.clone(),
         });
-        let conv = Conversation { history: history_from_events(&events), context_tokens: context_tokens_from_events(&events) };
         let mut actor = Actor {
             compact: crate::prompts::compact(&st, &row.realm).await,
             st,
@@ -375,10 +421,7 @@ impl Actor {
                     actor.sink.ephemeral(ephemeral_event::Kind::Activity(SessionActivity { running: false, ..Default::default() }));
                     actor.conv = Some(match done {
                         Ok(Some(c)) => c,
-                        _ => {
-                            let events = actor.st.store.events_after(&actor.session_id, 0, i64::MAX).await?;
-                            Conversation { history: history_from_events(&events), context_tokens: context_tokens_from_events(&events) }
-                        },
+                        _ => restore(&actor.st,&actor.session_id).await?.2,
                     });
                     if !actor.inbox.lock().unwrap().is_empty() {
                         running = Some(actor.start_turn());
@@ -2075,6 +2118,29 @@ mod mention_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_restore_respects_withdrawn_and_surviving_compactions() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let mut events = crate::store::tests::rewind_history();
+        crate::store::tests::insert_events(&st.store, "session", &events).await;
+        let (_, meta, conv) = restore(st, "session").await.unwrap();
+        assert_eq!(meta.turns, 3);
+        assert_eq!(format!("{:?}", conv.history), format!("{:?}", c6_agent::history_from_events(&events)));
+        events.push(SessionEvent {
+            seq: 20,
+            kind: Some(session_event::Kind::Compaction(c6_proto::Compaction { summary: "current".into(), ..Default::default() })),
+            ..Default::default()
+        });
+        crate::store::tests::insert_events(&st.store, "session", &events[19..]).await;
+        crate::history_fold::guard_prefix(&st.store, 19).await;
+        let (through, meta, conv) = restore(st, "session").await.unwrap();
+        assert_eq!((through, meta.turns), (20, 3));
+        assert_eq!(format!("{:?}", conv.history), format!("{:?}", c6_agent::history_from_events(&events)));
+        assert_eq!(conv.context_tokens, c6_agent::context_tokens_from_events(&events));
+        head.shutdown().await.unwrap();
+    }
     use prost::Message;
 
     #[tokio::test]

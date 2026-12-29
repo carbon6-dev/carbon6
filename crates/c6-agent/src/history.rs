@@ -9,14 +9,30 @@ use c6_proto::{SessionEvent, content_block, session_event};
 /// Converts durable events to conversation messages, repairing tool calls
 /// that never got a result (crash or interrupt) so providers accept them.
 pub fn history_from_events(events: &[SessionEvent]) -> Vec<Message> {
-    let mut msgs: Vec<Message> = Vec::new();
+    let mut replay = ConversationReplay::default();
     for ev in &effective_events(events) {
+        replay.feed(ev);
+    }
+    replay.finish().history
+}
+
+/// Build model context one surviving event at a time. Callers must resolve
+/// rewinds first and may start at the latest surviving compaction.
+#[derive(Default)]
+pub struct ConversationReplay {
+    msgs: Vec<Message>,
+    context_tokens: u64,
+}
+
+impl ConversationReplay {
+    pub fn feed(&mut self, ev: &SessionEvent) {
+        let msgs = &mut self.msgs;
         match &ev.kind {
             // `/compact` itself is not part of the conversation.
             Some(session_event::Kind::User(u)) if u.command == "compact" || !u.blocked.is_empty() => {}
             Some(session_event::Kind::User(u)) => {
                 for b in user_blocks_with_generated_attachments(&attributed_message_text(u), &u.attachments, u.generated_attachment_count) {
-                    push_user_block(&mut msgs, b);
+                    push_user_block(msgs, b);
                 }
             }
             Some(session_event::Kind::Assistant(a)) => {
@@ -26,23 +42,32 @@ pub fn history_from_events(events: &[SessionEvent]) -> Vec<Message> {
                 }
             }
             Some(session_event::Kind::ToolResult(r)) => {
-                push_user_block(&mut msgs, Block::ToolResult { id: r.call_id.clone(), content: r.output.clone(), is_error: r.is_error });
+                push_user_block(msgs, Block::ToolResult { id: r.call_id.clone(), content: r.output.clone(), is_error: r.is_error });
                 let images: Vec<(String, Vec<u8>)> = r.images.iter().map(|a| (a.mime.clone(), a.data.clone())).collect();
                 for b in tool_image_blocks(&r.tool, &images) {
-                    push_user_block(&mut msgs, b);
+                    push_user_block(msgs, b);
                 }
             }
             // Simple compaction: the summary replaces everything before it.
-            Some(session_event::Kind::Compaction(c)) => msgs = vec![Message::user_text(compacted_context(&c.summary))],
+            Some(session_event::Kind::Compaction(c)) => {
+                *msgs = vec![Message::user_text(compacted_context(&c.summary))];
+                self.context_tokens = 0;
+            }
+            Some(session_event::Kind::ModelSwitched(m)) if m.handoff.is_some() => self.context_tokens = 0,
+            Some(session_event::Kind::Usage(u)) => {
+                self.context_tokens = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens
+            }
             Some(session_event::Kind::PlaceChanged(p)) if !p.notice.is_empty() => {
-                push_user_block(&mut msgs, Block::Text(p.notice.clone()));
+                push_user_block(msgs, Block::Text(p.notice.clone()));
             }
             _ => {}
         }
     }
-    let mut msgs = repair_tool_results(msgs);
-    forget_old_tool_images(&mut msgs);
-    msgs
+    pub fn finish(self) -> crate::Conversation {
+        let mut msgs = repair_tool_results(self.msgs);
+        forget_old_tool_images(&mut msgs);
+        crate::Conversation { history: msgs, context_tokens: self.context_tokens }
+    }
 }
 
 /// The latest reported request size since compaction or a runtime handoff.

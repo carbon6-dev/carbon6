@@ -33,7 +33,7 @@ macro_rules! without_active_session_move {
 
 /// Whole-session reads allowed at once, and the size that counts as one.
 const LONG_READS: usize = 2;
-const LONG_READ_EVENTS: i64 = 10_000;
+pub(crate) const LONG_READ_EVENTS: i64 = 10_000;
 
 #[derive(Clone)]
 pub struct Store {

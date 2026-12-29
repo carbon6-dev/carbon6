@@ -1554,15 +1554,20 @@ fn question_decision(title: &str, session_id: &str, q: &c6_proto::Question) -> a
 pub async fn reconcile(st: &HeadState) -> anyhow::Result<()> {
     let waiting: Vec<(String,)> = sqlx::query_as("SELECT id FROM sessions WHERE awaiting > 0").fetch_all(&st.store.pool).await?;
     for (session_id,) in waiting {
-        let events = st.store.events_after(&session_id, 0, i64::MAX).await?;
-        let mut pending: Vec<SessionEvent> = Vec::new();
-        for e in events {
-            if let Some(session_event::Kind::Approval(a)) = &e.kind {
-                pending.retain(|p| !matches!(&p.kind, Some(session_event::Kind::Approval(x)) if x.call_id == a.call_id));
-                if a.state == "requested" {
-                    pending.push(e);
+        let (_, requests) = st
+            .store
+            .checkpoint(&session_id, "approvals:1", false, |requests: &mut Vec<(String, u64)>, e| {
+                if let Some(session_event::Kind::Approval(a)) = e.kind {
+                    requests.retain(|(id, _)| id != &a.call_id);
+                    if a.state == "requested" {
+                        requests.push((a.call_id, e.seq));
+                    }
                 }
-            }
+            })
+            .await?;
+        let mut pending: Vec<SessionEvent> = Vec::new();
+        for (_, seq) in requests {
+            st.store.scan_log(&session_id, seq - 1, seq, |e| pending.push(e)).await?;
         }
         on_events(st, &session_id, &pending).await;
     }
@@ -2297,6 +2302,32 @@ async fn start_task_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_reconcile_reads_only_new_requests() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        sqlx::query("UPDATE sessions SET awaiting=1 WHERE id='session'").execute(&st.store.pool).await.unwrap();
+        let approval = |seq, id: &str, state: &str| SessionEvent {
+            seq,
+            kind: Some(session_event::Kind::Approval(c6_proto::Approval {
+                call_id: id.into(),
+                state: state.into(),
+                tool: "read".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        crate::store::tests::insert_events(&st.store, "session", &[approval(1, "a", "requested"), approval(2, "a", "allowed")]).await;
+        reconcile(st).await.unwrap();
+        crate::store::tests::insert_events(&st.store, "session", &[approval(3, "b", "requested")]).await;
+        crate::history_fold::guard_prefix(&st.store, 2).await;
+        reconcile(st).await.unwrap();
+        let refs: Vec<String> =
+            sqlx::query_scalar("SELECT ref FROM decisions WHERE ref LIKE 'approval:session:%'").fetch_all(&st.store.pool).await.unwrap();
+        assert_eq!(refs, ["approval:session:b"]);
+        head.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn of_session_walk_uses_parent_index() {

@@ -362,12 +362,15 @@ async fn state_for(st: &HeadState, d: &WatcherDef, key: &str, realm: &str, watch
 async fn watcher_ready(st: &HeadState, s: &State, name: &str, reasons: &[String]) -> anyhow::Result<bool> {
     let a = crate::sessions::subagent_limits(st, Some(&s.realm)).await?.automatic_turns;
     if !st.watchers.buckets.lock().unwrap().contains_key(&s.session_id) {
-        let mut bucket = c6_core::TurnBucket::default();
-        for e in st.store.events_after(&s.session_id, 0, i64::MAX).await? {
-            if matches!(e.kind, Some(Kind::User(ref u)) if u.command_id.is_empty() && !u.human_origin) {
-                bucket.charge(e.ts_ms, a.other_capacity, a.others_per_hour);
-            }
-        }
+        let key = format!("bucket:1:{}:{}", a.other_capacity, a.others_per_hour);
+        let (_, bucket) = st
+            .store
+            .checkpoint(&s.session_id, &key, false, |bucket: &mut c6_core::TurnBucket, e| {
+                if matches!(e.kind, Some(Kind::User(ref u)) if u.command_id.is_empty() && !u.human_origin) {
+                    bucket.charge(e.ts_ms, a.other_capacity, a.others_per_hour);
+                }
+            })
+            .await?;
         st.watchers.buckets.lock().unwrap().entry(s.session_id.clone()).or_insert(bucket);
     }
     let now = now_ms();
@@ -456,21 +459,36 @@ fn failed_exit(output: &str) -> bool {
     RE.is_match(output)
 }
 
-/// What in these events (since a watcher's position) may wake it.
+#[cfg(test)]
 fn reasons(events: &[SessionEvent]) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    let mut add = |r: &'static str| {
-        if !out.contains(&r) {
-            out.push(r);
-        }
-    };
-    let mut calls: HashMap<String, (String, String)> = HashMap::new();
-    let mut same: HashMap<String, u32> = HashMap::new();
-    let mut errors_by_tool: HashMap<String, u32> = HashMap::new();
-    let mut last_results: Vec<bool> = Vec::new();
+    let mut scan = Reasons::default();
     for e in events {
+        scan.feed(e);
+    }
+    scan.finish()
+}
+
+/// What in these events (since a watcher's position) may wake it.
+#[derive(Default)]
+struct Reasons {
+    out: Vec<&'static str>,
+    calls: HashMap<String, (String, bool)>,
+    same: HashMap<String, u32>,
+    errors_by_tool: HashMap<String, u32>,
+    tail_errors: usize,
+}
+
+impl Reasons {
+    fn feed(&mut self, e: &SessionEvent) {
+        let Self { out, calls, same, errors_by_tool, tail_errors } = self;
+        let mut add = |r: &'static str| {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        };
         for t in tool_uses(e) {
-            calls.insert(t.id.clone(), (t.name.clone(), t.input_json.clone()));
+            let commit = t.input_json.contains("git commit") || t.input_json.contains("\\\"commit\\\"");
+            calls.insert(t.id.clone(), (t.name.clone(), commit));
             let n = same.entry(format!("{}|{}", t.name, t.input_json)).or_default();
             *n += 1;
             if *n >= 3 {
@@ -500,14 +518,15 @@ fn reasons(events: &[SessionEvent]) -> Vec<&'static str> {
                 // A shell command that exits non-zero failed too, though
                 // the tool call didn't.
                 let failed = r.is_error || failed_exit(&r.output);
-                last_results.push(failed);
                 if failed {
+                    *tail_errors += 1;
                     *errors_by_tool.entry(r.tool.clone()).or_default() += 1;
-                    continue;
+                    return;
                 }
-                let (name, input) = calls.get(&r.call_id).cloned().unwrap_or_else(|| (r.tool.clone(), String::new()));
+                *tail_errors = 0;
+                let (name, commit) = calls.get(&r.call_id).cloned().unwrap_or_else(|| (r.tool.clone(), false));
                 let lower = name.to_lowercase();
-                if input.contains("git commit") || input.contains("\\\"commit\\\"") {
+                if commit {
                     add("commit");
                 }
                 if EDIT_TOOLS.iter().any(|t| lower == *t || lower.ends_with(&format!("__{t}"))) {
@@ -517,11 +536,12 @@ fn reasons(events: &[SessionEvent]) -> Vec<&'static str> {
             _ => {}
         }
     }
-    let tail_errors = last_results.iter().rev().take_while(|e| **e).count();
-    if tail_errors >= 3 || errors_by_tool.values().any(|n| *n >= 3) {
-        add("tool_failures");
+    fn finish(mut self) -> Vec<&'static str> {
+        if self.tail_errors >= 3 || self.errors_by_tool.values().any(|n| *n >= 3) {
+            self.out.push("tool_failures");
+        }
+        self.out
     }
-    out
 }
 
 /// Provenance, not the authority to send: old and internal input stays neutral.
@@ -537,53 +557,57 @@ fn input_source(input: &c6_proto::UserMessage) -> String {
 
 /// The events since a watcher's position, as the model reads them.
 pub(crate) fn digest(events: &[SessionEvent]) -> String {
+    render_digest(events.iter().flat_map(digest_lines).collect())
+}
+
+fn digest_lines(e: &SessionEvent) -> Vec<String> {
     let clip = |s: &str, n: usize| -> String {
         let s = s.trim();
         if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s.to_owned() }
     };
     let mut lines: Vec<String> = Vec::new();
-    for e in events {
-        match &e.kind {
-            Some(Kind::User(u)) if !u.from_session_id.is_empty() => {
-                lines.push(format!("[{}] message from \"{}\": {}", e.seq, u.from_title, clip(&u.text, 600)))
-            }
-            Some(Kind::User(u)) if u.command == "task-notification" => {
-                lines.push(format!("[{}] agent notice: {}", e.seq, clip(&u.text, 800)))
-            }
-            Some(Kind::User(u)) => lines.push(format!("[{}] {}: {}", e.seq, input_source(u), clip(&u.text, 800))),
-            Some(Kind::Assistant(a)) => {
-                for b in &a.blocks {
-                    match &b.block {
-                        Some(content_block::Block::Text(t)) if !t.trim().is_empty() => {
-                            lines.push(format!("[{}] agent: {}", e.seq, clip(&api::citations::clean(t), 600)))
-                        }
-                        Some(content_block::Block::Narration(t)) if !t.trim().is_empty() => {
-                            lines.push(format!("[{}] agent (summarized update): {}", e.seq, clip(t, 600)))
-                        }
-                        Some(content_block::Block::ToolUse(t)) => {
-                            lines.push(format!("[{}] agent calls {} {}", e.seq, t.name, clip(&t.input_json, 400)))
-                        }
-                        _ => {}
+    match &e.kind {
+        Some(Kind::User(u)) if !u.from_session_id.is_empty() => {
+            lines.push(format!("[{}] message from \"{}\": {}", e.seq, u.from_title, clip(&u.text, 600)))
+        }
+        Some(Kind::User(u)) if u.command == "task-notification" => lines.push(format!("[{}] agent notice: {}", e.seq, clip(&u.text, 800))),
+        Some(Kind::User(u)) => lines.push(format!("[{}] {}: {}", e.seq, input_source(u), clip(&u.text, 800))),
+        Some(Kind::Assistant(a)) => {
+            for b in &a.blocks {
+                match &b.block {
+                    Some(content_block::Block::Text(t)) if !t.trim().is_empty() => {
+                        lines.push(format!("[{}] agent: {}", e.seq, clip(&api::citations::clean(t), 600)))
                     }
+                    Some(content_block::Block::Narration(t)) if !t.trim().is_empty() => {
+                        lines.push(format!("[{}] agent (summarized update): {}", e.seq, clip(t, 600)))
+                    }
+                    Some(content_block::Block::ToolUse(t)) => {
+                        lines.push(format!("[{}] agent calls {} {}", e.seq, t.name, clip(&t.input_json, 400)))
+                    }
+                    _ => {}
                 }
             }
-            Some(Kind::ToolResult(r)) if r.is_error || failed_exit(&r.output) => {
-                lines.push(format!("[{}]   ✗ {} failed: {}", e.seq, r.tool, clip(&r.output, 400)))
-            }
-            Some(Kind::ToolResult(r)) => lines.push(format!("[{}]   ✓ {}: {}", e.seq, r.tool, clip(&r.output, 160))),
-            Some(Kind::Approval(a)) if a.state != "requested" => lines.push(format!("[{}] approval of {}: {}", e.seq, a.tool, a.state)),
-            Some(Kind::Rewound(_)) => lines.push(format!("[{}] the user rewound the conversation", e.seq)),
-            Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::Interrupted as i32 => {
-                lines.push(format!("[{}] the user interrupted the turn", e.seq))
-            }
-            Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::Error as i32 => {
-                lines.push(format!("[{}] the turn ended with an error", e.seq))
-            }
-            Some(Kind::TurnEnded(_)) => lines.push(format!("[{}] (turn ended)", e.seq)),
-            Some(Kind::Error(x)) => lines.push(format!("[{}] error: {}", e.seq, clip(&x.message, 400))),
-            _ => {}
         }
+        Some(Kind::ToolResult(r)) if r.is_error || failed_exit(&r.output) => {
+            lines.push(format!("[{}]   ✗ {} failed: {}", e.seq, r.tool, clip(&r.output, 400)))
+        }
+        Some(Kind::ToolResult(r)) => lines.push(format!("[{}]   ✓ {}: {}", e.seq, r.tool, clip(&r.output, 160))),
+        Some(Kind::Approval(a)) if a.state != "requested" => lines.push(format!("[{}] approval of {}: {}", e.seq, a.tool, a.state)),
+        Some(Kind::Rewound(_)) => lines.push(format!("[{}] the user rewound the conversation", e.seq)),
+        Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::Interrupted as i32 => {
+            lines.push(format!("[{}] the user interrupted the turn", e.seq))
+        }
+        Some(Kind::TurnEnded(t)) if t.reason == TurnEndReason::Error as i32 => {
+            lines.push(format!("[{}] the turn ended with an error", e.seq))
+        }
+        Some(Kind::TurnEnded(_)) => lines.push(format!("[{}] (turn ended)", e.seq)),
+        Some(Kind::Error(x)) => lines.push(format!("[{}] error: {}", e.seq, clip(&x.message, 400))),
+        _ => {}
     }
+    lines
+}
+
+fn render_digest(lines: Vec<String>) -> String {
     let mut out = String::new();
     for l in lines.iter().rev() {
         if out.len() + l.len() > DIGEST_CHARS {
@@ -733,14 +757,15 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     if existing.as_ref().is_some_and(|s| s.ended) && message.is_none() {
         return Ok(());
     }
-    let mut events = Vec::new();
     let mut matched: Vec<String> = forced.iter().filter(|f| !f.is_empty()).cloned().collect();
+    let mut last = None;
     let position =
         existing.as_ref().map(|s| s.position).unwrap_or_else(|| watched.as_ref().map_or(0, |w| (w.last_seq - WINDOW / 4).max(0)));
     if let Some(w) = &watched {
         let from = position.max(w.last_seq - WINDOW);
-        events = st.store.events_after(&w.id, from.max(0) as u64, WINDOW).await?;
-        for r in reasons(&events) {
+        let (cursor, reasons) = wake_window(st, &w.id, from.max(0) as u64).await?;
+        last = cursor;
+        for r in reasons {
             if d.wakes.iter().any(|x| x == r) && !matched.iter().any(|m| m == r) {
                 matched.push(r.to_owned());
             }
@@ -807,7 +832,7 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
         // new model context describes only the surviving conversation;
         // even a rewind beyond this window can withdraw text inside it.
         let from = position.max(w.last_seq - WINDOW).max(0) as u64;
-        let through = events.last().map_or(w.last_seq.max(0) as u64, |e| e.seq);
+        let through = last.unwrap_or(w.last_seq.max(0) as u64);
         let dig = current_digest(st, &w.id, from, through).await?;
         input_shown = dig.clone();
         values.push(("digest", if dig.is_empty() { "(nothing new)".into() } else { dig }));
@@ -925,7 +950,7 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     kinds.push(Kind::TurnEnded(c6_proto::TurnEnded { turn, reason: TurnEndReason::Completed as i32, failure: None }));
     append(st, &s.session_id, kinds).await?;
     let memory: String = v["memory"].as_str().map(|m| m.trim().chars().take(MEMORY_CHARS).collect()).unwrap_or(s.memory.clone());
-    let new_position = watched.as_ref().map_or(s.position, |w| events.last().map_or(w.last_seq, |e| e.seq as i64));
+    let new_position = watched.as_ref().map_or(s.position, |w| last.map_or(w.last_seq, |seq| seq as i64));
     sqlx::query(
         "UPDATE watcher_state SET position = ?, memory = ?, wakes = wakes + 1, turn = ?, last_wake_at = ? WHERE watcher = ? AND key = ?",
     )
@@ -949,10 +974,39 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     Ok(())
 }
 
+async fn wake_window(st: &HeadState, id: &str, after: u64) -> anyhow::Result<(Option<u64>, Vec<&'static str>)> {
+    let mut reasons = Reasons::default();
+    let mut last = None;
+    st.store
+        .scan_window(id, after, i64::MAX as u64, WINDOW, |e| {
+            last = Some(e.seq);
+            reasons.feed(&e);
+        })
+        .await?;
+    Ok((last, reasons.finish()))
+}
+
 async fn current_digest(st: &HeadState, session_id: &str, after: u64, through: u64) -> anyhow::Result<String> {
-    let events = st.store.effective_events(session_id).await?;
-    let window: Vec<_> = events.into_iter().filter(|e| e.seq > after && e.seq <= through).take(WINDOW as usize).collect();
-    Ok(digest(&window))
+    let mut window: Vec<(u64, bool, Vec<String>)> = Vec::new();
+    let mut segment = 0;
+    let end = st.store.last_seq(session_id).await?;
+    st.store
+        .scan_log(session_id, after, end, |e| {
+            match &e.kind {
+                Some(Kind::Started(_)) => segment = e.seq,
+                Some(Kind::Rewound(r)) => {
+                    window.retain(|(seq, runtime, _)| *seq < segment.max(r.to_seq) || *runtime);
+                    return;
+                }
+                _ => {}
+            }
+            if e.seq <= through {
+                let runtime = matches!(e.kind, Some(Kind::PlaceChanged(_) | Kind::SpecRefreshed(_)));
+                window.push((e.seq, runtime, digest_lines(&e)));
+            }
+        })
+        .await?;
+    Ok(render_digest(window.into_iter().take(WINDOW as usize).flat_map(|(_, _, lines)| lines).collect()))
 }
 
 fn clip_end(s: &str, n: usize) -> String {
@@ -2089,6 +2143,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(accounted, ["api", "alias"]);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_watcher_windows_and_bucket_resume() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let events = crate::store::tests::rewind_history();
+        let s = State {
+            session_id: "session".into(),
+            realm: crate::realms::HOME.into(),
+            key: String::new(),
+            position: 5,
+            memory: String::new(),
+            turn: 0,
+            ended: false,
+        };
+        crate::store::tests::insert_events(&st.store, "session", &events[..5]).await;
+        assert!(watcher_ready(st, &s, "fixture", &[]).await.unwrap());
+        st.watchers.buckets.lock().unwrap().clear();
+        crate::store::tests::insert_events(&st.store, "session", &events[5..]).await;
+        crate::history_fold::guard_prefix(&st.store, 5).await;
+        assert!(watcher_ready(st, &s, "fixture", &[]).await.unwrap());
+        assert_eq!(wake_window(st, "session", 5).await.unwrap(), (Some(19), reasons(&events[5..])));
+        assert_eq!(current_digest(st, "session", 5, 11).await.unwrap(), "");
+        assert_eq!(current_digest(st, "session", 5, 19).await.unwrap(), digest(&events[12..16]));
         head.shutdown().await.unwrap();
     }
 

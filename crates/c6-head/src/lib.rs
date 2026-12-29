@@ -73,6 +73,7 @@ pub mod recent;
 pub mod status_updates;
 /// Largest message either way on a worker link (a `Restore` carries a whole session log).
 pub(crate) const MAX_WORKER_MESSAGE: usize = 64 * 1024 * 1024;
+mod history_fold;
 pub mod registry;
 pub mod remote;
 pub mod schema;

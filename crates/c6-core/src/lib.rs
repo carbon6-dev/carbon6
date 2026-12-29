@@ -95,7 +95,7 @@ pub fn now_ms() -> i64 {
 }
 
 /// Fixed-point automatic-turn bucket shared by worker actors and head watchers.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct TurnBucket {
     debt: u64,
     last: i64,
