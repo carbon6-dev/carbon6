@@ -127,8 +127,11 @@ impl Build {
             e.kind,
             EventKind::User { .. } | EventKind::Assistant { .. } | EventKind::TurnStarted { .. } | EventKind::TurnEnded { .. }
         ) {
+            // A new input cannot change earlier prompts. In particular, a
+            // bulk import of user messages must not rewrite every prefix.
+            let start = if prompt_no.is_some() { self.prompts.prompts.len() } else { 0 };
             self.prompts.feed(&e);
-            for p in &self.prompts.prompts {
+            for p in &self.prompts.prompts[start..] {
                 sqlx::query("UPDATE transcript_rows SET prompt=?,turn=? WHERE session_id=? AND version=? AND seq_last=?")
                     .bind(serde_json::to_string(p)?)
                     .bind(p.turn.map(|t| t as i64))
@@ -138,7 +141,9 @@ impl Build {
                     .execute(&mut *db)
                     .await?;
             }
-            self.prompts.compact();
+            if prompt_no.is_none() || matches!(&e.kind, EventKind::User { blocked, .. } if !blocked.is_empty()) {
+                self.prompts.compact();
+            }
         }
         if matches!(e.kind,EventKind::TurnEnded{turn,..} if Some(turn)==self.turn) {
             self.turn = None;
@@ -305,4 +310,106 @@ pub(crate) async fn window(st: &HeadState, id: &str, q: &WindowQuery, caller: &C
         .await?;
     out.events = data.into_iter().filter_map(|(seq, data)| decode(id, seq, &data)).collect();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catchup::tests::{ev, reply, result, user};
+    use c6_proto::session_event::Kind;
+
+    fn log() -> Vec<SessionEvent> {
+        [
+            Kind::User(c6_proto::UserMessage { text: "one".into(), ..Default::default() }),
+            Kind::TurnStarted(c6_proto::TurnStarted { turn: 1, ..Default::default() }),
+            Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: c6_proto::TurnEndReason::Completed as i32 }),
+            Kind::User(c6_proto::UserMessage { text: "two".into(), ..Default::default() }),
+            Kind::User(c6_proto::UserMessage { text: "three".into(), ..Default::default() }),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| SessionEvent { seq: i as u64 + 1, ts_ms: 10 + i as i64, kind: Some(kind) })
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn tool_results_share_the_call_row() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let mut tx = head.state.store.pool.begin().await.unwrap();
+        let mut b = Build::default();
+        for e in
+            [ev(1, 1, user("ask")), ev(2, 2, reply(1, "", &[("a", "read", serde_json::json!({}))])), ev(3, 3, result("a", "ok", false))]
+        {
+            b.feed(&mut tx, "session", e).await.unwrap();
+        }
+        assert_eq!((b.last.row, b.last.seq_first, b.last.seq_last, b.last.kind.as_str()), (2, 2, 3, "tools"));
+        b.feed(&mut tx, "session", ev(4, 4, reply(1, "done", &[]))).await.unwrap();
+        assert_eq!((b.last.row, b.last.kind.as_str()), (3, "reply"));
+        tx.rollback().await.unwrap();
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incremental_matches_rebuild_and_anchors_are_one_based() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        let id = "session";
+        let events = log();
+        for batch in events.chunks(2) {
+            crate::store::tests::insert_events(&st.store, id, batch).await;
+            let mut tx = pool.begin().await.unwrap();
+            append(&mut tx, id, batch).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let caller = Caller::root();
+        let all = window(st, id, &Default::default(), &caller).await.unwrap();
+        assert_eq!(all.rows.len(), 5);
+        assert_eq!(all.rows[0].turn, Some(1));
+        let inputs = prompts(pool, id, &Default::default()).await.unwrap();
+        assert_eq!(inputs.0[0].duration_ms, Some(1));
+        for table in ["transcript_rows", "transcript_builds"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE session_id=?")).bind(id).execute(pool).await.unwrap();
+        }
+        assert_eq!(all, window(st, id, &Default::default(), &caller).await.unwrap());
+        assert_eq!(inputs, prompts(pool, id, &Default::default()).await.unwrap());
+        for (name, n) in [("tail", 5), ("seq:2", 2), ("row:3", 3), ("prompt:2", 4), ("unread", 1)] {
+            let q = WindowQuery { anchor: Some(name.into()), before: Some(0), after: Some(0) };
+            let page = window(st, id, &q, &caller).await.unwrap();
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.events[0].seq, n, "{name}");
+        }
+        let url = format!("http://{}/api/v1/sessions/session/window", head.ui_addrs[0]);
+        crate::realms::create(st, &c6_api::RealmIn { id: "other".into(), name: "Other".into(), ..Default::default() }, "you")
+            .await
+            .unwrap();
+        let denied = reqwest::Client::new().get(url).header("x-c6-realm", "other").send().await.unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::NOT_FOUND);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn warm_window_cannot_read_payloads_outside_its_bounds() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let pool = &st.store.pool;
+        crate::store::tests::insert_events(&st.store, "session", &log()).await;
+        rebuild(pool, "session").await.unwrap();
+        // A SQL error, not just an undecodable protobuf: even fetching and
+        // then discarding an extra payload would fail this read.
+        sqlx::query("ALTER TABLE events RENAME TO test_events").execute(pool).await.unwrap();
+        sqlx::query(
+            "CREATE VIEW events AS SELECT session_id,seq,ts,CASE WHEN seq=4 THEN data ELSE json('not json') END AS data FROM test_events",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(sqlx::query("SELECT data FROM events WHERE seq=2").fetch_one(pool).await.is_err());
+        let q = WindowQuery { anchor: Some("seq:4".into()), before: Some(0), after: Some(0) };
+        let got = window(st, "session", &q, &Caller::root()).await.unwrap();
+        assert_eq!(got.events.len(), 1);
+        assert_eq!(got.events[0].seq, 4);
+        assert_eq!(got.summaries.iter().map(|e| e.seq).collect::<Vec<_>>(), [2, 3]);
+        head.shutdown().await.unwrap();
+    }
 }
