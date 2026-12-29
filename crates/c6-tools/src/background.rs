@@ -1028,6 +1028,7 @@ impl Background {
     }
 
     /// Transfer ownership without closing, replacing or re-reading the combined pipe.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn promote(
         &self,
         command: &str,

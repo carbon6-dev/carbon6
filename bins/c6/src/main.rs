@@ -554,7 +554,7 @@ async fn follow(c: &Client, id: &str, mut after: u64, json: bool) -> anyhow::Res
                     eprintln!("\x1b[2m  ✗ {}\x1b[0m", trim(output.lines().next().unwrap_or(""), 120))
                 }
                 EventKind::User { blocked, .. } if !blocked.is_empty() => eprintln!("blocked by a hook: {blocked}"),
-                EventKind::Error { message } => eprintln!("error: {message}"),
+                EventKind::Error { message, .. } => eprintln!("error: {message}"),
                 EventKind::Compaction { .. } => eprintln!("\x1b[2m(conversation compacted)\x1b[0m"),
                 EventKind::TurnEnded { reason, .. } => ended = Some(*reason),
                 _ => {}

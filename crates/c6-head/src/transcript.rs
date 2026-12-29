@@ -322,7 +322,7 @@ mod tests {
         [
             Kind::User(c6_proto::UserMessage { text: "one".into(), ..Default::default() }),
             Kind::TurnStarted(c6_proto::TurnStarted { turn: 1, ..Default::default() }),
-            Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: c6_proto::TurnEndReason::Completed as i32 }),
+            Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: c6_proto::TurnEndReason::Completed as i32, failure: None }),
             Kind::User(c6_proto::UserMessage { text: "two".into(), ..Default::default() }),
             Kind::User(c6_proto::UserMessage { text: "three".into(), ..Default::default() }),
         ]
@@ -368,8 +368,8 @@ mod tests {
         assert_eq!(all.rows[0].turn, Some(1));
         let inputs = prompts(pool, id, &Default::default()).await.unwrap();
         assert_eq!(inputs.0[0].duration_ms, Some(1));
-        for table in ["transcript_rows", "transcript_builds"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE session_id=?")).bind(id).execute(pool).await.unwrap();
+        for sql in ["DELETE FROM transcript_rows WHERE session_id=?", "DELETE FROM transcript_builds WHERE session_id=?"] {
+            sqlx::query(sql).bind(id).execute(pool).await.unwrap();
         }
         assert_eq!(all, window(st, id, &Default::default(), &caller).await.unwrap());
         assert_eq!(inputs, prompts(pool, id, &Default::default()).await.unwrap());

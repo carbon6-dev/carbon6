@@ -5,6 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+ring = "0.17"
 ignore = "0.4.33"
 axum = "0.8"
 anyhow = "1.0.104"
@@ -70,4 +71,3 @@ tokio-tungstenite = "0.30.0"
 tokio = { version = "1.53.2", features = ["test-util"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing-subscriber = "0.3.23"
-ring = "0.17"
