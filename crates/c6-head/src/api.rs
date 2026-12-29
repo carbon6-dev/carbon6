@@ -965,7 +965,15 @@ async fn update_connection(
         Some(n) => Some(i64::from(n)),
         None => c.compact_at,
     };
-    let row = crate::store::ConnectionRow { name, members, context_window, subagent_model, compact_at, ..c };
+    // CLI connections have no HTTP endpoint. Their local transport selector
+    // travels with the existing credential grant, including to older workers.
+    let base_url = match (c.kind.as_str(), req.tool_profile.as_deref()) {
+        (_, None) => c.base_url.clone(),
+        ("claude_code", Some("claude-model")) => "local:claude-model".into(),
+        ("claude_code", Some("claude_code")) => "local".into(),
+        _ => return Err(ApiErr(StatusCode::BAD_REQUEST, "invalid Claude tool profile".into())),
+    };
+    let row = crate::store::ConnectionRow { name, members, context_window, subagent_model, compact_at, base_url, ..c };
     if let Some(ciphertext) = &oauth_change {
         let mut tx = st.store.pool.begin().await.map_err(anyhow::Error::from)?;
         crate::store::Store::update_connection_on(&mut tx, &row).await?;

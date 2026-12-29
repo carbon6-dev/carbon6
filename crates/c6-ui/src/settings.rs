@@ -2336,6 +2336,7 @@ fn ConnectionRow(
     let pool = c.kind == "pool";
     let alias = c.kind == "alias";
     let claude_code = c.kind == "claude_code";
+    let cli_model = RwSignal::new(c.base_url == "local:claude-model");
     let editable = !alias && !claude_code;
     let has_oauth_token = c.has_oauth_token;
     let oauth_token = RwSignal::new(String::new());
@@ -2363,6 +2364,7 @@ fn ConnectionRow(
             return;
         };
         let req = c6_api::UpdateConnection {
+            tool_profile: claude_code.then(|| if cli_model.get_untracked() { "claude-model".into() } else { "claude_code".into() }),
             name: None,
             members: pool.then(|| members.get_untracked()),
             context_window: editable.then_some(window),
@@ -2470,6 +2472,10 @@ fn ConnectionRow(
                 {editable.then(|| view! { <ContextWindow value=context_window /> })}
                 {sessions_on.then(|| view! { <SessionDefaults subagent_model compact_at /> })}
                 {claude_code.then(|| claude_code_token_field(oauth_token, "Leave blank to keep unchanged"))}
+                {claude_code.then(|| view! {
+                    <label><input type="checkbox" prop:checked=move || cli_model.get() on:change=move |ev| cli_model.set(event_target_checked(&ev)) />
+                    " Tool profile: claude-model (carbon6 runs tools, starting next turn)"</label>
+                })}
                 {(claude_code && has_oauth_token).then(|| view! {
                     <label class="block text-xs text-muted">
                         <input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || clear_oauth_token.get()
