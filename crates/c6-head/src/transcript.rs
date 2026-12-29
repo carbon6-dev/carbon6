@@ -335,7 +335,7 @@ mod tests {
     #[tokio::test]
     async fn tool_results_share_the_call_row() {
         let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
-        let mut tx = head.state.store.pool.begin().await.unwrap();
+        let mut tx = head.state.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         let mut b = Build::default();
         for e in
             [ev(1, 1, user("ask")), ev(2, 2, reply(1, "", &[("a", "read", serde_json::json!({}))])), ev(3, 3, result("a", "ok", false))]
@@ -358,7 +358,7 @@ mod tests {
         let events = log();
         for batch in events.chunks(2) {
             crate::store::tests::insert_events(&st.store, id, batch).await;
-            let mut tx = pool.begin().await.unwrap();
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
             append(&mut tx, id, batch).await.unwrap();
             tx.commit().await.unwrap();
         }

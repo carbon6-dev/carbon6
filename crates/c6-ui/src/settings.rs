@@ -2479,7 +2479,7 @@ fn ConnectionRow(
                 {sessions_on.then(|| view! { <SessionDefaults subagent_model compact_at /> })}
                 {claude_code.then(|| claude_code_token_field(oauth_token, "Leave blank to keep unchanged"))}
                 {claude_code.then(|| view! {
-                    <label><input type="checkbox" prop:checked=move || cli_model.get() on:change=move |ev| cli_model.set(event_target_checked(&ev)) />
+                    <label class="block"><input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || cli_model.get() on:change=move |ev| cli_model.set(event_target_checked(&ev)) />
                     " Tool profile: claude-model (carbon6 runs tools, starting next turn)"</label>
                 })}
                 {(claude_code && has_oauth_token).then(|| view! {

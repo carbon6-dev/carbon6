@@ -16,6 +16,10 @@ struct State {
     last: Option<i64>,
     notes: Vec<(usize, String)>,
     side: String,
+    /// Which of the side chat's own messages carries its guidance: its
+    /// question on the first request, kept there so later requests match.
+    #[serde(default)]
+    side_at: Option<usize>,
     first: bool,
 }
 
@@ -136,10 +140,13 @@ impl State {
             }
         }
         if let Some(mut prefix) = borrowed {
-            if let Some(m) = req.messages.first_mut()
-                && !self.side.is_empty()
-            {
-                m.blocks.insert(0, Block::Text(self.side.clone()));
+            if !self.side.is_empty() {
+                if self.side_at.is_none() {
+                    self.side_at = req.messages.iter().rposition(|m| m.role == Role::User);
+                }
+                if let Some(m) = self.side_at.and_then(|i| req.messages.get_mut(i)) {
+                    m.blocks.insert(0, Block::Text(self.side.clone()));
+                }
             }
             if prefix.cache_key.is_some() {
                 req.cache_key = prefix.cache_key;
