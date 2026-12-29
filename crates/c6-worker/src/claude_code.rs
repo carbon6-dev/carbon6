@@ -7645,12 +7645,13 @@ EOF
             ..Default::default()
         };
         let bridge = crate::mcp_bridge::Bridge::start().await.unwrap();
+        let journal = Arc::new(crate::journal::Journal::open(&dir.path().join("journal.db")).await.unwrap());
         let entry = || crate::mcp_bridge::Entry {
             session_id: "0199-session".into(),
             session: Arc::new(c6_tools::SessionTools::new(dir.path().to_owned())),
             tools: Vec::new(),
             cancel: Default::default(),
-            journal: Arc::new(futures::executor::block_on(crate::journal::Journal::open(&dir.path().join("journal.db"))).unwrap()),
+            journal: journal.clone(),
             matched: Default::default(),
             policies: None,
             instructions: String::new(),
