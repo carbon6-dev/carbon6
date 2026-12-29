@@ -1027,6 +1027,11 @@ pub fn prompts() -> LocalBoxFuture<'static, Result<Vec<c6_api::PromptInfo>, Stri
     get_json("/api/v1/settings/prompts")
 }
 
+pub async fn apply_prompts(id: Option<String>) -> Result<(), String> {
+    let suffix = id.map(|id| format!("/{}", enc(&id))).unwrap_or_default();
+    empty(Request::post(&format!("/api/v1/settings/prompts/apply-now{suffix}")).send().await).await
+}
+
 pub async fn set_prompt(name: String, body: String) -> Result<(), String> {
     match Request::put(&format!("/api/v1/settings/prompts/{}", enc(&name))).json(&c6_api::PromptIn { body }) {
         Ok(r) => empty(r.send().await).await,

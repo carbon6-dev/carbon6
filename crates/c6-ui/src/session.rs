@@ -2260,6 +2260,12 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
             </button>
             <Show when=ordinary>
                 <button class=MENU_ITEM on:click=move |_| { chrome.inspect.set(true); on_done.run(()) }>"Inspect context"</button>
+                <button class=MENU_ITEM on:click=move |_| {
+                    let session=id.get_value();
+                    spawn_local(async move { match crate::api::apply_prompts(Some(session)).await {
+                        Ok(())=>on_done.run(()), Err(e)=>archive_error.set(Some(e)),
+                    }});
+                }>"Apply now — prompts"</button>
             </Show>
             <Show when=ordinary>
                 <crate::details::CopySession session=id.get_value() />

@@ -1049,6 +1049,8 @@ fn home_realm() -> String {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PromptInfo {
+    #[serde(default)]
+    pub kind: String,
     pub name: String,
     /// What it is for, and the placeholders it may use.
     pub description: String,
