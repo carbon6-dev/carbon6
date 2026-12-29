@@ -2456,6 +2456,12 @@ async fn put_subagent_limits(State(st): State<Arc<HeadState>>, Json(l): Json<api
     if !(1..=8).contains(&l.max_depth) {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "the depth is 1 to 8".into()));
     }
+    let a = l.automatic_turns;
+    if [l.max_live_descendants, l.max_starts_per_hour, a.result_capacity, a.results_per_hour, a.other_capacity, a.others_per_hour]
+        .contains(&0)
+    {
+        return Err(ApiErr(StatusCode::BAD_REQUEST, "tree and automatic turn limits must be positive".into()));
+    }
     if l.max_running > 64 {
         return Err(ApiErr(StatusCode::BAD_REQUEST, "the number running at once is 0 (no count cap) to 64".into()));
     }

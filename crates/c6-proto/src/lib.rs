@@ -85,6 +85,7 @@ impl CreateSession {
             claude_code_trim_at,
             keep_warm_json,
             background_progress_json,
+            automatic_turns_json,
             liveness_process_sample_seconds,
             liveness_process_stall_seconds,
         );
@@ -295,6 +296,7 @@ mod tests {
                 claude_code_trim_at: Some(10_000_000_000),
                 keep_warm_json: Some(r#"{"enabled":false}"#.into()),
                 background_progress_json: Some("null".into()),
+                automatic_turns_json: None,
                 ..Default::default()
             }),
         };

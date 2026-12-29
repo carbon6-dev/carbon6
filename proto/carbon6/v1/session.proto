@@ -810,6 +810,7 @@ message NoticeLimits {
   optional string background_progress_json = 15;
   optional uint32 liveness_process_sample_seconds = 16;
   optional uint32 liveness_process_stall_seconds = 17;
+  optional string automatic_turns_json = 24;
 }
 
 // Sets the session's default for its subagents (unset `model`: the
@@ -986,6 +987,8 @@ message CreateSession {
   // Immutable session state. Requires the worker's incognito capability.
   bool incognito = 67;
   reserved 68;
+  // Realm c6_api::AutomaticTurns; absent on older heads.
+  optional string automatic_turns_json = 77;
 }
 
 // How a new git worktree is made: the branch ({{id}} is the session's

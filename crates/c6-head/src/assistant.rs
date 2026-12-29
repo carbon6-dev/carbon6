@@ -1667,7 +1667,6 @@ impl Tool for Delegate {
             prompt: &prompt,
             description: &description,
             call_id: &ctx.call_id,
-            depth: 0,
         };
         let (child, remote) = match crate::templates::start_subagent(st, &row, &req).await {
             Ok(x) => x,
@@ -1709,7 +1708,10 @@ impl Tool for Delegate {
         self.env.waiters.lock().unwrap().remove(&ctx.call_id);
         match reply {
             Some(Reply::Delegation(d)) => {
-                let text = report_text(&d);
+                let mut text = report_text(&d);
+                if let Some(note) = crate::tree_budget::note(st, &row, &row.realm, &template, &prompt).await {
+                    text = format!("{note}\n{text}");
+                }
                 if d.reason == c6_proto::TurnEndReason::Completed as i32 { ToolOutput::ok(text) } else { ToolOutput::err(text) }
             }
             _ => {

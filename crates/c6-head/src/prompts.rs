@@ -135,6 +135,11 @@ pub const DEFAULTS: &[Prompt] = &[
     },
     Prompt { name: "session.subagent", description: "Added to a subagent's task.", default: c6_agent::SUBAGENT_NOTE },
     Prompt {
+        name: "session.subagent_recursion",
+        description: "Shown when a delegation repeats its parent's template and brief.",
+        default: "your parent ran this template with a similar brief",
+    },
+    Prompt {
         name: "session.subagent_resume",
         description: "Sent to a subagent when you resume it after a turn that did not finish.",
         default: c6_agent::SUBAGENT_RESUME,

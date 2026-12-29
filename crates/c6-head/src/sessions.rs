@@ -202,7 +202,7 @@ pub async fn create(st: &HeadState, req: api::CreateSession) -> anyhow::Result<a
 
 /// Creates a session with server-authenticated provenance on its first input.
 pub async fn create_from(st: &HeadState, req: api::CreateSession, caller: &crate::realms::Caller) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, StartOrigin::Request(caller)).await
+    create_linked_with_origin(st, req, "", None, StartOrigin::Request(caller), None).await
 }
 
 #[derive(Clone, Copy)]
@@ -316,7 +316,7 @@ pub(crate) async fn backfill_start_origins(st: &HeadState) -> anyhow::Result<()>
 
 /// Only a task-card start records this provenance on its initial command.
 pub async fn create_from_task_card(st: &HeadState, req: api::CreateSession) -> anyhow::Result<api::Session> {
-    create_linked_with_origin(st, req, "", None, StartOrigin::TaskCard).await
+    create_linked_with_origin(st, req, "", None, StartOrigin::TaskCard, None).await
 }
 
 /// A session acting as an app instance in its realm (docs/apps.md §5.3),
@@ -343,7 +343,22 @@ pub struct Link {
 pub async fn create_linked(st: &HeadState, req: api::CreateSession, instance: &str, link: Option<Link>) -> anyhow::Result<api::Session> {
     // Template/agent dispatch already carries a large caller future. Keep session
     // construction off its stack, as for the operation-reading mention path.
-    Box::pin(create_linked_with_origin(st, req, instance, link, StartOrigin::Internal)).await
+    Box::pin(create_linked_with_origin(st, req, instance, link, StartOrigin::Internal, None)).await
+}
+
+pub(crate) async fn create_reserved(
+    st: &HeadState,
+    req: api::CreateSession,
+    instance: &str,
+    link: Option<Link>,
+    start: crate::tree_budget::Start,
+) -> anyhow::Result<api::Session> {
+    let private = req.incognito;
+    let result = Box::pin(create_linked_with_origin(st, req, instance, link, StartOrigin::Internal, Some(&start))).await;
+    if result.is_err() {
+        start.undo_failed(st, private).await;
+    }
+    result
 }
 
 /// The HTTP caller's provenance for the initial prompt, never request-body
@@ -355,6 +370,7 @@ async fn create_linked_with_origin(
     instance: &str,
     link: Option<Link>,
     origin: StartOrigin<'_>,
+    start: Option<&crate::tree_budget::Start>,
 ) -> anyhow::Result<api::Session> {
     let worker_id = WorkerId(req.worker_id);
     let worker = st.store.worker(worker_id).await?.ok_or_else(|| bad_request("no such worker"))?;
@@ -447,7 +463,7 @@ async fn create_linked_with_origin(
     };
     let row = SessionRow {
         incognito,
-        id: Uuid::now_v7().to_string(),
+        id: start.map_or_else(|| Uuid::now_v7().to_string(), |s| s.child.clone()),
         worker_id: worker_id.to_string(),
         ownership_epoch: 0,
         title,
@@ -503,7 +519,7 @@ async fn create_linked_with_origin(
             "Incognito sessions need a local folder or scratch space; they do not start SSH sessions or make worktrees",
         ));
     }
-    spec.depth = link.as_ref().map_or(0, |l| l.depth);
+    spec.depth = start.map_or_else(|| link.as_ref().map_or(0, |l| l.depth), |s| s.depth);
     // How its worktree is made (docs/dev-starts.md §2): {{name}} from its
     // title; the worker fills in {{id}}.
     if spec.worktree {
@@ -659,6 +675,7 @@ async fn create_assistant_with_origin(st: &HeadState, req: api::AskAssistant, or
         base_prompt: crate::assistant::prompt(st, &req.context, &realm).await,
         keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
         background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
+        automatic_turns_json: Some(serde_json::to_string(&limits.automatic_turns)?),
         liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
         liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
         labels,
@@ -983,6 +1000,7 @@ async fn session_config(st: &HeadState, row: &SessionRow) -> anyhow::Result<Crea
         claude_code_trim_at: limits.claude_code_trim_at,
         keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
         background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
+        automatic_turns_json: Some(serde_json::to_string(&limits.automatic_turns)?),
         liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
         liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
         session_recovery_seconds: limits.session_recovery_seconds,
@@ -2535,6 +2553,7 @@ pub async fn refresh_notice_limits(st: &HeadState, worker: Option<WorkerId>) -> 
                 claude_code_trim_at: Some(limits.claude_code_trim_at),
                 keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
                 background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
+                automatic_turns_json: Some(serde_json::to_string(&limits.automatic_turns)?),
                 liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
                 liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
             })),
@@ -3425,6 +3444,7 @@ pub async fn release_notices(st: &HeadState, session_id: &str) -> anyhow::Result
                 claude_code_trim_at: Some(limits.claude_code_trim_at),
                 keep_warm_json: Some(serde_json::to_string(&limits.keep_warm)?),
                 background_progress_json: Some(serde_json::to_string(&limits.background_progress)?),
+                automatic_turns_json: Some(serde_json::to_string(&limits.automatic_turns)?),
                 liveness_process_sample_seconds: Some(limits.liveness_process_sample_seconds),
                 liveness_process_stall_seconds: Some(limits.liveness_process_stall_seconds),
             }),

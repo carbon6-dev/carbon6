@@ -554,3 +554,5 @@ carbon6.v1.ToolDispatched 2 string tool
 carbon6.v1.ToolDispatched 3 ToolEffect effect
 carbon6.v1.TurnEnded 3 Failure failure
 carbon6.v1.ErrorEvent 2 Failure failure
+carbon6.v1.NoticeLimits 24 optional:string automatic_turns_json
+carbon6.v1.CreateSession 77 optional:string automatic_turns_json

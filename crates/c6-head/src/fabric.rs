@@ -222,9 +222,13 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
                     &session,
                 )
                 .await?;
-                Ok(
-                    json!({"run_id": run.run_id, "realm": realm, "sessions": run.sessions.iter().map(|s| &s.id).collect::<Vec<_>>(), "errors": run.errors}),
-                )
+                let mut result = json!({"run_id": run.run_id, "realm": realm, "sessions": run.sessions.iter().map(|s| &s.id).collect::<Vec<_>>(), "errors": run.errors});
+                if let Some(note) =
+                    crate::tree_budget::note(st, &session, &realm, template, params["input"].as_str().unwrap_or_default()).await
+                {
+                    result["note"] = json!(note);
+                }
+                Ok(result)
             }
             // An app's operation (docs/apps.md §7).
             "app_call" => crate::operations::for_session(st, &target, &params).await,

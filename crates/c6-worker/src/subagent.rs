@@ -49,6 +49,7 @@ impl LaunchLimits {
                 claude_code_trim_at: Some(spec.claude_code_trim_at),
                 keep_warm_json: spec.keep_warm_json.clone(),
                 background_progress_json: spec.background_progress_json.clone(),
+                automatic_turns_json: spec.automatic_turns_json.clone(),
                 liveness_process_sample_seconds: spec.liveness_process_sample_seconds,
                 liveness_process_stall_seconds: spec.liveness_process_stall_seconds,
             },
@@ -73,6 +74,9 @@ impl LaunchLimits {
         spec.notice_loop_backoff_max_seconds = limits.notice_loop_backoff_max_seconds;
         if let Some(settings) = &limits.keep_warm_json {
             spec.keep_warm_json = Some(settings.clone());
+        }
+        if let Some(settings) = &limits.automatic_turns_json {
+            spec.automatic_turns_json = Some(settings.clone());
         }
         if let Some(settings) = &limits.background_progress_json {
             spec.background_progress_json = Some(settings.clone());
@@ -505,6 +509,8 @@ impl Subagents for Runner {
                 system_prompt.push_str(&Skill::index(&skills, loader));
             }
         }
+        // Reserve across workers and template runs before publishing a spawn.
+        self.head("session.subagent_start", serde_json::json!({"local_child":child_id})).await?;
         // The parent's log links to the child before the child's exists.
         p.log
             .append(session_event::Kind::SubagentSpawned(SubagentSpawned {
@@ -654,7 +660,11 @@ impl Subagents for Runner {
             .await
             .map_err(|e| format!("{e:#}"))?;
         info!(parent = %p.session_id, child = %child_id, worker = %remote.worker_name, %template, "remote subagent started");
-        self.wait_remote(&child_id, parent_call_id, rx, cancel).await
+        let result = self.wait_remote(&child_id, parent_call_id, rx, cancel).await;
+        if let Some(note) = started["note"].as_str() {
+            return result.map(|text| format!("{note}\n{text}")).map_err(|text| format!("{note}\n{text}"));
+        }
+        result
     }
 
     async fn send(
@@ -2036,6 +2046,7 @@ mod tests {
             claude_code_trim_at: Some(123_456),
             keep_warm_json: Some(r#"{"enabled":false}"#.into()),
             background_progress_json: Some("null".into()),
+            automatic_turns_json: None,
             ..Default::default()
         };
         LaunchLimits::apply_notice_limits(&mut edited, &update);

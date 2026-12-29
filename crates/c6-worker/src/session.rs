@@ -115,6 +115,12 @@ fn admission_retry_gates_every_mailbox_wake_but_not_a_new_attach() {
     }
 }
 
+mod automatic;
+
+fn automatic_limits(spec: &CreateSession) -> c6_api::AutomaticTurns {
+    spec.automatic_turns_json.as_deref().and_then(|json| serde_json::from_str(json).ok()).unwrap_or_default()
+}
+
 /// The notice settings in a configuration snapshot, applied at once rather
 /// than at the next quiet boundary.
 fn notice_limits_of(spec: &CreateSession) -> c6_proto::NoticeLimits {
@@ -132,6 +138,7 @@ fn notice_limits_of(spec: &CreateSession) -> c6_proto::NoticeLimits {
         claude_code_trim_at: Some(spec.claude_code_trim_at),
         keep_warm_json: spec.keep_warm_json.clone(),
         background_progress_json: spec.background_progress_json.clone(),
+        automatic_turns_json: spec.automatic_turns_json.clone(),
         liveness_process_sample_seconds: spec.liveness_process_sample_seconds,
         liveness_process_stall_seconds: spec.liveness_process_stall_seconds,
     }
@@ -5447,8 +5454,11 @@ impl Actor {
         // Seal callbacks from the failed run before the supervisor rebuilds
         // its cursor, including when the runtime aborts this actor task.
         let _shell_contexts = CancelShellContexts(self.session_tools.clone());
+        let mut automatic;
+        let mut announced_limit = None;
         match self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await {
             Ok(events) => {
+                automatic = automatic::Budget::replay(&events, automatic_limits(&self.spec));
                 if let Some(last) = events.last() {
                     self.writer.advance_clock_to(last.ts_ms);
                 }
@@ -5674,7 +5684,19 @@ impl Actor {
             // Pressure is information, never admission. The work that clears
             // pressure must be able to start, including top-level turns and
             // continuations delivered by reports, messages, and wakes.
-            if can_start {
+            let now = self.writer.now_ms();
+            let delay = if can_start { automatic.admit(&mut self.inbox.lock().unwrap(), automatic_limits(&self.spec), now) } else { None };
+            let limited_until = delay.map(|ms| now.saturating_add(ms as i64));
+            if announced_limit != limited_until {
+                announced_limit = limited_until;
+                let status = limited_until
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|at| format!("Waiting: automatic turn limit, next at {} UTC", at.format("%H:%M")))
+                    .unwrap_or_default();
+                self.writer.ephemeral(ephemeral_event::Kind::Activity(SessionActivity { running: false, status }));
+            }
+            let refill = delay.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+            if can_start && refill.is_none() {
                 self.launch_pressure.advise(&self.writer).await;
                 let switch = self.inbox.lock().unwrap().next_switch();
                 if let Some((command_id, model)) = switch {
@@ -5802,7 +5824,7 @@ impl Actor {
                 self.cache_warm_candidate()
             };
             gate.has_turn.store(self.turns > 0, Ordering::Relaxed);
-            gate.waiting_schedule.store(retry_at.is_some() || wake_at.is_some(), Ordering::Relaxed);
+            gate.waiting_schedule.store(refill.is_some() || retry_at.is_some() || wake_at.is_some(), Ordering::Relaxed);
             if candidate.as_ref().map(|(key, _, _)| key) != cache_warm_key.as_ref() {
                 cache_warm_job = None;
                 gate.keep_warm_next_ms.store(0, Ordering::Relaxed);
@@ -6164,6 +6186,7 @@ impl Actor {
                                     "claude_code_trim_enabled": self.spec.claude_code_trim_enabled.unwrap_or(true),
                                     "claude_code_trim_at": self.spec.claude_code_trim_at,
                                     "keep_warm_json": limits.keep_warm_json,
+                                    "automatic_turns_json": limits.automatic_turns_json,
                                     "liveness_process_sample_seconds": limits.liveness_process_sample_seconds,
                                     "liveness_process_stall_seconds": limits.liveness_process_stall_seconds,
                                 }).to_string(),
@@ -6732,6 +6755,7 @@ impl Actor {
                         }
                     }
                 }
+                _ = tokio::time::sleep_until(refill.unwrap_or_else(tokio::time::Instant::now)), if refill.is_some() => {}
                 _ = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)), if retry_at.is_some() => {
                     if let Err(e) = self.release_held().await {
                         error!(session = %self.writer.session_id, "delivering merged notices: {e:#}");
@@ -7293,6 +7317,7 @@ impl Actor {
                         "notice_loop_backoff_max_seconds": self.spec.notice_loop_backoff_max_seconds,
                         "max_subagent_depth": self.spec.max_subagent_depth,
                         "max_running_subagents": self.spec.max_running_subagents,
+                        "automatic_turns_json": self.spec.automatic_turns_json,
                         "claude_code_trim_enabled": self.spec.claude_code_trim_enabled.unwrap_or(true),
                         "claude_code_trim_at": self.spec.claude_code_trim_at,
                     })
@@ -12878,6 +12903,31 @@ mod notice_tests {
             assert_eq!(liveness_activity(state, Activity::Model as i32), (Activity::Model as i32, false));
         }
         assert_eq!(liveness_activity(State::Idle, Activity::Subagent as i32), (Activity::Unspecified as i32, false));
+    }
+
+    #[test]
+    fn a_child_waiting_for_its_command_has_no_report_to_wake_the_parent() {
+        use session_event::Kind;
+        let events = [
+            Kind::SubagentReported(local_report_boundary("child")),
+            Kind::User(c6_proto::UserMessage { command_id: "start".into(), delegated_by: "call".into(), wake: true, ..Default::default() }),
+            Kind::TurnStarted(Default::default()),
+            Kind::BackgroundTask(BackgroundTask {
+                task_id: "cmd".into(),
+                kind: "shell".into(),
+                notify: true,
+                state: "started".into(),
+                ..Default::default()
+            }),
+            Kind::TurnEnded(TurnEnded { reason: TurnEndReason::Completed as i32, ..Default::default() }),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| ev(i as u64 + 1, 0, k))
+        .collect::<Vec<_>>();
+        assert_eq!(crate::subagent::local_progress_end(&events), Some(5));
+        assert!(pending_local_reports("child", &events).is_empty());
+        assert!(!pending_local_reports("child", &[events[0].clone(), events[1].clone(), events[2].clone(), events[4].clone()]).is_empty());
     }
 
     #[test]

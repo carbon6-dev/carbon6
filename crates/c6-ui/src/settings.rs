@@ -4352,7 +4352,7 @@ fn SubagentLimitsSetting() -> impl IntoView {
             <div>
                 <h2 class="font-medium">"Limits"</h2>
                 <p class="text-sm text-muted">
-                    "Subagents can start subagents of their own, up to a depth of 5 by default. A depth of 1 lets a session start subagents that start none. There is no default count cap on subagents working at once."
+                    "Subagents can nest 3 deep by default. A depth of 1 lets a session start subagents that start none. The tree limits cover all descendants, including remote sessions."
                 </p>
             </div>
             <div class="grid gap-2 @lg/settings:grid-cols-2">
@@ -4360,6 +4360,12 @@ fn SubagentLimitsSetting() -> impl IntoView {
                     <span class="text-xs text-muted">"Depth (1–8)"</span>
                     <input type="number" min="1" max="8" class=format!("{INPUT} py-1")
                         prop:value=move || setting.with(|s| s.max_depth.to_string()) on:input=move |ev| setting.update(|s| s.max_depth = number(&ev)) />
+                </label>
+                <label>"Live descendants per tree"
+                    <input type="number" min="1" class=format!("{INPUT} py-1") prop:value=move || setting.with(|s| s.max_live_descendants.to_string()) on:input=move |ev| setting.update(|s| s.max_live_descendants = number(&ev)) />
+                </label>
+                <label>"Starts per tree per hour"
+                    <input type="number" min="1" class=format!("{INPUT} py-1") prop:value=move || setting.with(|s| s.max_starts_per_hour.to_string()) on:input=move |ev| setting.update(|s| s.max_starts_per_hour = number(&ev)) />
                 </label>
                 <label class="space-y-0.5">
                     <span class="text-xs text-muted">"Working at once per session tree (0 = no count cap)"</span>
@@ -4407,8 +4413,22 @@ fn SubagentLimitsSetting() -> impl IntoView {
             <div>
                 <h3 class="font-medium">"Automatic notice delivery"</h3>
                 <p class="text-sm text-muted">
-                    "An idle session collects task completions, subagent reports and other notices into one turn. Distinct reports can keep waking a busy session; there is no fixed turn cap."
+                    "Each session queues automatic turns beyond its burst allowance until it earns another turn. Your messages always go through."
                 </p>
+            </div>
+            <div class="grid gap-2 @lg/settings:grid-cols-2">
+                <label>"Result burst"
+                    <input type="number" min="1" class=format!("{INPUT} py-1") prop:value=move || setting.with(|s| s.automatic_turns.result_capacity.to_string()) on:input=move |ev| setting.update(|s| s.automatic_turns.result_capacity = number(&ev)) />
+                </label>
+                <label>"Result turns earned per hour"
+                    <input type="number" min="1" class=format!("{INPUT} py-1") prop:value=move || setting.with(|s| s.automatic_turns.results_per_hour.to_string()) on:input=move |ev| setting.update(|s| s.automatic_turns.results_per_hour = number(&ev)) />
+                </label>
+                <label>"Other automatic burst"
+                    <input type="number" min="1" class=format!("{INPUT} py-1") prop:value=move || setting.with(|s| s.automatic_turns.other_capacity.to_string()) on:input=move |ev| setting.update(|s| s.automatic_turns.other_capacity = number(&ev)) />
+                </label>
+                <label>"Other turns earned per hour"
+                    <input type="number" min="1" class=format!("{INPUT} py-1") prop:value=move || setting.with(|s| s.automatic_turns.others_per_hour.to_string()) on:input=move |ev| setting.update(|s| s.automatic_turns.others_per_hour = number(&ev)) />
+                </label>
             </div>
             <div class="grid gap-2 @lg/settings:grid-cols-2">
                 <label class="space-y-0.5">

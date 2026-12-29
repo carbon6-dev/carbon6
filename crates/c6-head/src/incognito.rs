@@ -25,6 +25,7 @@ pub(crate) fn idle_minutes(raw: Option<String>) -> u32 {
 pub(crate) struct Live(Arc<Mutex<HashMap<String, Entry>>>);
 
 struct Entry {
+    starts: Vec<crate::tree_budget::Start>,
     trusted: bool,
     row: SessionRow,
     events: VecDeque<SessionEvent>,
@@ -34,11 +35,16 @@ struct Entry {
 
 impl Entry {
     fn new(row: SessionRow) -> Self {
-        Self { trusted: false, row, events: VecDeque::new(), bytes: 0, missing_since: None }
+        Self { starts: Vec::new(), trusted: false, row, events: VecDeque::new(), bytes: 0, missing_since: None }
     }
 }
 
 impl Live {
+    pub(crate) fn with_starts<T>(&self, id: &str, f: impl FnOnce(&mut Vec<crate::tree_budget::Start>) -> T) -> Option<T> {
+        let mut entries = self.0.lock().unwrap();
+        Some(f(&mut entries.get_mut(id)?.starts))
+    }
+
     #[cfg(test)]
     pub(crate) fn insert(&self, row: SessionRow) {
         self.insert_with_trust(row, false);

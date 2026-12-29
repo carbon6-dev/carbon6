@@ -2475,6 +2475,12 @@ pub struct SubagentLimits {
     /// none of their own.
     #[serde(default = "default_subagent_depth")]
     pub max_depth: u32,
+    #[serde(default = "default_live_descendants")]
+    pub max_live_descendants: u32,
+    #[serde(default = "default_starts_per_hour")]
+    pub max_starts_per_hour: u32,
+    #[serde(default)]
+    pub automatic_turns: AutomaticTurns,
     /// How many subagents may work at once below one top-level session. Zero has no count cap.
     #[serde(default = "default_running_subagents")]
     pub max_running: u32,
@@ -2561,7 +2567,29 @@ pub struct SubagentLimits {
     pub messages_per_hour: u32,
 }
 
-pub const DEFAULT_SUBAGENT_DEPTH: u32 = 5;
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct AutomaticTurns {
+    pub result_capacity: u32,
+    pub results_per_hour: u32,
+    pub other_capacity: u32,
+    pub others_per_hour: u32,
+}
+
+impl Default for AutomaticTurns {
+    fn default() -> Self {
+        Self { result_capacity: 80, results_per_hour: 20, other_capacity: 40, others_per_hour: 12 }
+    }
+}
+
+fn default_live_descendants() -> u32 {
+    12
+}
+fn default_starts_per_hour() -> u32 {
+    30
+}
+pub const DEFAULT_SUBAGENT_DEPTH: u32 = 3;
 pub const DEFAULT_RUNNING_SUBAGENTS: u32 = 0;
 pub const DEFAULT_NOTICE_QUIET_SECONDS: u32 = 3;
 pub const DEFAULT_NOTICE_MAX_WAIT_SECONDS: u32 = 30;
@@ -2735,6 +2763,9 @@ impl Default for SubagentLimits {
             background_progress: serde_json::Value::Null,
             keep_warm: KeepWarmSettings::default(),
             max_depth: DEFAULT_SUBAGENT_DEPTH,
+            max_live_descendants: default_live_descendants(),
+            max_starts_per_hour: default_starts_per_hour(),
+            automatic_turns: AutomaticTurns::default(),
             max_running: DEFAULT_RUNNING_SUBAGENTS,
             notice_quiet_seconds: DEFAULT_NOTICE_QUIET_SECONDS,
             notice_max_wait_seconds: DEFAULT_NOTICE_MAX_WAIT_SECONDS,
@@ -2871,7 +2902,7 @@ mod notice_settings_tests {
         )
         .unwrap();
         assert_eq!(settings, SubagentLimits { notice_quiet_seconds: 7, ..Default::default() });
-        assert_eq!(settings.max_depth, 5);
+        assert_eq!(settings.max_depth, 3);
         assert_eq!(settings.max_running, 0);
         assert_eq!(settings.max_message_hops, 50);
         assert_eq!(settings.messages_per_hour, 0);
@@ -2884,7 +2915,7 @@ mod notice_settings_tests {
             r#"{"max_depth":3,"max_running":12,"notice_tokens_per_hour":999999999999,"max_message_hops":20,"messages_per_hour":90}"#,
         )
         .unwrap();
-        assert_eq!(custom.max_depth, 5);
+        assert_eq!(custom.max_depth, 3);
         assert_eq!(custom.max_running, 12);
         assert_eq!(custom.notice_tokens_per_hour, 999_999_999_999);
         assert_eq!(custom.max_message_hops, 20);
