@@ -3,16 +3,12 @@
 
 use c6_api::{self as api, Event, EventKind, SessionPrompt};
 
-use crate::{
-    HeadState,
-    catchup::{remember, visible},
-    realms::Caller,
-};
+use crate::{HeadState, catchup::visible, realms::Caller};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Index {
     read: u64,
-    prompts: Vec<SessionPrompt>,
+    pub(crate) prompts: Vec<SessionPrompt>,
     pending: Vec<usize>,
     active: Option<(u64, i64, Vec<usize>)>,
 }
@@ -32,7 +28,18 @@ impl Index {
         }
     }
 
-    fn feed(&mut self, e: &Event) {
+    // Only unfinished prompts need to cross an append boundary. Finished
+    // ones live solely on their transcript row.
+    pub(crate) fn compact(&mut self) {
+        let indices = match &mut self.active {
+            Some((_, _, indices)) => indices,
+            None => &mut self.pending,
+        };
+        self.prompts = indices.iter().map(|&i| std::mem::take(&mut self.prompts[i])).collect();
+        *indices = (0..self.prompts.len()).collect();
+    }
+
+    pub(crate) fn feed(&mut self, e: &Event) {
         match &e.kind {
             EventKind::User { command_id, text, blocked, from_session_id, from_title, origin, .. } => {
                 let i = self.prompts.len();
@@ -126,28 +133,21 @@ pub async fn get(st: &HeadState, id: &str, q: &api::PromptsQuery, caller: &Calle
     if q.after_ts.is_some() != q.after_seq.is_some() || q.since.zip(q.until).is_some_and(|(a, b)| a > b) {
         return Err(crate::bad_request("use both cursor fields and an ordered time range"));
     }
-    let mut index = st.catchup.prompts.lock().unwrap().get(id).cloned().unwrap_or_default();
-    let last = st.store.last_seq(id).await?;
-    while index.read < last {
-        let events = st.store.events_after(id, index.read, 1000).await?;
-        let Some(end) = events.last().map(|e| e.seq) else { break };
-        if events.iter().any(|e| matches!(e.kind, Some(c6_proto::session_event::Kind::Rewound(_)))) {
-            index = Index::default();
-            for e in st.store.effective_events(id).await?.iter().filter(|e| e.seq <= last).filter_map(crate::convert::event) {
-                index.feed(&e);
-            }
-            index.read = last;
-            break;
-        }
-        for e in events.iter().filter_map(crate::convert::event) {
+    let mut out = if row.incognito {
+        let mut index = Index::default();
+        for e in st.store.effective_events(id).await?.iter().filter_map(crate::convert::event) {
             index.feed(&e);
         }
-        index.read = end;
-    }
-    let mut out = page(index.prompts.clone(), q);
+        page(index.prompts, q)
+    } else {
+        let (prompts, first, last) = crate::transcript::prompts(&st.store.pool, id, q).await?;
+        let mut out = page(prompts, q);
+        out.first_ts = first;
+        out.last_ts = last;
+        out
+    };
     out.first_ts = Some(out.first_ts.unwrap_or(row.created_at).min(row.created_at));
     out.last_ts = Some(out.last_ts.unwrap_or(row.updated_at).max(row.updated_at));
-    remember(&st.catchup.prompts, id.to_owned(), index);
     if q.after_ts.is_none() {
         out.queued = st
             .store

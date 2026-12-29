@@ -1780,6 +1780,7 @@ impl Store {
             stored.push(ev);
         }
         if !stored.is_empty() {
+            crate::transcript::append(&mut tx, session_id, &stored).await?;
             for child in local_reports {
                 settle_delivered_local_waits(&mut tx, &child).await?;
             }
@@ -1861,6 +1862,7 @@ impl Store {
             .await?;
         crate::search::index_event(tx, session_id, event).await?;
         crate::analytics::mark(tx, session_id, event).await?;
+        crate::transcript::append(tx, session_id, std::slice::from_ref(event)).await?;
         project_place_changed(tx, session_id, event.seq, place).await?;
         Ok(())
     }

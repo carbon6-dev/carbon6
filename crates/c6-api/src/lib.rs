@@ -6368,6 +6368,47 @@ pub struct PromptsQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WindowQuery {
+    /// tail (default), row:N, seq:N, prompt:N or unread.
+    pub anchor: Option<String>,
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RewindSuccessorRequest {
+    pub to_seq: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptRow {
+    pub row: u64,
+    pub seq_first: u64,
+    pub seq_last: u64,
+    pub kind: String,
+    pub prompt_no: Option<u64>,
+    pub turn: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptWindow {
+    #[serde(default)]
+    pub head_seq: u64,
+    pub version: i64,
+    pub rows: Vec<TranscriptRow>,
+    pub events: Vec<Event>,
+    pub summaries: Vec<Event>,
+    pub last_seq: u64,
+    pub total: u64,
+    /// Calls and token counts before the latest usage summary, in order:
+    /// calls, input, cache read, cache write, output, reasoning.
+    #[serde(default)]
+    pub folded: [u64; 6],
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionPrompt {

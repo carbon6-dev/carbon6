@@ -65,6 +65,8 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}", get(get_session).patch(update_session))
         .route("/api/v1/sessions/{id}/erase", post(erase_session))
         .route("/api/v1/sessions/{id}/events", get(session_events))
+        .route("/api/v1/sessions/{id}/window", get(session_window))
+        .route("/api/v1/sessions/{id}/rewind-successor", post(rewind_successor))
         .route("/api/v1/sessions/{id}/children", get(session_children))
         .route("/api/v1/sessions/{id}/side-chats", post(create_side_chat))
         .route("/api/v1/settings/mcp-servers", get(get_mcp_servers).put(put_mcp_servers))
@@ -1520,6 +1522,16 @@ async fn create_session(
     Ok(Json(s))
 }
 
+async fn rewind_successor(
+    State(st): State<Arc<HeadState>>,
+    Path(id): Path<String>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<api::RewindSuccessorRequest>,
+) -> ApiResult<Json<api::Session>> {
+    require_retained(&visible_session(&st, &caller, &id).await?, "branch a session")?;
+    Ok(Json(crate::sessions::rewind_successor(&st, &id, req.to_seq).await?))
+}
+
 async fn create_side_chat(
     State(st): State<Arc<HeadState>>,
     Path(id): Path<String>,
@@ -1670,6 +1682,15 @@ async fn session_timeline(
     Query(q): Query<api::TimelineQuery>,
 ) -> ApiResult<Json<Vec<api::TimelineTurn>>> {
     Ok(Json(crate::timeline::get(&st, &id, &q, &caller).await?))
+}
+
+async fn session_window(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<api::WindowQuery>,
+) -> ApiResult<Json<api::TranscriptWindow>> {
+    Ok(Json(crate::transcript::window(&st, &id, &q, &caller).await?))
 }
 
 async fn session_prompts(
@@ -4280,6 +4301,9 @@ async fn session_stream(
 
 #[derive(serde::Deserialize)]
 struct StreamQuery {
+    /// Indexed clients already have summaries, even at cursor zero.
+    #[serde(default)]
+    window: u8,
     #[serde(default)]
     after: u64,
     /// From the start: only about the last `tail` events, from the start of
@@ -4360,7 +4384,7 @@ async fn stream_session(
     {
         return;
     }
-    if let Some(tail) = q.tail.filter(|_| q.after == 0) {
+    if let Some(tail) = q.tail.filter(|_| q.after == 0 && q.window == 0) {
         let tail = tail.clamp(1, EVENT_PAGE as u64);
         let Ok(end) = st.store.last_seq(session_id).await else { return };
         let want = (end + 1).saturating_sub(tail).min(q.at.unwrap_or(u64::MAX));
