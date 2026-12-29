@@ -98,7 +98,7 @@ impl Anthropic {
     }
 }
 
-fn messages(msgs: &[crate::Message]) -> Vec<Value> {
+pub fn messages(msgs: &[crate::Message]) -> Vec<Value> {
     msgs.iter()
         .filter_map(|m| {
             let content: Vec<Value> = m

@@ -79,6 +79,9 @@ static JOURNAL_RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 fn main() -> anyhow::Result<()> {
     // Private held-process filter: no runtime, logging or CLI output may
     // interfere with the bytes crossing these pipes.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("claude-registry")) {
+        return c6_worker::claude_model::registry();
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("redact-stream")) {
         return Ok(c6_worker::claude_code::redact_stream()?);
     }

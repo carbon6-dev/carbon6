@@ -3238,7 +3238,13 @@ fn conversation_from_log(spec: &mut CreateSession, events: &[SessionEvent]) -> C
         }
     }
     let current = spec.model.as_ref().map(key);
-    let handoff = events.iter().rposition(|e| handoff_of(e).is_some()).map(|h| seed_len + h);
+    // A conversion installs the own-loop tool snapshot, but its source is
+    // already structured journal data. Do not flatten it into handoff text.
+    let handoff = events
+        .iter()
+        .rposition(|e| handoff_of(e).is_some())
+        .filter(|&h| handoff_of(&events[h]).unwrap().tool_profile != crate::claude_model::PROFILE)
+        .map(|h| seed_len + h);
     let (transcript, all) = match handoff {
         Some(h) => {
             let before = &all[..h];
@@ -5706,6 +5712,13 @@ impl Actor {
                         return;
                     }
                     self.inbox.lock().unwrap().finish_switch(&command_id);
+                } else if let Some(model) =
+                    self.spec.model.clone().filter(|m| matches!(m.connection_kind.as_str(), "claude_code" | "claude-model"))
+                    && self.claude.as_ref().is_none_or(|p| !p.tasks_running())
+                    && let Err(e) = self.switch_model(model).await
+                {
+                    error!(session = %self.writer.session_id, "checking Claude profile: {e:#}");
+                    return;
                 }
                 driver = self
                     .inbox
@@ -8631,7 +8644,31 @@ impl Actor {
     /// is dropped from the history: it is bound to the model that wrote it.
     /// A switch between Claude Code and carbon6's own loop hands the
     /// session over instead (`hand_off`).
-    async fn switch_model(&mut self, model: ModelSpec) -> anyhow::Result<()> {
+    async fn switch_model(&mut self, mut model: ModelSpec) -> anyhow::Result<()> {
+        if matches!(model.connection_kind.as_str(), "claude_code" | "claude-model")
+            && self.spec.delegation.is_none()
+            && let Ok(grant) = self.link.claude_credential(&self.on_behalf_of, &model.connection_id).await
+        {
+            model.connection_kind = "claude_code".into();
+            if grant.base_url == "local:claude-model" {
+                match crate::claude_model::qualified(&self.manager.state_dir).await {
+                    Ok(()) => model.connection_kind = crate::claude_model::PROFILE.into(),
+                    Err(e) => {
+                        self.writer
+                            .append(session_event::Kind::Notice(c6_proto::Notice {
+                                title: "Using Claude Code instead of claude-model".into(),
+                                message: format!("CLI qualification failed: {e:#}"),
+                                quiet: true,
+                                ..Default::default()
+                            }))
+                            .await?;
+                    }
+                }
+            }
+        }
+        if model.connection_kind != crate::claude_model::PROFILE {
+            self.writer.cli_cache.clear().await;
+        }
         let into_claude_code = model.connection_kind == "claude_code";
         if into_claude_code != self.runs_claude_code() {
             return self.hand_off(model).await;
@@ -8926,7 +8963,11 @@ impl Actor {
             let base = build_system_prompt(&spec.base_prompt, &cwd, &date);
             let built = own_runtime(&self.link, &self.on_behalf_of, &spec, &cwd, &labels, base, "resume").await;
             let handoff = c6_proto::Handoff {
-                tool_profile: built.profile.as_str().to_owned(),
+                tool_profile: if model.connection_kind == crate::claude_model::PROFILE {
+                    model.connection_kind.clone()
+                } else {
+                    built.profile.as_str().to_owned()
+                },
                 tools: visible_tool_names(&spec, &built.tools),
                 system_prompt: built.prompt,
                 claude_session_id: String::new(),
@@ -9101,15 +9142,19 @@ impl Actor {
         self.session_tools.background.shell_context(&cancel);
         let model = self.spec.model.clone().unwrap_or_default();
         let provider = Provider::from_kind(&model.connection_kind).unwrap_or(Provider::OpenAiChat);
+        let provider = if model.connection_kind == crate::claude_model::PROFILE { Provider::Anthropic } else { provider };
         let info = model_info(provider, &model.model);
         let mut cfg = TurnConfig {
             model: model.model.clone(),
             system_prompt: self.started.system_prompt.clone(),
             max_output_tokens: (model.max_output_tokens > 0).then_some(model.max_output_tokens),
             cache_key: self.writer.session_id.clone(),
-            effort: Some(model.effort.clone())
-                .filter(|e| !e.is_empty())
-                .or_else(|| (model.connection_kind != "claude_code").then_some(info.default_effort).flatten().map(str::to_owned)),
+            effort: Some(model.effort.clone()).filter(|e| !e.is_empty()).or_else(|| {
+                (!matches!(model.connection_kind.as_str(), "claude_code" | "claude-model"))
+                    .then_some(info.default_effort)
+                    .flatten()
+                    .map(str::to_owned)
+            }),
             context_window: info.context_window,
             web_search: hosted_web_search(provider, &self.started),
             compact: compact_prompts(&self.spec),
@@ -9988,6 +10033,7 @@ async fn run_session_turn(
 
     // Credentials are checked up front (a missing sign-in says so at once),
     // then fetched for every call, so a long turn outlives its token.
+    let cli = sub.spec.model.as_ref().is_some_and(|m| m.connection_kind == crate::claude_model::PROFILE);
     let checked = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
@@ -9995,18 +10041,26 @@ async fn run_session_turn(
             sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn,  TurnEndReason::Interrupted))).await?;
             return Ok(());
         }
-        checked = link.model_credential(session_id, connection_id) => checked,
+        checked = async {
+            if cli { link.claude_credential(session_id, connection_id).await }
+            else { link.model_credential(session_id, connection_id).await }
+        } => checked,
     };
-    let client: Arc<dyn c6_llm::ModelClient> =
-        match checked.and_then(|g| Ok(c6_llm::client_for(&g.kind, &g.base_url, &g.bearer, g.headers)?)) {
-            Ok(_) => Arc::new(crate::link::LinkedClient::new(link.clone(), session_id, connection_id).track_activity(writer)),
-            Err(e) => {
-                sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, ..Default::default() })).await?;
-                sink.append(session_event::Kind::Error(ErrorEvent::new(format!("cannot reach the model: {e:#}")))).await?;
-                sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
-                return Ok(());
-            }
-        };
+    let client: Arc<dyn c6_llm::ModelClient> = match checked.and_then(|g| -> anyhow::Result<Arc<dyn c6_llm::ModelClient>> {
+        if cli {
+            return Ok(Arc::new(crate::claude_model::ClaudeCli::new(&sub.manager.state_dir, writer.clone(), connection_id, g)?));
+        }
+        c6_llm::client_for(&g.kind, &g.base_url, &g.bearer, g.headers)?;
+        Ok(Arc::new(crate::link::LinkedClient::new(link.clone(), session_id, connection_id).track_activity(writer)))
+    }) {
+        Ok(client) => client,
+        Err(e) => {
+            sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, ..Default::default() })).await?;
+            sink.append(session_event::Kind::Error(ErrorEvent::new(format!("cannot reach the model: {e:#}")))).await?;
+            sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
+            return Ok(());
+        }
+    };
     if let Some(focus) = compact {
         if idle_compact {
             if idle_input.as_ref().is_some_and(|input| idle_compact_expired(input, writer.now_ms())) {
@@ -10024,6 +10078,9 @@ async fn run_session_turn(
     crate::browser_tools::extend(&mut visible, sub.manager.browser_bridge.as_ref(), &sub.spec, &sub.session_id, session_tools, false).await;
     session_tools.set_subagents(Some(Arc::new(crate::subagent::Runner::new(sub, tools))));
     let result = run_turn(turn, cfg, client.as_ref(), &visible, session_tools, sink, conv, &mut pending, cancel).await;
+    if cli {
+        writer.cli_cache.idle(session_tools, cancel.is_cancelled() || result.is_err()).await;
+    }
     session_tools.set_subagents(None);
     result?;
     Ok(())
@@ -10076,7 +10133,11 @@ async fn own_runtime_with_tool_ceiling(
 ) -> OwnRuntime {
     let model = spec.model.clone().unwrap_or_default();
     let provider = Provider::from_kind(&model.connection_kind).unwrap_or(Provider::OpenAiChat);
-    let profile = model_info(provider, &model.model).tool_profile;
+    let profile = if model.connection_kind == crate::claude_model::PROFILE {
+        ToolProfile::Claude
+    } else {
+        model_info(provider, &model.model).tool_profile
+    };
     // Secrets go into MCP servers' configs (and, per turn, commands).
     let names: Vec<String> = applicable_secrets(spec, labels).into_iter().map(|(n, _)| n).collect();
     let (secret_values, _) = fetch_secrets(link, session_id, &names).await;
@@ -10861,6 +10922,7 @@ pub(crate) fn visible_tool_names(spec: &CreateSession, tools: &[Arc<dyn Tool>]) 
 
 /// The single writer of one session's log.
 pub(crate) struct Writer {
+    pub(crate) cli_cache: crate::claude_model::Cache,
     pub session_id: String,
     pub journal: Arc<Journal>,
     pub link: Arc<HeadLink>,
@@ -10978,6 +11040,7 @@ impl Writer {
     /// A writer whose next event is `next_seq`.
     pub fn new(session_id: String, journal: Arc<Journal>, link: Arc<HeadLink>, next_seq: u64) -> Self {
         Writer {
+            cli_cache: Default::default(),
             session_id,
             journal,
             link,
