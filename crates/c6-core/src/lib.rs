@@ -94,6 +94,31 @@ pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Fixed-point automatic-turn bucket shared by worker actors and head watchers.
+#[derive(Default)]
+pub struct TurnBucket {
+    debt: u64,
+    last: i64,
+}
+
+impl TurnBucket {
+    /// Charge one turn, or return milliseconds until one is available. The
+    /// caller supplies journal timestamps during replay and its clock live.
+    pub fn charge(&mut self, now: i64, capacity: u32, rate: u32) -> Option<u64> {
+        const TOKEN: u64 = 3_600_000;
+        let cap = TOKEN * u64::from(capacity.max(1));
+        let rate = u64::from(rate.max(1));
+        let elapsed = now.saturating_sub(self.last).max(0) as u64;
+        self.last = now.max(self.last);
+        self.debt = self.debt.saturating_sub(elapsed.saturating_mul(rate)).min(cap);
+        if self.debt + TOKEN > cap {
+            return Some((self.debt + TOKEN - cap).div_ceil(rate));
+        }
+        self.debt += TOKEN;
+        None
+    }
+}
+
 /// Lowercase hex SHA-256, used for certificate fingerprints and secret hashes.
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))

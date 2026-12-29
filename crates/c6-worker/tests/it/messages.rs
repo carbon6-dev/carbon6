@@ -57,7 +57,7 @@ async fn a_session_messages_another_on_another_worker() {
     let defaults: c6_api::SubagentLimits = http.get(format!("{api}/settings/subagent-limits")).send().await.unwrap().json().await.unwrap();
     assert_eq!(defaults.max_message_hops, 50);
     assert_eq!(defaults.messages_per_hour, 0);
-    assert_eq!(defaults.max_depth, 5);
+    assert_eq!(defaults.max_depth, 3);
     assert_eq!(defaults.max_running, 0);
     assert_eq!(c6_api::SubagentLimits::default().max_message_hops, 50);
     let missing_fields: c6_api::SubagentLimits = serde_json::from_value(json!({})).unwrap();

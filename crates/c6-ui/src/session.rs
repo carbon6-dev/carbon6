@@ -4211,6 +4211,7 @@ fn Transcript(
             // Phones already combine their status outside the scroll box.
             <div class="absolute bottom-1 inset-x-4 hidden h-6 items-center gap-3 text-xs text-muted md:flex" data-transcript-status="true">
                 <div class="flex min-w-0 flex-1 items-center gap-2">
+                {move || stream_status.with(|s| s.starts_with("Waiting: automatic turn limit").then(|| s.clone()))}
                 {move || running.get().then(|| view! {
                         <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-blue-500"></span>
                         <span class="max-w-[60%] shrink-0 truncate" data-working-label="true" title=move || stream_status.get()>

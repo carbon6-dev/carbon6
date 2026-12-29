@@ -539,3 +539,5 @@ carbon6.v1.ToolCallStream 2 string call_id
 carbon6.v1.ToolCallStream 3 string name
 carbon6.v1.ToolCallStream 4 string args
 carbon6.v1.ToolCallStream 5 uint64 seq
+carbon6.v1.NoticeLimits 24 optional:string automatic_turns_json
+carbon6.v1.CreateSession 77 optional:string automatic_turns_json

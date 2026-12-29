@@ -49,6 +49,8 @@ const MEMORY_CHARS: usize = 4_000;
 pub struct Runtime {
     sessions: Mutex<HashSet<String>>,
     running: Mutex<HashMap<String, Vec<String>>>,
+    buckets: Mutex<HashMap<String, c6_core::TurnBucket>>,
+    deferred: Mutex<HashMap<String, Vec<String>>>,
     /// Wakes under way or queued, for tests to wait on.
     busy: std::sync::atomic::AtomicUsize,
 }
@@ -353,6 +355,53 @@ async fn state_for(st: &HeadState, d: &WatcherDef, key: &str, realm: &str, watch
         .await?;
     st.registry.bump();
     load(st, &d.name, key).await?.ok_or_else(|| anyhow::anyhow!("the watcher's state is gone"))
+}
+
+/// Head-hosted watchers do not pass through the worker's inbox. Keep their
+/// cursor untouched while waiting, and merge triggers under one refill timer.
+async fn watcher_ready(st: &HeadState, s: &State, name: &str, reasons: &[String]) -> anyhow::Result<bool> {
+    let a = crate::sessions::subagent_limits(st, Some(&s.realm)).await?.automatic_turns;
+    if !st.watchers.buckets.lock().unwrap().contains_key(&s.session_id) {
+        let mut bucket = c6_core::TurnBucket::default();
+        for e in st.store.events_after(&s.session_id, 0, i64::MAX).await? {
+            if matches!(e.kind, Some(Kind::User(ref u)) if u.command_id.is_empty() && !u.human_origin) {
+                bucket.charge(e.ts_ms, a.other_capacity, a.others_per_hour);
+            }
+        }
+        st.watchers.buckets.lock().unwrap().entry(s.session_id.clone()).or_insert(bucket);
+    }
+    let now = now_ms();
+    let delay =
+        st.watchers.buckets.lock().unwrap().entry(s.session_id.clone()).or_default().charge(now, a.other_capacity, a.others_per_hour);
+    let Some(ms) = delay else { return Ok(true) };
+    let Some(arc) = st.arc() else { return Ok(false) };
+    let mut deferred = st.watchers.deferred.lock().unwrap();
+    let first = !deferred.contains_key(&s.session_id);
+    let held = deferred.entry(s.session_id.clone()).or_default();
+    for reason in reasons {
+        if !held.contains(reason) {
+            held.push(reason.clone());
+        }
+    }
+    if first {
+        let (id, name, key) = (s.session_id.clone(), name.to_owned(), s.key.clone());
+        if let Some(at) = chrono::DateTime::from_timestamp_millis(now + ms as i64) {
+            st.hub.publish(
+                &id,
+                api::StreamMsg::Activity {
+                    running: false,
+                    status: format!("Waiting: automatic turn limit, next at {} UTC", at.format("%H:%M")),
+                },
+            );
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            let reasons = arc.watchers.deferred.lock().unwrap().remove(&id).unwrap_or_default();
+            arc.hub.publish(&id, api::StreamMsg::Activity { running: false, status: String::new() });
+            poke(&arc, &name, &key, reasons, None);
+        });
+    }
+    Ok(false)
 }
 
 /// Adds events to a watcher's session.
@@ -749,6 +798,9 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
         _ => {}
     }
     let s = state_for(st, &d, key, &realm, watched.as_ref()).await?;
+    if message.is_none() && !watcher_ready(st, &s, name, &matched).await? {
+        return Ok(());
+    }
     let mut diff = String::new();
     if let Some(w) = &watched {
         // Wake reasons and the cursor describe the raw audit stream. The
