@@ -12,7 +12,7 @@ Record user decisions here; memory notes can point to an ID. A change that alter
 | FAILURE | Built | M1: Classify tool effects, journal dispatch and share structured failures across turns and tasks. | [§5][design] |
 | SHELL | Built | M2: Background long commands, limit foreground waits and report progress and elapsed time. | [§1][design] |
 | INSPECT | Built | M3: Record model requests at the adapter boundary and compare their context and cache use. | [§3][design] |
-| CLAUDE-MODEL | Built | M4: Offer the qualified Claude CLI as an opt-in model under carbon6's loop and transcript. | [Adapter][design] |
+| CLAUDE-MODEL | Built | M4 (not yet qualified against the real `claude` binary): Offer the qualified Claude CLI as an opt-in model under carbon6's loop and transcript. | [Adapter][design] |
 | PROMPT-PIN | Built | M5: Pin prompt bytes, send changes as notes and let side chats reuse the parent prefix. | [§2][design] |
 | RECOVERY | Built | M6: Resume only when tool effects are known and stop repeated restart loops. | [§5][design] |
 | AUTO-LIMITS | Built | M7: Queue excess automatic turns and bound delegation across each session tree. | [§6][design] |
@@ -107,6 +107,7 @@ Verify these cases before calling them bugs.
 
 | ID | State | What to verify | Design |
 |---|---|---|---|
+| SEVENTY-HANG | Check | `subagents::seventy_continuations_do_not_wait_for_a_perpetual_shell` timed out at 600 s in 2 of 3 CI under-load runs after the basis-ideas batch (green on rerun is not a fix). Not the automatic-turn budget (peak 71 of 80) or slowness (8–18%). Undiagnosed; task card #1340. | [§6][design] |
 | EFFECT-GAP | Check | Interrupt a tool after dispatch but before its result; check that uncertain writes are not repeated. | [§5][design] |
 | RESTART-LOOP | Check | Interrupt successive turns on one worker and check that automatic recovery backs off. | [§5][design] |
 | ADOPTION | Check | Confirm a restart marker cannot make a still-running adopted child look finished. | [Subagents](subagents.md) |

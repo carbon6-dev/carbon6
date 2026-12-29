@@ -678,6 +678,8 @@ async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
     .await;
     for i in 0..70 {
         let after = worker.journal.events_after(&id, 0, u32::MAX).await.unwrap().last().unwrap().seq;
+        // Shown if the run is cut off: where it stopped, and the child's state.
+        println!("round {i} after seq {after}: child {}", worker.sessions.task_state(&child, &task));
         let message = format!("build-question-{i:02}");
         let answer = format!("build-answer-{i:02}");
         env.mock
@@ -705,6 +707,7 @@ async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
         })
         .await;
         assert_eq!(worker.sessions.subagent_slots_in_use(&id), 1);
+        println!("round {i}: continuation {waiter} running");
         gate.notify_one();
         eventually(&format!("continuation {i} finished with its own text while the shell still runs"), async || {
             let events = worker.journal.events_after(&id, after, u32::MAX).await.unwrap();
