@@ -25,6 +25,8 @@ use tokio::{
 pub(crate) const PROFILE: &str = "claude-model";
 const PREFIX: &str = "mcp__c6__";
 mod qualify;
+#[cfg(test)]
+mod tests;
 pub(crate) use qualify::qualified;
 
 #[derive(Default, Clone)]
@@ -71,6 +73,7 @@ impl Cache {
 }
 
 pub(crate) struct ClaudeCli {
+    pub(crate) resume: String,
     launch: Launch,
     writer: Arc<Writer>,
     connection: String,
@@ -95,7 +98,7 @@ impl ClaudeCli {
             revision: format!("{connection}:{}", grant.claude_credential_revision),
             probe: None,
         };
-        Ok(Self { launch, writer, connection: connection.into() })
+        Ok(Self { launch, writer, connection: connection.into(), resume: String::new() })
     }
 }
 
@@ -112,17 +115,22 @@ impl Launch {
             p.cursor.seq = seq;
             return Ok((p, false));
         }
+        // A cold process cannot release a socket belonging to an old child.
+        // Include the completed pair in the projection; never transmit an
+        // orphan result to a newly started CLI.
+        let cold_results = user.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }));
         let project = self.project_dir();
         fs::create_dir_all(&project)?;
         let cached = fs::read(&self.cache).ok().and_then(|v| serde_json::from_slice::<Cursor>(&v).ok()).filter(|c| {
-            c.matches(seq, &key, &prefix)
+            !cold_results
+                && c.matches(seq, &key, &prefix)
                 && uuid::Uuid::parse_str(&c.sid).is_ok()
                 && fs::read(project.join(format!("{}.jsonl", c.sid))).is_ok_and(|data| !data.is_empty() && hash(&data) == c.file)
         });
         let rebuild = !prior.is_empty() && cached.is_none();
         let sid = cached.map(|c| c.sid).unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         if rebuild {
-            project_file(&project, &self.cwd, &sid, &req.model, prior)?;
+            project_file(&project, &self.cwd, &sid, &req.model, if cold_results { &req.messages } else { prior })?;
         }
         let dir = tempfile::Builder::new().prefix("c6-cli-").tempdir_in("/tmp")?;
         let listener = UnixListener::bind(dir.path().join("relay"))?;
@@ -175,7 +183,15 @@ impl ModelClient for ClaudeCli {
         let manifest =
             w.journal.save_request(&w.session_id, w.now_ms(), seq, &self.connection, req.effort.as_deref(), body).await.unwrap_or_default();
         *w.request_manifest.lock().unwrap() = manifest;
-        p.send(req.messages.last().unwrap()).await.map_err(|e| LlmError::Protocol(e.to_string()))?;
+        let user = req.messages.last().unwrap();
+        if rebuilt && user.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
+            // The corresponding assistant call and all its results are on
+            // disk. A new stdin message triggers inference without reusing IDs.
+            p.send(&Message::user_text(&self.resume)).await
+        } else {
+            p.send(user).await
+        }
+        .map_err(|e| LlmError::Protocol(e.to_string()))?;
         let mut history = req.messages.clone();
         let launch = self.launch.clone();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -213,8 +229,12 @@ impl ModelClient for ClaudeCli {
 
 /// Hidden c6w command. No tool implementations or credentials in this protocol.
 pub fn registry() -> Result<()> {
-    ensure!(std::env::var_os(OAUTH_ENV).is_none(), "unexpected registry credential");
     let dir = PathBuf::from(std::env::args_os().nth(2).context("missing registry directory")?);
+    serve_registry(dir)
+}
+
+fn serve_registry(dir: PathBuf) -> Result<()> {
+    ensure!(std::env::var_os(OAUTH_ENV).is_none(), "unexpected registry credential");
     let tools: Value = serde_json::from_slice(&fs::read(dir.join("tools"))?)?;
     for line in std::io::stdin().lock().lines() {
         let frame: Value = serde_json::from_str(&line?)?;

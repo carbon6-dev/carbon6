@@ -10048,7 +10048,9 @@ async fn run_session_turn(
     };
     let client: Arc<dyn c6_llm::ModelClient> = match checked.and_then(|g| -> anyhow::Result<Arc<dyn c6_llm::ModelClient>> {
         if cli {
-            return Ok(Arc::new(crate::claude_model::ClaudeCli::new(&sub.manager.state_dir, writer.clone(), connection_id, g)?));
+            let mut client = crate::claude_model::ClaudeCli::new(&sub.manager.state_dir, writer.clone(), connection_id, g)?;
+            client.resume = spec_prompt(&sub.spec, "session.resume_after_cli_rebuild", "");
+            return Ok(Arc::new(client));
         }
         c6_llm::client_for(&g.kind, &g.base_url, &g.bearer, g.headers)?;
         Ok(Arc::new(crate::link::LinkedClient::new(link.clone(), session_id, connection_id).track_activity(writer)))
