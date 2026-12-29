@@ -644,7 +644,12 @@ async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
         .put(format!("{}/settings/subagent-limits", env.api))
         // Exercise all 70 admissions without paying the production notice
         // collection window on every round. Keep real, nonzero batching.
-        .json(&json!({"max_depth": 2, "max_running": 1, "notice_quiet_seconds": 1, "notice_max_wait_seconds": 1}))
+        // Keep the shell counted and its completion notice enabled. Its
+        // deliberate silence must not trigger an unscripted model turn.
+        .json(&json!({
+            "max_depth": 2, "max_running": 1, "notice_quiet_seconds": 1, "notice_max_wait_seconds": 1,
+            "background_progress": {"stall_seconds": 0, "checkin_minutes": [], "checkin_repeat_minutes": 0}
+        }))
         .send()
         .await
         .unwrap()

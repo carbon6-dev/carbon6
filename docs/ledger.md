@@ -107,7 +107,7 @@ Verify these cases before calling them bugs.
 
 | ID | State | What to verify | Design |
 |---|---|---|---|
-| SEVENTY-HANG | Check | `subagents::seventy_continuations_do_not_wait_for_a_perpetual_shell` timed out at 600 s in 2 of 3 CI under-load runs after the basis-ideas batch (green on rerun is not a fix). Not the automatic-turn budget (peak 71 of 80) or slowness (8–18%). Undiagnosed; task card #1340. | [§6][design] |
+| SEVENTY-HANG | Built | In the 70-continuation test, disable timed observations for the deliberately silent shell. Its 300 s stall notice exhausted the scripted model replies and triggered retries under load. The shell still counts as background work and reports completion. | [§6][design] |
 | EFFECT-GAP | Check | Interrupt a tool after dispatch but before its result; check that uncertain writes are not repeated. | [§5][design] |
 | RESTART-LOOP | Check | Interrupt successive turns on one worker and check that automatic recovery backs off. | [§5][design] |
 | ADOPTION | Check | Confirm a restart marker cannot make a still-running adopted child look finished. | [Subagents](subagents.md) |
