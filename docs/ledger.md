@@ -8,15 +8,15 @@ Record user decisions here; memory notes can point to an ID. A change that alter
 
 | ID | State | Scope | Design |
 |---|---|---|---|
-| LEDGER | Building | M0: Keep one versioned index of product work and decisions. | [§7][design] |
-| FAILURE | Building | M1: Classify tool effects, journal dispatch and share structured failures across turns and tasks. | [§5][design] |
-| SHELL | Building | M2: Background long commands, limit foreground waits and report progress and elapsed time. | [§1][design] |
-| INSPECT | Building | M3: Record model requests at the adapter boundary and compare their context and cache use. | [§3][design] |
-| CLAUDE-MODEL | Building | M4: Offer the qualified Claude CLI as an opt-in model under carbon6's loop and transcript. | [Adapter][design] |
-| PROMPT-PIN | Building | M5: Pin prompt bytes, send changes as notes and let side chats reuse the parent prefix. | [§2][design] |
-| RECOVERY | Building | M6: Resume only when tool effects are known and stop repeated restart loops. | [§5][design] |
-| AUTO-LIMITS | Building | M7: Queue excess automatic turns and bound delegation across each session tree. | [§6][design] |
-| HISTORY-INDEX | Building | M8: Read indexed transcript windows, bound browser state and rewind into a successor session. | [§4][design] |
+| LEDGER | Built | M0: Keep one versioned index of product work and decisions. | [§7][design] |
+| FAILURE | Built | M1: Classify tool effects, journal dispatch and share structured failures across turns and tasks. | [§5][design] |
+| SHELL | Built | M2: Background long commands, limit foreground waits and report progress and elapsed time. | [§1][design] |
+| INSPECT | Built | M3: Record model requests at the adapter boundary and compare their context and cache use. | [§3][design] |
+| CLAUDE-MODEL | Built | M4: Offer the qualified Claude CLI as an opt-in model under carbon6's loop and transcript. | [Adapter][design] |
+| PROMPT-PIN | Built | M5: Pin prompt bytes, send changes as notes and let side chats reuse the parent prefix. | [§2][design] |
+| RECOVERY | Built | M6: Resume only when tool effects are known and stop repeated restart loops. | [§5][design] |
+| AUTO-LIMITS | Built | M7: Queue excess automatic turns and bound delegation across each session tree. | [§6][design] |
+| HISTORY-INDEX | Built | M8: Read indexed transcript windows, bound browser state and rewind into a successor session. | [§4][design] |
 | ACTIVITY | Built | Inspect recent model calls and other head activity in the console. | [Activity](activity.md) |
 | ACTIONS | Built | Apply realm and root-session trust rules to catalog operations. | [Agent actions](agent-actions.md) |
 | ANALYTICS | Built | Measure usage and outcomes from carbon6's own logs. | [Analytics](analytics.md) |
