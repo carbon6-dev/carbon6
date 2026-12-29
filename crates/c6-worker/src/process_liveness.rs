@@ -78,6 +78,8 @@ impl Episode {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Track {
+    #[serde(skip)]
+    progress_generation: u64,
     marker: String,
     hung: Option<Episode>,
     budget: Option<Episode>,
@@ -338,14 +340,17 @@ impl Monitor {
             if sample_due {
                 track.sampled_at = Some(now);
                 let tree = observed.trees.get(&key);
+                let advanced = target.progress_generation != track.progress_generation;
+                track.progress_generation = target.progress_generation;
                 let sleeping = tree.and_then(all_sleeping);
                 let reason = tree
                     .filter(|_| sleeping == Some(true))
                     .and_then(|tree| structural_reason(tree, observed.deadlocked_tasks.contains(&key)));
-                if sleeping == Some(false) || (sleeping == Some(true) && reason.is_none()) {
+                if advanced || sleeping == Some(false) || (sleeping == Some(true) && reason.is_none()) {
                     track.hung = None;
                 }
-                if track.sleeping
+                if !advanced
+                    && track.sleeping
                     && track.hung.is_none()
                     && let Some(wait) = &track.wait
                     && let Some(reason) = reason
@@ -353,7 +358,7 @@ impl Monitor {
                     let text = task_evidence(target, &observed, &reason);
                     track.hung = Some(Episode { wait_registration: wait.id.clone(), ..Episode::new("hung", now, redact(&key.0, &text)) });
                 }
-                track.sleeping = sleeping == Some(true) && track.wait.is_some();
+                track.sleeping = !advanced && sleeping == Some(true) && track.wait.is_some();
             }
             if let Some((wait, budget)) = waits.get(&key).zip(track.wait.as_mut())
                 && wait.elapsed_ms >= budget.next_ms

@@ -12,7 +12,11 @@ use tokio::time::Instant;
 
 use crate::{Concurrency, TaskEvent, TaskSink, TaskState, Tool, ToolCtx, ToolOutput};
 
-pub const WAIT_GUIDANCE: &str = "Don't poll background work. Use wait_for with a task id, a condition and a timeout; it ends this turn and delivers one notice when the condition holds, the timeout expires, or a message wakes the wait. For CI watches and long builds, declare expected_seconds on the background shell launch or wait_for to raise the wait budget; timeout is separate. Use until=progress to opt in to the next substantive subagent update. Continue independent work before waiting. Do not use wait_for to schedule periodic updates for the user.";
+mod adapters;
+pub use adapters::Progress;
+
+pub const WAIT_GUIDANCE: &str = "The shell tool limits foreground waits and checks for polling; use wait_for with a task id, condition and timeout to end this turn until a notice arrives (expected_seconds raises the wait budget, until=progress requests the next update).";
+pub const WAIT_REFUSAL: &str = "For long or unbounded waits, use run_in_background, then end the turn.";
 pub const POLLING_NOTE: &str = "This looks like repeated status polling. Don't spend turns or run a sleep loop waiting: start the observer in the background, then use wait_for. If no observer exists, report observer unavailable instead of silently polling.";
 pub const WAIT_ACCEPTED: &str = "Subscribed. End this turn now;";
 pub const WAIT_ALREADY: &str = "already waiting for this task and condition";
@@ -29,6 +33,10 @@ pub struct PhasePattern {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProgressSettings {
+    pub auto_background_seconds: u64,
+    pub foreground_wait_seconds: u64,
+    pub checkin_minutes: Vec<u64>,
+    pub checkin_repeat_minutes: u64,
     pub phases: Vec<PhasePattern>,
     /// Zero disables silence detection; silence never implies failure.
     pub stall_seconds: u64,
@@ -39,6 +47,10 @@ pub struct ProgressSettings {
 impl Default for ProgressSettings {
     fn default() -> Self {
         Self {
+            auto_background_seconds: 10,
+            foreground_wait_seconds: 30,
+            checkin_minutes: vec![15, 45, 105],
+            checkin_repeat_minutes: 60,
             phases: vec![
                 PhasePattern { pattern: "compiling".into(), phase: "compile".into() },
                 PhasePattern { pattern: "running tests".into(), phase: "test".into() },
@@ -52,6 +64,11 @@ impl Default for ProgressSettings {
 }
 
 struct Observation {
+    build: adapters::Build,
+    tail: String,
+    observed: Instant,
+    initial_age: Duration,
+    checked: Duration,
     event: TaskEvent,
     progress_generation: u64,
     phase: Option<String>,
@@ -60,6 +77,22 @@ struct Observation {
     last_output: Instant,
     stalled: bool,
     changed: Arc<tokio::sync::Notify>,
+}
+
+impl Observation {
+    fn checkin(&self, settings: &ProgressSettings) -> Option<Instant> {
+        if self.event.foreground || !self.event.notify || self.event.kind != crate::TaskKind::Shell {
+            return None;
+        }
+        let minutes = self.checked.as_secs() / 60;
+        let next = settings.checkin_minutes.iter().copied().filter(|&m| m > minutes).min().or_else(|| {
+            let last = *settings.checkin_minutes.iter().max()?;
+            let repeat = settings.checkin_repeat_minutes;
+            let periods = minutes.saturating_sub(last).checked_div(repeat)?.checked_add(1)?;
+            last.checked_add(periods.checked_mul(repeat)?)
+        })?;
+        self.observed.checked_add(Duration::from_secs(next.checked_mul(60)?).saturating_sub(self.initial_age))
+    }
 }
 
 struct Wait {
@@ -122,6 +155,7 @@ struct State {
 /// concurrent with registration or a timeout cannot be lost or delivered twice.
 #[derive(Default)]
 pub struct Subscriptions {
+    pub(crate) secrets: crate::Secrets,
     state: Mutex<State>,
     sink: Mutex<Option<TaskSink>>,
     settings: Mutex<ProgressSettings>,
@@ -145,6 +179,13 @@ fn matches(wait: &Wait, task: &Observation) -> bool {
 }
 
 impl Subscriptions {
+    pub(crate) fn progress(&self, id: &str) -> (u64, Option<Progress>) {
+        self.state.lock().unwrap().tasks.get(id).map(|t| (t.progress_generation, t.build.latest.clone())).unwrap_or_default()
+    }
+    pub(crate) fn shell_limits(&self) -> (Duration, u64) {
+        let s = self.settings.lock().unwrap();
+        (Duration::from_secs(s.auto_background_seconds), s.foreground_wait_seconds)
+    }
     pub fn configure(&self, mut settings: ProgressSettings) {
         // A user-supplied duration must not overflow an Instant on a worker.
         settings.stall_seconds = settings.stall_seconds.min(365 * 86400);
@@ -282,6 +323,11 @@ impl Subscriptions {
         let is_new = !state.tasks.contains_key(&id);
         let subscribed = state.wait.as_ref().is_some_and(|w| w.target == id);
         let observation = state.tasks.entry(id.clone()).or_insert_with(|| Observation {
+            build: Default::default(),
+            tail: String::new(),
+            observed: Instant::now(),
+            initial_age: event.elapsed,
+            checked: event.elapsed,
             event: event.clone(),
             progress_generation: 0,
             phase: None,
@@ -321,16 +367,20 @@ impl Subscriptions {
                 loop {
                     // No owning reference is retained while the timer sleeps.
                     let Some(this) = weak.upgrade() else { return };
-                    let seconds = this.settings.lock().unwrap().stall_seconds;
-                    let (deadline, changed, stalled) = {
+                    let settings = this.settings.lock().unwrap().clone();
+                    let (deadline, changed) = {
                         let state = this.state.lock().unwrap();
                         let Some(task) = state.tasks.get(&id).filter(|t| !terminal(t.event.state)) else { return };
-                        (task.last_output + Duration::from_secs(seconds.max(1)), task.changed.clone(), task.stalled)
+                        let silence = (!task.stalled && settings.stall_seconds != 0)
+                            .then(|| task.last_output + Duration::from_secs(settings.stall_seconds));
+                        (silence.into_iter().chain(task.checkin(&settings)).min(), task.changed.clone())
                     };
                     drop(this);
-                    if stalled || seconds == 0 {
+                    let Some(deadline) = deadline else {
                         changed.notified().await;
-                    } else {
+                        continue;
+                    };
+                    {
                         tokio::select! {
                             _ = changed.notified() => {},
                             _ = tokio::time::sleep_until(deadline) => {
@@ -370,6 +420,16 @@ impl Subscriptions {
         task.last_output = Instant::now();
         task.stalled = false;
         task.changed.notify_one();
+        task.tail.push_str(text);
+        if task.tail.len() > 8192 {
+            let start = task.tail.ceil_char_boundary(task.tail.len() - 8192);
+            task.tail.drain(..start);
+        }
+        let advanced = task.build.feed(text);
+        if advanced {
+            task.progress_generation = task.progress_generation.wrapping_add(1);
+            task.event.output = task.build.latest.as_ref().unwrap().to_string();
+        }
         let previous = task.pending.len();
         task.pending.push_str(&text.to_lowercase());
         let mut phases = Vec::new();
@@ -390,6 +450,9 @@ impl Subscriptions {
             }
             task.pending.drain(..start);
         }
+        if advanced {
+            self.resolve(&mut state, id);
+        }
         // Do not skip a transient phase just because several lines arrived in
         // one pipe read: a subscriber may be waiting specifically for it.
         for (_, phase) in phases {
@@ -409,23 +472,36 @@ impl Subscriptions {
     }
 
     fn check_stall(&self, id: &str, now: Instant) {
-        let seconds = self.settings.lock().unwrap().stall_seconds;
-        if seconds == 0 {
-            return;
-        }
+        let settings = self.settings.lock().unwrap().clone();
+        let seconds = settings.stall_seconds;
         let mut state = self.state.lock().unwrap();
         self.expire(&mut state);
         let subscribed = state.wait.as_ref().is_some_and(|w| w.target == id);
         let Some(task) = state.tasks.get_mut(id) else { return };
-        if terminal(task.event.state) || task.stalled || now.duration_since(task.last_output) < Duration::from_secs(seconds) {
+        let silent = seconds > 0 && !task.stalled && now.duration_since(task.last_output) >= Duration::from_secs(seconds);
+        let checkin = task.checkin(&settings).is_some_and(|due| now >= due);
+        if terminal(task.event.state) || !(silent || checkin) {
             return;
         }
-        task.stalled = true;
+        task.stalled |= silent;
         let mut event = task.event.clone();
-        event.state = TaskState::Stalled;
-        event.output =
-            format!("No output for {seconds} seconds while the observer still reports this task running. Silence is not proof of failure.");
-        event.notify = !subscribed && !event.foreground && (event.notify || event.kind == crate::TaskKind::ClaudeCode);
+        event.state = if silent { TaskState::Stalled } else { TaskState::Progress };
+        event.output.clear();
+        if silent {
+            event.output = format!(
+                "No output for {seconds} seconds while the observer still reports this task running. Silence is not proof of failure."
+            );
+        }
+        if checkin {
+            task.checked = task.initial_age.saturating_add(now.duration_since(task.observed));
+            event.elapsed = task.checked;
+            let progress =
+                task.build.latest.as_ref().map(ToString::to_string).or_else(|| task.phase.clone()).unwrap_or_else(|| "running".into());
+            let tail = self.secrets.redact(&task.tail);
+            let tail = &tail[tail.ceil_char_boundary(tail.len().saturating_sub(2048))..];
+            event.output.push_str(&format!("\nStill running after {} min. Progress: {progress}\n{tail}", task.checked.as_secs() / 60));
+        }
+        event.notify = checkin || (!subscribed && !event.foreground && (event.notify || event.kind == crate::TaskKind::ClaudeCode));
         self.publish(event);
     }
 
@@ -707,6 +783,33 @@ mod tests {
         assert_eq!(events[1].state, TaskState::Progress);
         // All state changes survive a shared pipe read; notice scheduling,
         // not output chunk boundaries, decides how to batch the agent's wakes.
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkins_merge_silence_include_progress_and_skip_servers() {
+        let (observer, mut rx) = observer();
+        observer.configure(ProgressSettings { stall_seconds: 600, ..Default::default() });
+        observer.send(event("build", TaskState::Started));
+        let mut server = event("server", TaskState::Started);
+        server.notify = false;
+        observer.send(server);
+        drain(&mut rx);
+        let start = Instant::now();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        observer.output("build", "Starting 4 tests across 1 binary\nPASS [0.2s] first\n");
+        assert_eq!(observer.progress("build").1.unwrap().done, 1);
+        for m in [15, 45, 105, 165, 225] {
+            let due = start + Duration::from_secs(m * 60);
+            observer.check_stall("build", due - Duration::from_secs(1));
+            assert!(drain(&mut rx).is_empty());
+            observer.check_stall("build", due);
+            observer.check_stall("build", due);
+            observer.check_stall("server", due);
+            let notices: Vec<_> = drain(&mut rx).into_iter().filter(|e| e.notify).collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].state, if m == 15 { TaskState::Stalled } else { TaskState::Progress });
+            assert!(notices[0].output.contains("1/4") && notices[0].output.contains("first"));
+        }
     }
 
     #[tokio::test(start_paused = true)]

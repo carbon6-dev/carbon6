@@ -142,10 +142,20 @@ pub struct SessionBarSettings {
     pub colour: SessionBarColour,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BuildProgress {
+    pub done: u64,
+    pub total: Option<u64>,
+    pub label: String,
+}
+
 /// Non-destructive inspection of a background shell command, subagent or observed Claude Code task.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TaskSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<BuildProgress>,
     pub task_id: String,
     /// "shell", "agent" or "claude_code" (observed, CLI-managed).
     pub kind: String,

@@ -10301,6 +10301,7 @@ fn configure_subscriptions(tools: &SessionTools, spec: &CreateSession) {
     let settings = spec.background_progress_json.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     tools.background.subscriptions().configure(settings);
     tools.set_polling_note(spec_prompt(spec, "session.polling_detected", c6_tools::subscriptions::POLLING_NOTE));
+    tools.set_wait_refusal(spec_prompt(spec, "session.foreground_wait_refused", c6_tools::subscriptions::WAIT_REFUSAL));
     tools.set_skill_repeat_note(spec_prompt(spec, "session.skill_already_loaded", SkillTool::REPEAT_NOTE));
 }
 

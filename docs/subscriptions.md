@@ -72,6 +72,10 @@ An explicit object is decoded as:
 ```json
 {
   "stall_seconds": 300,
+  "auto_background_seconds": 10,
+  "foreground_wait_seconds": 30,
+  "checkin_minutes": [15, 45, 105],
+  "checkin_repeat_minutes": 60,
   "phases": [
     {"pattern":"Compiling", "phase":"compile"},
     {"pattern":"Running tests", "phase":"test"},
@@ -96,7 +100,26 @@ observation and timers do not call a model. Settings refresh on running sessions
 and are inherited by local subagents. Keep-warm continues to classify an active
 subscription as a background wait even if its condition outlives the process.
 
+Shell commands still running at the earlier of the auto-background threshold
+and `timeout_ms` transfer their live pipe to a background task, not a new
+process. The result includes its ID and tail. Only a foreground completion
+updates the working directory. Unlike an explicitly held launch, a transferred
+pipe requires the worker to remain alive. Use `server: true` for a persistent
+background service without notices (also available as `notify: false` on a
+background launch).
+
+Elapsed check-ins include the tail and latest nextest, Cargo JSON or web build
+progress, even during active output. They merge with simultaneous silence
+notices and never stop the task. Empty `checkin_minutes` disables check-ins;
+zero repeat stops after the last listed minute. Build progress also breaks a
+structural hang streak, without extending an explicit wait deadline.
+
 ## Polling feedback and editable prompts
+
+Before the once-per-turn detector, the shell refuses deliberate foreground
+waits exceeding the cumulative limit or of unknown duration (including sleep
+loops) every time. `session.foreground_wait_refused` is editable. Explicit
+background launches bypass these foreground checks.
 
 `session.background_wait` provides the subscription guidance and tool
 description. `session.polling_detected` provides the one-time feedback note.

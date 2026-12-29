@@ -109,6 +109,11 @@ pub const DEFAULTS: &[Prompt] = &[
         default: c6_tools::SkillTool::REPEAT_NOTE,
     },
     Prompt {
+        name: "session.foreground_wait_refused",
+        description: "Feedback whenever the shell refuses a long or unbounded foreground wait.",
+        default: c6_tools::subscriptions::WAIT_REFUSAL,
+    },
+    Prompt {
         name: "session.polling_detected",
         description: "One-time feedback when a shell command looks like a polling loop or an adjacent repeated read-only status command.",
         default: c6_tools::subscriptions::POLLING_NOTE,

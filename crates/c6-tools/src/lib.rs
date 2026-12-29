@@ -192,6 +192,7 @@ pub trait HeadCaller: Send + Sync {
 pub struct SessionTools {
     pub polling: Mutex<subscriptions::PollingDetector>,
     polling_note: Mutex<String>,
+    wait_refusal: Mutex<String>,
     // SkillTool instances are rebuilt on catalog refresh and for each Claude Code bridge.
     loaded_skills: Mutex<HashSet<(String, i64)>>,
     skill_repeat_note: Mutex<String>,
@@ -235,6 +236,7 @@ impl SessionTools {
         Self {
             polling: Mutex::default(),
             polling_note: Mutex::new(subscriptions::POLLING_NOTE.into()),
+            wait_refusal: Mutex::new(subscriptions::WAIT_REFUSAL.into()),
             loaded_skills: Mutex::default(),
             skill_repeat_note: Mutex::new(SkillTool::REPEAT_NOTE.into()),
             cwd: Mutex::new(cwd),
@@ -295,6 +297,10 @@ impl SessionTools {
 
     pub fn set_skill_repeat_note(&self, note: String) {
         *self.skill_repeat_note.lock().unwrap() = note;
+    }
+
+    pub fn set_wait_refusal(&self, note: String) {
+        *self.wait_refusal.lock().unwrap() = note;
     }
 
     pub fn set_polling_note(&self, note: String) {

@@ -23,12 +23,16 @@ const MAX_CAPTURE: usize = 8 * 1024 * 1024;
 
 pub struct Bash;
 
+mod waits;
+
 #[derive(Deserialize)]
 struct BashInput {
     command: String,
     timeout_ms: Option<u64>,
     #[serde(default)]
     run_in_background: bool,
+    #[serde(default)]
+    server: bool,
     expected_seconds: Option<std::num::NonZeroU64>,
     /// With run_in_background: tell the agent when it ends.
     #[serde(default = "yes")]
@@ -46,14 +50,15 @@ impl Tool for Bash {
             name: "bash".into(),
             description: "Run a bash command and return its combined stdout and stderr. The working directory persists \
                           between calls (a `cd` carries over); environment changes do not. Commands are non-interactive: \
-                          stdin is closed, so avoid commands that prompt. Default timeout 120000 ms, maximum 600000 ms. \
+                          stdin is closed. Long commands continue in the background. \
                           Prefer the read, grep and glob tools over cat, grep and find."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "The command to run"},
-                    "timeout_ms": {"type": "integer", "minimum": 1, "description": "Timeout in milliseconds"},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "description": "Earlier deadline to continue in the background, not a kill timeout"},
+                    "server": {"type":"boolean", "description":"Start a persistent background server without notices"},
                     "run_in_background": {"type": "boolean", "description": "Start the command in the background (servers, watchers, long builds) and return an id for bash_output / kill_shell. You are told when it finishes, so you need not poll."},
                     "expected_seconds": {"type":"integer", "minimum":1, "description":"With run_in_background: expected seconds for a CI watch or long build. Raises the local wait budget, not the timeout."},
                     "notify": {"type": "boolean", "description": "With run_in_background: be told when it finishes (default true). Set false for servers and watchers meant to keep running."}
@@ -73,18 +78,12 @@ impl Tool for Bash {
             Ok(i) => i,
             Err(e) => return e,
         };
-        if ctx.session.polling.lock().unwrap().check(&input.command) {
-            return ToolOutput::err(ctx.session.polling_note());
-        }
-        if input.run_in_background {
+        let (threshold, limit) = ctx.session.background.subscriptions().shell_limits();
+        if input.run_in_background || input.server {
+            let notify = input.notify && !input.server;
             let expected = input.expected_seconds.map(std::num::NonZeroU64::get);
-            return match ctx
-                .session
-                .background
-                .spawn_expected(&input.command, &ctx.session.cwd(), input.notify, &ctx.cancel, expected)
-                .await
-            {
-                Ok(id) => ToolOutput::ok(if input.notify {
+            return match ctx.session.background.spawn_expected(&input.command, &ctx.session.cwd(), notify, &ctx.cancel, expected).await {
+                Ok(id) => ToolOutput::ok(if notify {
                     format!(
                         "Started in the background as {id}. Progress and completion arrive as notices; continue independent work, or use wait_for to end this turn until a condition holds. Do not poll just to wait. Stop it with the kill tool."
                     )
@@ -94,17 +93,23 @@ impl Tool for Bash {
                 Err(e) => ToolOutput::err(format!("failed to start: {e}")),
             };
         }
-        let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS));
-        match run(ctx, &input.command, timeout).await {
+        if waits::refuse(&input.command, limit) {
+            return ToolOutput::err(ctx.session.wait_refusal.lock().unwrap().clone());
+        }
+        if ctx.session.polling.lock().unwrap().check(&input.command) {
+            return ToolOutput::err(ctx.session.polling_note());
+        }
+        let timeout = threshold.min(Duration::from_millis(input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS)));
+        match run(ctx, &input.command, timeout, input.expected_seconds.map(|n| n.get())).await {
             Ok(out) => out,
             Err(e) => ToolOutput::err(format!("failed to run command: {e}")),
         }
     }
 }
 
-async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result<ToolOutput> {
+async fn run(ctx: &ToolCtx, command: &str, timeout: Duration, expected: Option<u64>) -> std::io::Result<ToolOutput> {
     if let Some(host) = ctx.session.ssh() {
-        return run_remote(ctx, &host, command, timeout).await;
+        return run_remote(ctx, host, command, timeout, expected).await;
     }
     let cwd = ctx.session.cwd();
     let call = unique();
@@ -114,33 +119,27 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let marker = format!("fg-{pid}-{now}-{call}");
     // The EXIT trap records the final directory even if the command calls `exit`.
-    let script = format!("trap 'pwd -P > \"$__C6_CWD_FILE\" 2>/dev/null' EXIT\n{command}\n");
+    let script = format!("# C6_TASK_INSPECTION={marker}\ntrap 'pwd -P > \"$__C6_CWD_FILE\" 2>/dev/null' EXIT\n{command}\n");
     let shell = if std::path::Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
 
     // One pipe for both streams keeps stdout and stderr interleaved in order.
     let (reader, writer) = std::io::pipe()?;
     let mut reader = async_pipe(reader)?;
-    let mut child = crate::process::session_command(shell)
+    let mut child = crate::process::shell(shell, ctx.session.command_env())
         .arg("-c")
         .arg(&script)
         .current_dir(&cwd)
         .env("__C6_CWD_FILE", &cwd_file)
-        .env("PAGER", "cat")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("NO_COLOR", "1")
-        .envs(ctx.session.command_env())
         .env("C6_TASK_INSPECTION", &marker)
-        .stdin(Stdio::null())
         .stdout(Stdio::from(writer.try_clone()?))
         .stderr(Stdio::from(writer))
-        .process_group(0)
         .kill_on_drop(true)
         .spawn()?;
     let pgid = child.id().map(|id| Pid::from_raw(id as i32));
     // Dropped mid-run (the worker shuts down, or the call is abandoned): the
     // whole command goes, not just its shell (docs/restarts.md).
     let mut group = KillGroup(pgid);
+    let started = std::time::Instant::now();
 
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
@@ -153,20 +152,25 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
 
     enum End {
         Exited(std::process::ExitStatus),
-        TimedOut,
         Cancelled,
     }
     let mut buf = [0u8; 16 * 1024];
     let mut eof = false;
     let end = loop {
         tokio::select! {
+            biased;
             status = child.wait() => break End::Exited(status?),
+            _ = ctx.cancel.cancelled() => break End::Cancelled,
+            _ = &mut deadline => {
+                let output = ctx.session.background.promote(command, cwd, started, child, reader, &captured,
+                    Some(marker), Some(cwd_file), None, expected).await?;
+                group.0 = None;
+                return Ok(output);
+            },
             chunk = read_pipe(&mut reader, &mut buf), if !eof => match chunk? {
                 0 => eof = true,
                 n => on_chunk(&buf[..n], &mut captured),
             },
-            _ = &mut deadline => break End::TimedOut,
-            _ = ctx.cancel.cancelled() => break End::Cancelled,
         }
     };
     if !matches!(end, End::Exited(_))
@@ -238,7 +242,6 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
             Some(c) => (format!("[exit code {c}]"), false),
             None => ("[terminated by signal]".to_owned(), false),
         },
-        End::TimedOut => (format!("[timed out after {} ms; process group killed]", timeout.as_millis()), true),
         End::Cancelled => ("[interrupted; process group killed]".to_owned(), true),
     };
     if !suffix.is_empty() {
@@ -263,7 +266,13 @@ async fn run(ctx: &ToolCtx, command: &str, timeout: Duration) -> std::io::Result
 
 /// `run` on the session's SSH target: the same streaming, limits and
 /// exit-status reporting; the directory carries over between commands.
-async fn run_remote(ctx: &ToolCtx, host: &crate::remote::SshHost, command: &str, timeout: Duration) -> std::io::Result<ToolOutput> {
+async fn run_remote(
+    ctx: &ToolCtx,
+    host: std::sync::Arc<crate::remote::SshHost>,
+    command: &str,
+    timeout: Duration,
+    expected: Option<u64>,
+) -> std::io::Result<ToolOutput> {
     use crate::remote::{CWD_MARK, SshHost};
     use tokio::io::AsyncWriteExt;
     let pidfile = SshHost::pidfile();
@@ -281,6 +290,7 @@ async fn run_remote(ctx: &ToolCtx, host: &crate::remote::SshHost, command: &str,
         stdin.write_all(script.as_bytes()).await?;
     }
     let pgid = child.id().map(|id| Pid::from_raw(id as i32));
+    let started = std::time::Instant::now();
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let mut captured = Vec::new();
@@ -296,20 +306,21 @@ async fn run_remote(ctx: &ToolCtx, host: &crate::remote::SshHost, command: &str,
     };
     enum End {
         Exited(std::process::ExitStatus),
-        TimedOut,
         Cancelled,
     }
     let mut buf = [0u8; 16 * 1024];
     let mut eof = false;
     let end = loop {
         tokio::select! {
+            biased;
             status = child.wait() => break End::Exited(status?),
+            _ = ctx.cancel.cancelled() => break End::Cancelled,
+            _ = &mut deadline => return ctx.session.background.promote(command, ctx.session.cwd(), started, child, reader,
+                &captured, None, None, Some((host, pidfile)), expected).await,
             chunk = read_pipe(&mut reader, &mut buf), if !eof => match chunk? {
                 0 => eof = true,
                 n => on_chunk(&buf[..n], &mut captured),
             },
-            _ = &mut deadline => break End::TimedOut,
-            _ = ctx.cancel.cancelled() => break End::Cancelled,
         }
     };
     if !matches!(end, End::Exited(_)) {
@@ -358,7 +369,6 @@ async fn run_remote(ctx: &ToolCtx, host: &crate::remote::SshHost, command: &str,
             Some(c) => (format!("[exit code {c}]"), false),
             None => ("[terminated by signal]".to_owned(), false),
         },
-        End::TimedOut => (format!("[timed out after {} ms; stopped on {}]", timeout.as_millis(), host.target), true),
         End::Cancelled => (format!("[interrupted; stopped on {}]", host.target), true),
     };
     if !suffix.is_empty() {
@@ -481,7 +491,6 @@ impl Drop for KillGroup {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
 
     use super::*;
     use crate::SessionTools;
@@ -634,7 +643,7 @@ mod tests {
         // The shell starts a child and waits on it: dropping the call must
         // stop the child too, not only the shell.
         let cmd = format!("sleep 300 & echo $! > {}; wait", marker.display());
-        let call = Bash.call(&ctx, json!({"command": cmd}));
+        let call = run(&ctx, &cmd, Duration::from_secs(300), None);
         let pid = tokio::select! {
             _ = call => panic!("it ran to the end"),
             pid = c6_testkit::eventually("its child started", async || {
@@ -646,23 +655,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_kills_process_group() {
+    async fn long_wait_is_always_refused() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path(), Default::default());
-        let started = Instant::now();
-        let r = Bash.call(&ctx, json!({"command": "sleep 30 & sleep 30", "timeout_ms": 300})).await;
-        assert!(r.is_error && r.content.contains("timed out"), "{r:?}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        ctx.session.set_wait_refusal("custom".into());
+        for _ in 0..2 {
+            let r = Bash.call(&ctx, json!({"command":"exit 0; sleep 60"})).await;
+            assert!(r.is_error && r.content == "custom");
+        }
     }
 
-    #[tokio::test]
-    async fn continuous_output_does_not_reset_the_timeout() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ctx(dir.path(), Default::default());
-        let started = Instant::now();
-        let r = Bash.call(&ctx, json!({"command": "while :; do printf output; done", "timeout_ms": 100})).await;
-        assert!(r.is_error && r.content.contains("timed out"), "{r:?}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+    #[tokio::test(start_paused = true)]
+    async fn deadline_transfers_the_same_pipe_and_child() {
+        for (timeout, seconds) in [(None, 10), (Some(1000), 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let stream = Arc::new(Mutex::new(String::new()));
+            let ctx = ctx(dir.path(), stream.clone());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            ctx.session.background.set_sink(Some(tx));
+            ctx.session.background.set_held_dir(dir.path().to_owned());
+            let call = Bash.call(&ctx, json!({"command":"mkfifo gate; echo before-$$; read x <gate; echo after-$$", "timeout_ms":timeout}));
+            tokio::pin!(call);
+            while !stream.lock().unwrap().contains('\n') {
+                tokio::select! { r = &mut call => panic!("early: {r:?}"), _ = tokio::task::yield_now() => {} }
+            }
+            tokio::time::advance(Duration::from_secs(seconds) - Duration::from_millis(1)).await;
+            assert!(futures_util::poll!(&mut call).is_pending());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let r = call.await;
+            assert!(!r.is_error && r.content.contains("bg1") && r.content.contains("before-"));
+            assert_eq!(rx.recv().await.unwrap().state, crate::TaskState::Started);
+            std::fs::write(dir.path().join("gate"), "go\n").unwrap();
+            let done = loop {
+                if let Ok(ev) = rx.try_recv() {
+                    break ev;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(done.state, crate::TaskState::Finished);
+            let before = stream.lock().unwrap().clone();
+            let expected = format!("{before}{}", before.replace("before", "after"));
+            assert_eq!(done.output, expected.trim_end());
+            assert_eq!(std::fs::read_to_string(dir.path().join("bg1/out")).unwrap(), expected);
+        }
     }
 
     #[tokio::test]
@@ -732,8 +767,8 @@ mod tests {
         let ctx = ctx(dir.path(), Default::default());
         ctx.session.set_command_env(vec![("C6_TASK_INSPECTION".into(), "wrong-marker".into())]);
         let command = "printf '%s\\n' \"$C6_TASK_INSPECTION\"";
-        let first = run(&ctx, command, Duration::from_secs(10)).await.unwrap();
-        let second = run(&ctx, command, Duration::from_secs(10)).await.unwrap();
+        let first = run(&ctx, command, Duration::from_secs(10), None).await.unwrap();
+        let second = run(&ctx, command, Duration::from_secs(10), None).await.unwrap();
         for output in [&first, &second] {
             assert!(!output.is_error && output.content.starts_with("fg-"), "{output:?}");
             assert!(!output.content.contains("wrong-marker"), "{output:?}");
