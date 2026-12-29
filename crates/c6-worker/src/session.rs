@@ -116,6 +116,7 @@ fn admission_retry_gates_every_mailbox_wake_but_not_a_new_attach() {
 }
 
 mod automatic;
+mod restart;
 
 fn automatic_limits(spec: &CreateSession) -> c6_api::AutomaticTurns {
     spec.automatic_turns_json.as_deref().and_then(|json| serde_json::from_str(json).ok()).unwrap_or_default()
@@ -1828,7 +1829,10 @@ impl SessionManager {
         let held = crate::claude_code::Process::held_sessions(&self.claude_dir().join("held"));
         self.backfill_dormant(&held).await?;
         let mut cut_short = Vec::new();
-        for (session_id, last_seq, turn) in self.journal.open_turns().await? {
+        let open = self.journal.open_turns().await?;
+        let enabled = std::env::var("C6_RESTART_BRAKE").as_deref() != Ok("0");
+        let (brake, mut trip) = self.journal.restart_brake(c6_core::now_ms(), !open.is_empty(), enabled).await?;
+        for (session_id, last_seq, turn) in open {
             let epoch = self.journal.ownership(&session_id).await?.0;
             warn!(session = %session_id, turn, "closing turn interrupted by worker restart");
             // A subagent the turn was waiting on: its call gets what it did.
@@ -1836,19 +1840,39 @@ impl SessionManager {
             let lost = self.lost_delegations(&session_id).await?;
             // A turn that waited on a surviving subagent is woken by
             // its report; the others go on now (docs/restarts.md §4).
-            if !lost.iter().any(|r| !r.is_error) {
-                cut_short.push((session_id.clone(), turn));
-            }
+            let waiting = lost.iter().any(|r| !r.is_error);
             for result in lost {
                 seq += 1;
                 let ev = SessionEvent { seq, ts_ms: c6_core::now_ms(), kind: Some(session_event::Kind::ToolResult(result)) };
                 self.journal.append_owned(&session_id, &ev, epoch).await?;
             }
-            let ev = SessionEvent {
-                seq: seq + 1,
-                ts_ms: c6_core::now_ms(),
-                kind: Some(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::WorkerRestarted))),
-            };
+            let events = self.journal.events_after(&session_id, 0, u32::MAX).await?;
+            let pending = matches!(self.journal.claude_rewind(&session_id).await?, Some((_, 0)));
+            let mut end = TurnEnded::new(turn, TurnEndReason::WorkerRestarted);
+            let mut records = Vec::new();
+            if !held.contains(&session_id) && !resume_superseded(&events, turn, pending) {
+                let (saved, stop) = restart::decide(&events, &self.state_dir.join("held").join(&session_id), brake);
+                records = saved;
+                if let Some(failure) = stop {
+                    end.failure = Some(failure);
+                } else if !waiting {
+                    cut_short.push((session_id.clone(), turn));
+                }
+            }
+            if std::mem::take(&mut trip) {
+                // A single normal journal notice, deduplicated by head ingest.
+                records.push(session_event::Kind::Notice(c6_proto::Notice {
+                    title: "Worker restart loop".into(),
+                    message: restart::BRAKE.into(),
+                    priority: "high".into(),
+                    ..Default::default()
+                }));
+            }
+            for kind in records {
+                seq += 1;
+                self.journal.append_owned(&session_id, &SessionEvent { seq, ts_ms: c6_core::now_ms(), kind: Some(kind) }, epoch).await?;
+            }
+            let ev = SessionEvent { seq: seq + 1, ts_ms: c6_core::now_ms(), kind: Some(session_event::Kind::TurnEnded(end)) };
             self.journal.append_owned(&session_id, &ev, epoch).await?;
         }
         // Turns the restart cut short go on (docs/restarts.md §4): the agent
@@ -3091,6 +3115,8 @@ impl SessionManager {
         self.disk.configure(&spec);
         let process_policy = Arc::new(Mutex::new(crate::process_liveness::Policy::of(&spec)));
         let mut actor = Actor {
+            restart_hold: None,
+            restart_calls: Vec::new(),
             config_ready: self.config_ready.load(std::sync::atomic::Ordering::SeqCst),
             config_generation: self.config_generation.load(std::sync::atomic::Ordering::SeqCst),
             validated: None,
@@ -4775,6 +4801,8 @@ impl EventSink for TurnSink {
 }
 
 struct Actor {
+    restart_hold: Option<c6_proto::Failure>,
+    restart_calls: Vec<c6_proto::ToolUse>,
     config_ready: bool,
     config_generation: u64,
     /// lazy_specs_v1: (attach generation, revision) this session's
@@ -5459,6 +5487,7 @@ impl Actor {
         match self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await {
             Ok(events) => {
                 automatic = automatic::Budget::replay(&events, automatic_limits(&self.spec));
+                (self.restart_hold, self.restart_calls) = restart::pending(&events);
                 if let Some(last) = events.last() {
                     self.writer.advance_clock_to(last.ts_ms);
                 }
@@ -5671,7 +5700,9 @@ impl Actor {
                 error!(session = %self.writer.session_id, "recording a wait woken by a queued message: {e:#}");
                 return;
             }
-            let can_start = self.spec_ready()
+            let restart_ready = self.restart_hold.is_none() || restart::prioritize_user(&mut self.inbox.lock().unwrap());
+            let can_start = restart_ready
+                && self.spec_ready()
                 && !rewind_blocked
                 && !adoption_blocked
                 && running.is_none()
@@ -8310,6 +8341,8 @@ impl Actor {
             }
         }
         self.writer.append(session_event::Kind::Rewound(Rewound { command_id, to_seq, restored_files: restored, restore_error })).await?;
+        self.restart_hold = None;
+        self.restart_calls.clear();
         info!(session = %sid, to_seq, restored, "rewound");
         let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
         self.withdrawn = withdrawn_sources(&events);
@@ -9094,6 +9127,15 @@ impl Actor {
     }
 
     async fn start_turn(&mut self) -> (TurnTask, CancellationToken) {
+        let rerun = std::mem::take(&mut self.restart_calls);
+        if let Some(f) = self.restart_hold.take()
+            && f.effect() == c6_proto::FailureEffect::MayHaveRun
+        {
+            let note = spec_prompt(&self.spec, "session.restart_in_doubt", "{{calls}}").replace("{{calls}}", &f.detail);
+            if let Some((input, _)) = self.inbox.lock().unwrap().queue.iter_mut().find(|(i, _)| automatic::direct(i)) {
+                input.prompt = format!("{note}\n\n{}", input.model_text());
+            }
+        }
         self.writer.set_activity(c6_proto::SessionActivityKind::Unspecified);
         self.turns += 1;
         let turn = self.turns;
@@ -9214,6 +9256,22 @@ impl Actor {
                     warn!(session = %writer.session_id, "secret unavailable: {e}");
                 }
                 session_tools.set_secrets(values);
+            }
+            if !claude_code && !rerun.is_empty() {
+                let recover = async {
+                    c6_agent::rerun_saved(&rerun, &tools, &session_tools, &sink, &c).await?;
+                    let mut events = log.events_after(&writer.session_id, 0, u32::MAX).await?;
+                    let mut spec = sub.spec.clone();
+                    let state = manager.session_state(&writer.session_id)?;
+                    crate::attachments::restore(&state, &writer.session_id, &mut events, remote_session).await;
+                    conv = conversation_from_log(&mut spec, &events);
+                    anyhow::Ok(())
+                }
+                .await;
+                if let Err(e) = recover {
+                    error!(session=%writer.session_id,"recovering interrupted tools: {e:#}");
+                    return None;
+                }
             }
             // The files as they are before this turn's messages, for
             // rewinding to before them. A failed snapshot does not stop the
@@ -16784,6 +16842,36 @@ while IFS= read -r _; do :; done
         let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
         let manager = SessionManager::new(journal, Arc::new(HeadLink::default()), dir.path().join("worktrees"));
         (dir, manager)
+    }
+
+    #[tokio::test]
+    async fn startup_closes_uncertain_dispatch_without_a_resume() {
+        use c6_proto::session_event::Kind;
+        let (_dir, manager) = rewind_test_manager().await;
+        let j = &manager.journal;
+        j.create_session("uncertain", &CreateSession::default(), &ev(1, Kind::Started(Default::default()))).await.unwrap();
+        j.append("uncertain", &ev(2, Kind::TurnStarted(TurnStarted { turn: 1, ..Default::default() }))).await.unwrap();
+        j.append(
+            "uncertain",
+            &ev(
+                3,
+                Kind::ToolDispatched(c6_proto::ToolDispatched {
+                    call_id: "send-1".into(),
+                    tool: "send".into(),
+                    effect: c6_proto::ToolEffect::Effectful as i32,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        manager.recover().await.unwrap();
+        let events = j.events_after("uncertain", 0, u32::MAX).await.unwrap();
+        let (hold, calls) = restart::pending(&events);
+        let hold = hold.unwrap();
+        assert_eq!(hold.code(), c6_proto::FailureCode::WorkerRestarted);
+        assert_eq!(hold.effect(), c6_proto::FailureEffect::MayHaveRun);
+        assert!(hold.detail.contains("send-1") && calls.is_empty());
+        assert!(!events.iter().any(|e| matches!(e.kind, Some(Kind::NoticeQueued(_)))));
     }
 
     #[tokio::test]

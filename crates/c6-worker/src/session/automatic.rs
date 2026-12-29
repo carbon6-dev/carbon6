@@ -35,6 +35,10 @@ fn source(id: &str, command: &str, sender: &str, delegated: &str, human: bool, n
     }
 }
 
+pub(super) fn direct(input: &PendingInput) -> bool {
+    classify(input) == Source::User
+}
+
 fn classify(i: &PendingInput) -> Source {
     source(&i.command_id, &i.command, &i.from_session_id, &i.delegated_by, i.human_origin, i.task_notice.as_ref())
 }

@@ -4435,6 +4435,9 @@ fn last_turn_failure(evs: &[Event], fallback: Option<TurnEndReason>) -> Option<S
     let last = evs.iter().rposition(|e| matches!(e.kind, EventKind::TurnStarted { .. } | EventKind::TurnEnded { .. }));
     let reason = match last.map(|i| &evs[i].kind) {
         Some(EventKind::TurnStarted { .. }) => return None,
+        Some(EventKind::TurnEnded { reason: TurnEndReason::WorkerRestarted, failure: Some(f), .. }) if !f.detail.is_empty() => {
+            return Some(f.detail.clone());
+        }
         Some(EventKind::TurnEnded { reason, .. }) => Some(*reason),
         _ => fallback,
     };

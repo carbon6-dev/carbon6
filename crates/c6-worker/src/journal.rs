@@ -2049,6 +2049,29 @@ impl Journal {
         Ok(rows.iter().map(|r| r.get("id")).collect())
     }
 
+    /// Once per boot, not once per interrupted session. Two timestamps are
+    /// enough for a rolling window. Clock rollback is not a quiet interval.
+    pub(crate) async fn restart_brake(&self, now: i64, cut: bool, enabled: bool) -> anyhow::Result<(bool, bool)> {
+        let mut tx = self.begin_tracked(&self.pool, "restart_brake", true).await?;
+        let row: Option<(Option<i64>, i64, bool)> =
+            sqlx::query_as("SELECT previous_ms,last_ms,tripped FROM restart_brake").fetch_optional(&mut *tx).await?;
+        let active = row.filter(|(_, last, _)| enabled && now.saturating_sub(*last) < 30 * 60_000);
+        let was = active.is_some_and(|r| r.2);
+        let on = was || (cut && active.and_then(|r| r.0).is_some_and(|prev| now.saturating_sub(prev) <= 10 * 60_000));
+        if enabled && cut {
+            sqlx::query("INSERT OR REPLACE INTO restart_brake VALUES(1,?,?,?)")
+                .bind(active.map(|r| r.1))
+                .bind(now)
+                .bind(on)
+                .execute(&mut *tx)
+                .await?;
+        } else if active.is_none() {
+            sqlx::query("DELETE FROM restart_brake").execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok((on, on && !was))
+    }
+
     /// Sessions left mid-turn by a crash: (session id, last seq, open turn).
     pub async fn open_turns(&self) -> anyhow::Result<Vec<(String, u64, u64)>> {
         let rows = sqlx::query(

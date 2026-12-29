@@ -184,6 +184,10 @@ fn summarize_live(backend: &impl Backend, processes: &[Process], secrets: &crate
     (count, examples)
 }
 
+pub(super) fn owns_group(group: i32, marker: &str) -> bool {
+    group > 0 && !marker.is_empty() && platform::Native.group_owner(group, marker).is_some()
+}
+
 pub(super) fn missing_follow_paths(group: i32, marker: &str, secrets: &crate::Secrets) -> Vec<(i32, String)> {
     let backend = platform::Native;
     let Some(owner) = backend.group_owner(group, marker) else { return Vec::new() };

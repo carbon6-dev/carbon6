@@ -1733,7 +1733,16 @@ impl Store {
                             .execute(&mut *tx)
                             .await?;
                     }
-                    status = "idle".into();
+                    status = if t.reason == c6_proto::TurnEndReason::WorkerRestarted as i32
+                        && t.failure
+                            .as_ref()
+                            .is_some_and(|f| f.effect() == c6_proto::FailureEffect::MayHaveRun || f.code() == c6_proto::FailureCode::Limit)
+                    {
+                        "needs_you"
+                    } else {
+                        "idle"
+                    }
+                    .into();
                     let reason = match c6_proto::TurnEndReason::try_from(t.reason) {
                         Ok(c6_proto::TurnEndReason::Completed) => "completed",
                         Ok(c6_proto::TurnEndReason::Interrupted) => "interrupted",

@@ -86,7 +86,12 @@ impl Tool for Bash {
         if input.run_in_background || input.server {
             let notify = input.notify && !input.server;
             let expected = input.expected_seconds.map(std::num::NonZeroU64::get);
-            return match ctx.session.background.spawn_expected(&input.command, &ctx.session.cwd(), notify, &ctx.cancel, expected).await {
+            return match ctx
+                .session
+                .background
+                .spawn_expected(&input.command, &ctx.session.cwd(), notify, &ctx.cancel, expected, &ctx.call_id)
+                .await
+            {
                 Ok(id) => ToolOutput::ok(if notify {
                     format!(
                         "Started in the background as {id}. Progress and completion arrive as notices; continue independent work, or use wait_for to end this turn until a condition holds. Do not poll just to wait. Stop it with the kill tool."

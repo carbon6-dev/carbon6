@@ -980,6 +980,7 @@ async fn live_of(st: &HeadState, realm: &str, a: &Attached, requests: &HashMap<(
                 l.state = if s.archived != 0 {
                     "archived".into()
                 } else if s.awaiting > 0
+                    || s.status == "needs_you"
                     || s.notice_waiting_at.is_some()
                     || crate::liveness::is_lost(st, id).await?
                     || recovery.as_ref().is_some_and(|s| !s.automatic)
