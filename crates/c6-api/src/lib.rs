@@ -4,6 +4,7 @@
 pub mod citations;
 pub mod docs;
 pub mod docs_archive;
+pub mod inspect;
 pub mod labels;
 pub mod machines;
 pub mod marks;

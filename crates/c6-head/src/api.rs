@@ -214,6 +214,8 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/sessions/{id}/catchup", get(session_catchup))
         .route("/api/v1/sessions/{id}/timeline", get(session_timeline))
         .route("/api/v1/sessions/{id}/prompts", get(session_prompts))
+        .route("/api/v1/sessions/{id}/requests", get(session_requests))
+        .route("/api/v1/sessions/{id}/requests/{request_id}", get(session_request))
         .route("/api/v1/sessions/{id}/view", get(get_session_view).put(put_session_view))
         .route("/api/v1/settings/suggestions", get(get_suggestion_settings).put(put_suggestion_settings))
         .route("/api/v1/settings/session_grouping", get(get_session_grouping).put(put_session_grouping))
@@ -1670,6 +1672,43 @@ async fn session_timeline(
     Query(q): Query<api::TimelineQuery>,
 ) -> ApiResult<Json<Vec<api::TimelineTurn>>> {
     Ok(Json(crate::timeline::get(&st, &id, &q, &caller).await?))
+}
+
+async fn request_rows(st: &HeadState, id: &str, request: Option<&str>) -> anyhow::Result<Vec<serde_json::Value>> {
+    let rows:Vec<String>=sqlx::query_scalar("SELECT json_set(r.manifest,'$.input',u.input,'$.output',u.output,'$.cache_read',u.cache_read,'$.cache_write',u.cache_write) FROM request_index r JOIN usage u USING(session_id,seq) WHERE r.session_id=? AND (? IS NULL OR r.request_id=?) ORDER BY seq DESC")
+        .bind(id).bind(request).bind(request).fetch_all(&st.store.pool).await?;
+    Ok(rows.iter().map(|s| serde_json::from_str(s)).collect::<Result<_, _>>()?)
+}
+
+async fn session_requests(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    crate::catchup::visible(&st, &id, &caller).await?;
+    Ok(Json(request_rows(&st, &id, None).await?))
+}
+
+async fn session_request(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path((id, request)): Path<(String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let row = crate::catchup::visible(&st, &id, &caller).await?;
+    let mut item = request_rows(&st, &id, Some(&request)).await?.pop().ok_or_else(|| crate::not_found("no such request"))?;
+    let worker = parse_worker_id(&row.worker_id).map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "worker offline".into()))?;
+    item["body"] = st
+        .registry
+        .call(worker, "session.request", serde_json::json!({"session_id":id,"request_id":request}), std::time::Duration::from_secs(30))
+        .await
+        .map_err(|msg| {
+            if st.registry.get(worker).is_none() {
+                ApiErr(StatusCode::SERVICE_UNAVAILABLE, "worker offline".into())
+            } else {
+                ApiErr(StatusCode::BAD_GATEWAY, msg)
+            }
+        })?;
+    Ok(Json(item))
 }
 
 async fn session_prompts(

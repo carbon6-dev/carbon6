@@ -446,6 +446,7 @@ carbon6.v1.CreateSession 49 optional:string keep_warm_json
 carbon6.v1.CreateSession 50 optional:string keep_warm_snapshot_json
 carbon6.v1.NoticeLimits 10 optional:string keep_warm_json
 carbon6.v1.Usage 11 bool keep_warm
+carbon6.v1.Usage 12 string request_manifest
 carbon6.v1.CreateSession 53 bool subagent_target_explicit
 carbon6.v1.SessionCommand 24 CreateSession refresh_spec
 carbon6.v1.SessionCommand 25 SessionSpecsReady specs_ready

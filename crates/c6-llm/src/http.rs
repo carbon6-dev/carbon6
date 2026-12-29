@@ -155,6 +155,7 @@ async fn post_once(
     headers: &HashMap<String, String>,
     body: &Value,
 ) -> Result<reqwest::Response, LlmError> {
+    let _ = crate::SENT_BODY.try_with(|slot| *slot.lock().unwrap() = Some(body.clone()));
     let mut req = http.post(url).json(body);
     for (k, v) in headers {
         req = req.header(k, v);

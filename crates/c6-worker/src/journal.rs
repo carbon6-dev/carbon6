@@ -20,6 +20,8 @@ use sqlx::{Connection, Row, SqlStr, Sqlite, SqliteConnection, Transaction, pool:
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+#[path = "inspect.rs"]
+mod inspect;
 #[path = "journal_target_index.rs"]
 mod target_index;
 #[path = "journal_targets.rs"]
@@ -1041,6 +1043,7 @@ impl Journal {
             .await
             .with_context(|| format!("opening {}", path.display()))?;
         sqlx::migrate!("./migrations").run(&pool).await.context("journal migrations")?;
+        inspect::prune(&pool, c6_core::now_ms()).await?;
         let private_pool = SqlitePoolOptions::new()
             .max_connections(1)
             // SQLx drops a connection if acquire is cancelled during its ping.

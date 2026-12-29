@@ -6644,13 +6644,19 @@ impl Actor {
                                     if writer.now_ms().max(0) as u64 >= expires_ms {
                                         return Ok(CacheWarmAction::Ineligible);
                                     }
-                                    let usage = match link.keep_warm_until(&on_behalf_of, &snapshot, &text, deadline).await {
+                                    let ts=writer.now_ms();
+                                    let last=writer.next_seq.lock().await.saturating_sub(1);
+                                    let (result,body)=c6_llm::with_sent_body(link.keep_warm_until(&on_behalf_of, &snapshot, &text, deadline)).await;
+                                    let mut usage = match result {
                                         Ok(usage) => usage,
                                         Err(error) => {
                                             journal.clear_keep_warm_snapshot(&session_id, epoch).await?;
                                             return Err(error);
                                         }
                                     };
+                                    if let Some(body)=body {
+                                        usage.request_manifest=journal.save_request(&session_id,ts,last,&snapshot.connection_id,snapshot.request.effort.as_deref(),body).await.unwrap_or_default();
+                                    }
                                     // Persist before returning task completion:
                                     // a simultaneously-ready real input may
                                     // drop this job without selecting its result.
@@ -10845,6 +10851,7 @@ pub(crate) struct Writer {
     resource_failure: std::sync::atomic::AtomicBool,
     cache_observation: Mutex<CacheObservation>,
     cache_capture: Mutex<(bool, u64)>,
+    pub(crate) request_manifest: Mutex<String>,
     cache_clock: (std::sync::atomic::AtomicI64, tokio::time::Instant),
 }
 
@@ -10958,6 +10965,7 @@ impl Writer {
             resource_failure: Default::default(),
             cache_observation: Default::default(),
             cache_capture: Mutex::new((true, 50_000)),
+            request_manifest: Mutex::default(),
             cache_clock: (std::sync::atomic::AtomicI64::new(c6_core::now_ms()), tokio::time::Instant::now()),
         }
     }
@@ -11034,8 +11042,14 @@ impl Writer {
 
 #[async_trait]
 impl EventSink for Writer {
-    async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64> {
+    async fn append(&self, mut kind: session_event::Kind) -> anyhow::Result<u64> {
         let mut next = self.next_seq.lock().await;
+        if let session_event::Kind::Usage(u) = &mut kind
+            && !u.keep_warm
+            && u.request_manifest.is_empty()
+        {
+            u.request_manifest = std::mem::take(&mut *self.request_manifest.lock().unwrap());
+        }
         // Streamed text first: it must not arrive after what it streamed.
         self.link.flush_ephemeral();
         let ev = SessionEvent { seq: *next, ts_ms: self.now_ms(), kind: Some(kind) };

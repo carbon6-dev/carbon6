@@ -146,6 +146,11 @@ pub async fn handle(worker: &Arc<Worker>, method: &str, params: Value) -> anyhow
         return crate::move_sessions::handle(worker, method, params).await;
     }
     match method {
+        "session.request" => {
+            let session = params["session_id"].as_str().ok_or_else(|| anyhow::anyhow!("missing session"))?;
+            let id = params["request_id"].as_str().ok_or_else(|| anyhow::anyhow!("missing request"))?;
+            worker.journal.request_body(session, id).await
+        }
         "repos.list" => {
             let mut known = worker.journal.known_move_folders(&worker.identity.meta.worker_id.to_string()).await?;
             if let Some(hints) = params["known_folders"].as_array() {
