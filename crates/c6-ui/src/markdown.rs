@@ -103,7 +103,66 @@ pub fn with_citations(src: &str, citations: &[c6_api::citations::UrlCitation]) -
 }
 
 fn options() -> Options {
-    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH
+}
+
+/// CommonMark consumes bracket escapes before emitting text. Use its source
+/// ranges to skip literal code (including nested fences and multi-tick spans).
+fn math_delimiters(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains(r"\(") && !src.contains(r"\[") && !src.contains("$$") {
+        return src.into();
+    }
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut start = 0;
+    let protected = Parser::new_ext(src, options() - Options::ENABLE_MATH).into_offset_iter().filter_map(|(ev, range)| match ev {
+        Event::Code(_) | Event::Start(Tag::CodeBlock(_)) => Some(range),
+        // Generated citation labels use escaped brackets around the number.
+        Event::Start(Tag::Link { id, .. }) if c6_api::citations::reference(&id) => Some(range),
+        _ => None,
+    });
+    for range in protected.chain(std::iter::once(src.len()..src.len())) {
+        let mut open: Option<(usize, &[u8; 2])> = None;
+        let mut i = start;
+        while i + 1 < range.start {
+            let pair = &src.as_bytes()[i..i + 2];
+            if let Some((at, end)) = open
+                && pair == end
+            {
+                let body = &src[at + 2..i];
+                let display = end != b"\\)";
+                if !body.trim().is_empty() && (display || !body.contains("\n\n")) {
+                    let marker = if display { "$$" } else { "$" };
+                    out.push_str(&src[copied..at]);
+                    out.push_str(marker);
+                    // A paragraph break or a leading Markdown list marker
+                    // would otherwise terminate a multiline display early.
+                    if display {
+                        out.push_str(&body.replace(['\r', '\n'], " "));
+                    } else {
+                        out.push_str(body.trim());
+                    }
+                    out.push_str(marker);
+                    copied = i + 2;
+                }
+                open = None;
+            } else {
+                match pair {
+                    b"\\(" => open = Some((i, b"\\)")),
+                    b"\\[" => open = Some((i, b"\\]")),
+                    b"$$" if open.is_none() => open = Some((i, b"$$")),
+                    _ => {}
+                }
+            }
+            i += if pair[0] == b'\\' || pair == b"$$" { 2 } else { 1 };
+        }
+        start = start.max(range.end);
+    }
+    if copied == 0 {
+        return src.into();
+    }
+    out.push_str(&src[copied..]);
+    out.into()
 }
 
 /// Offsets of independent pieces, including the always-live last one. Only
@@ -121,6 +180,8 @@ impl StreamBlocks {
         // HTML balancing, reference definitions, provider markers and the
         // whole-message diff viewer can all reach across parser blocks.
         if text.contains(['<', '\u{e200}', '\u{e201}', '\u{e202}', '\r'])
+            || text.contains(r"\[")
+            || text.contains("$$")
             || text.contains("]:")
             || text.lines().any(|l| l.starts_with("diff --git ") || l.starts_with("--- "))
         {
@@ -270,6 +331,7 @@ fn render_paths(src: &str, citations: &[c6_api::citations::UrlCitation], here: &
         return crate::file_viewers::fence(src, "diff");
     }
     let src = c6_api::citations::markdown(src, citations);
+    let src = math_delimiters(&src);
     let opts = options();
     // Sanitize model HTML before adding our own trusted mentions/citations.
     // The parser can split plain text at brackets. Keep whole bare URLs
@@ -612,6 +674,10 @@ fn html_name(text: &str) -> Option<(&str, bool, &str)> {
 
 /// Links and images only to safe addresses.
 fn sanitize(ev: Event) -> Event {
+    if let Event::InlineMath(tex) | Event::DisplayMath(tex) = &ev {
+        let display = u8::from(matches!(ev, Event::DisplayMath(_)));
+        return Event::InlineHtml(format!(r#"<span class="c6-math" data-display="{display}">{}</span>"#, esc(tex)).into());
+    }
     match ev {
         Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
             Event::Start(Tag::Link { link_type, dest_url: safe_url(dest_url), title, id })
@@ -784,6 +850,35 @@ mod tests {
 
     fn nothing(_: Kind, _: &str) -> Known {
         Known::default()
+    }
+
+    #[test]
+    fn math_forms_and_escaping() {
+        for (source, display) in [(r"\(f\)", 0), ("$f$", 0), (r"\[f\]", 1), ("$$f$$", 1)] {
+            let html = render(source, &here(&nothing));
+            assert!(html.contains(&format!(r#"<span class="c6-math" data-display="{display}">f</span>"#)), "{html}");
+        }
+        let html = render(r"\(x <img> & y\)", &here(&nothing));
+        assert!(html.contains("x &lt;img&gt; &amp; y"), "{html}");
+    }
+
+    #[test]
+    fn math_skips_code_and_unpaired_escapes() {
+        let src = "`` ` \\(x\\) $y$ ``\n\n    \\[z\\] $$w$$\n\n~~~\n\\(x\\)\n~~~\n\nordinary \\[ bracket";
+        assert_eq!(math_delimiters(src), src);
+        let html = render(src, &here(&nothing));
+        assert!(!html.contains("c6-math") && html.contains("ordinary [ bracket"), "{html}");
+    }
+
+    #[test]
+    fn math_display_survives_blank_lines_while_streaming() {
+        for (left, right) in [(r"\[", r"\]"), ("$$", "$$")] {
+            let partial = StreamBlocks::new(format!("intro\n\n{left}\na\n\n+ b\n"), None);
+            let complete = StreamBlocks::new(format!("{}{right}", partial.text), Some(&partial));
+            assert_eq!(complete.starts, [0]);
+            let html = render(complete.piece(0), &here(&nothing));
+            assert!(html.contains("c6-math"), "{html}");
+        }
     }
 
     #[test]

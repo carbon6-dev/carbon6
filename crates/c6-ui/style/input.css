@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+.c6-math[data-display="1"] { display: block; max-width: 100%; overflow-x: auto; }
+
 /* Session history is an overlay, never a child of the scrolling transcript.
    Bounded bins preserve elapsed-time gaps without thousands of DOM marks. */
 .c6-history-edge { position: absolute; inset: 0 5px 0 auto; width: 18px; pointer-events: auto; }
