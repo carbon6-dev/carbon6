@@ -6,6 +6,12 @@ use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
+// glibc's malloc keeps freed arenas resident: after large reads the head held
+// gigabytes it no longer used. jemalloc returns them.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// carbon6 head: manages workers and serves the web UI.
 #[derive(Parser)]
 #[command(version)]

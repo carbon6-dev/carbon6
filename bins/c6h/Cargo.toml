@@ -11,3 +11,7 @@ c6-head.workspace = true
 clap = { version = "4.6.7", features = ["derive"] }
 tokio = { version = "1.53.2", features = ["full"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# glibc keeps freed arenas: whole-session reads left GBs resident after use.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.6"

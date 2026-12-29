@@ -175,31 +175,48 @@ fn decode(id: &str, seq: i64, data: &[u8]) -> Option<Event> {
     }
 }
 
+/// Events read per write transaction. Reading and decoding happen before the
+/// write lock is taken, so a cold rebuild never holds it for long.
+const REBUILD_PAGE: i64 = 64;
+
 async fn rebuild(pool: &SqlitePool, id: &str) -> anyhow::Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO transcript_heads SELECT id,coalesce((SELECT max(seq) FROM events WHERE session_id=?),0) FROM sessions WHERE id=?")
+        .bind(id).bind(id).execute(pool).await?;
     loop {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("INSERT OR IGNORE INTO transcript_heads SELECT id,coalesce((SELECT max(seq) FROM events WHERE session_id=?),0) FROM sessions WHERE id=?")
-            .bind(id).bind(id).execute(&mut *tx).await?;
-        let head: i64 = sqlx::query_scalar("SELECT last_seq FROM transcript_heads WHERE session_id=?").bind(id).fetch_one(&mut *tx).await?;
-        let (mut through, mut build) = Build::load(&mut tx, id).await?;
-        if through < head {
-            let rows: Vec<(i64, Vec<u8>)> =
-                sqlx::query_as("SELECT seq,data FROM events WHERE session_id=? AND seq>? ORDER BY seq LIMIT 256")
-                    .bind(id)
-                    .bind(through)
-                    .fetch_all(&mut *tx)
-                    .await?;
+        let head: i64 = sqlx::query_scalar("SELECT last_seq FROM transcript_heads WHERE session_id=?").bind(id).fetch_one(pool).await?;
+        let read: i64 = sqlx::query_scalar("SELECT coalesce((SELECT through FROM transcript_builds WHERE session_id=? AND version=?),0)")
+            .bind(id)
+            .bind(VERSION)
+            .fetch_one(pool)
+            .await?;
+        let mut page = Vec::new();
+        let mut last = read;
+        if read < head {
+            let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT seq,data FROM events WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?")
+                .bind(id)
+                .bind(read)
+                .bind(REBUILD_PAGE)
+                .fetch_all(pool)
+                .await?;
             anyhow::ensure!(!rows.is_empty(), "missing transcript suffix");
             for (seq, data) in rows {
-                if let Some(e) = decode(id, seq, &data) {
-                    build.feed(&mut tx, id, e).await?;
-                }
-                through = seq;
+                page.extend(decode(id, seq, &data));
+                last = seq;
             }
         }
-        build.save(&mut tx, id, through).await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (through, mut build) = Build::load(&mut tx, id).await?;
+        if through != read {
+            // An append or another reader moved on meanwhile: read again.
+            tx.rollback().await?;
+            continue;
+        }
+        for e in page {
+            build.feed(&mut tx, id, e).await?;
+        }
+        build.save(&mut tx, id, last).await?;
         tx.commit().await?;
-        if through >= head {
+        if last >= head {
             return Ok(());
         }
         tokio::task::yield_now().await;

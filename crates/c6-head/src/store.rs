@@ -31,12 +31,20 @@ macro_rules! without_active_session_move {
     };
 }
 
+/// Whole-session reads allowed at once, and the size that counts as one.
+const LONG_READS: usize = 2;
+const LONG_READ_EVENTS: i64 = 10_000;
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: SqlitePool,
     pub(crate) incognito: crate::incognito::Live,
     pub(crate) auth_cache: std::sync::Arc<crate::brief_cache::BriefCache<crate::auth::CachedAuth>>,
     pub(crate) realm_cache: std::sync::Arc<crate::brief_cache::BriefCache<bool>>,
+    /// Whole-session reads in flight. Each can hold hundreds of MB while it
+    /// decodes; concurrent ones (placement, watchers, digests) stacked into
+    /// gigabytes and starved the disk.
+    pub(crate) long_reads: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -416,7 +424,16 @@ impl Store {
         crate::prompts::seed(&pool).await?;
         crate::claims::seed(&pool).await?;
         crate::packages::fix_legacy(&pool).await?;
-        Ok((Self { pool, incognito: Default::default(), auth_cache: Default::default(), realm_cache: Default::default() }, report))
+        Ok((
+            Self {
+                pool,
+                incognito: Default::default(),
+                auth_cache: Default::default(),
+                realm_cache: Default::default(),
+                long_reads: std::sync::Arc::new(tokio::sync::Semaphore::new(LONG_READS)),
+            },
+            report,
+        ))
     }
 
     /// Gathers the statistics the query planner uses, where they are missing
@@ -1991,14 +2008,21 @@ impl Store {
         if let Some(events) = self.incognito.events(session_id, after, limit.try_into().unwrap_or(usize::MAX)) {
             return Ok(events);
         }
+        use futures::TryStreamExt;
         use prost::Message;
-        let rows = sqlx::query("SELECT data FROM events WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?")
+        let _permit = if limit > LONG_READ_EVENTS { Some(self.long_reads.acquire().await?) } else { None };
+        // Decode row by row: holding every raw row beside its decoded event
+        // doubled the peak of a whole-session read (hundreds of MB).
+        let mut rows = sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM events WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?")
             .bind(session_id)
             .bind(after as i64)
             .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
-        rows.iter().map(|r| Ok(c6_proto::SessionEvent::decode(r.get::<Vec<u8>, _>("data").as_slice())?)).collect()
+            .fetch(&self.pool);
+        let mut events = Vec::new();
+        while let Some(data) = rows.try_next().await? {
+            events.push(c6_proto::SessionEvent::decode(data.as_slice())?);
+        }
+        Ok(events)
     }
 }
 
