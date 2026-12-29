@@ -25,7 +25,7 @@ impl ToolProfile {
 
     pub fn parse(s: &str) -> Self {
         match s {
-            "claude" => ToolProfile::Claude,
+            "claude" | "claude-model" => ToolProfile::Claude,
             "codex" => ToolProfile::Codex,
             _ => ToolProfile::Generic,
         }

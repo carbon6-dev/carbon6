@@ -565,6 +565,9 @@ pub struct ConnectionAliasChange {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UpdateConnection {
+    /// Claude CLI connections: claude_code (default) or claude-model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_profile: Option<String>,
     pub name: Option<String>,
     /// Write-only; Claude Code only. Omit or send null to keep it; send "" to clear it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

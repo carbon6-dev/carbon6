@@ -597,7 +597,8 @@ impl Store {
     /// Sets a connection's name, members, optional context window and its
     /// sessions' defaults.
     pub(crate) async fn update_connection_on(db: &mut sqlx::SqliteConnection, c: &ConnectionRow) -> anyhow::Result<()> {
-        sqlx::query("UPDATE connections SET name = ?, members = ?, context_window = ?, subagent_model = ?, compact_at = ? WHERE id = ?")
+        sqlx::query("UPDATE connections SET base_url = ?, name = ?, members = ?, context_window = ?, subagent_model = ?, compact_at = ? WHERE id = ?")
+            .bind(&c.base_url)
             .bind(&c.name)
             .bind(&c.members)
             .bind(c.context_window)

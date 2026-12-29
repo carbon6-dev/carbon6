@@ -7,6 +7,7 @@ mod browser_tools;
 pub mod checkpoint;
 mod checkpoint_process;
 pub mod claude_code;
+pub mod claude_model;
 mod claude_trim;
 pub mod codex_limits;
 pub mod commands;

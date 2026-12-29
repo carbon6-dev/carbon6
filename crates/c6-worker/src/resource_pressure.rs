@@ -358,6 +358,11 @@ fn floor(capacity: u64) -> u64 {
     (capacity / 10).clamp(128 * MIB, 512 * MIB).min(capacity / 4)
 }
 
+pub(crate) fn memory_tight() -> bool {
+    let m = system();
+    m.memory_pressure || m.memory.is_some_and(|(free, total)| total > 0 && free < floor(total))
+}
+
 fn system() -> Measurement {
     let mut m = Measurement::default();
     #[cfg(target_os = "linux")]

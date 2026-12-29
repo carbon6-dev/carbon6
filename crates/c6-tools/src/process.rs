@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 pub(crate) fn shell(program: &str, env: Vec<(String, String)>) -> tokio::process::Command {
     let mut cmd = session_command(program);
     cmd.envs(env)
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
