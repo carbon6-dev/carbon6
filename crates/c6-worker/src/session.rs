@@ -9199,6 +9199,7 @@ impl Actor {
         let provider = if model.connection_kind == crate::claude_model::PROFILE { Provider::Anthropic } else { provider };
         let info = model_info(provider, &model.model);
         let mut cfg = TurnConfig {
+            allow_empty_reply: self.spec.delegation.is_some() || self.spec.depth > 0,
             model: model.model.clone(),
             system_prompt: self.started.system_prompt.clone(),
             max_output_tokens: (model.max_output_tokens > 0).then_some(model.max_output_tokens),

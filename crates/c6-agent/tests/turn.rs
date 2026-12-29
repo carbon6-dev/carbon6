@@ -71,6 +71,7 @@ impl EventSink for VecSink {
 
 fn cfg() -> TurnConfig {
     TurnConfig {
+        allow_empty_reply: false,
         model: "mock-1".into(),
         system_prompt: "sys".into(),
         max_output_tokens: None,
@@ -419,7 +420,7 @@ async fn inbox_input_arriving_during_a_tool_is_recorded_at_the_step_boundary() {
 #[tokio::test]
 async fn an_interrupted_turn_leaves_waiting_input_for_the_next() {
     let mock = MockLlm::start().await;
-    mock.push(Reply::ToolCalls(vec![("bash".into(), r#"{"command":"until false; do sleep 0.05; done"}"#.into())]));
+    mock.push(Reply::ToolCalls(vec![("bash".into(), r#"{"command":"mkfifo block; cat block"}"#.into())]));
     let dir = tempfile::tempdir().unwrap();
     let client = OpenAiChat::new(&mock.base_url(), "test-key", HashMap::new()).unwrap();
     let vec_sink = Arc::new(VecSink::default());

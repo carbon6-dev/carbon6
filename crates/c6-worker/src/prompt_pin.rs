@@ -1,7 +1,7 @@
 //! Private, request-only overlays. The replayable config holds the latest
 //! candidate; the pin and input offsets survive actor eviction independently.
 use super::{Journal, check_ownership_in, inspect::hash};
-use c6_llm::{Block, Message, ModelRequest, Role};
+use c6_llm::{Block, ModelRequest, Role};
 use c6_proto::{CreateSession, SessionEvent, session_event::Kind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -231,6 +231,7 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use c6_llm::Message;
     use c6_proto::{AssistantMessage, ContentBlock, SessionStarted, SpecRefreshed, content_block};
     use serde_json::json;
 
@@ -325,7 +326,7 @@ mod tests {
         let reply = ev(
             2,
             Kind::Assistant(AssistantMessage {
-                blocks: vec![ContentBlock { block: Some(content_block::Block::Text("answer".into())) }],
+                blocks: vec![ContentBlock { block: Some(content_block::Block::Text("answer".into())), ..Default::default() }],
                 ..Default::default()
             }),
         );

@@ -518,6 +518,7 @@ impl Actor {
         let cancel = CancellationToken::new();
         let info = info_of(&self.model);
         let mut cfg = TurnConfig {
+            allow_empty_reply: false,
             model: self.model.model.clone(),
             system_prompt: self.system_prompt.clone(),
             max_output_tokens: None,

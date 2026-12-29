@@ -81,7 +81,7 @@ pub fn Inspect(session: String, #[prop(into)] on_close: Callback<()>) -> impl In
             <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 text-sm text-zinc-900 dark:text-zinc-100" on:click=move |_|on_close.run(()) on:keydown=move |ev|if ev.key()=="Escape"{ev.stop_propagation();on_close.run(())}>
                 <div node_ref=panel role="dialog" aria-modal="true" aria-label="Inspect context" tabindex="-1" class="flex h-full w-full max-w-6xl flex-col gap-3 rounded-lg bg-white p-4 shadow-xl outline-none dark:bg-zinc-900" on:click=|ev|ev.stop_propagation()>
                     <div class="flex items-center gap-3"><h2 class="flex-1 font-medium">"Inspect context"</h2>
-                        <label><input type="checkbox" on:change=move |ev|raw.set(event_target_checked(&ev))/>" Raw"</label>
+                        <label><input type="checkbox" class=crate::components::CHECKBOX on:change=move |ev|raw.set(event_target_checked(&ev))/>" Raw"</label>
                         <button class=crate::icons::BAR_BUTTON aria-label="Close" on:click=move |_|on_close.run(())>{crate::icons::x()}</button>
                     </div>
                     <p class="text-xs text-muted">"For Claude Code only what carbon6 sent is recorded, not the CLI’s provider calls. Pictures and signed thinking appear as hashes."</p>

@@ -114,6 +114,7 @@ async fn worker_registry_round_trip_through_turn() -> Result<()> {
     let writer = Arc::new(Writer::new("test".into(), journal, Arc::new(crate::link::HeadLink::default()), 1));
     let client = ClaudeCli { launch, writer, connection: "local".into(), resume: String::new() };
     let cfg = TurnConfig {
+        allow_empty_reply: false,
         model: "sonnet".into(),
         system_prompt: "test".into(),
         max_output_tokens: None,

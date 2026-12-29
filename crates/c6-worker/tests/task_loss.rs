@@ -278,7 +278,10 @@ struct MockHead(String);
 
 #[async_trait::async_trait]
 impl c6_worker::link::LocalHead for MockHead {
-    async fn call(&self, _: &str, _: serde_json::Value) -> Result<serde_json::Value, String> {
+    async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        if method == "session.subagent_start" && params["local_child"].is_string() {
+            return Ok(serde_json::json!({"depth":1}));
+        }
         Err("not needed by this test".into())
     }
 

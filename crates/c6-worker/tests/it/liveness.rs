@@ -319,7 +319,9 @@ impl ShellGate {
         // Keep the files in the fixture directory even if a child uses a worktree.
         let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
         let (ready, release) = (quote(&self.ready), quote(&self.release));
-        format!(": > {ready}; while [ -f {ready} ] && [ ! -f {release} ]; do sleep 0.05; done")
+        let script = self.ready.with_extension("sh");
+        std::fs::write(&script, format!(": > {ready}; while [ -f {ready} ] && [ ! -f {release} ]; do sleep 0.05; done")).unwrap();
+        format!("/bin/sh {}", quote(&script))
     }
 
     fn script(&self, env: &Env, prompt: &str, background: bool) {

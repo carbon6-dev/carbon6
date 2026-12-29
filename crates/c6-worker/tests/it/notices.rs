@@ -305,7 +305,7 @@ async fn three_grouped_subagents_proceed_without_user_attention() {
 
 async fn grouped_subagents_wake_the_parent_in_one_turn(children: usize) {
     const GROUP: &str = "scout-burst";
-    let env = Env::new(json!({"max_running": children})).await;
+    let env = Env::new(json!({"max_running": children, "max_live_descendants": children})).await;
     let (worker, stop) = run_worker(env.state.path()).await;
     let calls = (0..children)
         .map(|i| {

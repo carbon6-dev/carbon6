@@ -117,6 +117,8 @@ impl Default for CompactPrompts {
 
 #[derive(Clone)]
 pub struct TurnConfig {
+    /// A delegated task can finish without a report.
+    pub allow_empty_reply: bool,
     pub model: String,
     pub system_prompt: String,
     pub max_output_tokens: Option<u32>,
@@ -526,7 +528,7 @@ impl Turn<'_> {
                     .classified(c6_proto::FailureCode::Limit, "The response hit the output token limit before finishing.".into())
                     .await;
             }
-            if empty {
+            if empty && !self.cfg.allow_empty_reply {
                 return self.classified(c6_proto::FailureCode::EmptyReply, "The model returned an empty reply.".into()).await;
             }
 
@@ -1278,6 +1280,7 @@ mod compact_tests {
 
     fn cfg() -> TurnConfig {
         TurnConfig {
+            allow_empty_reply: false,
             model: "mock".into(),
             system_prompt: "Same system prefix".into(),
             max_output_tokens: None,

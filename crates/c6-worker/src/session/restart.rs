@@ -178,7 +178,7 @@ mod tests {
             let mut events = vec![
                 ev(Kind::TurnStarted(Default::default())),
                 ev(Kind::Assistant(AssistantMessage {
-                    blocks: vec![ContentBlock { block: Some(Block::ToolUse(tool.clone())) }],
+                    blocks: vec![ContentBlock { block: Some(Block::ToolUse(tool.clone())), ..Default::default() }],
                     ..Default::default()
                 })),
                 ev(Kind::ToolDispatched(ToolDispatched { call_id: tool.id.clone(), tool: tool.name.clone(), effect: effect as i32 })),

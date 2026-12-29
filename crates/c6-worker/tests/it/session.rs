@@ -142,11 +142,13 @@ async fn task_runs_and_survives_head_outage() {
     // The stream replays the log, then says it has (what follows is live).
     let (window, replayed) = replay(ui_port, &session.id, "after=0").await;
     assert_eq!(window, None);
-    assert_eq!(replayed.iter().map(|e| e.seq).collect::<Vec<_>>(), synced.iter().map(|e| e.seq).collect::<Vec<_>>());
+    // Internal dispatch and refresh evidence is not in public replay.
+    let all = events(session.id.clone()).await;
+    let visible = |start, end| all.iter().map(|e| e.seq).filter(|seq| (start..=end).contains(seq)).collect::<Vec<_>>();
+    assert_eq!(replayed.iter().map(|e| e.seq).collect::<Vec<_>>(), visible(0, last));
 
     // A window: the last turn, from your message (a tail of 3 reaches into
     // it), and before it only what the summary needs.
-    let all = events(session.id.clone()).await;
     let second = all.iter().rev().find(|e| matches!(e.kind, EventKind::User { .. })).unwrap().seq;
     let (window, tail) = replay(ui_port, &session.id, "after=0&tail=3").await;
     assert_eq!(window, Some(second));
@@ -154,14 +156,14 @@ async fn task_runs_and_survives_head_outage() {
     assert!(before.iter().all(|e| e.kind.summary()), "{before:?}");
     let summary: Vec<u64> = all.iter().filter(|e| e.seq < second && e.kind.summary()).map(|e| e.seq).collect();
     assert_eq!(before.iter().map(|e| e.seq).collect::<Vec<_>>(), summary);
-    assert_eq!(from.iter().map(|e| e.seq).collect::<Vec<_>>(), (second..=last).collect::<Vec<_>>());
+    assert_eq!(from.iter().map(|e| e.seq).collect::<Vec<_>>(), visible(second, last));
     // Or one reaching back to an event: from the turn it's in.
     let (window, _) = replay(ui_port, &session.id, "after=0&tail=3&at=5").await;
     assert_eq!(window, Some(3));
     // Scrolling up: the turn before, whole.
     let page: Vec<Event> =
         http.get(format!("{api}/sessions/{}/events?before={second}&limit=3", session.id)).send().await.unwrap().json().await.unwrap();
-    assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), (3..second).collect::<Vec<_>>());
+    assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), visible(3, second - 1));
     eventually("worker to see the acks", async || worker.journal.unacked().await.unwrap().is_empty().then_some(())).await;
 
     stop.cancel();

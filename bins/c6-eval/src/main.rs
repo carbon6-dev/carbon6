@@ -207,6 +207,7 @@ async fn run_task(
 
     let date = time::OffsetDateTime::now_utc().date().to_string();
     let cfg = TurnConfig {
+        allow_empty_reply: false,
         model: cli.model.clone(),
         system_prompt: build_system_prompt(BASE_PROMPT, &wd, &date),
         max_output_tokens: None,
