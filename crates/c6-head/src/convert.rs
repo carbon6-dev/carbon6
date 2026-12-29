@@ -278,7 +278,7 @@ pub fn session(r: &SessionRow, head: Option<WorkerId>) -> api::Session {
         model: r.model.clone(),
         status: match r.status.as_str() {
             "running" => api::SessionStatus::Running,
-            "idle" => api::SessionStatus::Idle,
+            "idle" | "needs_you" => api::SessionStatus::Idle,
             "failed" => api::SessionStatus::Failed,
             _ => api::SessionStatus::Starting,
         },
@@ -299,7 +299,7 @@ pub fn session(r: &SessionRow, head: Option<WorkerId>) -> api::Session {
         auto_labels: r.all_labels().split_off(r.user_labels().len()),
         ssh: Some(r.ssh_target.clone()).filter(|t| !t.is_empty()),
         awaiting_approval: r.awaiting > 0,
-        notices_need_you: r.notice_waiting_at.is_some(),
+        notices_need_you: r.notice_waiting_at.is_some() || r.status == "needs_you",
         notices_proceeding: r.notices_proceeding,
         recovery_stuck: false,
         realm: r.realm.clone(),

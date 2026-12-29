@@ -1084,6 +1084,45 @@ struct ToolRun {
     elapsed: u64,
 }
 
+/// Re-enter normal policy, hooks and journal-before-dispatch, but never
+/// promote a previously safe call to an effectful one after an upgrade.
+pub async fn rerun_saved(
+    calls: &[c6_proto::ToolUse],
+    tools: &[Arc<dyn Tool>],
+    session_tools: &Arc<SessionTools>,
+    sink: &Arc<dyn EventSink>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    let by_name: HashMap<_, _> = tools.iter().map(|t| (t.spec().name, t.clone())).collect();
+    for call in calls {
+        let value = serde_json::from_str(&call.input_json).unwrap_or_default();
+        let ToolRun { output, elapsed } =
+            if by_name.get(&call.name).is_some_and(|tool| matches!(tool.effect(&value), c6_tools::Effect::Effectful)) {
+                ToolRun { output: ToolOutput::err("Tool effect changed since dispatch; not rerun."), elapsed: 0 }
+            } else {
+                run_one(&call.id, &call.name, &call.input_json, &by_name, session_tools, sink, cancel).await?
+            };
+        sink.append(session_event::Kind::ToolResult(ToolResult {
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            output: output.content,
+            is_error: output.is_error,
+            truncated: output.truncated,
+            duration_ms: elapsed,
+            exit_code: output.exit_code,
+            log_path: output.log_path,
+            images: output
+                .images
+                .into_iter()
+                .enumerate()
+                .map(|(i, (mime, data))| c6_proto::Attachment { name: format!("image-{}", i + 1), mime, data })
+                .collect(),
+        }))
+        .await?;
+    }
+    Ok(())
+}
+
 /// Runs calls in order: consecutive shared (read-only) calls concurrently,
 /// exclusive ones alone. Returns results in call order.
 async fn run_tools(

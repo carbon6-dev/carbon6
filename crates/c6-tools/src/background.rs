@@ -342,6 +342,8 @@ pub struct Background {
 /// What a held shell command records about itself (`meta.json`).
 #[derive(Serialize, Deserialize)]
 struct HeldMeta {
+    #[serde(default)]
+    call_id: String,
     expected_seconds: Option<u64>,
     command: String,
     notify: bool,
@@ -553,6 +555,27 @@ impl Background {
     /// the worker (docs/restarts.md §3).
     pub fn set_held_dir(&self, dir: std::path::PathBuf) {
         *self.held.lock().unwrap() = Some(dir);
+    }
+
+    /// Only a matching launch can settle a dispatch. Never match by command
+    /// string, process id alone, or the order parallel calls were started.
+    pub fn held_call(root: &std::path::Path, call: &str) -> Option<(String, Option<i32>, String, bool, i32)> {
+        if call.is_empty() {
+            return None;
+        }
+        let mut matches = std::fs::read_dir(root).ok()?.flatten().filter_map(|entry| {
+            let meta: HeldMeta = serde_json::from_slice(&std::fs::read(entry.path().join("meta.json")).ok()?).ok()?;
+            (meta.call_id == call).then_some((entry, meta))
+        });
+        let (entry, meta) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let exit = held_exit(&entry.path().join("code"));
+        if exit.is_none() && !introspection::owns_group(meta.pgid, meta.inspection_marker.as_deref()?) {
+            return None;
+        }
+        Some((entry.file_name().into_string().ok()?, exit, meta.command, meta.notify, meta.pgid))
     }
 
     /// Takes up a held shell command a previous worker started (`id` as it
@@ -1089,7 +1112,7 @@ impl Background {
     /// Starts a shell command in the background; `notify`: tell the agent
     /// when it ends.
     pub async fn spawn(&self, command: &str, cwd: &std::path::Path, notify: bool, cancel: &CancellationToken) -> std::io::Result<String> {
-        self.spawn_expected(command, cwd, notify, cancel, None).await
+        self.spawn_expected(command, cwd, notify, cancel, None, "").await
     }
 
     pub(crate) async fn spawn_expected(
@@ -1099,13 +1122,14 @@ impl Background {
         notify: bool,
         cancel: &CancellationToken,
         expected_seconds: Option<u64>,
+        call_id: &str,
     ) -> std::io::Result<String> {
         if cancel.is_cancelled() {
             return Err(std::io::Error::other("Shell launch canceled"));
         }
         let held = self.held.lock().unwrap().clone();
         if let (Some(held), None) = (held, &self.ssh) {
-            return self.spawn_held(&held, command, cwd, notify, cancel, expected_seconds).await;
+            return self.spawn_held(&held, command, cwd, notify, cancel, expected_seconds, call_id).await;
         }
         let (stdout, stdout_writer) = std::io::pipe()?;
         let (stderr, stderr_writer) = std::io::pipe()?;
@@ -1209,6 +1233,7 @@ impl Background {
     /// `spawn`, held: detached from the worker (its own process group, not
     /// killed when the worker goes), its output in files and its exit code
     /// written when it ends, so a restarted worker takes it up (`adopt`).
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_held(
         &self,
         held: &std::path::Path,
@@ -1217,6 +1242,7 @@ impl Background {
         notify: bool,
         cancel: &CancellationToken,
         expected_seconds: Option<u64>,
+        call_id: &str,
     ) -> std::io::Result<String> {
         let id = self.new_id();
         let dir = held.join(&id);
@@ -1272,6 +1298,7 @@ impl Background {
             owner.launched(reservation, pgid.map(|p| p.as_raw())).await?;
         }
         let meta = HeldMeta {
+            call_id: call_id.to_owned(),
             expected_seconds,
             command: command.to_owned(),
             notify,
@@ -2304,6 +2331,7 @@ mod tests {
                 true,
                 &CancellationToken::new(),
                 Some(2400),
+                "",
             )
             .await
             .unwrap()

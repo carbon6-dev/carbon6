@@ -173,6 +173,11 @@ pub const DEFAULTS: &[Prompt] = &[
             Do not poll just to wait for reports.",
     },
     Prompt {
+        name: "session.restart_in_doubt",
+        description: "When the user continues after an uncertain tool dispatch. {{calls}} names the calls.",
+        default: "The worker restarted with uncertain tool effects: {{calls}} Verify the actual outcome of each named call before considering a retry. Do not repeat an effect that already happened.",
+    },
+    Prompt {
         name: "session.resume_after_restart",
         description: "What the agent is told when its worker restarted in the middle of its turn, which then goes on (docs/restarts.md §4).",
         default: c6_agent::RESUME_AFTER_RESTART,
@@ -699,6 +704,7 @@ pub async fn for_worker(st: &HeadState, realm: &str) -> String {
                 || k.starts_with("session.compact")
                 || k.starts_with("session.task_lost_")
                 || k.starts_with("session.resume_after_")
+                || k == "session.restart_in_doubt"
                 || k == "session.task_cards"
                 || k == "session.claude_code"
                 || k == "session.keep_warm"
