@@ -643,11 +643,8 @@ async fn seventy_continuations_do_not_wait_for_a_perpetual_shell() {
     env.http
         .put(format!("{}/settings/subagent-limits", env.api))
         // Exercise all 70 admissions without paying the production notice
-        // collection window on every round. Keep real, nonzero batching. A
-        // slow machine splits batches into more turns: the automatic-turn
-        // budget is tested on its own, so it doesn't throttle these.
-        .json(&json!({"max_depth": 2, "max_running": 1, "notice_quiet_seconds": 1, "notice_max_wait_seconds": 1,
-            "automatic_turns": {"result_capacity": 10000, "results_per_hour": 10000, "other_capacity": 10000, "others_per_hour": 10000}}))
+        // collection window on every round. Keep real, nonzero batching.
+        .json(&json!({"max_depth": 2, "max_running": 1, "notice_quiet_seconds": 1, "notice_max_wait_seconds": 1}))
         .send()
         .await
         .unwrap()
