@@ -349,9 +349,12 @@ fn append_draft(current: &mut String, text: &str) {
 
 type MessageFiles = futures::future::Shared<futures::future::LocalBoxFuture<'static, Result<Vec<c6_api::AttachmentUpload>, String>>>;
 
+mod indexed;
+
 /// Live state of one session's log, fed by its stream.
 #[derive(Clone, Copy)]
 pub(crate) struct Feed {
+    index: indexed::Index,
     pub(crate) events: RwSignal<Vec<Event>>,
     /// Shared by the header, details and transcript; scan the log only once.
     usage: Memo<UsageStats>,
@@ -555,9 +558,14 @@ struct SecretCard {
 impl Feed {
     /// Follows the session's stream until the calling scope is cleaned up.
     pub(crate) fn open(id: String, window: Window) -> Self {
+        Self::connect(id, window, false)
+    }
+
+    fn connect(id: String, window: Window, indexed: bool) -> Self {
         let events = RwSignal::new(Vec::<Event>::new());
         let folded = RwSignal::new(Tokens::default());
         let feed = Feed {
+            index: indexed::Index::new(),
             events,
             usage: Memo::new(move |_| {
                 let mut usage = events.with(|evs| UsageStats::from_events(evs));
@@ -631,7 +639,11 @@ impl Feed {
                     activity.set(Some(true));
                 }
             }
-            StreamMsg::Window { from: f } => from.set(f),
+            StreamMsg::Window { from: f } => {
+                if !feed.index.active() {
+                    from.set(f);
+                }
+            }
             msg @ (StreamMsg::Text { .. } | StreamMsg::Thinking { .. } | StreamMsg::ToolOutput { .. } | StreamMsg::ToolCall { .. }) => {
                 streaming.maybe_update(|s| logged.with_value(|l| l.stream(s, msg)))
             }
@@ -665,6 +677,7 @@ impl Feed {
                 let r = replay.try_update_value(std::mem::take).unwrap_or_default();
                 // Opened at a place: drawn from there, not to the end.
                 if !synced.get_untracked()
+                    && !feed.index.active()
                     && feed.navigation.get_untracked() == 0
                     && let Window::At(at) = window
                 {
@@ -729,6 +742,11 @@ impl Feed {
         };
         let handle = api::stream_session(
             id,
+            async move {
+                if indexed && feed.bootstrap(window).await {
+                    events.with_untracked(|evs| logged.update_value(|l| evs.iter().for_each(|e| l.note(e))));
+                }
+            },
             move |msg| {
                 pending.update_value(|p| p.push(msg));
                 // Hidden tabs pause animation frames but can keep receiving
@@ -756,6 +774,9 @@ impl Feed {
                 // Events may have been dropped to keep the feed bounded:
                 // resume after the newest seen, not the newest still held.
                 let last = last.map(|l| l.max(feed.newest.get_value()));
+                if feed.index.active() {
+                    return format!("window=1&after={}", last.unwrap_or_else(|| feed.newest.get_value()));
+                }
                 match (last, window) {
                     (Some(n), _) => format!("after={n}"),
                     (None, Window::All) => "after=0".into(),
@@ -781,7 +802,7 @@ impl Feed {
 
     /// Whether events before the window are left to load.
     pub(crate) fn more(&self) -> bool {
-        self.from.get() > 1
+        self.index.first.get().map_or_else(|| self.from.get() > 1, |row| row > 1)
     }
 
     /// The window starts earlier: about [`TAIL`] events, or back to `at`.
@@ -837,6 +858,10 @@ impl Feed {
     /// Drawn further down: about [`TAIL`] more events, dropping as many from
     /// the top so the page keeps about twice that.
     pub(crate) fn later(self) {
+        if self.index.active() {
+            self.page_rows(false);
+            return;
+        }
         let Some(to) = self.to.get_untracked() else { return };
         if !self.ahead.get_untracked() {
             self.to.set(self.events.with_untracked(|evs| bound(evs, to)));
@@ -872,6 +897,9 @@ impl Feed {
     /// the window keeps its end (Later messages and Latest reach it), so a
     /// transcript you've scrolled up in stops growing.
     pub(crate) fn hold(self) {
+        if self.index.active() {
+            return;
+        }
         if self.to.get_untracked().is_none()
             && self.synced.get_untracked()
             && let Some(last) = self.events.with_untracked(|evs| evs.last().map(|e| e.seq))
@@ -929,6 +957,19 @@ impl Feed {
     /// above the end, what arrives below the window is dropped (keeping the
     /// summary records) and fetched again from the head when you go on.
     pub(crate) fn bound(self) {
+        if self.index.active()
+            && let Some(to) = self.to.get_untracked()
+        {
+            // Historical pages resume at the socket's high water mark, not
+            // the displayed end. Later/Latest fetch the gap from the index.
+            self.events.maybe_update(|events| {
+                let end = events.partition_point(|e| e.seq < to);
+                let changed = events.len() > end;
+                events.truncate(end);
+                changed
+            });
+            return;
+        }
         match self.to.get_untracked() {
             None => self.trim(),
             Some(to) => {
@@ -952,6 +993,14 @@ impl Feed {
     /// Back to the end: the last [`TAIL`] events or so.
     pub(crate) fn latest(self) {
         self.navigation.update(|n| *n = n.wrapping_add(1));
+        if self.index.active() {
+            self.loading.set(false);
+            if self.to.get_untracked().is_some() || self.index.end.get_value() < self.newest.get_value() {
+                self.to.set(None);
+                self.fetch_rows("tail".into(), false);
+            }
+            return;
+        }
         if !self.ahead.get_untracked() {
             self.cut(0);
             self.to.set(None);
@@ -984,6 +1033,10 @@ impl Feed {
     /// Back to the last [`TAIL`] events or so (from one of your messages,
     /// else an assistant message), once the window has grown to twice that.
     pub(crate) fn trim(self) {
+        if self.index.active() {
+            self.trim_rows();
+            return;
+        }
         if self.to.get_untracked().is_none() {
             self.cut(2 * TAIL);
         }
@@ -1058,7 +1111,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         None if target.anchor.is_some() => Window::All,
         None => Window::Tail,
     };
-    let feed = Feed::open(id.clone(), window);
+    let feed = Feed::connect(id.clone(), window, true);
     if let Some(crate::workspace::InitialDraw(ready)) = use_context() {
         Effect::new(move || {
             if detail.get().is_some_and(|d| d.is_err() || feed.synced.get() || feed.stream_failed.get()) {
@@ -1214,7 +1267,8 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
     let reading = StoredValue::new_local(None::<(web_sys::Element, f64)>);
     Effect::new(move |was: Option<u64>| {
         let from = feed.from.get();
-        if was.is_some_and(|w| from > w)
+        if !feed.index.active()
+            && was.is_some_and(|w| from > w)
             && !stick.get_untracked()
             && let (Some(sc), Some((row, top))) = (scroller.get_untracked(), reading.get_value())
         {
@@ -3648,7 +3702,11 @@ fn Transcript(
             reach.update(|r| {
                 r.remove(&id.get_value());
             });
-            if seq < from.get_untracked() {
+            if feed.index.active() {
+                if seq < from.get_untracked() || to.get_untracked().is_some_and(|t| seq >= t) {
+                    feed.fetch_rows(format!("seq:{seq}"), false);
+                }
+            } else if seq < from.get_untracked() {
                 feed.older(Some(seq), || ());
             } else if to.get_untracked().is_some_and(|t| seq >= t) {
                 to.set(events.with_untracked(|evs| bound(evs, seq)));
@@ -3659,6 +3717,10 @@ fn Transcript(
     // you are staying put.
     let top = NodeRef::<leptos::html::Div>::new();
     let earlier = move || {
+        if feed.index.active() {
+            feed.page_rows(true);
+            return;
+        }
         let sc = top.get_untracked().and_then(|el| scroll_parent(&el));
         let height = sc.as_ref().map_or(0, |s| s.scroll_height());
         feed.older(None, move || {
@@ -3676,6 +3738,10 @@ fn Transcript(
         }
     });
     on_sight(bottom, move || {
+        if feed.index.active() {
+            feed.page_rows(false);
+            return;
+        }
         // Later drops rows above you: keep the row you're reading where it
         // is (Chromium anchors scrolling itself; WebKit does not reliably).
         let sc = bottom.get_untracked().and_then(|el| scroll_parent(&el));
@@ -3924,12 +3990,12 @@ fn Transcript(
 
     view! {
         // A long unbroken string (a path, a URL) wraps instead of widening it.
-        <div class="flex flex-col gap-4 [overflow-wrap:anywhere]">
+        <div node_ref=feed.index.root class="flex flex-col gap-4 [overflow-wrap:anywhere]">
             // Events are append-only: keyed by seq, each renders once, so
             // expanded cards stay open while the turn continues (a folded
             // turn's row too, as it opens and folds).
             {move || feed.more().then(|| view! {
-                <div node_ref=top class="flex justify-center">
+                <div node_ref=top class="flex items-end justify-center" style:padding-top=move || format!("{}px",feed.index.above.get())>
                     <button class="text-xs text-muted underline" on:click=move |_| earlier()>
                         {move || if feed.loading.get() { "Loading earlier messages…" } else { "Earlier messages" }}
                     </button>
@@ -4137,7 +4203,7 @@ fn Transcript(
                 }}
             </For>
             {move || to.get().is_some().then(|| view! {
-                <div node_ref=bottom class="flex justify-center gap-3">
+                <div node_ref=bottom class="flex items-start justify-center gap-3" style:padding-bottom=move || format!("{}px",feed.index.below.get())>
                     <button class="text-xs text-muted underline" on:click=move |_| feed.later()>"Later messages"</button>
                     <button class="text-xs text-muted underline" on:click=move |_| {
                         if let Some(chrome) = chrome {
@@ -4985,6 +5051,16 @@ fn rewind_error(error: RwSignal<Option<String>>) -> AnyView {
     view! { {move || error.get().map(|e| view! { <ErrorBox message=e /> })} }.into_any()
 }
 
+// Hand off to the new session's ordinary draft signals, not the parent's.
+// The first composer to mount for that id consumes the handoff exactly once.
+thread_local! {
+    static SUCCESSOR_DRAFTS: std::cell::RefCell<HashMap<String, (String, Vec<c6_api::AttachmentUpload>)>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn take_successor_draft(id: &str) -> Option<(String, Vec<c6_api::AttachmentUpload>)> {
+    SUCCESSOR_DRAFTS.with_borrow_mut(|drafts| drafts.remove(id))
+}
+
 /// Explicit confirmation only; this panel never sends a replacement message.
 #[component]
 fn RewindPanel(
@@ -5093,10 +5169,48 @@ fn RewindPanel(
             }
         });
     };
+    let col = use_column();
+    let successor = Callback::new(move |()| {
+        if busy.get_untracked() || !ready.get_untracked() {
+            return;
+        }
+        let Some((text, _, _)) = original.get_value() else { return };
+        let Some(col) = col else {
+            error.set(Some("Open the session in the workspace to rewind in a new session.".into()));
+            return;
+        };
+        busy.set(true);
+        error.set(None);
+        let files = files.get_value();
+        let id = session.get_value();
+        spawn_local(async move {
+            let result = match files.await {
+                Ok(uploads) if !busy.is_disposed() => api::rewind_successor(id, seq).await.map(|s| (s.id, uploads)),
+                Ok(_) => return,
+                Err(e) => Err(format!("Could not recover this message's attachments. {e}")),
+            };
+            if busy.is_disposed() {
+                return;
+            }
+            match result {
+                Ok((id, uploads)) => {
+                    SUCCESSOR_DRAFTS.with_borrow_mut(|drafts| drafts.insert(id.clone(), (text, uploads)));
+                    on_done.run(true);
+                    col.open(View::Session { id, target: None }, crate::workspace::How::Beside);
+                }
+                Err(e) => {
+                    error.set(Some(e));
+                    busy.set(false);
+                }
+            }
+        });
+    });
     let blocked = Signal::derive(move || busy.get() || !ready.get());
     view! {
         <div class="space-y-2 rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-sm dark:border-amber-900 dark:bg-amber-950/30">
-            <p class="text-zinc-700 dark:text-zinc-300">"Rewind the conversation to before this message? The messages after it stop counting (they stay visible, folded)."</p>
+            <p>"Open a new session with this message ready to edit, not sent. The original conversation and files stay unchanged."</p>
+            {rewind_action("Rewind to before this message", successor, blocked, false)}
+            <p class="text-zinc-700 dark:text-zinc-300">"Or rewind in place. This message and later messages stop counting (they stay visible, folded)."</p>
             <div class="flex flex-wrap items-center gap-3">
                 <label class="flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-400" title="Files in the session's folder go back to how they were before this message. Other sessions in the same folder see the change too.">
                     <input type="checkbox" class=crate::components::CHECKBOX prop:checked=move || restore.get() on:change=move |ev| restore.set(event_target_checked(&ev)) />
@@ -5104,7 +5218,7 @@ fn RewindPanel(
                 </label>
                 <span class="flex-1"></span>
                 {rewind_action("Cancel", Callback::new(move |_| on_done.run(false)), busy.into(), true)}
-                {rewind_action("Rewind", Callback::new(move |_| go()), blocked, false)}
+                {rewind_action("Rewind in place", Callback::new(move |_| go()), blocked, false)}
             </div>
             {rewind_error(error)}
         </div>
@@ -7926,6 +8040,10 @@ fn Composer(
     }
     let text = if incognito { RwSignal::new(String::new()) } else { crate::util::draft(&id) };
     let (attachments, draft_note, draft_ready) = crate::util::draft_attachments((!incognito).then_some(id.as_str()));
+    if let Some((prompt, files)) = take_successor_draft(&id) {
+        text.set(prompt);
+        attachments.set(files);
+    }
     // What you'd likely type next (docs/suggestions.md): fetched when a turn
     // ends, shown faintly while the box is empty, taken with a tap or Tab.
     let next = RwSignal::new(None::<c6_api::Suggestion>);
@@ -9068,6 +9186,14 @@ mod tests {
             other[field] = "another-agent".into();
             assert!(!own_message(&serde_json::from_value(other).unwrap()));
         }
+    }
+
+    #[test]
+    fn successor_draft_is_unsent_and_consumed_only_by_the_new_composer() {
+        SUCCESSOR_DRAFTS.with_borrow_mut(|drafts| drafts.insert("new".into(), ("  edit me\n".into(), Vec::new())));
+        assert!(take_successor_draft("original").is_none());
+        assert_eq!(take_successor_draft("new").unwrap().0, "  edit me\n");
+        assert!(take_successor_draft("new").is_none());
     }
 
     #[test]

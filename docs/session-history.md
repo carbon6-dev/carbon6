@@ -49,16 +49,61 @@ Messages blocked before a turn remain visible without an invented duration.
 Background/system events are not fabricated as user messages. Legacy User
 events remain readable. Rewound-away events are excluded, like the transcript.
 
-The head incrementally indexes persisted events in bounded event pages, caching
-the index per session alongside the existing timeline cache. Rewinds rebuild
-from effective events. No transcript scan or model call is done per hover,
-filter, drag, or jump. A browser refresh updates index data only; navigation is
-an explicit user action. Dates use the browser's timezone, including DST.
+Recorded prompts live on `transcript_rows`, with a time/seq index for paging.
+Only unfinished prompts need to survive in the append cursor. An in-place
+rewind removes prompt metadata from the discarded suffix but preserves its
+audit rows for the rewind fold. A browser refresh updates index data only;
+navigation is explicit. Dates use the browser's timezone, including DST.
+
+## Transcript windows
+
+`GET /api/v1/sessions/{id}/window` (`sessions.window`) checks session visibility
+before reading or building anything. `anchor` is `tail` (default), `row:N`,
+`seq:N`, `prompt:N` or `unread` (first row after the session's seen time).
+Row and prompt numbers start at one. `before` and `after` exclude the anchor;
+the response is capped at 400 rows including it. An example deep link read is
+`?anchor=seq:950&before=200&after=199`.
+
+`rows` map to inclusive sequence ranges in `events`. Consecutive tool results
+stay with their calling assistant message. `total` counts rows. `version`
+identifies the projection, `last_seq` the page end and `head_seq` the live
+cursor in the same database snapshot. Earlier `summaries` use the latest
+configuration, turn and usage rows plus up to 128 recent activity records;
+`folded` holds usage totals preceding the last usage summary. Older activity
+remains in the log, not necessarily in the current browser window.
+
+Open the stream with `window=1&after=<head_seq>` (at the tail this is
+`last_seq`). The head subscribes before replaying the gap; no summary scan.
+Historical pages fetch their missing middle on demand. Scrolling measures
+evicted rows into edge spacers; find, prompt and unread jumps use sequence
+anchors. Live tail growth rebases in batches of 64 events when there is no
+selection. Legacy clients retain the original stream, and temporary sessions
+use that stream rather than writing a persistent index.
+
+The event log remains authoritative. New appends project inside the writer
+transaction. Existing sessions build lazily at first read, 256 events per
+transaction, skipping and logging damaged protobufs. No startup replay.
+Bumping `VERSION` in `c6-head/src/transcript.rs` builds a separate generation
+in the background while a current older generation serves. A generation is
+read only at the log watermark; partial builds resume after interruption.
+
+## Rewind without replacing the original
+
+**Rewind to before this message** posts `{to_seq}` to
+`/api/v1/sessions/{id}/rewind-successor`. It creates an idle branch using
+the existing parent/fork sequence reference. The worker receives a context
+seed, not duplicate transcript events. The new composer receives the selected
+prompt and attachments as an unsent draft. It does not undo file changes,
+interrupt the original, or submit a turn. **Rewind in place** remains separate.
 
 ## Verification
 
 Deterministic head tests cover exact inputs, origins, shared-turn timing,
 equal-time cursor boundaries, ranges, rewind invalidation and realm denial.
+Window tests compare incremental projection with a rebuild, cover anchors
+and tool grouping, and make out-of-range payload reads fail in SQLite. The
+browser fixture serves 200,000 virtual events and checks one initial window
+request, the socket cursor and row eviction.
 UI unit tests cover local day/hour grouping, elapsed-time mapping, keyboard
 selection and filtering. The registered private-fixture browser suite covers
 desktop hover/jump/flash, refresh scroll stability, and the 390px phone sheet

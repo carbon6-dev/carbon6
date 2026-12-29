@@ -8,6 +8,54 @@ const { serve, fixture, settle, within, launchBrowser } = require('./motion.cjs'
 const playwright = require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const minute = 60000;
 
+// A virtual 200k-event log: materialize only what the browser requests.
+async function indexed(browser, origin) {
+  const total = 200000, requests = [], sockets = [], legacy = [];
+  const f = await fixture(browser, origin, { width: 1280, height: 900 }, 'light',
+    { choice: 'off', effective: 'off', os: 'no-preference' }, () => {}, {}, {
+      instrumentation: false, ready: '#parent-e200000',
+      setup: async ({ context }) => {
+        await context.routeWebSocket('**/sessions/*/stream?*', socket => {
+          sockets.push(Object.fromEntries(new URL(socket.url()).searchParams));
+          socket.send(JSON.stringify({ type: 'synced' }));
+        });
+        await context.route('**/sessions/parent/events?*', route => {
+          legacy.push(route.request().url());
+          return route.fulfill({ json: [] });
+        });
+        await context.route('**/sessions/parent/window?*', route => {
+          const q = Object.fromEntries(new URL(route.request().url()).searchParams);
+          requests.push(q.anchor);
+          const anchor = q.anchor === 'tail' ? total : Number(q.anchor.split(':')[1]);
+          const first = Math.max(1, anchor - Number(q.before)), last = Math.min(total, anchor + Number(q.after));
+          const rows = Array.from({ length: last - first + 1 }, (_, i) => ({ row: first + i,
+            seq_first: first + i, seq_last: first + i, kind: 'assistant', turn: 1, prompt_no: null }));
+          const events = rows.map(({ row: seq }) => ({ seq, ts: 1700000000000 + seq, type: 'assistant', turn: 1,
+            blocks: [{ type: 'text', text: `Message ${seq}` }], stop_reason: 'end_turn' }));
+          return route.fulfill({ json: { version: 1, rows, events, summaries: [], last_seq: last, head_seq: total, total } });
+        });
+      },
+    });
+  try {
+    const { page } = f;
+    await page.locator('textarea').first().waitFor();
+    await settle(page);
+    assert.deepEqual(requests, ['tail']);
+    assert.deepEqual(sockets, [{ window: '1', after: String(total) }]);
+    const rows = page.locator('.c6-transcript-row[id^="parent-e"]');
+    assert.equal(await rows.count(), 400);
+    await page.locator('#parent-e199601').evaluate(el => el.scrollIntoView({ block: 'start' }));
+    await page.locator('#parent-e199400').waitFor({ state: 'attached' });
+    await settle(page);
+    assert.equal(requests[1], 'row:199600');
+    assert.equal(await rows.count(), 400);
+    assert.equal(await page.locator('#parent-e200000').count(), 0);
+    assert.ok(await page.getByText('Later messages', { exact: true }).evaluate(el => parseFloat(getComputedStyle(el.parentElement).paddingBottom) > 0));
+    assert.deepEqual(legacy, []);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.context.close(); }
+}
+
 async function check(browser, origin, engine, width) {
   const base = Date.now() - 310 * 10 * minute;
   const inputs = new Map([[10, 'Oldest prompt\nComplete original body'], [70, 'Second prompt\nSearch-only NEEDLE'],
@@ -178,7 +226,10 @@ if (require.main === module) (async () => {
   try {
     for (const engine of engines) {
       const browser = await launchBrowser(playwright, engine);
-      try { for (const width of [1920, 390]) await within(`${engine} session history ${width}`, () => check(browser, origin, engine, width)); }
+      try {
+        await within(`${engine} indexed history`, () => indexed(browser, origin));
+        for (const width of [1920, 390]) await within(`${engine} session history ${width}`, () => check(browser, origin, engine, width));
+      }
       finally { await browser.close(); }
     }
   } finally { server.close(); }

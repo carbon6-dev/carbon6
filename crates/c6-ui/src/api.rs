@@ -142,11 +142,13 @@ pub fn live() -> LiveFeed {
 /// `on_disconnect`: the connection closed or failed to open; retry follows.
 pub fn stream_session(
     session_id: String,
+    bootstrap: impl std::future::Future<Output = ()> + 'static,
     on_msg: impl Fn(StreamMsg) + 'static,
     query: impl Fn() -> String + 'static,
     on_disconnect: impl Fn() + 'static,
 ) -> AbortHandle {
     let (fut, handle) = abortable(async move {
+        bootstrap.await;
         let mut backoff = 500;
         loop {
             let url = ws_url(&format!("/api/v1/sessions/{session_id}/stream?{}", query()));
@@ -676,6 +678,11 @@ pub async fn create_side_chat(parent: String, req: c6_api::CreateSideChat) -> Re
 /// The events after `after`, a page of them (the head caps its size).
 pub async fn session_events_after(id: String, after: u64) -> Result<Vec<c6_api::Event>, String> {
     get_json(format!("/api/v1/sessions/{id}/events?after={after}")).await
+}
+
+pub async fn transcript_window(id: String, anchor: &str) -> Result<c6_api::TranscriptWindow, String> {
+    let (before, after) = if anchor == "tail" { (399, 0) } else { (200, 199) };
+    get_json(format!("/api/v1/sessions/{id}/window?anchor={anchor}&before={before}&after={after}")).await
 }
 
 pub async fn session_events_before(id: String, before: u64, limit: u64, at: Option<u64>) -> Result<Vec<c6_api::Event>, String> {
@@ -1453,6 +1460,10 @@ pub async fn search(q: String, kind: String, worker: String, labels: Vec<String>
 
 pub async fn session_matches(id: String, q: String) -> Result<c6_api::SessionMatches, String> {
     json(Request::get(&format!("/api/v1/sessions/{id}/matches")).query([("q", q)]).send().await).await
+}
+
+pub async fn rewind_successor(id: String, to_seq: u64) -> Result<Session, String> {
+    send_json(Request::post(&format!("/api/v1/sessions/{id}/rewind-successor")), &c6_api::RewindSuccessorRequest { to_seq }).await
 }
 
 pub async fn rewind(id: String, to_seq: u64, restore_files: bool) -> Result<(), String> {
