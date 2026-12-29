@@ -22,6 +22,8 @@ use tokio::time::Instant;
 
 #[path = "inspect.rs"]
 mod inspect;
+#[path = "prompt_pin.rs"]
+mod prompt_pin;
 #[path = "journal_target_index.rs"]
 mod target_index;
 #[path = "journal_targets.rs"]
@@ -1522,6 +1524,7 @@ impl Journal {
         save_build_folder_place_in(&mut tx, session_id, &BuildFolderPlace::from_spec(spec)).await?;
         target_index::initialize(&mut tx, session_id, spec, 0).await?;
         append_in(&mut tx, session_id, started).await?;
+        prompt_pin::start(&mut tx, session_id, spec, started).await?;
         tx.commit().await?;
         self.appended.notify_one();
         Ok(())
@@ -2274,6 +2277,9 @@ async fn import_in(
     save_build_folder_place_in(tx, session_id, &BuildFolderPlace::from_spec(spec)).await?;
     let last = events.last().map(|e| e.seq).unwrap_or(0) as i64;
     target_index::initialize(tx, session_id, spec, last).await?;
+    if let Some(started) = events.first() {
+        prompt_pin::start(tx, session_id, spec, started).await?;
+    }
     // An adoption may replace a blocked incarnation. Import is the only
     // writer allowed to bypass append_in's barrier; its result stays blocked.
     for event in events {
@@ -2294,6 +2300,7 @@ async fn append_in(tx: &mut sqlx::SqliteConnection, session_id: &str, event: &Se
 }
 
 async fn write_event_in(tx: &mut sqlx::SqliteConnection, session_id: &str, event: &SessionEvent) -> anyhow::Result<()> {
+    prompt_pin::event(tx, session_id, event).await?;
     if let Some(session_event::Kind::Rewound(r)) = &event.kind {
         sqlx::query("UPDATE claude_rewinds SET applied_seq = ? WHERE session_id = ? AND command_id = ?")
             .bind(event.seq as i64)

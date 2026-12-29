@@ -4499,6 +4499,10 @@ fn local_report_outcome(events: &[SessionEvent]) -> Outcome {
 /// A side chat's branched-from conversation, made portable when the side
 /// chat runs on a different model than produced any of it.
 fn seed_events(spec: &CreateSession) -> Vec<SessionEvent> {
+    // Side context is added only to model requests, never the working transcript.
+    if !spec_prompt(spec, "_side_parent", "").is_empty() {
+        return Vec::new();
+    }
     let model = spec.model.clone().unwrap_or_default();
     let same_model = spec.seed.iter().all(|e| match &e.kind {
         Some(session_event::Kind::Started(s)) => {
@@ -8744,6 +8748,14 @@ impl Actor {
     fn refreshed_spec(&self, fresh: &CreateSession) -> CreateSession {
         let mut spec = self.spec.clone();
         spec.apply_derived(fresh);
+        // Creation-only provenance. Keep the seed out of the working history
+        // even when recovery replays a later settings-only snapshot.
+        let parent = spec_prompt(&self.spec, "_side_parent", "");
+        if !parent.is_empty() {
+            let mut prompts: serde_json::Value = serde_json::from_str(&spec.prompts_json).unwrap_or_default();
+            prompts["_side_parent"] = serde_json::Value::String(parent);
+            spec.prompts_json = prompts.to_string();
+        }
         if spec.delegation.is_some() {
             // These are worker-owned parts of a local delegation, not head
             // settings. Use the same effective snapshot for change detection

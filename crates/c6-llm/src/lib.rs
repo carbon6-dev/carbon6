@@ -255,6 +255,11 @@ pub trait ModelClient: Send + Sync {
 
     /// Starts a streaming completion. Dropping the stream cancels the request.
     async fn stream(&self, req: &ModelRequest) -> Result<EventStream, LlmError>;
+
+    /// Summaries must not incorporate a side chat's borrowed conversation.
+    async fn stream_summary(&self, req: &ModelRequest) -> Result<EventStream, LlmError> {
+        self.stream(req).await
+    }
 }
 
 /// Which wire protocol a connection speaks. Matches `CredentialGrant.kind`.

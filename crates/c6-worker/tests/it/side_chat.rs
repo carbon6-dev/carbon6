@@ -238,7 +238,8 @@ async fn side_chats_branch_continue_nest_and_restore() {
         assert!(msgs.contains(s), "{s} missing from {msgs}");
     }
     assert!(!msgs.contains("second question") && !msgs.contains("main answer two"), "{msgs}");
-    assert!(msgs.contains("This is a side chat"), "side-chat note in the system prompt");
+    assert!(!req["messages"][0].to_string().contains("This is a side chat"));
+    assert!(req["messages"].as_array().unwrap().last().unwrap().to_string().contains("This is a side chat"));
 
     // It takes follow-ups.
     mock.push(Reply::Text("side answer two".into()));

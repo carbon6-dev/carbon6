@@ -351,7 +351,7 @@ impl Turn<'_> {
             _ = self.cancel.cancelled() => {
                 return Ok(Response { message: None, usage: Default::default(), account: None, stop_reason: String::new(), interrupted: true, error: None });
             }
-            r = self.client.stream(req) => r.map_err(|e| explain_schema_error(e, &req.tools))?,
+            r = async { if live { self.client.stream(req).await } else { self.client.stream_summary(req).await } } => r.map_err(|e| explain_schema_error(e, &req.tools))?,
         };
         let mut acc = Accumulator::default();
         let mut error = None;
