@@ -851,7 +851,7 @@ impl HeldAdoptionRecovery {
                 // Report the first refusal immediately, without turning
                 // retries into durable progress or rearming their deadline.
                 self.reported_failure = true;
-                let append = writer.append(session_event::Kind::Error(ErrorEvent { message: self.reason.clone() }));
+                let append = writer.append(session_event::Kind::Error(ErrorEvent::new(self.reason.clone())));
                 let recorded = if let Some(until) = self.deadline {
                     recovery_at_deadline(until, append, || {
                         self.pause.get_or_insert_with(|| RecoveryPause::new(self.gate.clone(), writer, &self.reason));
@@ -1840,7 +1840,7 @@ impl SessionManager {
             let ev = SessionEvent {
                 seq: seq + 1,
                 ts_ms: c6_core::now_ms(),
-                kind: Some(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::WorkerRestarted as i32 })),
+                kind: Some(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::WorkerRestarted))),
             };
             self.journal.append_owned(&session_id, &ev, epoch).await?;
         }
@@ -2455,7 +2455,7 @@ impl SessionManager {
         }
         for message in setup_errors {
             let ev =
-                SessionEvent { seq: next_seq, ts_ms: c6_core::now_ms(), kind: Some(session_event::Kind::Error(ErrorEvent { message })) };
+                SessionEvent { seq: next_seq, ts_ms: c6_core::now_ms(), kind: Some(session_event::Kind::Error(ErrorEvent::new(message))) };
             self.journal.append(session_id, &ev).await.map_err(|e| format!("worker error: {e:#}"))?;
             next_seq += 1;
         }
@@ -2684,7 +2684,7 @@ impl SessionManager {
         });
         if let Some(Some(turn)) = open_turn {
             warn!(session = %session_id, turn, "closing a turn left open by a failed turn");
-            let kind = session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 });
+            let kind = session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error));
             let event = SessionEvent { seq: next_seq, ts_ms: c6_core::now_ms(), kind: Some(kind) };
             self.journal.append_owned(session_id, &event, epoch).await?;
             events.push(event);
@@ -4484,6 +4484,7 @@ fn last_turn_outcome(events: &[SessionEvent]) -> Outcome {
 
 fn local_report_outcome(events: &[SessionEvent]) -> Outcome {
     let mut outcome = last_turn_outcome(events);
+    outcome.report = crate::subagent::report_with_failure(events, outcome.report);
     crate::subagent::local_background_outcome(events, &mut outcome);
     outcome
 }
@@ -4655,6 +4656,8 @@ type TaskFenceSender = mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
 /// Keep input ownership in the actor until the turn's User append commits.
 /// Both turn implementations also accept inputs mid-turn through callbacks.
 struct TurnSink {
+    model: Option<c6_proto::ModelSpec>,
+    last_failure: Mutex<Option<c6_proto::Failure>>,
     writer: Arc<Writer>,
     session_tools: Arc<SessionTools>,
     inbox: Arc<Mutex<Inbox>>,
@@ -4694,7 +4697,38 @@ async fn forward_tasks(
 
 #[async_trait]
 impl EventSink for TurnSink {
-    async fn append(&self, kind: session_event::Kind) -> anyhow::Result<u64> {
+    async fn append(&self, mut kind: session_event::Kind) -> anyhow::Result<u64> {
+        // The CLI and preflight paths report the diagnostic separately. Carry
+        // it to the end of this turn without changing legacy message text.
+        let enrich = |f: &mut c6_proto::Failure| {
+            if let Some(m) = &self.model {
+                if f.provider.is_empty() {
+                    f.provider = m.connection_kind.clone();
+                }
+                if f.model.is_empty() {
+                    f.model = m.model.clone();
+                }
+            }
+        };
+        match &mut kind {
+            session_event::Kind::Error(e) => {
+                if let Some(f) = &mut e.failure {
+                    enrich(f);
+                }
+                *self.last_failure.lock().unwrap() = e.failure.clone();
+            }
+            session_event::Kind::TurnEnded(t) => {
+                if t.reason() == TurnEndReason::Error
+                    && let Some(f) = self.last_failure.lock().unwrap().take()
+                {
+                    t.failure = Some(f);
+                }
+                if let Some(f) = &mut t.failure {
+                    enrich(f);
+                }
+            }
+            _ => {}
+        }
         if matches!(&kind, session_event::Kind::TurnEnded(_))
             && let Some(fence) = &self.task_fence
         {
@@ -5299,8 +5333,8 @@ impl Actor {
                     continue;
                 }
                 let writer = Writer::new(child, self.journal.clone(), self.link.clone(), seq + 1);
-                writer.append(session_event::Kind::Error(ErrorEvent { message: JOURNAL_FAILURE_DIAGNOSTIC.into() })).await?;
-                writer.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+                writer.append(session_event::Kind::Error(ErrorEvent::new(JOURNAL_FAILURE_DIAGNOSTIC.into()))).await?;
+                writer.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
             }
             *cli_retired = true;
         }
@@ -5333,8 +5367,8 @@ impl Actor {
             Some(turn)
         };
         if let Some(turn) = interrupted_turn {
-            self.writer.append(session_event::Kind::Error(ErrorEvent { message: JOURNAL_FAILURE_DIAGNOSTIC.into() })).await?;
-            self.writer.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+            self.writer.append(session_event::Kind::Error(ErrorEvent::new(JOURNAL_FAILURE_DIAGNOSTIC.into()))).await?;
+            self.writer.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
             events = self.journal.events_after(&sid, 0, u32::MAX).await?;
         }
         self.conv = Some(conversation_from_log(&mut spec, &events));
@@ -5538,11 +5572,9 @@ impl Actor {
                         // native actor's existing fail-closed journal-error path.
                         let _ = self
                             .writer
-                            .append(session_event::Kind::Error(ErrorEvent {
-                                message: format!(
-                                    "Rewind could not be confirmed; no further messages were sent. Retry Rewind after resolving this: {e:#}"
-                                ),
-                            }))
+                            .append(session_event::Kind::Error(ErrorEvent::new(format!(
+                                "Rewind could not be confirmed; no further messages were sent. Retry Rewind after resolving this: {e:#}"
+                            ))))
                             .await;
                         // A failed journal is recoverable; an internal
                         // ownership/rewind guard is not authorization to
@@ -5608,7 +5640,7 @@ impl Actor {
                 let message = "The switch away from Claude Code waits for its background tasks to finish (they would stop with it). \
                                Stop them in the Tasks list to switch now; your message comes after the switch."
                     .to_owned();
-                if let Err(e) = self.writer.append(session_event::Kind::Error(ErrorEvent { message })).await {
+                if let Err(e) = self.writer.append(session_event::Kind::Error(ErrorEvent::new(message))).await {
                     error!(session = %self.writer.session_id, "recording a waiting switch: {e:#}");
                     return;
                 }
@@ -6220,8 +6252,7 @@ impl Actor {
                             c6_tools::TaskState::StoppedByUser => "stopped_by_user",
                             _ => unreachable!("observation handled above"),
                         };
-                        let record = BackgroundTask {
-                            task_id: ev.id.clone(),
+                        let record = BackgroundTask { task_id: ev.id.clone(),
                             kind: ev.kind.as_str().into(),
                             description: ev.description.clone(),
                             state: state.into(),
@@ -6231,8 +6262,7 @@ impl Actor {
                             notify: ev.notify,
                             pgid: ev.pgid.unwrap_or(0),
                             native_type: ev.native_type.clone(),
-                            foreground: ev.foreground,
-                        };
+                            foreground: ev.foreground, failure: task_failure(state,ev.exit_code) };
                         // The agent stopped it itself: nothing to tell it. Claude
                         // Code tells its agent about its own tasks, except one
                         // lost with its process: then only we can.
@@ -6311,7 +6341,7 @@ impl Actor {
                         // Claude Code's own tasks died with its process: its agent
                         // hears it from us.
                         let tell = notify || kind == "claude_code";
-                        let record = BackgroundTask { task_id, kind, description, native_type, state: "lost".into(), notify, ..Default::default() };
+                        let record = BackgroundTask { task_id, kind, description, native_type, state: "lost".into(), notify,failure:task_failure("lost",None), ..Default::default() };
                         let notice = tell.then(|| {
                             let note = cause.prompt(&self.spec);
                             task_notice(&record, &report, (!remote).then_some(note.as_str()))
@@ -6451,11 +6481,9 @@ impl Actor {
                             if let Err(e) = check {
                                 if !self.runs_claude_code() {
                                     if !e.is::<StopUnconfirmed>() {
-                                        let _ = self.writer.append(session_event::Kind::Error(ErrorEvent {
-                                            message: format!(
+                                        let _ = self.writer.append(session_event::Kind::Error(ErrorEvent::new(format!(
                                                 "Rewind could not be confirmed; no further messages were sent. Retry Rewind after resolving this: {e:#}"
-                                            ),
-                                        })).await;
+                                            )))).await;
                                         *recoverable = e.chain().any(|cause| cause.downcast_ref::<sqlx::Error>().is_some());
                                         return;
                                     }
@@ -8283,11 +8311,8 @@ impl Actor {
         };
         let mut next = self.writer.next_seq.lock().await;
         self.link.flush_ephemeral();
-        let event = SessionEvent {
-            seq: *next,
-            ts_ms: c6_core::now_ms(),
-            kind: Some(session_event::Kind::Error(ErrorEvent { message: message.clone() })),
-        };
+        let event =
+            SessionEvent { seq: *next, ts_ms: c6_core::now_ms(), kind: Some(session_event::Kind::Error(ErrorEvent::new(message.clone()))) };
         let (blocked, rejected) = self
             .journal
             .fail_claude_rewind_owned(&self.writer.session_id, command_id, &event, retries, self.writer.ownership_epoch)
@@ -8807,7 +8832,7 @@ impl Actor {
             }))
             .await?;
         for message in errors {
-            self.writer.append(session_event::Kind::Error(ErrorEvent { message })).await?;
+            self.writer.append(session_event::Kind::Error(ErrorEvent::new(message))).await?;
         }
         Ok(())
     }
@@ -8839,7 +8864,7 @@ impl Actor {
                 warn!(session = %sid, "switch to Claude Code refused: {why}");
                 let current = self.spec.model.as_ref().map(|m| m.model.clone()).unwrap_or_default();
                 let message = format!("This session cannot switch to Claude Code ({why}); it stays on {current}.");
-                self.writer.append(session_event::Kind::Error(ErrorEvent { message })).await?;
+                self.writer.append(session_event::Kind::Error(ErrorEvent::new(message))).await?;
                 return Ok(());
             }
         }
@@ -8900,7 +8925,7 @@ impl Actor {
         // The switch is committed. Install its runtime before another write
         // can fail and make reload see a new model with the old tools/hooks.
         for message in setup_errors {
-            self.writer.append(session_event::Kind::Error(ErrorEvent { message })).await?;
+            self.writer.append(session_event::Kind::Error(ErrorEvent::new(message))).await?;
         }
         // The conversation from here: the transcript, then what follows.
         let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
@@ -8990,9 +9015,9 @@ impl Actor {
             let bridge = if bridge_tools.is_empty() { None } else { manager.bridge().await };
             if !bridge_tools.is_empty() && bridge.is_none() {
                 let _ = writer
-                    .append(session_event::Kind::Error(ErrorEvent {
-                        message: "Claude Code's carbon6 MCP bridge could not start; quiet restart cannot preserve its tools".into(),
-                    }))
+                    .append(session_event::Kind::Error(ErrorEvent::new(
+                        "Claude Code's carbon6 MCP bridge could not start; quiet restart cannot preserve its tools".into(),
+                    )))
                     .await;
                 return None;
             }
@@ -9131,8 +9156,14 @@ impl Actor {
         let task_fence = (subagent || self.spec.depth > 0).then(|| self.task_fence.clone());
         let task = tokio::spawn(async move {
             let _build_use = journal.build_folder_lifecycle.clone().read_owned().await;
-            let sink: Arc<dyn EventSink> =
-                Arc::new(TurnSink { writer: writer.clone(), session_tools: session_tools.clone(), inbox: inbox.clone(), task_fence });
+            let sink: Arc<dyn EventSink> = Arc::new(TurnSink {
+                model: trim_spec.model.clone(),
+                last_failure: Default::default(),
+                writer: writer.clone(),
+                session_tools: session_tools.clone(),
+                inbox: inbox.clone(),
+                task_fence,
+            });
             if !claude_code {
                 cfg.context_window = link.context_window(&on_behalf_of, &model).await;
                 // As the window the connection says, not the model's default.
@@ -9191,11 +9222,11 @@ impl Actor {
                     let inputs = inbox.lock().unwrap().drain();
                     let failed = async {
                         sink.start_turn(turn, &inputs).await?;
-                        sink.append(session_event::Kind::Error(ErrorEvent {
-                            message: "Claude Code's carbon6 MCP bridge could not start; refusing to run without its tools".into(),
-                        }))
+                        sink.append(session_event::Kind::Error(ErrorEvent::new(
+                            "Claude Code's carbon6 MCP bridge could not start; refusing to run without its tools".into(),
+                        )))
                         .await?;
-                        sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+                        sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
                         Ok::<_, anyhow::Error>(())
                     }
                     .await;
@@ -9449,9 +9480,9 @@ async fn maintain_claude_context(
         if !error.is::<crate::claude_code::ReplacementBlocked>() {
             return Err(error);
         }
-        sink.append(session_event::Kind::Error(ErrorEvent {
-            message: format!("{error}; queued inputs remain available to take back while cleanup waits."),
-        }))
+        sink.append(session_event::Kind::Error(ErrorEvent::new(format!(
+            "{error}; queued inputs remain available to take back while cleanup waits."
+        ))))
         .await?;
         // The actor can cancel this slot to admit Rewind/Stop. Leave the
         // durable retirement/group records intact: cancellation is never
@@ -9582,9 +9613,9 @@ async fn claude_turn(
         if !error.is::<crate::claude_code::ReplacementBlocked>() {
             return Err(error);
         }
-        sink.append(session_event::Kind::Error(ErrorEvent {
-            message: format!("{error}; queued inputs remain available to take back while cleanup waits."),
-        }))
+        sink.append(session_event::Kind::Error(ErrorEvent::new(format!(
+            "{error}; queued inputs remain available to take back while cleanup waits."
+        ))))
         .await?;
         // Holding this future's running slot prevents idle adoption/wakes of
         // the retiring runtime. Keep original inputs, promotion and preamble
@@ -9663,8 +9694,8 @@ async fn claude_turn(
     let feed = || inbox.lock().unwrap().joining();
     let failed = async |message: String| -> anyhow::Result<Option<Process>> {
         sink.start_turn(turn, &inputs).await?;
-        sink.append(session_event::Kind::Error(ErrorEvent { message })).await?;
-        sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+        sink.append(session_event::Kind::Error(ErrorEvent::new(message))).await?;
+        sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
         Ok(None)
     };
     if let Some(Err(e)) = &credential {
@@ -9730,11 +9761,11 @@ async fn claude_turn(
         // A transferred conversation was positively copied before adoption.
         // Falling back to --session-id would silently discard its native
         // history if Claude rejects that transcript on the destination.
-        sink.append(session_event::Kind::Error(ErrorEvent {
-            message: "Claude Code could not resume the transferred conversation; it was not replaced with a new conversation.".into(),
-        }))
+        sink.append(session_event::Kind::Error(ErrorEvent::new(
+            "Claude Code could not resume the transferred conversation; it was not replaced with a new conversation.".into(),
+        )))
         .await?;
-        sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+        sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
         return Ok(None);
     }
     if end.no_conversation
@@ -9749,7 +9780,7 @@ async fn claude_turn(
             retirement(e).await?;
             let admission = crate::claude_code::replacement_admission(&journal, session, cancel).await?;
             if admission.is_none() {
-                sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Interrupted as i32 })).await?;
+                sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Interrupted))).await?;
                 return Ok(None);
             }
             admission
@@ -9770,8 +9801,8 @@ async fn claude_turn(
         p = match spawn.await {
             Ok(p) => p,
             Err(e) => {
-                sink.append(session_event::Kind::Error(ErrorEvent { message: format!("failed to start Claude Code: {e}") })).await?;
-                sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+                sink.append(session_event::Kind::Error(ErrorEvent::new(format!("failed to start Claude Code: {e}")))).await?;
+                sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
                 return Ok(None);
             }
         };
@@ -9780,11 +9811,9 @@ async fn claude_turn(
             .turn_admitted(turn, inputs.clone(), true, conversation.preamble.as_deref(), model, sink, &feed, &more, cancel, admission)
             .await?;
         if end.no_conversation {
-            sink.append(session_event::Kind::Error(ErrorEvent {
-                message: "Claude Code could not find or create this conversation.".into(),
-            }))
-            .await?;
-            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+            sink.append(session_event::Kind::Error(ErrorEvent::new("Claude Code could not find or create this conversation.".into())))
+                .await?;
+            sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
         }
     }
     if end.auth_failed {
@@ -9801,8 +9830,8 @@ async fn claude_turn(
         } else if observer.link.is_connected() {
             match observer.cli_credential().await {
                 Err(e) if e.is::<crate::claude_code::MissingBubblewrap>() => {
-                    sink.append(session_event::Kind::Error(ErrorEvent { message: e.to_string() })).await?;
-                    sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+                    sink.append(session_event::Kind::Error(ErrorEvent::new(e.to_string()))).await?;
+                    sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
                     return Ok(None);
                 }
                 result => result.ok(),
@@ -9854,14 +9883,12 @@ async fn claude_turn(
         if !interrupted {
             observer.report_auth(failed_revision, false).await;
             let user = crate::claude_code::effective_os_user();
-            sink.append(session_event::Kind::Error(ErrorEvent {
-                message: format!("Claude Code needs login on this worker (OS user `{user}`). Renew this connection's CLI token or run `claude auth login` as that user."),
-            })).await?;
+            sink.append(session_event::Kind::Error(ErrorEvent::classified(format!("Claude Code needs login on this worker (OS user `{user}`). Renew this connection's CLI token or run `claude auth login` as that user."),c6_proto::FailureCode::Auth))).await?;
         }
-        sink.append(session_event::Kind::TurnEnded(TurnEnded {
+        sink.append(session_event::Kind::TurnEnded(TurnEnded::new(
             turn,
-            reason: if interrupted { TurnEndReason::Interrupted } else { TurnEndReason::Error } as i32,
-        }))
+            if interrupted { TurnEndReason::Interrupted } else { TurnEndReason::Error },
+        )))
         .await?;
         return Ok(None);
     }
@@ -9934,7 +9961,7 @@ async fn run_session_turn(
         biased;
         _ = cancel.cancelled() => {
             sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, ..Default::default() })).await?;
-            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Interrupted as i32 })).await?;
+            sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn,  TurnEndReason::Interrupted))).await?;
             return Ok(());
         }
         checked = link.model_credential(session_id, connection_id) => checked,
@@ -9944,8 +9971,8 @@ async fn run_session_turn(
             Ok(_) => Arc::new(crate::link::LinkedClient::new(link.clone(), session_id, connection_id).track_activity(writer)),
             Err(e) => {
                 sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, ..Default::default() })).await?;
-                sink.append(session_event::Kind::Error(ErrorEvent { message: format!("cannot reach the model: {e:#}") })).await?;
-                sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+                sink.append(session_event::Kind::Error(ErrorEvent::new(format!("cannot reach the model: {e:#}")))).await?;
+                sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
                 return Ok(());
             }
         };
@@ -11119,12 +11146,28 @@ fn background_task_notice(t: &BackgroundTask, output: &str) -> c6_proto::TaskNot
     }
 }
 
+fn task_failure(state: &str, exit: Option<i32>) -> Option<c6_proto::Failure> {
+    use c6_proto::{FailureCode as C, FailureEffect as E};
+    let (code, effect) = match state {
+        "lost" => (C::ToolError, E::MayHaveRun),
+        "stopped" | "stopped_by_user" => (C::Cancelled, E::MayHaveRun),
+        "failed" => (C::ToolError, E::ResultsSaved),
+        "finished" if exit.is_some_and(|v| v != 0) => (C::ToolError, E::ResultsSaved),
+        _ => return None,
+    };
+    Some(c6_proto::Failure::new(code, effect, exit.map_or_else(|| state.into(), |v| format!("{state} (exit {v})"))))
+}
+
 fn task_notice(t: &BackgroundTask, output: &str, cause: Option<&str>) -> String {
+    let failure = t.failure.as_ref().map(|f| format!("{}\n", f.summary())).unwrap_or_default();
     // One of Claude Code's own tasks, lost with its process (its id is the
     // CLI's; Claude Code itself can no longer say what became of it).
     if t.kind == "claude_code" {
         let cause = cause.unwrap_or_default();
-        return format!("<background-task kind=\"claude-code\" status=\"lost\">\nTask: {}\n{cause}\n</background-task>", t.description);
+        return format!(
+            "<background-task kind=\"claude-code\" status=\"lost\">\n{failure}Task: {}\n{cause}\n</background-task>",
+            t.description
+        );
     }
     let elapsed = duration_text(t.elapsed_ms / 1000);
     let agent = t.kind == "agent";
@@ -11141,6 +11184,7 @@ fn task_notice(t: &BackgroundTask, output: &str, cause: Option<&str>) -> String 
         s.push_str(&format!(" elapsed=\"{elapsed}\""));
     }
     s.push_str(">\n");
+    s.push_str(&failure);
     s.push_str(&format!("{}: {}\n", if agent { "Task" } else { "Command" }, t.description));
     if let Some(cause) = cause {
         s.push_str(cause.trim_end());
@@ -11647,6 +11691,8 @@ mod route_tool_tests {
             call_id: "skill".into(),
         };
         let sink = TurnSink {
+            model: None,
+            last_failure: Default::default(),
             writer: Arc::new(Writer::new("s".into(), journal, Arc::new(HeadLink::default()), 2)),
             session_tools: ctx.session.clone(),
             inbox: Arc::default(),
@@ -12952,7 +12998,7 @@ mod notice_tests {
                     ..Default::default()
                 }),
             ),
-            ev(4, 4, session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Error as i32 })),
+            ev(4, 4, session_event::Kind::TurnEnded(TurnEnded::new(1, TurnEndReason::Error))),
             ev(
                 5,
                 5,
@@ -12962,7 +13008,7 @@ mod notice_tests {
                     ..Default::default()
                 }),
             ),
-            ev(6, 6, session_event::Kind::TurnEnded(TurnEnded { turn: 2, reason: TurnEndReason::Completed as i32 })),
+            ev(6, 6, session_event::Kind::TurnEnded(TurnEnded { turn: 2, reason: TurnEndReason::Completed as i32, failure: None })),
         ];
         let pending = pending_local_reports("child", &events);
         assert_eq!(pending.len(), 2);
@@ -13863,7 +13909,7 @@ mod notice_tests {
         let template = CreateSession { depth: 1, ..root.clone() };
         let now = c6_core::now_ms();
         let began = || Kind::TurnStarted(TurnStarted { turn: 1, ..Default::default() });
-        let done = Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 });
+        let done = Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None });
         let mut finished = started.clone();
         finished.extend([ev(2, now, began()), ev(3, now, done.clone())]);
         // Import old-format histories: the new column starts at its migration
@@ -13888,7 +13934,7 @@ mod notice_tests {
                     ..Default::default()
                 }),
             ),
-            ("restart-resume", Kind::TurnEnded(TurnEnded { turn: 2, reason: TurnEndReason::WorkerRestarted as i32 })),
+            ("restart-resume", Kind::TurnEnded(TurnEnded::new(2, TurnEndReason::WorkerRestarted))),
         ] {
             let mut events = finished.clone();
             events.push(ev(4, now, kind));
@@ -13967,7 +14013,7 @@ mod notice_tests {
                     ..Default::default()
                 }),
             ),
-            ev(6, now, Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 })),
+            ev(6, now, Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None })),
         ]);
         manager.journal.import("child", &spec, &events).await.unwrap();
         let child = manager.actor_for("child").await.unwrap().unwrap();
@@ -15570,7 +15616,7 @@ mod notice_tests {
     }
 
     fn ended_turn(turn: u64) -> session_event::Kind {
-        session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Completed as i32 })
+        session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Completed as i32, failure: None })
     }
 
     async fn append_seed(journal: &Journal, after: u64, kinds: impl IntoIterator<Item = session_event::Kind>) -> u64 {
@@ -16498,7 +16544,7 @@ while IFS= read -r _; do :; done
             )
             .await
             .unwrap();
-        events.push(ev(5, session_event::Kind::TurnEnded(TurnEnded { turn: 2, reason: TurnEndReason::Completed as i32 })));
+        events.push(ev(5, session_event::Kind::TurnEnded(TurnEnded { turn: 2, reason: TurnEndReason::Completed as i32, failure: None })));
         let next = journal_claude_conversation(&journal, "s", &spec, &events).await.unwrap();
         assert_eq!(next.id, "returned-fork-id");
         assert!(next.resume);
@@ -16660,7 +16706,7 @@ while IFS= read -r _; do :; done
         vec![
             ev(1, session_event::Kind::Started(SessionStarted::default())),
             ev(2, session_event::Kind::TurnStarted(TurnStarted { turn: 1, ..Default::default() })),
-            ev(3, session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 })),
+            ev(3, session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None })),
         ]
     }
 
@@ -16993,7 +17039,7 @@ trace(dict(kind='eof'))
             user(2, "kept"),
             user(3, "removed"),
             ev(4, session_event::Kind::TurnStarted(TurnStarted { turn: 1, ..Default::default() })),
-            ev(5, session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::WorkerRestarted as i32 })),
+            ev(5, session_event::Kind::TurnEnded(TurnEnded::new(1, TurnEndReason::WorkerRestarted))),
         ];
         manager.journal.import("s", &spec, &events).await.unwrap();
         let fork = uuid::Uuid::now_v7().to_string();
@@ -17182,8 +17228,7 @@ trace(dict(kind='eof'))
             ..Default::default()
         };
         manager.journal.prepare_claude_rewind("s", &pending).await.unwrap();
-        let failure =
-            ev(5, session_event::Kind::Error(ErrorEvent { message: "preflight refused; existing conversation unchanged".into() }));
+        let failure = ev(5, session_event::Kind::Error(ErrorEvent::new("preflight refused; existing conversation unchanged".into())));
         assert!(!manager.journal.fail_claude_rewind("s", "refused", &failure, &[]).await.unwrap().0);
         let reopened = Journal::open(&dir.path().join("journal.db")).await.unwrap();
         assert_eq!(
@@ -17221,7 +17266,7 @@ trace(dict(kind='eof'))
         .unwrap();
         assert!(!legacy.untouched, "missing phase is potentially destructive");
         manager.journal.prepare_claude_rewind("s", &legacy).await.unwrap();
-        let failure = ev(3, session_event::Kind::Error(ErrorEvent { message: "blocked; explicitly retry Rewind".into() }));
+        let failure = ev(3, session_event::Kind::Error(ErrorEvent::new("blocked; explicitly retry Rewind".into())));
         assert!(manager.journal.authorize_claude_rewind_retry("s", "legacy", "failed-explicit-retry").await.unwrap());
         // A stale actor snapshot must not erase the manager's authorization.
         manager.journal.prepare_claude_rewind("s", &legacy).await.unwrap();
@@ -18215,13 +18260,16 @@ for line in sys.stdin:
         assert!(error.contains("terminal turn boundary"), "{error}");
         manager
             .journal
-            .append("child", &ev(3, session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::WorkerRestarted as i32 })))
+            .append("child", &ev(3, session_event::Kind::TurnEnded(TurnEnded::new(1, TurnEndReason::WorkerRestarted))))
             .await
             .unwrap();
         assert!(manager.rewind_children_stopped(&links).await.is_err(), "a recovery marker is not stop confirmation");
         manager
             .journal
-            .append("child", &ev(4, session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 })))
+            .append(
+                "child",
+                &ev(4, session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None })),
+            )
             .await
             .unwrap();
         manager
@@ -18246,7 +18294,10 @@ for line in sys.stdin:
             .unwrap();
         manager
             .journal
-            .append("child", &ev(7, session_event::Kind::TurnEnded(TurnEnded { turn: 2, reason: TurnEndReason::Completed as i32 })))
+            .append(
+                "child",
+                &ev(7, session_event::Kind::TurnEnded(TurnEnded { turn: 2, reason: TurnEndReason::Completed as i32, failure: None })),
+            )
             .await
             .unwrap();
         manager
@@ -18687,6 +18738,8 @@ mod writer_tests {
         background.set_sink(Some(task_tx));
         let (task_id, _) = background.start_agent("nested work", true);
         let sink = TurnSink {
+            model: None,
+            last_failure: Default::default(),
             writer: writer.clone(),
             session_tools: Arc::new(SessionTools::new(dir.path().into())),
             inbox: Arc::default(),
@@ -18694,7 +18747,7 @@ mod writer_tests {
         };
         sink.start_turn(1, &[]).await.unwrap();
         let end = tokio::spawn(async move {
-            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 })).await
+            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None })).await
         });
         let forwarder = tokio::spawn(forward_tasks(task_rx, fence_rx, ActorRelay::new(&actor_tx)));
         let Some(ActorMsg::Task(task)) = actor_rx.recv().await else { panic!("start must precede the fence") };
@@ -18727,6 +18780,8 @@ mod writer_tests {
             PendingInput { command_id: "journal-full".into(), text: "synthetic unwritable journal input".into(), ..Default::default() };
         inbox.lock().unwrap().in_flight.push_back(input.clone());
         let sink = TurnSink {
+            model: None,
+            last_failure: Default::default(),
             writer: writer.clone(),
             session_tools: Arc::new(SessionTools::new(dir.path().into())),
             inbox: inbox.clone(),
@@ -18767,6 +18822,8 @@ mod writer_tests {
             }
             assert_eq!(inbox.lock().unwrap().drain(), inputs);
             let sink = TurnSink {
+                model: None,
+                last_failure: Default::default(),
                 writer: writer.clone(),
                 session_tools: Arc::new(SessionTools::new(dir.path().into())),
                 inbox: inbox.clone(),

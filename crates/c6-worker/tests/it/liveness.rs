@@ -492,6 +492,18 @@ async fn head_restart_preserves_a_new_subagent_and_never_replays_its_tools() {
             .then_some(())
     })
     .await;
+    // The result observed above must have a matching, earlier durable dispatch.
+    let (_, events) = node.worker.journal.load_session(&child).await.unwrap().unwrap();
+    let (seq, call) = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            Some(c6_proto::session_event::Kind::ToolResult(r)) if r.output == "before-reconnect\n" => Some((e.seq, &r.call_id)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        events.iter().any(|e| e.seq < seq && matches!(&e.kind,Some(c6_proto::session_event::Kind::ToolDispatched(d)) if &d.call_id==call))
+    );
     // Establish that the second request is already in flight before attaching
     // again. Reconnect invalidates its cached authorization; the third request
     // must get a fresh credential from the replacement head's durable row.

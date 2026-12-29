@@ -92,8 +92,18 @@ impl Task {
 fn lifecycle(events: &[Event]) -> Vec<Task> {
     let mut latest: HashMap<&str, Task> = HashMap::new();
     for e in events {
-        if let EventKind::BackgroundTask { task_id, kind, description, state, exit_code, elapsed_ms, notify, native_type, foreground } =
-            &e.kind
+        if let EventKind::BackgroundTask {
+            task_id,
+            kind,
+            description,
+            state,
+            exit_code,
+            elapsed_ms,
+            notify,
+            native_type,
+            foreground,
+            failure,
+        } = &e.kind
         {
             let before = latest.get(task_id.as_str());
             let since = before.map(|t| t.since).unwrap_or(e.ts);
@@ -107,7 +117,10 @@ fn lifecycle(events: &[Event]) -> Vec<Task> {
                 Task {
                     id: task_id.clone(),
                     kind: kind.clone(),
-                    description: description.clone(),
+                    description: failure
+                        .as_ref()
+                        .map(|f| format!("{} · {description}", f.summary()))
+                        .unwrap_or_else(|| description.clone()),
                     since,
                     since_seq,
                     updated_at: e.ts,
@@ -914,6 +927,7 @@ mod tests {
                 notify: false,
                 native_type: String::new(),
                 foreground: false,
+                failure: None,
             },
         }
     }

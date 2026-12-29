@@ -115,7 +115,7 @@ async fn a_switch_away_from_claude_code_waits_for_its_tasks() {
         events(&id)
             .await
             .iter()
-            .any(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("waits for its background tasks")))
+            .any(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("waits for its background tasks")))
             .then_some(())
     })
     .await;

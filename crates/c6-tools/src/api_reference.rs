@@ -20,6 +20,10 @@ impl ApiReference {
 
 #[async_trait]
 impl Tool for ApiReference {
+    fn effect(&self, input: &serde_json::Value) -> crate::Effect {
+        if input.get("save_openapi").is_none() { crate::Effect::Pure } else { crate::Effect::Effectful }
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: if self.claude { "Carbon6Api" } else { "carbon6_api" }.into(),

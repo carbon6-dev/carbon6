@@ -44,6 +44,10 @@ enum OutputMode {
 
 #[async_trait]
 impl Tool for Grep {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Pure
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep".into(),
@@ -204,6 +208,10 @@ struct GlobInput {
 
 #[async_trait]
 impl Tool for Glob {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Pure
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "glob".into(),

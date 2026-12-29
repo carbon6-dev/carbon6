@@ -165,7 +165,11 @@ read -r gate < hold
     // A non-reading CLI must still be forcibly stopped even while the initial
     // send is backpressured. The shared test deadline only detects a hang.
     eventually("Stop to end the turn whose initial held FIFO write is backpressured", async || {
-        events().await.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { turn: 2, reason: TurnEndReason::Interrupted })).then_some(())
+        events()
+            .await
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnEnded { turn: 2, reason: TurnEndReason::Interrupted, .. }))
+            .then_some(())
     })
     .await;
     eventually("production Stop retires the partially written runtime's whole group before fixture cleanup", async || {

@@ -37,6 +37,10 @@ async fn request(ctx: &ToolCtx, method: &str, mut input: Value) -> ToolOutput {
 pub struct Retrieve(pub bool);
 #[async_trait]
 impl Tool for Retrieve {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Pure
+    }
+
     fn spec(&self) -> ToolSpec {
         let (name, description, properties) = if self.0 {
             (
@@ -82,6 +86,10 @@ impl Remember {
 
 #[async_trait]
 impl Tool for Remember {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Idempotent
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: if self.claude { "Remember" } else { "remember" }.into(),

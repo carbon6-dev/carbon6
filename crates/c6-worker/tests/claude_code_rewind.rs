@@ -1068,7 +1068,9 @@ async fn claude_rewind_resets_native_history_before_acknowledging_and_fails_clos
     assert!(journal.claude_rewind(&affected_id).await.unwrap().is_none(), "preflight must leave no pending reset");
     let refused_events = api.idle_allowing_errors(&affected_id, 2, 1).await;
     assert_eq!(rewinds(&refused_events), 0);
-    assert!(refused_events.iter().any(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("affected-remote-child"))));
+    assert!(
+        refused_events.iter().any(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("affected-remote-child")))
+    );
 
     api.say(&affected_id, "AFTER_REMOTE_PREFLIGHT_REFUSAL").await;
     api.idle_allowing_errors(&affected_id, 3, 1).await;
@@ -1157,7 +1159,7 @@ async fn claude_rewind_resets_native_history_before_acknowledging_and_fails_clos
         let events = api.events(&failed_id).await;
         events
             .iter()
-            .filter(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("Rewind could not be confirmed")))
+            .filter(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("Rewind could not be confirmed")))
             .count()
     };
     eventually("the failed reset error", async || (errors().await == 1).then_some(())).await;
@@ -1430,7 +1432,7 @@ async fn claude_rewind_resets_native_history_before_acknowledging_and_fails_clos
         api.events(&retry_id)
             .await
             .iter()
-            .any(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("Rewind could not be confirmed")))
+            .any(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("Rewind could not be confirmed")))
             .then_some(())
     })
     .await;
@@ -1545,7 +1547,7 @@ async fn claude_rewind_resets_native_history_before_acknowledging_and_fails_clos
             let events = api.events(&held_id).await;
             events
                 .iter()
-                .any(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("Rewind could not be confirmed")))
+                .any(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("Rewind could not be confirmed")))
                 .then_some(())
         })
         .await;

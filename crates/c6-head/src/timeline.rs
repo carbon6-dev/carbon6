@@ -387,11 +387,11 @@ mod tests {
             ev(4, 12, result("c1", "ok", false)),
             ev(5, 13, result("c2", "ok", false)),
             ev(6, 14, reply(1, "Fixed the pager. It skipped the last line.", &[])),
-            ev(7, 15, EventKind::TurnEnded { turn: 1, reason: api::TurnEndReason::Completed }),
+            ev(7, 15, EventKind::TurnEnded { turn: 1, reason: api::TurnEndReason::Completed, failure: None }),
             ev(8, 20, from_session("Release prep", "Is it in?")),
             ev(9, 21, EventKind::TurnStarted { turn: 2, context_window: 0 }),
             ev(10, 22, reply(2, "Yes.", &[])),
-            ev(11, 23, EventKind::TurnEnded { turn: 2, reason: api::TurnEndReason::Completed }),
+            ev(11, 23, EventKind::TurnEnded { turn: 2, reason: api::TurnEndReason::Completed, failure: None }),
             ev(12, 30, notice("<background-task id=\"b1\">\nCommand: npm test\n</background-task>")),
             ev(13, 31, EventKind::TurnStarted { turn: 3, context_window: 0 }),
             ev(14, 32, reply(3, "", &[("c3", "Read", json!({"file_path": "b.rs"}))])),
@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(t.list[0].reply, "Fixed the pager.");
         assert_eq!(t.list[0].at, 10);
         // Read on later: the running turn ends.
-        t.feed(&ev(15, 40, EventKind::TurnEnded { turn: 3, reason: api::TurnEndReason::Completed }));
+        t.feed(&ev(15, 40, EventKind::TurnEnded { turn: 3, reason: api::TurnEndReason::Completed, failure: None }));
         assert_eq!(t.list[2].end_seq, 15);
     }
 

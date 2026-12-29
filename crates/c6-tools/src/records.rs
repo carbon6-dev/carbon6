@@ -30,6 +30,8 @@ macro_rules! records_tool {
 
         #[async_trait]
         impl Tool for $name {
+    fn effect(&self,input:&serde_json::Value)->crate::Effect { crate::effect::operation($plain,input) }
+
             fn spec(&self) -> ToolSpec {
                 ToolSpec { name: if self.claude { $claude } else { $plain }.into(), description: $desc.into(), parameters: $params }
             }

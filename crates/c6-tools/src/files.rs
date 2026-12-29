@@ -21,6 +21,10 @@ struct ReadInput {
 
 #[async_trait]
 impl Tool for Read {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Pure
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
@@ -122,6 +126,10 @@ struct WriteInput {
 
 #[async_trait]
 impl Tool for Write {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Idempotent
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write".into(),
@@ -176,6 +184,10 @@ struct EditInput {
 
 #[async_trait]
 impl Tool for Edit {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Idempotent
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit".into(),

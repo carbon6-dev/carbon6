@@ -257,7 +257,7 @@ done
         let child_events: Vec<c6_api::Event> =
             http.get(format!("{api}/sessions/{child}/events")).send().await.unwrap().json().await.unwrap();
         (child_events.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { reason: TurnEndReason::Error, .. }))
-            && child_events.iter().any(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("journal write failed"))))
+            && child_events.iter().any(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("journal write failed"))))
         .then_some(())
     })
     .await;

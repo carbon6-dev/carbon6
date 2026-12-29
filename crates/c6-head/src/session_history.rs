@@ -188,7 +188,7 @@ mod tests {
             ev(4, 125, from_session("Release", "Is it ready?")),
             ev(5, 130, blocked),
             ev(6, 140, reply(1, "It is ready. Tests passed.", &[])),
-            ev(7, 160, EventKind::TurnEnded { turn: 1, reason: api::TurnEndReason::Completed }),
+            ev(7, 160, EventKind::TurnEnded { turn: 1, reason: api::TurnEndReason::Completed, failure: None }),
             ev(8, 170, user("Next task")),
             ev(9, 180, EventKind::TurnStarted { turn: 2, context_window: 0 }),
         ];
@@ -211,7 +211,7 @@ mod tests {
         assert_eq!((got[3].turn, got[3].duration_ms), (None, None), "blocked input has no fabricated turn");
         assert_eq!((got[4].start, got[4].end, got[4].duration_ms), (Some(180), None, None));
         // Duplicate end markers from an earlier turn cannot close a newer one.
-        index.feed(&ev(10, 200, EventKind::TurnEnded { turn: 1, reason: api::TurnEndReason::Completed }));
+        index.feed(&ev(10, 200, EventKind::TurnEnded { turn: 1, reason: api::TurnEndReason::Completed, failure: None }));
         assert_eq!(index.prompts[4].end, None);
     }
 
@@ -257,7 +257,11 @@ mod tests {
             SessionEvent {
                 seq: 4,
                 ts_ms: 150,
-                kind: Some(Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: c6_proto::TurnEndReason::Completed as i32 })),
+                kind: Some(Kind::TurnEnded(c6_proto::TurnEnded {
+                    turn: 1,
+                    reason: c6_proto::TurnEndReason::Completed as i32,
+                    failure: None,
+                })),
             },
             SessionEvent {
                 seq: 5,

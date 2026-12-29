@@ -1,6 +1,7 @@
 //! Generated wire-protocol types for the worker ↔ head connection.
 
 mod compat;
+mod failure;
 
 #[allow(clippy::large_enum_variant)] // generated code
 pub mod v1 {

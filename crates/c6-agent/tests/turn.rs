@@ -331,8 +331,11 @@ async fn mid_turn_input(input: PendingInput, expected: &str) {
     // The recorded log rebuilds the same conversation.
     let events = vec_sink.events.lock().unwrap().clone();
     let kinds: Vec<&str> = events.iter().map(|e| kind_name(e)).collect();
-    assert_eq!(kinds, vec!["turn_started", "assistant", "usage", "tool_result", "user", "assistant", "usage", "turn_ended"]);
-    let Some(session_event::Kind::User(message)) = &events[4].kind else { panic!("delivered input") };
+    assert_eq!(
+        kinds,
+        vec!["turn_started", "assistant", "usage", "tool_dispatched", "tool_result", "user", "assistant", "usage", "turn_ended"]
+    );
+    let Some(session_event::Kind::User(message)) = &events[5].kind else { panic!("delivered input") };
     assert!(message.origin_recorded);
     assert_eq!(message.api_origin, input.api_origin);
     assert_eq!(message.human_origin, input.human_origin);
@@ -396,8 +399,11 @@ async fn inbox_input_arriving_during_a_tool_is_recorded_at_the_step_boundary() {
 
     let events = vec_sink.events.lock().unwrap();
     let kinds: Vec<&str> = events.iter().map(kind_name).collect();
-    assert_eq!(kinds, vec!["turn_started", "assistant", "usage", "tool_result", "user", "assistant", "usage", "turn_ended"]);
-    assert_eq!(events[4].kind.as_ref(), Some(&input.event()));
+    assert_eq!(
+        kinds,
+        vec!["turn_started", "assistant", "usage", "tool_dispatched", "tool_result", "user", "assistant", "usage", "turn_ended"]
+    );
+    assert_eq!(events[5].kind.as_ref(), Some(&input.event()));
 
     let reqs = mock.requests();
     assert_eq!(reqs.len(), 2);
@@ -904,6 +910,7 @@ fn kind_name(e: &SessionEvent) -> &'static str {
         session_event::Kind::User(_) => "user",
         session_event::Kind::TurnStarted(_) => "turn_started",
         session_event::Kind::Assistant(_) => "assistant",
+        session_event::Kind::ToolDispatched(_) => "tool_dispatched",
         session_event::Kind::ToolResult(_) => "tool_result",
         session_event::Kind::Usage(_) => "usage",
         session_event::Kind::TurnEnded(_) => "turn_ended",

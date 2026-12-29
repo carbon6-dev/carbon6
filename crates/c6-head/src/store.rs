@@ -3202,18 +3202,18 @@ pub(crate) mod tests {
             user("KEEP original user question"),
             Kind::TurnStarted(c6_proto::TurnStarted { turn: 1, ..Default::default() }),
             answer(1, "KEEP_ANSWER"),
-            Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: c6_proto::TurnEndReason::Completed as i32 }),
+            Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: c6_proto::TurnEndReason::Completed as i32, failure: None }),
             user("DROP_PRIVATE withdrawn question"),
             Kind::TurnStarted(c6_proto::TurnStarted { turn: 2, ..Default::default() }),
             answer(2, "PRIVATE_WITHDRAWN_ANSWER"),
             Kind::ToolResult(c6_proto::ToolResult { output: "PRIVATE_TOOL_RESULT".into(), ..Default::default() }),
             Kind::Compaction(c6_proto::Compaction { summary: "PRIVATE_SUMMARY".into(), ..Default::default() }),
-            Kind::TurnEnded(c6_proto::TurnEnded { turn: 2, reason: c6_proto::TurnEndReason::Completed as i32 }),
+            Kind::TurnEnded(c6_proto::TurnEnded { turn: 2, reason: c6_proto::TurnEndReason::Completed as i32, failure: None }),
             Kind::Rewound(c6_proto::Rewound { to_seq: 6, ..Default::default() }),
             user("KEEP replacement user question"),
             Kind::TurnStarted(c6_proto::TurnStarted { turn: 3, ..Default::default() }),
             answer(3, "KEEP_REPLACEMENT_ANSWER"),
-            Kind::TurnEnded(c6_proto::TurnEnded { turn: 3, reason: c6_proto::TurnEndReason::Completed as i32 }),
+            Kind::TurnEnded(c6_proto::TurnEnded { turn: 3, reason: c6_proto::TurnEndReason::Completed as i32, failure: None }),
             user("DROP_PRIVATE again"),
             answer(4, "PRIVATE_WITHDRAWN_AGAIN"),
             Kind::Rewound(c6_proto::Rewound { to_seq: 17, ..Default::default() }),
@@ -3321,8 +3321,10 @@ pub(crate) mod tests {
             output: format!("# Skill: fixture (version {first})\n\none"),
             ..Default::default()
         };
-        let events =
-            [event(1, Kind::ToolResult(load)), event(2, Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 }))];
+        let events = [
+            event(1, Kind::ToolResult(load)),
+            event(2, Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None })),
+        ];
         for _ in 0..2 {
             store.ingest(worker, "s", &events).await.unwrap();
         }
@@ -4207,7 +4209,7 @@ pub(crate) mod tests {
             })
         };
         let reason = TurnEndReason::Completed as i32;
-        let end = |turn| Kind::TurnEnded(c6_proto::TurnEnded { turn, reason });
+        let end = |turn| Kind::TurnEnded(c6_proto::TurnEnded { turn, reason, failure: None });
         st.store
             .ingest(
                 w,
@@ -4355,7 +4357,7 @@ pub(crate) mod tests {
                 }],
                 ..Default::default()
             }),
-            Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 }),
+            Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None }),
         ];
         let events: Vec<_> = kinds
             .into_iter()

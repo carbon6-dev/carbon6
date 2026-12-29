@@ -503,7 +503,7 @@ fn MissionCard(id: String) -> impl IntoView {
                         Some(format!("From {from_title}: {text}"))
                     }
                     EventKind::User { text, .. } => Some(format!("› {text}")),
-                    EventKind::Error { message } => Some(format!("Error: {message}")),
+                    EventKind::Error { message, .. } => Some(format!("Error: {message}")),
                     _ => None,
                 })
                 .unwrap_or_default()

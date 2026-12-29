@@ -4639,7 +4639,7 @@ echo "$code" > "$C6_HELD_CODE""#
                         self.mapper.result.unwrap_or(TurnEndReason::Completed)
                     };
                     if !self.unshown {
-                        let seq = sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
+                        let seq = sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, reason))).await?;
                         if let Some(obs) = &self.mapper.observer {
                             // Seq, not the CLI/actor's turn counter: quiet turns
                             // need not be shown, so counters can repeat after a
@@ -4701,7 +4701,7 @@ echo "$code" > "$C6_HELD_CODE""#
             }
             self.woke(&mut started, quiet, sink).await?;
             let reason = fail(sink, MissingBubblewrap::here().to_string()).await?;
-            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
+            sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, reason))).await?;
             return Ok(TurnEnd { reason: Some(reason), alive: false, no_conversation: false, auth_failed: false });
         }
         if !interrupted && auth_error_text(&stderr) {
@@ -4721,7 +4721,7 @@ echo "$code" > "$C6_HELD_CODE""#
             let detail = stderr.trim().lines().last().unwrap_or("").to_owned();
             fail(sink, format!("Claude Code exited ({status}) without a result. {detail}")).await?
         };
-        sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
+        sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, reason))).await?;
         Ok(TurnEnd { reason: Some(reason), alive: false, no_conversation: false, auth_failed: false })
     }
 
@@ -5225,7 +5225,7 @@ impl Drop for OutputRoot {
 }
 
 async fn fail(sink: &Arc<dyn EventSink>, message: String) -> anyhow::Result<TurnEndReason> {
-    sink.append(session_event::Kind::Error(ErrorEvent { message })).await?;
+    sink.append(session_event::Kind::Error(ErrorEvent::new(message))).await?;
     Ok(TurnEndReason::Error)
 }
 
@@ -5527,7 +5527,7 @@ impl Mapper {
     async fn end_child(&mut self, call: &str, reason: TurnEndReason) -> anyhow::Result<()> {
         if let Some(c) = self.children.get_mut(call).filter(|c| c.open) {
             c.open = false;
-            c.log.append(session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: reason as i32 })).await?;
+            c.log.append(session_event::Kind::TurnEnded(TurnEnded::new(1, reason))).await?;
         }
         Ok(())
     }
@@ -5579,7 +5579,7 @@ impl Mapper {
     async fn close_children(&mut self, reason: TurnEndReason) -> anyhow::Result<()> {
         for c in self.children.values_mut().filter(|c| c.open) {
             c.open = false;
-            c.log.append(session_event::Kind::TurnEnded(TurnEnded { turn: 1, reason: reason as i32 })).await?;
+            c.log.append(session_event::Kind::TurnEnded(TurnEnded::new(1, reason))).await?;
         }
         Ok(())
     }
@@ -5748,7 +5748,14 @@ impl Mapper {
                     self.result = Some(TurnEndReason::Interrupted);
                 } else if v["is_error"].as_bool().unwrap_or(false) {
                     let msg = v["result"].as_str().filter(|s| !s.is_empty()).or(v["subtype"].as_str()).unwrap_or("error").to_owned();
-                    sink.append(session_event::Kind::Error(ErrorEvent { message: format!("Claude Code: {msg}") })).await?;
+                    sink.append(session_event::Kind::Error(ErrorEvent::classified(
+                        format!("Claude Code: {msg}"),
+                        match v["subtype"].as_str() {
+                            Some("error_max_turns" | "error_max_budget_usd") => c6_proto::FailureCode::Limit,
+                            _ => c6_proto::FailureCode::ProviderError,
+                        },
+                    )))
+                    .await?;
                     self.result = Some(TurnEndReason::Error);
                 } else {
                     self.result = Some(TurnEndReason::Completed);

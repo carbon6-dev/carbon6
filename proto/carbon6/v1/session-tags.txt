@@ -539,3 +539,17 @@ carbon6.v1.ToolCallStream 2 string call_id
 carbon6.v1.ToolCallStream 3 string name
 carbon6.v1.ToolCallStream 4 string args
 carbon6.v1.ToolCallStream 5 uint64 seq
+carbon6.v1.SessionEvent 37 ToolDispatched tool_dispatched
+carbon6.v1.BackgroundTask 12 Failure failure
+carbon6.v1.Failure 1 FailureCode code
+carbon6.v1.Failure 2 FailureEffect effect
+carbon6.v1.Failure 3 uint32 step
+carbon6.v1.Failure 4 string provider
+carbon6.v1.Failure 5 string model
+carbon6.v1.Failure 6 optional:uint64 retry_after
+carbon6.v1.Failure 7 string detail
+carbon6.v1.ToolDispatched 1 string call_id
+carbon6.v1.ToolDispatched 2 string tool
+carbon6.v1.ToolDispatched 3 ToolEffect effect
+carbon6.v1.TurnEnded 3 Failure failure
+carbon6.v1.ErrorEvent 2 Failure failure

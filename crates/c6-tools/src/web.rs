@@ -28,6 +28,10 @@ impl WebFetch {
 
 #[async_trait]
 impl Tool for WebFetch {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Pure
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut props = json!({"url": {"type": "string", "description": "The http(s) URL to fetch"}});
         let mut required = vec!["url"];
@@ -119,6 +123,10 @@ impl WebSearch {
 
 #[async_trait]
 impl Tool for WebSearch {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Pure
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: if self.claude { "WebSearch" } else { "web_search" }.into(),

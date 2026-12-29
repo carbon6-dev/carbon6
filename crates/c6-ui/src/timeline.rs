@@ -611,7 +611,7 @@ mod tests {
     }
 
     fn ended(seq: u64, turn: u64) -> Event {
-        ev(seq, EventKind::TurnEnded { turn, reason: TurnEndReason::Completed })
+        ev(seq, EventKind::TurnEnded { turn, reason: TurnEndReason::Completed, failure: None })
     }
 
     fn reply(seq: u64, turn: u64, calls: usize) -> Event {

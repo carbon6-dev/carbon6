@@ -162,7 +162,7 @@ async fn recover(st: &Arc<HeadState>, head_id: WorkerId) -> anyhow::Result<()> {
                     sink.append(event).await?;
                 }
             }
-            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::WorkerRestarted as i32 })).await?;
+            sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::WorkerRestarted))).await?;
             Ok(())
         }
         .await;
@@ -576,8 +576,8 @@ impl Actor {
                     Ok(c) => c,
                     Err(e) => {
                         dyn_sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, ..Default::default() })).await?;
-                        dyn_sink.append(session_event::Kind::Error(ErrorEvent { message: format!("cannot reach the model: {e}") })).await?;
-                        dyn_sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+                        dyn_sink.append(session_event::Kind::Error(ErrorEvent::new(format!("cannot reach the model: {e}")))).await?;
+                        dyn_sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
                         return anyhow::Ok(());
                     }
                 };
@@ -629,8 +629,8 @@ async fn claude_turn(
                 sink.append(input.event()).await?;
             }
             sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, ..Default::default() })).await?;
-            sink.append(session_event::Kind::Error(ErrorEvent { message: e.to_string() })).await?;
-            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+            sink.append(session_event::Kind::Error(ErrorEvent::new(e.to_string()))).await?;
+            sink.append(session_event::Kind::TurnEnded(TurnEnded::new(turn, TurnEndReason::Error))).await?;
             return Ok(());
         }
     };

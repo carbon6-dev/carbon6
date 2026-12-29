@@ -41,6 +41,10 @@ fn yes() -> bool {
 
 #[async_trait]
 impl Tool for Bash {
+    fn effect(&self, input: &serde_json::Value) -> crate::Effect {
+        crate::effect::shell(input)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),

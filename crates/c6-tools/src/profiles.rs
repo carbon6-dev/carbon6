@@ -53,6 +53,10 @@ struct Adapted {
 
 #[async_trait]
 impl Tool for Adapted {
+    fn effect(&self, input: &serde_json::Value) -> crate::Effect {
+        self.inner.effect(input)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
@@ -188,6 +192,10 @@ pub struct Shell;
 
 #[async_trait]
 impl Tool for Shell {
+    fn effect(&self, input: &serde_json::Value) -> crate::Effect {
+        crate::effect::shell(input)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "shell".into(),

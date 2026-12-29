@@ -129,8 +129,8 @@ async fn replayed_child_failure_uses_the_editable_journal_failure_cause() {
         Kind::SubagentReported(SubagentReported { command_id: "subagent:local:child:tracking".into(), ..Default::default() }),
         Kind::User(UserMessage { text: "Check the tree".into(), delegated_by: "call1".into(), ..Default::default() }),
         Kind::TurnStarted(TurnStarted { turn: 1, ..Default::default() }),
-        Kind::Error(ErrorEvent { message: "Session stopped after a journal write failed".into() }),
-        Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Error as i32 }),
+        Kind::Error(ErrorEvent::new("Session stopped after a journal write failed".into())),
+        Kind::TurnEnded(TurnEnded::new(1, TurnEndReason::Error)),
     ];
     let events = kinds
         .into_iter()
@@ -187,7 +187,7 @@ async fn reused_call_fixture() -> (tempfile::TempDir, Arc<Journal>, SessionManag
                 output: format!("{report}\n\n[subagent session {child}]"),
                 ..Default::default()
             }),
-            Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Completed as i32 }),
+            Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Completed as i32, failure: None }),
         ] {
             seq += 1;
             journal.append(SID, &SessionEvent { seq, kind: Some(kind), ..Default::default() }).await.unwrap();
@@ -220,7 +220,7 @@ async fn reused_call_fixture() -> (tempfile::TempDir, Arc<Journal>, SessionManag
             blocks: vec![ContentBlock { block: Some(Block::Text(REPORT_A.into())), ..Default::default() }],
             ..Default::default()
         }),
-        Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 }),
+        Kind::TurnEnded(TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None }),
     ]
     .into_iter()
     .enumerate()
