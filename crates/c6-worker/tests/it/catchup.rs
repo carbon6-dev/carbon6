@@ -361,7 +361,7 @@ fn claude_code_log(turns: u64) -> Vec<c6_proto::SessionEvent> {
         push(Kind::Assistant(AssistantMessage { turn, blocks: vec![reply], ..Default::default() }));
         push(usage());
         if turn < turns {
-            push(Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Completed as i32 }));
+            push(Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Completed as i32, failure: None }));
         }
     }
     out

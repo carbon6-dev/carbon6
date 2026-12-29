@@ -160,9 +160,9 @@ pub async fn run_turn(
     session_tools.polling.lock().unwrap().turn_started();
     session_tools.background.subscriptions().take_yield();
     sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window })).await?;
-    let t = Turn { turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
+    let t = Turn { progress: Default::default(), turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
     let reason = t.run(tools, session_tools, conv, pending).await?;
-    sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
+    t.end(reason).await?;
     Ok(reason)
 }
 
@@ -180,7 +180,7 @@ pub async fn compact_turn(
     cancel: &CancellationToken,
 ) -> anyhow::Result<TurnEndReason> {
     sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window })).await?;
-    let t = Turn { turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
+    let t = Turn { progress: Default::default(), turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
     let reason = if conv.history.is_empty() {
         t.fail("there is nothing to compact yet".into()).await?
     } else {
@@ -191,7 +191,7 @@ pub async fn compact_turn(
             Err(e) => t.fail(format!("compaction failed: {e}")).await?,
         }
     };
-    sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
+    t.end(reason).await?;
     Ok(reason)
 }
 
@@ -209,18 +209,26 @@ pub async fn idle_compact_turn(
     cancel: &CancellationToken,
 ) -> anyhow::Result<TurnEndReason> {
     sink.append(session_event::Kind::TurnStarted(TurnStarted { turn, context_window: cfg.context_window })).await?;
-    let t = Turn { turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
+    let t = Turn { progress: Default::default(), turn, cfg, client, specs: tools.iter().map(|t| t.spec()).collect(), sink, cancel };
     let prompt = if focus.trim().is_empty() { IDLE_COMPACT_PROMPT } else { focus };
     let reason = match t.compact_idle(conv, prompt).await? {
         Ok(()) => TurnEndReason::Completed,
         Err(_) if cancel.is_cancelled() => TurnEndReason::Interrupted,
         Err(e) => t.fail(format!("idle compaction failed: {e}")).await?,
     };
-    sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: reason as i32 })).await?;
+    t.end(reason).await?;
     Ok(reason)
 }
 
+#[derive(Default)]
+struct Progress {
+    step: u32,
+    saved: bool,
+    failure: Option<c6_proto::Failure>,
+}
+
 struct Turn<'a> {
+    progress: std::sync::Mutex<Progress>,
     turn: u64,
     cfg: &'a TurnConfig,
     client: &'a dyn ModelClient,
@@ -423,7 +431,8 @@ impl Turn<'_> {
         // prefix alone exceeds the threshold.
         let mut compacted_estimate = None;
 
-        for _ in 0..MAX_STEPS {
+        for step in 1..=MAX_STEPS {
+            self.progress.lock().unwrap().step = step as u32;
             if self.cancel.is_cancelled() {
                 return Ok(TurnEndReason::Interrupted);
             }
@@ -458,16 +467,22 @@ impl Turn<'_> {
                 Err(LlmError::ContextOverflow(_)) if !compacted_for_overflow => {
                     compacted_for_overflow = true;
                     if let Err(e) = self.compact(conv, &self.cfg.compact.why_full, "", true, u64::MAX).await? {
-                        return self.fail(format!("context window exceeded and compaction failed: {e}")).await;
+                        return self
+                            .classified(
+                                c6_proto::FailureCode::ContextOverflow,
+                                format!("context window exceeded and compaction failed: {e}"),
+                            )
+                            .await;
                     }
                     reported = None;
                     compacted_estimate = Some(self.estimate_request(&conv.history, &self.specs));
                     continue;
                 }
-                Err(e) => return self.fail(format!("model request failed: {e}")).await,
+                Err(e) => return self.llm_failure(&e, false).await,
             };
 
             let complete = !resp.interrupted && resp.error.is_none();
+            let empty = resp.message.as_ref().is_none_or(|msg| msg.blocks.is_empty());
             if let Some(msg) = resp.message {
                 self.sink
                     .append(session_event::Kind::Assistant(AssistantMessage {
@@ -490,10 +505,10 @@ impl Turn<'_> {
                 return Ok(TurnEndReason::Interrupted);
             }
             if let Some(e) = resp.error {
-                return self.fail(format!("model stream failed: {e}")).await;
+                return self.llm_failure(&e, true).await;
             }
             if resp.stop_reason == stop::REFUSAL {
-                return self.fail("The model declined to continue this request.".into()).await;
+                return self.classified(c6_proto::FailureCode::ProviderError, "The model declined to continue this request.".into()).await;
             }
 
             let calls: Vec<(String, String, String)> = conv
@@ -507,7 +522,12 @@ impl Turn<'_> {
                 continue;
             }
             if calls.is_empty() && resp.stop_reason == stop::MAX_TOKENS {
-                return self.fail("The response hit the output token limit before finishing.".into()).await;
+                return self
+                    .classified(c6_proto::FailureCode::Limit, "The response hit the output token limit before finishing.".into())
+                    .await;
+            }
+            if empty {
+                return self.classified(c6_proto::FailureCode::EmptyReply, "The model returned an empty reply.".into()).await;
             }
 
             let mut user_blocks: Vec<Block> = Vec::new();
@@ -521,7 +541,7 @@ impl Turn<'_> {
                     })
                     .collect()
             } else {
-                run_tools(&calls, &by_name, session_tools, self.sink, self.cancel).await
+                run_tools(&calls, &by_name, session_tools, self.sink, self.cancel).await?
             };
             // Images tools return go after all the results, each labelled.
             let mut images: Vec<Block> = Vec::new();
@@ -549,6 +569,7 @@ impl Turn<'_> {
                             .collect(),
                     }))
                     .await?;
+                self.progress.lock().unwrap().saved = true;
                 user_blocks.push(Block::ToolResult { id, content: output.content, is_error: output.is_error });
             }
             user_blocks.extend(images);
@@ -582,7 +603,7 @@ impl Turn<'_> {
                 return Ok(TurnEndReason::Completed);
             }
         }
-        self.fail(format!("stopped after {MAX_STEPS} model calls in one turn")).await
+        self.classified(c6_proto::FailureCode::Limit, format!("stopped after {MAX_STEPS} model calls in one turn")).await
     }
 
     async fn record_usage(&self, u: &c6_llm::Usage, account: Option<&c6_llm::ModelAccount>) -> anyhow::Result<()> {
@@ -809,7 +830,47 @@ impl Turn<'_> {
     }
 
     async fn fail(&self, message: String) -> anyhow::Result<TurnEndReason> {
-        fail(self.sink.as_ref(), message).await
+        self.classified(c6_proto::FailureCode::Internal, message).await
+    }
+
+    async fn classified(&self, code: c6_proto::FailureCode, message: String) -> anyhow::Result<TurnEndReason> {
+        self.record_failure(c6_proto::Failure::new(code, c6_proto::FailureEffect::NothingRan, message)).await
+    }
+
+    async fn llm_failure(&self, e: &LlmError, stream: bool) -> anyhow::Result<TurnEndReason> {
+        self.record_failure(map_llm_error(e, stream)).await
+    }
+
+    async fn record_failure(&self, mut failure: c6_proto::Failure) -> anyhow::Result<TurnEndReason> {
+        {
+            let mut p = self.progress.lock().unwrap();
+            failure.step = p.step;
+            if p.saved {
+                failure.effect = c6_proto::FailureEffect::ResultsSaved as i32;
+            }
+            failure.model = self.cfg.model.clone();
+            p.failure = Some(failure.clone());
+        }
+        let message = failure.detail.clone();
+        warn!(%message,"turn failed");
+        self.sink.append(session_event::Kind::Error(ErrorEvent { message, failure: Some(failure) })).await?;
+        Ok(TurnEndReason::Error)
+    }
+
+    async fn end(&self, reason: TurnEndReason) -> anyhow::Result<()> {
+        let mut end = TurnEnded::new(self.turn, reason);
+        {
+            let mut p = self.progress.lock().unwrap();
+            if let Some(f) = p.failure.take() {
+                end.failure = Some(f);
+            } else if let Some(f) = &mut end.failure {
+                f.step = p.step;
+                f.model = self.cfg.model.clone();
+                f.effect = if p.saved { c6_proto::FailureEffect::ResultsSaved } else { c6_proto::FailureEffect::NothingRan } as i32;
+            }
+        }
+        self.sink.append(session_event::Kind::TurnEnded(end)).await?;
+        Ok(())
     }
 
     /// [`Self::call`], tried again when it fails in a way that may pass:
@@ -978,10 +1039,43 @@ fn no_summary(blocks: &[Block], stop_reason: &str) -> String {
     if stop_reason.is_empty() { what } else { format!("{what} (stop reason: {stop_reason})") }
 }
 
-async fn fail(sink: &dyn EventSink, message: String) -> anyhow::Result<TurnEndReason> {
-    warn!(%message, "turn failed");
-    sink.append(session_event::Kind::Error(ErrorEvent { message })).await?;
-    Ok(TurnEndReason::Error)
+fn map_llm_error(e: &LlmError, stream: bool) -> c6_proto::Failure {
+    use c6_proto::{FailureCode as C, FailureEffect as E};
+    let code = match e {
+        LlmError::Http { status: 401 | 403, .. } => C::Auth,
+        LlmError::Http { status: 402, .. } => C::Quota,
+        LlmError::Http { status: 429, body, .. } if body.contains("insufficient_quota") => C::Quota,
+        LlmError::Http { status: 429, .. } => C::RateLimit,
+        LlmError::ContextOverflow(_) => C::ContextOverflow,
+        LlmError::Network(_) | LlmError::Protocol(_) if stream => C::StreamCut,
+        LlmError::Network(_) => C::Network,
+        LlmError::Deadline(_) => C::Limit,
+        LlmError::Config(_) => C::Internal,
+        LlmError::Http { .. } | LlmError::Protocol(_) | LlmError::Unavailable(_) => C::ProviderError,
+    };
+    let effect = if matches!(e, LlmError::Config(_) | LlmError::Unavailable(_)) { E::NotSent } else { E::NothingRan };
+    let stage = if stream { "stream" } else { "request" };
+    let mut f = c6_proto::Failure::new(code, effect, format!("model {stage} failed: {e}"));
+    if let LlmError::Http { retry_after: Some(delay), .. } = e {
+        f.retry_after = Some(delay.as_millis().try_into().unwrap_or(u64::MAX));
+    }
+    f
+}
+
+#[test]
+fn failures_preserve_retry_and_stream_context() {
+    use c6_proto::FailureCode as C;
+    for (status, code) in [(401, C::Auth), (402, C::Quota), (429, C::RateLimit), (500, C::ProviderError)] {
+        let f = map_llm_error(
+            &LlmError::Http { status, body: String::new(), retry_after: Some(std::time::Duration::from_millis(1350)) },
+            false,
+        );
+        assert_eq!((f.code(), f.retry_after), (code, Some(1350)));
+    }
+    let e = LlmError::Network("cut".into());
+    assert_eq!(map_llm_error(&e, true).code(), C::StreamCut);
+    assert_eq!(map_llm_error(&e, false).code(), C::Network);
+    assert_eq!(map_llm_error(&LlmError::ContextOverflow(String::new()), false).code(), C::ContextOverflow);
 }
 
 struct ToolRun {
@@ -997,7 +1091,7 @@ async fn run_tools(
     session_tools: &Arc<SessionTools>,
     sink: &Arc<dyn EventSink>,
     cancel: &CancellationToken,
-) -> Vec<ToolRun> {
+) -> anyhow::Result<Vec<ToolRun>> {
     let mut out = Vec::with_capacity(calls.len());
     let mut i = 0;
     while i < calls.len() {
@@ -1011,10 +1105,12 @@ async fn run_tools(
         let shared = |c: &(String, String, String)| by_name.get(&c.1).is_some_and(|t| t.concurrency() == Concurrency::Shared);
         let end = if shared(&calls[i]) { i + calls[i..].iter().take_while(|c| shared(c)).count() } else { i + 1 };
         let batch = calls[i..end].iter().map(|(id, name, input)| run_one(id, name, input, by_name, session_tools, sink, cancel));
-        out.extend(join_all(batch).await);
+        for result in join_all(batch).await {
+            out.push(result?);
+        }
         i = end;
     }
-    out
+    Ok(out)
 }
 
 async fn run_one(
@@ -1025,7 +1121,7 @@ async fn run_one(
     session_tools: &Arc<SessionTools>,
     sink: &Arc<dyn EventSink>,
     cancel: &CancellationToken,
-) -> ToolRun {
+) -> anyhow::Result<ToolRun> {
     let started = Instant::now();
     let output = if cancel.is_cancelled() {
         ToolOutput::err("Not run: the turn was interrupted.")
@@ -1050,6 +1146,18 @@ async fn run_one(
                     let call_id = id.to_owned();
                     let stream_to = sink_output(sink, call_id);
                     let ctx = ToolCtx { session: session_tools.clone(), cancel: cancel.clone(), output: stream_to, call_id: id.to_owned() };
+                    // Writer::append returns only after the FULL-synchronous journal commit.
+                    let effect = match tool.effect(&value) {
+                        c6_tools::Effect::Pure => c6_proto::ToolEffect::Pure,
+                        c6_tools::Effect::Idempotent => c6_proto::ToolEffect::Idempotent,
+                        c6_tools::Effect::Effectful => c6_proto::ToolEffect::Effectful,
+                    };
+                    sink.append(session_event::Kind::ToolDispatched(c6_proto::ToolDispatched {
+                        call_id: id.into(),
+                        tool: name.into(),
+                        effect: effect as i32,
+                    }))
+                    .await?;
                     let mut output = tool.call(&ctx, value.clone()).await;
                     if let Some(h) = &hooks
                         && let Some(feedback) = h.post_tool_use(name, &value, &output.content, output.is_error).await
@@ -1061,7 +1169,7 @@ async fn run_one(
             }
         }
     };
-    ToolRun { output, elapsed: started.elapsed().as_millis() as u64 }
+    Ok(ToolRun { output, elapsed: started.elapsed().as_millis() as u64 })
 }
 
 fn sink_output(sink: &Arc<dyn EventSink>, call_id: String) -> c6_tools::OutputSink {

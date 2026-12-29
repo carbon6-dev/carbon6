@@ -5,6 +5,7 @@ mod base_prompt;
 mod history;
 mod prompt;
 mod turn;
+pub mod unfinished;
 
 use async_trait::async_trait;
 use c6_proto::{ephemeral_event, session_event};

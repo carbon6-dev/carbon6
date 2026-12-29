@@ -98,7 +98,7 @@ impl Builder {
     fn end_turn(&mut self) {
         self.flush();
         if self.open {
-            self.push(Kind::TurnEnded(TurnEnded { turn: self.turn, reason: TurnEndReason::Completed as i32 }));
+            self.push(Kind::TurnEnded(TurnEnded { turn: self.turn, reason: TurnEndReason::Completed as i32, failure: None }));
             self.open = false;
         }
     }

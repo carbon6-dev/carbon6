@@ -37,6 +37,7 @@ message SessionEvent {
     InputDelivered input_delivered = 32;
     PlaceChanged place_changed = 33;
     SpecRefreshed spec_refreshed = 34;
+    ToolDispatched tool_dispatched = 37;
   }
 }
 
@@ -262,6 +263,7 @@ message BackgroundTask {
   bool foreground = 10;
   // Presence preserves the difference between exit 0 and an unknown status.
   optional int32 process_exit_code = 11;
+  Failure failure = 12;
 }
 
 // A snapshot of the session's working directory, taken before a turn's
@@ -535,13 +537,62 @@ enum TurnEndReason {
   TURN_END_REASON_WORKER_RESTARTED = 4;
 }
 
+enum FailureCode {
+  FAILURE_CODE_UNSPECIFIED = 0;
+  FAILURE_CODE_AUTH = 1;
+  FAILURE_CODE_RATE_LIMIT = 2;
+  FAILURE_CODE_QUOTA = 3;
+  FAILURE_CODE_CONTEXT_OVERFLOW = 4;
+  FAILURE_CODE_PROVIDER_ERROR = 5;
+  FAILURE_CODE_NETWORK = 6;
+  FAILURE_CODE_STREAM_CUT = 7;
+  FAILURE_CODE_EMPTY_REPLY = 8;
+  FAILURE_CODE_TOOL_ERROR = 9;
+  FAILURE_CODE_WORKER_RESTARTED = 10;
+  FAILURE_CODE_CANCELLED = 11;
+  FAILURE_CODE_LIMIT = 12;
+  FAILURE_CODE_INTERNAL = 13;
+}
+
+enum FailureEffect {
+  FAILURE_EFFECT_UNKNOWN = 0;
+  FAILURE_EFFECT_NOT_SENT = 1;
+  FAILURE_EFFECT_NOTHING_RAN = 2;
+  FAILURE_EFFECT_RESULTS_SAVED = 3;
+  FAILURE_EFFECT_MAY_HAVE_RUN = 4;
+}
+
+enum ToolEffect {
+  TOOL_EFFECT_EFFECTFUL = 0;
+  TOOL_EFFECT_PURE = 1;
+  TOOL_EFFECT_IDEMPOTENT = 2;
+}
+
+message Failure {
+  FailureCode code = 1;
+  FailureEffect effect = 2;
+  uint32 step = 3; // One-based model step; zero if unknown.
+  string provider = 4;
+  string model = 5;
+  optional uint64 retry_after = 6; // Milliseconds.
+  string detail = 7;
+}
+
+message ToolDispatched {
+  string call_id = 1;
+  string tool = 2;
+  ToolEffect effect = 3;
+}
+
 message TurnEnded {
   uint64 turn = 1;
   TurnEndReason reason = 2;
+  Failure failure = 3;
 }
 
 message ErrorEvent {
   string message = 1;
+  Failure failure = 2;
 }
 
 // Everything before this event is replaced, for the model, by `summary`.

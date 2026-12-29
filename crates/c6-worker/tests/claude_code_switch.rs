@@ -344,7 +344,7 @@ async fn sessions_hand_over_between_claude_code_and_carbon6s_loop() {
     env.ok::<Value>(&format!("/sessions/{sid}/messages"), say("try claude", Some((&cc.id, "opus")))).await;
     let evs = env.idle(&sid, 8).await;
     assert!(
-        evs.iter().any(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("not installed"))),
+        evs.iter().any(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("not installed"))),
         "the failure is in the log"
     );
     assert_eq!(handoffs(&evs).len(), 3);

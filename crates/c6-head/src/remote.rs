@@ -464,7 +464,7 @@ pub(crate) fn private_events(st: &HeadState, id: &str, events: &[SessionEvent]) 
                         &child,
                         calls,
                         TurnEndReason::try_from(turn.reason).unwrap_or_default(),
-                        &c6_worker::final_assistant_report(&log),
+                        &c6_worker::report_with_failure(&log, c6_worker::final_assistant_report(&log)),
                     );
                 }
                 if log.iter().any(|e| matches!(&e.kind, Some(Kind::User(u)) if u.command == "task-notification")) && entry.taken.is_empty()
@@ -474,12 +474,12 @@ pub(crate) fn private_events(st: &HeadState, id: &str, events: &[SessionEvent]) 
                         &child,
                         [String::new()],
                         TurnEndReason::try_from(turn.reason).unwrap_or_default(),
-                        &c6_worker::final_assistant_report(&log),
+                        &c6_worker::report_with_failure(&log, c6_worker::final_assistant_report(&log)),
                     );
                 }
                 entry.ended = Some((
                     TurnEndReason::try_from(turn.reason).unwrap_or(TurnEndReason::Unspecified),
-                    c6_worker::final_assistant_report(&log),
+                    c6_worker::report_with_failure(&log, c6_worker::final_assistant_report(&log)),
                 ));
                 true
             }
@@ -721,7 +721,7 @@ async fn relay_snapshot(st: &HeadState, child_id: &str, end_seq: u64, reason: i3
                         _ => None,
                     })
                     .unwrap_or(TurnEndReason::Error);
-                let report = c6_worker::final_assistant_report(&log);
+                let report = c6_worker::report_with_failure(&log, c6_worker::final_assistant_report(&log));
                 let digest = if report.trim().is_empty() { "Subagent ended without a report.".to_owned() } else { String::new() };
                 inputs.push(id.clone());
                 let suffix = if call.is_empty() { "notice" } else { call.as_str() };
@@ -785,7 +785,7 @@ async fn relay_snapshot(st: &HeadState, child_id: &str, end_seq: u64, reason: i3
     let mut delegated = false;
     let mut automatic = false;
     let mut wake = false;
-    let mut report = c6_worker::final_assistant_report(&events);
+    let mut report = c6_worker::report_with_failure(&events, c6_worker::final_assistant_report(&events));
     for e in &events {
         match &e.kind {
             Some(session_event::Kind::User(u)) if u.blocked.is_empty() => {

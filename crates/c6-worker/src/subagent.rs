@@ -1305,6 +1305,22 @@ pub fn final_assistant_report(events: &[SessionEvent]) -> String {
     report
 }
 
+pub fn report_with_failure(events: &[SessionEvent], report: String) -> String {
+    let failure = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            Some(session_event::Kind::TurnEnded(t)) => Some(t.failure.as_ref()),
+            Some(session_event::Kind::TurnStarted(_)) => Some(None),
+            _ => None,
+        })
+        .flatten();
+    match failure {
+        Some(f) => format!("{}\n{}", f.summary(), report).trim_end().to_owned(),
+        None => report,
+    }
+}
+
 /// How a delegation's turn ended, as the digest names it.
 pub fn status_of(reason: TurnEndReason, report: &str) -> &'static str {
     match reason {
@@ -1739,7 +1755,7 @@ mod tests {
             })),
         ];
         assert_eq!(logged_state(&events), "running");
-        events.push(event(Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 })));
+        events.push(event(Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None })));
         assert_eq!(logged_state(&events), "waiting");
         let text = digest_text(&events, "child", logged_state(&events), "", &Default::default());
         assert!(text.contains("status=\"waiting\""));
@@ -1762,7 +1778,7 @@ mod tests {
                 ..Default::default()
             })
         };
-        let end = |turn| Kind::TurnEnded(c6_proto::TurnEnded { turn, reason: TurnEndReason::Completed as i32 });
+        let end = |turn| Kind::TurnEnded(c6_proto::TurnEnded { turn, reason: TurnEndReason::Completed as i32, failure: None });
         let events: Vec<_> = [
             user("original"),
             Kind::TurnStarted(Default::default()),
@@ -1799,7 +1815,7 @@ mod tests {
                 state: "started".into(),
                 ..Default::default()
             }),
-            Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32 }),
+            Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: TurnEndReason::Completed as i32, failure: None }),
             Kind::BackgroundTask(c6_proto::BackgroundTask {
                 task_id: "bg1".into(),
                 description: "work".into(),

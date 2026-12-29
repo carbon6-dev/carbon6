@@ -3988,7 +3988,7 @@ fn Transcript(
                             _ => shows,
                         };
                         let ended = match &e.kind {
-                            EventKind::TurnEnded { reason, turn } => {
+                            EventKind::TurnEnded { reason, turn, .. } => {
                                 Some((*turn, matches!(reason, TurnEndReason::Interrupted | TurnEndReason::WorkerRestarted)))
                             }
                             _ => None,
@@ -4373,7 +4373,7 @@ fn last_turn_failure(evs: &[Event], fallback: Option<TurnEndReason>) -> Option<S
     Some(
         last.and_then(|at| {
             evs[..at].iter().rev().take_while(|e| !matches!(e.kind, EventKind::TurnStarted { .. })).find_map(|e| match &e.kind {
-                EventKind::Error { message } => Some(message.clone()),
+                EventKind::Error { message, .. } => Some(message.clone()),
                 _ => None,
             })
         })
@@ -5111,7 +5111,7 @@ fn rewind_result(events: &[Event], to_seq: u64, after: u64) -> Option<Result<(),
     for e in events.iter().filter(|e| e.seq > after) {
         match &e.kind {
             EventKind::Rewound { to_seq: target, .. } if *target == to_seq => confirmed = true,
-            EventKind::Error { message } => return Some(Err(message.clone())),
+            EventKind::Error { message, .. } => return Some(Err(message.clone())),
             _ => {}
         }
     }
@@ -6706,7 +6706,7 @@ fn render_event(
             }
             .into_any()
         }
-        EventKind::Error { message } => view! { <ErrorBox message=message.clone() /> }.into_any(),
+        EventKind::Error { message, failure } => view! { <ErrorBox message=failure.as_ref().map(|f|f.summary()).unwrap_or_else(||message.clone()) /> }.into_any(),
         EventKind::ModelSwitched { model, handoff: None, .. } => view! {
             <p class="flex items-center gap-2 text-xs text-muted">
                 <span class="h-px flex-1 bg-zinc-200 dark:bg-zinc-800"></span>
@@ -6745,7 +6745,7 @@ fn render_event(
             </details>
         }
         .into_any(),
-        EventKind::TurnEnded { reason, turn } => {
+        EventKind::TurnEnded { reason, turn, failure } => {
             let turn = *turn;
             let note = match reason {
                 TurnEndReason::Interrupted => Some("Interrupted"),
@@ -6753,7 +6753,7 @@ fn render_event(
                 _ => None,
             };
             view! {
-                {note.map(|n| view! { <p class="text-center text-xs text-muted">{n}</p> })}
+                {note.map(|n|failure.as_ref().map(|f|f.summary()).unwrap_or_else(||n.to_owned())).map(|n| view! { <p class="text-center text-xs text-muted">{n}</p> })}
                 {move || usage.with(|u| u.turns.get(&turn).map(|t| turn_line(t, None))).map(|line| view! {
                     <p class="border-t border-zinc-200 pt-1 font-mono text-[11px] text-muted dark:border-zinc-800">
                         {format!("Turn {turn} · {line}")}
@@ -7233,7 +7233,7 @@ fn SubagentPeek(events: RwSignal<Vec<Event>>, streaming: RwSignal<Streaming>) ->
                             }
                         }
                     }
-                    EventKind::Error { message } => out.push(("error", message.lines().next().unwrap_or_default().to_owned())),
+                    EventKind::Error { message, .. } => out.push(("error", message.lines().next().unwrap_or_default().to_owned())),
                     _ => {}
                 }
             }
@@ -9076,8 +9076,8 @@ mod tests {
     #[test]
     fn rewind_worker_error_fails_the_attempt_but_not_its_retry() {
         let events = vec![
-            Event { seq: 100, ts: 0, kind: EventKind::Error { message: "Old error".into() } },
-            Event { seq: 101, ts: 0, kind: EventKind::Error { message: "Rewind failed".into() } },
+            Event { seq: 100, ts: 0, kind: EventKind::Error { message: "Old error".into(), failure: None } },
+            Event { seq: 101, ts: 0, kind: EventKind::Error { message: "Rewind failed".into(), failure: None } },
             Event { seq: 102, ts: 0, kind: EventKind::Rewound { to_seq: 72, restored_files: false, restore_error: String::new() } },
         ];
         assert_eq!(rewind_result(&events, 72, 100), Some(Err("Rewind failed".into())));
@@ -9754,10 +9754,10 @@ mod tests {
     #[test]
     fn last_turn_failure_clears_on_a_new_turn_or_success_and_keeps_details() {
         let started = |seq, turn| Event { seq, ts: 0, kind: EventKind::TurnStarted { turn, context_window: 0 } };
-        let ended = |seq, turn, reason| Event { seq, ts: 0, kind: EventKind::TurnEnded { turn, reason } };
+        let ended = |seq, turn, reason| Event { seq, ts: 0, kind: EventKind::TurnEnded { turn, reason, failure: None } };
         let mut events = vec![
             started(1, 1),
-            Event { seq: 2, ts: 0, kind: EventKind::Error { message: "Model unavailable".into() } },
+            Event { seq: 2, ts: 0, kind: EventKind::Error { message: "Model unavailable".into(), failure: None } },
             ended(3, 1, TurnEndReason::Error),
         ];
         assert_eq!(last_turn_failure(&events, None).as_deref(), Some("Model unavailable"));

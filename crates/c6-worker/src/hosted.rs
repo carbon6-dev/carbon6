@@ -113,8 +113,8 @@ impl HostedClaude {
                 t.sink.append(input.event()).await?;
             }
             t.sink.append(session_event::Kind::TurnStarted(c6_proto::TurnStarted { turn: t.turn, ..Default::default() })).await?;
-            t.sink.append(session_event::Kind::Error(ErrorEvent { message })).await?;
-            t.sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: t.turn, reason: TurnEndReason::Error as i32 })).await?;
+            t.sink.append(session_event::Kind::Error(ErrorEvent::new(message))).await?;
+            t.sink.append(session_event::Kind::TurnEnded(TurnEnded::new(t.turn, TurnEndReason::Error))).await?;
             Ok(None)
         };
         let bridge = match bridge().await {
@@ -197,8 +197,8 @@ impl HostedClaude {
             if end.alive {
                 p.close().await;
             }
-            t.sink.append(session_event::Kind::Error(ErrorEvent { message: auth_message() })).await?;
-            t.sink.append(session_event::Kind::TurnEnded(TurnEnded { turn: t.turn, reason: TurnEndReason::Error as i32 })).await?;
+            t.sink.append(session_event::Kind::Error(ErrorEvent::new(auth_message()))).await?;
+            t.sink.append(session_event::Kind::TurnEnded(TurnEnded::new(t.turn, TurnEndReason::Error))).await?;
             return Ok(Some(Feedback::Rejected));
         }
         if end.alive {

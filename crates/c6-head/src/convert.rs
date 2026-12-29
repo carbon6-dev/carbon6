@@ -131,6 +131,7 @@ pub fn event(ev: &SessionEvent) -> Option<api::Event> {
             alias_connection_name: u.alias_connection_name.clone(),
         },
         Kind::TurnEnded(t) => api::EventKind::TurnEnded {
+            failure: t.failure.as_ref().map(failure),
             turn: t.turn,
             reason: match c6_proto::TurnEndReason::try_from(t.reason) {
                 Ok(c6_proto::TurnEndReason::Completed) => api::TurnEndReason::Completed,
@@ -140,7 +141,7 @@ pub fn event(ev: &SessionEvent) -> Option<api::Event> {
                 _ => api::TurnEndReason::Unknown,
             },
         },
-        Kind::Error(e) => api::EventKind::Error { message: e.message.clone() },
+        Kind::Error(e) => api::EventKind::Error { failure: e.failure.as_ref().map(failure), message: e.message.clone() },
         Kind::Compaction(c) => api::EventKind::Compaction { summary: c.summary.clone(), tokens_before: c.tokens_before },
         Kind::Checkpoint(c) => api::EventKind::Checkpoint { error: c.error.clone() },
         Kind::Approval(a) => api::EventKind::Approval {
@@ -185,6 +186,7 @@ pub fn event(ev: &SessionEvent) -> Option<api::Event> {
             api::EventKind::Output { name: o.name.clone(), title: o.title.clone(), mime: o.mime.clone(), size: o.data.len() as u64 }
         }
         Kind::BackgroundTask(t) => api::EventKind::BackgroundTask {
+            failure: t.failure.as_ref().map(failure),
             task_id: t.task_id.clone(),
             kind: t.kind.clone(),
             description: t.description.clone(),
@@ -220,7 +222,7 @@ pub fn event(ev: &SessionEvent) -> Option<api::Event> {
         Kind::InputDelivered(_) => return None,
         // The worker emits a separate human-readable Notice. This event is
         // the replayable runtime snapshot, not another transcript entry.
-        Kind::SpecRefreshed(_) => return None,
+        Kind::ToolDispatched(_) | Kind::SpecRefreshed(_) => return None,
         Kind::NoticeQueued(n) => api::EventKind::NoticeQueued {
             command_id: n.command_id.clone(),
             text: n.text.clone(),
@@ -557,5 +559,37 @@ mod tests {
         assert_eq!(citations.len(), 1);
         assert_eq!(citations[0].url, "https://source.test");
         assert_eq!(citations[0].title, "Source");
+    }
+}
+fn failure(f: &c6_proto::Failure) -> api::Failure {
+    api::Failure {
+        code: match f.code() {
+            c6_proto::FailureCode::Auth => api::FailureCode::Auth,
+            c6_proto::FailureCode::RateLimit => api::FailureCode::RateLimit,
+            c6_proto::FailureCode::Quota => api::FailureCode::Quota,
+            c6_proto::FailureCode::ContextOverflow => api::FailureCode::ContextOverflow,
+            c6_proto::FailureCode::ProviderError => api::FailureCode::ProviderError,
+            c6_proto::FailureCode::Network => api::FailureCode::Network,
+            c6_proto::FailureCode::StreamCut => api::FailureCode::StreamCut,
+            c6_proto::FailureCode::EmptyReply => api::FailureCode::EmptyReply,
+            c6_proto::FailureCode::ToolError => api::FailureCode::ToolError,
+            c6_proto::FailureCode::WorkerRestarted => api::FailureCode::WorkerRestarted,
+            c6_proto::FailureCode::Cancelled => api::FailureCode::Cancelled,
+            c6_proto::FailureCode::Limit => api::FailureCode::Limit,
+            c6_proto::FailureCode::Internal => api::FailureCode::Internal,
+            c6_proto::FailureCode::Unspecified => api::FailureCode::Internal,
+        },
+        effect: match f.effect() {
+            c6_proto::FailureEffect::Unknown => api::FailureEffect::Unknown,
+            c6_proto::FailureEffect::NotSent => api::FailureEffect::NotSent,
+            c6_proto::FailureEffect::NothingRan => api::FailureEffect::NothingRan,
+            c6_proto::FailureEffect::ResultsSaved => api::FailureEffect::ResultsSaved,
+            c6_proto::FailureEffect::MayHaveRun => api::FailureEffect::MayHaveRun,
+        },
+        step: f.step,
+        provider: f.provider.clone(),
+        model: f.model.clone(),
+        retry_after: f.retry_after,
+        detail: f.detail.clone(),
     }
 }

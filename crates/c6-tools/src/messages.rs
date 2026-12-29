@@ -84,6 +84,10 @@ impl ListSessions {
 
 #[async_trait]
 impl Tool for ListSessions {
+    fn effect(&self, _input: &serde_json::Value) -> crate::Effect {
+        crate::Effect::Pure
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: if self.claude { "ListSessions" } else { "list_sessions" }.into(),

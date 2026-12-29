@@ -811,6 +811,7 @@ pub(crate) mod tests {
             notify: true,
             native_type: String::new(),
             foreground: false,
+            failure: None,
         }
     }
 
@@ -827,6 +828,7 @@ pub(crate) mod tests {
             notify: false,
             native_type: native_type.into(),
             foreground,
+            failure: None,
         }
     }
 
@@ -875,7 +877,7 @@ pub(crate) mod tests {
             ev(19, 1009, reply(3, "", &[("c5", "shell", json!({"command": ["bash", "-lc", "git commit -am \"Fix the pager\""]}))])),
             ev(20, 1010, result("c5", "[main abc] Fix the pager", false)),
             ev(21, 1011, reply(3, "Fixed the pager and committed it.", &[])),
-            ev(22, 1012, EventKind::TurnEnded { turn: 3, reason: api::TurnEndReason::Completed }),
+            ev(22, 1012, EventKind::TurnEnded { turn: 3, reason: api::TurnEndReason::Completed, failure: None }),
             ev(23, 1013, task("npm run e2e", "finished", 2)),
             ev(24, 1014, from_session("Release prep", "Is the pager fix in?")),
             ev(

@@ -870,7 +870,7 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
             Kind::Notice(c6_proto::Notice { title: d.title.clone(), message: n, priority: "low".into(), quiet: true, ..Default::default() })
         })
         .collect();
-    kinds.push(Kind::TurnEnded(c6_proto::TurnEnded { turn, reason: TurnEndReason::Completed as i32 }));
+    kinds.push(Kind::TurnEnded(c6_proto::TurnEnded { turn, reason: TurnEndReason::Completed as i32, failure: None }));
     append(st, &s.session_id, kinds).await?;
     let memory: String = v["memory"].as_str().map(|m| m.trim().chars().take(MEMORY_CHARS).collect()).unwrap_or(s.memory.clone());
     let new_position = watched.as_ref().map_or(s.position, |w| events.last().map_or(w.last_seq, |e| e.seq as i64));
@@ -917,9 +917,9 @@ fn clip_end(s: &str, n: usize) -> String {
 async fn end_turn(st: &HeadState, s: &State, turn: u64, error: Option<String>) -> anyhow::Result<()> {
     let mut kinds = Vec::new();
     if let Some(message) = error {
-        kinds.push(Kind::Error(c6_proto::ErrorEvent { message }));
+        kinds.push(Kind::Error(c6_proto::ErrorEvent::new(message)));
     }
-    kinds.push(Kind::TurnEnded(c6_proto::TurnEnded { turn, reason: TurnEndReason::Error as i32 }));
+    kinds.push(Kind::TurnEnded(c6_proto::TurnEnded::new(turn, TurnEndReason::Error)));
     append(st, &s.session_id, kinds).await?;
     sqlx::query("UPDATE watcher_state SET turn = ? WHERE session_id = ?")
         .bind(turn as i64)
@@ -1648,7 +1648,7 @@ pub async fn guard(st: &HeadState, session: &SessionRow, tool: &str, input: &str
                 stop_reason: "end_turn".into(),
             }),
             Kind::Usage(usage),
-            Kind::TurnEnded(c6_proto::TurnEnded { turn, reason: TurnEndReason::Completed as i32 }),
+            Kind::TurnEnded(c6_proto::TurnEnded { turn, reason: TurnEndReason::Completed as i32, failure: None }),
         ],
     )
     .await?;

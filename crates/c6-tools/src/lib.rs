@@ -6,6 +6,8 @@ pub mod apps;
 mod background;
 pub use background::progress as process_progress;
 mod bash;
+mod effect;
+pub use effect::{Effect, bash_effect};
 pub mod browser;
 mod files;
 pub mod hooks;
@@ -507,6 +509,10 @@ pub struct ToolCtx {
 
 #[async_trait]
 pub trait Tool: Send + Sync {
+    /// Replay safety, independent of scheduling. Unknown and MCP tools fail closed.
+    fn effect(&self, _input: &Value) -> Effect {
+        Effect::Effectful
+    }
     fn spec(&self) -> ToolSpec;
     fn concurrency(&self) -> Concurrency;
     async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput;

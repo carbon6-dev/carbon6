@@ -1459,7 +1459,8 @@ mod tests {
             let user = |input: &str| {
                 Kind::User(UserMessage { command_id: input.into(), delegated_by: "reused-call".into(), ..Default::default() })
             };
-            let ended = || Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: c6_proto::TurnEndReason::Completed as i32 });
+            let ended =
+                || Kind::TurnEnded(c6_proto::TurnEnded { turn: 1, reason: c6_proto::TurnEndReason::Completed as i32, failure: None });
             let input = "delegation:continued:bg78";
             st.store.ingest(worker, "parent", &[event(1, waiting(input))]).await.unwrap();
             st.store

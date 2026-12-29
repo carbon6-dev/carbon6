@@ -3274,11 +3274,15 @@ pub enum EventKind {
         alias_connection_name: String,
     },
     TurnEnded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Failure>,
         turn: u64,
         reason: TurnEndReason,
     },
     Error {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Failure>,
     },
     /// Earlier conversation was replaced, for the model, by this summary.
     Compaction {
@@ -3300,6 +3304,8 @@ pub enum EventKind {
     },
     /// A background task (shell command, subagent or observed CLI task) started or ended.
     BackgroundTask {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Failure>,
         task_id: String,
         /// "shell", "agent" or "claude_code".
         kind: String,
@@ -3499,6 +3505,71 @@ pub enum ContentBlock {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCode {
+    Auth,
+    RateLimit,
+    Quota,
+    ContextOverflow,
+    ProviderError,
+    Network,
+    StreamCut,
+    EmptyReply,
+    ToolError,
+    WorkerRestarted,
+    Cancelled,
+    Limit,
+    Internal,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FailureEffect {
+    Unknown,
+    NotSent,
+    NothingRan,
+    ResultsSaved,
+    MayHaveRun,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct Failure {
+    pub code: FailureCode,
+    pub effect: FailureEffect,
+    pub step: u32,
+    pub provider: String,
+    pub model: String,
+    /// Milliseconds.
+    pub retry_after: Option<u64>,
+    pub detail: String,
+}
+impl FailureCode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::RateLimit => "rate_limit",
+            Self::Quota => "quota",
+            Self::ContextOverflow => "context_overflow",
+            Self::ProviderError => "provider_error",
+            Self::Network => "network",
+            Self::StreamCut => "stream_cut",
+            Self::EmptyReply => "empty_reply",
+            Self::ToolError => "tool_error",
+            Self::WorkerRestarted => "worker_restarted",
+            Self::Cancelled => "cancelled",
+            Self::Limit => "limit",
+            Self::Internal => "internal",
+        }
+    }
+}
+impl Failure {
+    pub fn summary(&self) -> String {
+        format!("{}: {}", self.code.label(), self.detail)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]

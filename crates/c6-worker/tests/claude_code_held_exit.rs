@@ -138,7 +138,7 @@ done
             assert!(response.status().is_success(), "{}", response.status());
             let ev = eventually("a new input to complete after idle runtime cleanup", async || {
                 let ev = events().await;
-                (ev.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { turn: 2, reason: TurnEndReason::Completed }))
+                (ev.iter().any(|e| matches!(e.kind, EventKind::TurnEnded { turn: 2, reason: TurnEndReason::Completed, .. }))
                     && worker.holding().iter().all(|(s, what)| s != id || what != "a turn"))
                 .then_some(ev)
             })
@@ -155,11 +155,11 @@ done
         })
         .await;
         assert_eq!(ev.iter().filter(|e| matches!(e.kind, EventKind::TurnEnded { .. })).count(), 1);
-        assert!(ev.iter().any(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("Claude Code exited") && message.contains("without a result"))));
+        assert!(ev.iter().any(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("Claude Code exited") && message.contains("without a result"))));
         if !wrapper_signal {
             assert!(ev.iter().any(|e| matches!(&e.kind, EventKind::Assistant { blocks, .. } if format!("{blocks:?}").contains("Final output before exit."))), "drain final output before reporting exit");
             assert!(
-                ev.iter().any(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("17") && message.contains("Held CLI stderr detail."))),
+                ev.iter().any(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("17") && message.contains("Held CLI stderr detail."))),
                 "retain the actual exit status and stderr detail"
             );
         }
