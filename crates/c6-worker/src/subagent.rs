@@ -505,6 +505,8 @@ impl Subagents for Runner {
                 system_prompt.push_str(&Skill::index(&skills, loader));
             }
         }
+        // Reserve across workers and template runs before publishing a spawn.
+        self.head("session.subagent_start", serde_json::json!({"local_child":child_id})).await?;
         // The parent's log links to the child before the child's exists.
         p.log
             .append(session_event::Kind::SubagentSpawned(SubagentSpawned {
@@ -654,7 +656,11 @@ impl Subagents for Runner {
             .await
             .map_err(|e| format!("{e:#}"))?;
         info!(parent = %p.session_id, child = %child_id, worker = %remote.worker_name, %template, "remote subagent started");
-        self.wait_remote(&child_id, parent_call_id, rx, cancel).await
+        let result = self.wait_remote(&child_id, parent_call_id, rx, cancel).await;
+        if let Some(note) = started["note"].as_str() {
+            return result.map(|text| format!("{note}\n{text}")).map_err(|text| format!("{note}\n{text}"));
+        }
+        result
     }
 
     async fn send(

@@ -93,6 +93,7 @@ pub mod templates;
 pub mod terminals;
 pub mod timeline;
 pub mod tls;
+mod tree_budget;
 pub mod triggers;
 pub mod ui_ca;
 pub mod updates;

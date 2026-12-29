@@ -349,7 +349,19 @@ async fn start(
             subagent_model: None,
             subagent_effort: None,
         };
-        match crate::sessions::create_as(st, req, &acting).await {
+        let result = if let Some(parent) = from {
+            let child = uuid::Uuid::now_v7().to_string();
+            match crate::tree_budget::reserve(st, parent, child, realm, name, input).await {
+                Ok(start) => crate::sessions::create_reserved(st, req, &acting, None, start).await,
+                Err(e) => {
+                    errors.push(format!("{tname}: {e:#}"));
+                    break;
+                }
+            }
+        } else {
+            crate::sessions::create_as(st, req, &acting).await
+        };
+        match result {
             Ok(s) => sessions.push(s),
             Err(e) => errors.push(format!("{tname}: {e:#}")),
         }
@@ -369,8 +381,6 @@ pub struct SubagentStart<'a> {
     pub prompt: &'a str,
     pub description: &'a str,
     pub call_id: &'a str,
-    /// The parent's depth in its tree (a top-level session is 0).
-    pub depth: u32,
 }
 
 /// The prompt a template gives a subagent's task: its prompt with
@@ -472,10 +482,6 @@ async fn start_subagent_with(
     }
     // Its tree's limits: how deep, and how many subagents run at once.
     let limits = crate::sessions::subagent_limits(st, Some(&realm)).await?;
-    let max_depth = if limits.max_depth == 0 { api::DEFAULT_SUBAGENT_DEPTH } else { limits.max_depth };
-    if req.depth >= max_depth {
-        return Err(bad_request(format!("subagents nest at most {max_depth} deep; this session may not start more")));
-    }
     let root = parent.root_id.clone().unwrap_or_else(|| parent.id.clone());
     check_slots(st, parent, limits.max_running).await?;
     let (targets, errors) = targets(st, name, t, &realm, Some(parent)).await?;
@@ -526,15 +532,16 @@ async fn start_subagent_with(
         subagent_model: None,
         subagent_effort: None,
     };
+    let start = crate::tree_budget::reserve(st, parent, uuid::Uuid::now_v7().to_string(), &realm, name, req.prompt).await?;
     let link = crate::sessions::Link {
         parent_id: parent.id.clone(),
         parent_call_id: req.call_id.to_owned(),
         root_id: root,
-        depth: req.depth + 1,
+        depth: start.depth,
         template: name.to_owned(),
         colour: parent.colour.clone(),
     };
-    let session = crate::sessions::create_linked(st, create, acting, Some(link)).await?;
+    let session = crate::sessions::create_reserved(st, create, acting, Some(link), start).await?;
     let remote = api::RemoteSubagent {
         template: name.to_owned(),
         worker_id: w.id.to_string(),

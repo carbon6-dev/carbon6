@@ -21,6 +21,11 @@ use crate::{HeadState, bad_request};
 pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params: &Value) -> anyhow::Result<Value> {
     let s = |k: &str| params[k].as_str().unwrap_or_default().trim().to_owned();
     match what {
+        "start" if params["local_child"].is_string() => {
+            let child = Uuid::parse_str(&s("local_child")).map_err(|_| bad_request("invalid local child id"))?.to_string();
+            let start = crate::tree_budget::reserve(st, parent, child, &parent.realm, "", "").await?;
+            Ok(json!({"depth":start.depth}))
+        }
         "start" => {
             let (template, on, prompt, description, call_id) = (s("template"), s("on"), s("prompt"), s("description"), s("call_id"));
             if call_id.is_empty() || prompt.is_empty() {
@@ -32,11 +37,11 @@ pub async fn for_session(st: &HeadState, parent: &SessionRow, what: &str, params
                 prompt: &prompt,
                 description: if description.is_empty() { &template } else { &description },
                 call_id: &call_id,
-                depth: params["depth"].as_u64().unwrap_or(0) as u32,
             };
             let (session, remote) = crate::templates::start_subagent(st, parent, &req).await?;
+            let note = crate::tree_budget::note(st, parent, &parent.realm, &template, &prompt).await;
             Ok(json!({"child_session_id": session.id, "remote": remote, "connection_id": session.connection_id, "model": session.model,
-                      "effort": session.effort.unwrap_or_default()}))
+                      "effort": session.effort.unwrap_or_default(), "note": note}))
         }
         "continue" => {
             let to = s("to");
