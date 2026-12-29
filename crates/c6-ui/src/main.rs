@@ -31,6 +31,7 @@ mod files;
 mod fleet;
 mod goal;
 mod icons;
+mod inspect;
 mod itemviews;
 mod labels;
 mod machines;

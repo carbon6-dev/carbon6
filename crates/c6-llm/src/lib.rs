@@ -2,6 +2,21 @@
 
 mod accumulate;
 pub mod activity;
+
+tokio::task_local! {
+    static SENT_BODY: std::sync::Mutex<Option<serde_json::Value>>;
+}
+
+/// Observe the final POST, including any document or unsupported-field fallback.
+/// Only body JSON is in scope, never the HTTP request or its authentication.
+pub async fn with_sent_body<T>(call: impl std::future::Future<Output = T>) -> (T, Option<serde_json::Value>) {
+    SENT_BODY
+        .scope(std::sync::Mutex::new(None), async move {
+            let result = call.await;
+            (result, SENT_BODY.with(|slot| slot.lock().unwrap().take()))
+        })
+        .await
+}
 pub mod anthropic;
 mod http;
 pub mod limit;

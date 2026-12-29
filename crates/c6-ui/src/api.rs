@@ -559,7 +559,7 @@ fn get_text(url: String) -> LocalBoxFuture<'static, Result<String, String>> {
     Box::pin(async move { check(Request::get(&url).send().await).await?.text().await.map_err(|e| e.to_string()) })
 }
 
-fn get_json<T: DeserializeOwned + 'static>(url: impl Into<String>) -> LocalBoxFuture<'static, Result<T, String>> {
+pub(crate) fn get_json<T: DeserializeOwned + 'static>(url: impl Into<String>) -> LocalBoxFuture<'static, Result<T, String>> {
     parse_json(get_text(url.into()))
 }
 

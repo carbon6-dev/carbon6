@@ -1355,6 +1355,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         }
     });
     let details = RwSignal::new(false);
+    let inspect = RwSignal::new(false);
     // What runs in its background (◌ N): a popover, a sheet on a phone.
     // To a place in the transcript: loaded back to there, and its turn open
     // if finished turns fold.
@@ -1439,6 +1440,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         output_return_sheet,
         output_return_popover,
         details,
+        inspect,
         view_settings,
         timeline,
         history,
@@ -1560,6 +1562,7 @@ pub fn SessionView(id: String, target: Option<Target>) -> impl IntoView {
         {move || like_this.get().map(|seed| view! { <sessions::NewSessionDialog seed on_close=move |()| like_this.set(None) /> })}
         {move || as_template.get().map(|seed| view! { <sessions::SaveTemplateDialog seed on_close=move |()| as_template.set(None) /> })}
         {move || details.get().then(|| view! { <crate::details::SessionDetails session=id_stored.get_value() usage on_close=move |()| details.set(false) /> })}
+        {move || inspect.get().then(|| view! { <crate::inspect::Inspect session=id_stored.get_value() on_close=move |()| inspect.set(false) /> })}
         <Show when=own_strip>
             <SessionStrip chrome />
         </Show>
@@ -1887,6 +1890,7 @@ pub struct SessionChrome {
     pub(crate) output_return_popover: RwSignal<Option<(f64, f64)>>,
     /// The session's details dialog is open.
     details: RwSignal<bool>,
+    inspect: RwSignal<bool>,
     /// Whether it shows a catch-up card and folds its finished turns (None
     /// until read).
     view_settings: RwSignal<Option<c6_api::SessionViewSettings>>,
@@ -2200,6 +2204,9 @@ pub fn SessionMenu(chrome: SessionChrome, #[prop(into)] on_rename: Callback<()>,
             <button class=MENU_ITEM on:click=move |_| { details.set(true); on_done.run(()) }>
                 "Session details…"<span class=MENU_HINT>"usage, config"</span>
             </button>
+            <Show when=ordinary>
+                <button class=MENU_ITEM on:click=move |_| { chrome.inspect.set(true); on_done.run(()) }>"Inspect context"</button>
+            </Show>
             <Show when=ordinary>
                 <crate::details::CopySession session=id.get_value() />
                 <crate::details::CopySession session=id.get_value() link=true />

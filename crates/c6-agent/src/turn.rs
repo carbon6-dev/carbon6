@@ -593,6 +593,7 @@ impl Turn<'_> {
             .append(session_event::Kind::Usage(Usage {
                 model: self.cfg.model.clone(),
                 keep_warm: false,
+                request_manifest: String::new(),
                 input_tokens: u.input_tokens,
                 output_tokens: u.output_tokens,
                 cache_read_tokens: u.cache_read_tokens,

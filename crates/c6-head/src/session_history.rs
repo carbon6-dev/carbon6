@@ -308,6 +308,35 @@ mod tests {
             .await
             .unwrap();
         let token = head.state.store.create_api_token("other", Some("other")).await.unwrap().token.unwrap();
+        let requests = url.replace("/prompts", "/requests");
+        let mut conn = head.state.store.pool.acquire().await.unwrap();
+        crate::usage::record(
+            &mut conn,
+            "session",
+            99,
+            100,
+            &c6_proto::Usage {
+                request_manifest: r#"{"id":"sample"}"#.into(),
+                cache_read_tokens: 42,
+                cache_write_tokens: 8,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let list: serde_json::Value = http.get(&requests).header("x-c6-realm", "home").send().await.unwrap().json().await.unwrap();
+        assert_eq!(list[0]["cache_read"], 42);
+        assert_eq!(list[0]["cache_write"], 8);
+        let one = format!("{requests}/sample");
+        let offline = http.get(&one).header("x-c6-realm", "home").send().await.unwrap();
+        assert_eq!(offline.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(offline.text().await.unwrap().contains("worker offline"));
+        for path in [&requests, &one] {
+            for request in [http.get(path).header("x-c6-realm", "other"), http.get(path).bearer_auth(&token)] {
+                assert_eq!(request.send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+            }
+        }
         for request in [http.get(&url).header("x-c6-realm", "other"), http.get(&url).bearer_auth(token)] {
             let denied = request.send().await.unwrap();
             assert_eq!(denied.status(), reqwest::StatusCode::NOT_FOUND);

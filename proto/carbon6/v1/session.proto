@@ -525,6 +525,8 @@ message Usage {
   string alias_connection_name = 10;
   // A cache-maintenance call, included in total usage and spending.
   bool keep_warm = 11;
+  // Content-free request manifest. Body parts stay in the worker journal.
+  string request_manifest = 12;
 }
 
 enum TurnEndReason {

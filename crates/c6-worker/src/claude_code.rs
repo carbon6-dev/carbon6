@@ -2952,6 +2952,7 @@ impl Process {
             task_calls: HashMap::new(),
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
+            cli_input: None,
             per_call: false,
             writing: HashMap::new(),
         };
@@ -3373,6 +3374,7 @@ echo "$code" > "$C6_HELD_CODE""#
             task_calls: HashMap::new(),
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
+            cli_input: None,
             per_call: false,
             writing: HashMap::new(),
         };
@@ -4161,6 +4163,21 @@ echo "$code" > "$C6_HELD_CODE""#
         let auto_now = (!recorded && !input.send_now && is_yours(&input)).then_some(self.mapper.turn);
         self.unconfirmed.push_back(Written { uuid: uuid.clone(), input, recorded, auto_now });
         self.write_in_turn(&line, cancel).await?;
+        if let Some(obs) = &self.mapper.observer {
+            let cursor = obs.journal.evidence_cursor(&obs.session_id).await.unwrap_or_default();
+            let evidence = self.mapper.cli_input.get_or_insert_with(|| {
+                (
+                    c6_core::now_ms(),
+                    cursor,
+                    serde_json::json!({
+                        "model":self.model,"system":self.launch.system_prompt,"tools":self.launch.tools,
+                        "effort":self.launch.effort,"messages":[],"transport":"cli"
+                    }),
+                )
+            });
+            evidence.1 = cursor;
+            evidence.2["messages"].as_array_mut().unwrap().push(line);
+        }
         Ok(uuid)
     }
 
@@ -5283,6 +5300,7 @@ struct Mapper {
     /// with its call's usage to date; a call is recorded once the next one
     /// starts, its results come back, or the turn ends.
     call_usage: HashMap<Option<String>, (String, String, Value)>,
+    cli_input: Option<(i64, u64, Value)>,
     /// The session's own calls this turn said their usage: the turn's total
     /// (`result`) is not recorded on top.
     per_call: bool,
@@ -5319,12 +5337,25 @@ impl Mapper {
         Ok(())
     }
 
+    async fn attach_cli_input(&mut self, used: &mut Usage) {
+        let (Some(obs), Some((ts, cursor, body))) = (&self.observer, self.cli_input.take()) else { return };
+        let effort = body["effort"].as_str().map(str::to_owned);
+        match obs.journal.save_request(&obs.session_id, ts, cursor, obs.connection_id(), effort.as_deref(), body).await {
+            Ok(manifest) => used.request_manifest = manifest,
+            Err(e) => tracing::warn!(error=%e,"could not record CLI input"),
+        }
+    }
+
     /// Records a conversation's open model call, in the session's log or its
     /// subagent's mirror.
     async fn record_usage(&mut self, who: Option<&str>, sink: &Arc<dyn EventSink>) -> anyhow::Result<()> {
         let Some((_, model, u)) = self.call_usage.remove(&who.map(str::to_owned)) else { return Ok(()) };
         let window = window_of(&model);
-        let event = session_event::Kind::Usage(usage(model, &u, window));
+        let mut used = usage(model, &u, window);
+        if who.is_none() {
+            self.attach_cli_input(&mut used).await;
+        }
+        let event = session_event::Kind::Usage(used);
         match who {
             None => {
                 sink.append(event).await?;
@@ -5742,7 +5773,9 @@ impl Mapper {
                     let u = &v["usage"];
                     let model = v["modelUsage"].as_object().and_then(|m| m.keys().next().cloned()).unwrap_or_default();
                     let window = v["modelUsage"][&model]["contextWindow"].as_u64().unwrap_or_else(|| window_of(&model));
-                    sink.append(session_event::Kind::Usage(usage(model, u, window))).await?;
+                    let mut used = usage(model, u, window);
+                    self.attach_cli_input(&mut used).await;
+                    sink.append(session_event::Kind::Usage(used)).await?;
                 }
                 if v["is_error"].as_bool().unwrap_or(false) && self.interrupted {
                     self.result = Some(TurnEndReason::Interrupted);
@@ -6106,6 +6139,7 @@ IFS= read -r _
                 task_calls: HashMap::new(),
                 call_tasks: HashMap::new(),
                 call_usage: HashMap::new(),
+                cli_input: None,
                 per_call: false,
                 writing: HashMap::new(),
             };
@@ -6269,6 +6303,7 @@ IFS= read -r _
             task_calls: HashMap::new(),
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
+            cli_input: None,
             per_call: false,
             writing: HashMap::new(),
         };
@@ -6401,6 +6436,7 @@ IFS= read -r _
                 task_calls: HashMap::new(),
                 call_tasks: HashMap::new(),
                 call_usage: HashMap::new(),
+                cli_input: None,
                 per_call: false,
                 writing: HashMap::new(),
             };
@@ -6514,6 +6550,7 @@ IFS= read -r _
                 task_calls: HashMap::new(),
                 call_tasks: HashMap::new(),
                 call_usage: HashMap::new(),
+                cli_input: None,
                 per_call: false,
                 writing: HashMap::new(),
             };
@@ -11480,6 +11517,7 @@ while True:
             task_calls: HashMap::new(),
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
+            cli_input: None,
             per_call: false,
             writing: HashMap::new(),
         };
@@ -11952,6 +11990,7 @@ done
             task_calls: HashMap::new(),
             call_tasks: HashMap::new(),
             call_usage: HashMap::new(),
+            cli_input: None,
             per_call: false,
             writing: HashMap::new(),
         };

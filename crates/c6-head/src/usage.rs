@@ -40,6 +40,13 @@ pub async fn record(tx: &mut sqlx::SqliteConnection, session_id: &str, seq: u64,
     .bind(session_id)
     .execute(&mut *tx)
     .await?;
+    if !u.request_manifest.is_empty()
+        && let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&u.request_manifest)
+        && let Some(id) = manifest["id"].as_str()
+    {
+        sqlx::query("INSERT OR REPLACE INTO request_index(session_id,request_id,seq,manifest) SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)")
+            .bind(session_id).bind(id).bind(seq as i64).bind(&u.request_manifest).bind(session_id).execute(&mut *tx).await?;
+    }
     crate::cache_lifetime::record(tx, session_id, seq).await?;
     Ok(())
 }

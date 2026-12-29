@@ -694,11 +694,33 @@ impl LinkedClient {
         Ok(c)
     }
 
+    async fn inspected_stream(
+        &self,
+        client: &dyn c6_llm::ModelClient,
+        req: &c6_llm::ModelRequest,
+        g: &CredentialGrant,
+        ts: i64,
+    ) -> Result<c6_llm::EventStream, c6_llm::LlmError> {
+        let Some(writer) = &self.activity else { return client.stream(req).await };
+        writer.request_manifest.lock().unwrap().clear();
+        let last = writer.next_seq.lock().await.saturating_sub(1);
+        let (stream, body) = c6_llm::with_sent_body(client.stream(req)).await;
+        let stream = stream?;
+        if let Some(body) = body {
+            let connection = if g.resolved_connection_id.is_empty() { &self.connection_id } else { &g.resolved_connection_id };
+            match writer.journal.save_request(&writer.session_id, ts, last, connection, req.effort.as_deref(), body).await {
+                Ok(manifest) => *writer.request_manifest.lock().unwrap() = manifest,
+                Err(e) => tracing::warn!(error=%e,"could not record request evidence"),
+            }
+        }
+        Ok(stream)
+    }
+
     async fn stream_with_grant(&self, req: &c6_llm::ModelRequest, g: &CredentialGrant) -> Result<c6_llm::EventStream, c6_llm::LlmError> {
         let client = self.client(g)?;
         let call_ms = self.activity.as_ref().map_or(0, |writer| writer.now_ms());
         if !g.is_alias {
-            return self.capture_request(req, g, client.stream(req).await?, call_ms).await;
+            return self.capture_request(req, g, self.inspected_stream(client.as_ref(), req, g, call_ms).await?, call_ms).await;
         }
         let mut req = req.clone();
         let replay = self.link.alias_history.prepare(&mut req, &self.connection_id, &g.kind, &g.resolved_connection_id);
@@ -710,7 +732,8 @@ impl LinkedClient {
             // (not the root that authorized a subagent's grant).
             req.cache_key = Some(format!("{key}:{}", g.resolved_connection_id));
         }
-        let stream = self.capture_request(&req, g, replay.track(client.stream(&req).await?), call_ms).await?;
+        let stream =
+            self.capture_request(&req, g, replay.track(self.inspected_stream(client.as_ref(), &req, g, call_ms).await?), call_ms).await?;
         let account = c6_llm::ModelAccount {
             resolved_connection_id: g.resolved_connection_id.clone(),
             resolved_connection_name: g.resolved_connection_name.clone(),
