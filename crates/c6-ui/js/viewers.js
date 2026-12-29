@@ -8,7 +8,7 @@
   const ext = path => path.split(".").pop().toLowerCase();
   const media = path => ext(path) === "pdf" ? "application/pdf" : Object.hasOwn(images, ext(path)) ? images[ext(path)] : "";
   const mediaType = (path, mime) => media(path) || ([...Object.values(images), "application/pdf"].includes(mime) ? mime : "");
-  const candidates = ".fv, pre > code[class*='language-'], .c6-file-link[data-fv-path][data-fv-url]";
+  const candidates = ".c6-math, .fv, pre > code[class*='language-'], .c6-file-link[data-fv-path][data-fv-url]";
   const states = new WeakMap();
   const own = (root, sel) => Array.from(root.querySelectorAll(sel)).find(el => el.closest(".fv") === root);
   let renderer;
@@ -760,7 +760,31 @@
     }
   }) : null;
 
+  let mathAssets;
+  async function typeset(el) {
+    if (el.firstElementChild) return;
+    try {
+      mathAssets ??= Promise.all(["css", "js"].map(ext => new Promise((resolve, reject) => {
+        const url = new URL(`katex/katex.min.${ext}`, assets).href;
+        const tag = document.createElement(ext === "css" ? "link" : "script");
+        if (ext === "css") { tag.rel = "stylesheet"; tag.href = url; }
+        else tag.src = url;
+        tag.onload = resolve;
+        tag.onerror = reject;
+        document.head.append(tag);
+      })));
+      await mathAssets;
+      if (!el.isConnected || el.firstElementChild) return;
+      const buffer = document.createElement("span");
+      window.katex.render(el.textContent, buffer, {
+        displayMode: el.dataset.display === "1", throwOnError: false, trust: false, maxSize: 20,
+      });
+      if (!buffer.querySelector(".katex-error")) el.replaceChildren(...buffer.childNodes);
+    } catch { /* Keep the original escaped source. */ }
+  }
+
   function scanNode(el) {
+    if (el.matches(".c6-math")) return void typeset(el);
     if (el.closest(".fv-source, .fv-source-view") && !el.closest(".fv-code")) return;
     if (el.matches(".c6-file-link")) {
       if (!renderer || el.closest(".fv-inline-card, .fv-line-preview")) return;

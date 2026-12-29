@@ -1,5 +1,9 @@
 # Read-only file viewers
 
+Transcript and file Markdown support inline `\(...\)` or `$...$` and display
+`\[...\]` or `$$...$$` math. Code stays literal. The browser loads vendored
+KaTeX 0.19.4 only for math; failed renders leave the TeX source visible.
+
 Files opened from the browser or a transcript path use the same renderer as
 inline previews. Renderers take content, a safe byte URL, a name, a source
 location and a compact/full mode; they do not own upload or attachment delivery.
