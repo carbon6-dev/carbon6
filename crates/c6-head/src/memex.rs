@@ -657,47 +657,62 @@ async fn web_item(st: &HeadState, session: &SessionRow, ev: &SessionEvent, r: &c
     })
 }
 
-/// A session's digest: per turn, what was asked, what tools did, and the
-/// answer; the latest turns within `DIGEST_CHARS`.
-async fn digest(st: &HeadState, session: &SessionRow, labels: Vec<String>) -> anyhow::Result<Option<api::MemexItemIn>> {
-    use c6_proto::content_block::Block;
-    let events = st.store.effective_events(&session.id).await?;
-    let mut turns: Vec<String> = Vec::new();
-    let mut cur: Option<(String, Vec<String>, String)> = None;
-    let flush = |cur: &mut Option<(String, Vec<String>, String)>, turns: &mut Vec<String>| {
-        if let Some((asked, tools, answer)) = cur.take() {
-            let mut t = format!("Asked: {}", clip(&asked, 1500));
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Digest {
+    turns: usize,
+    kept: std::collections::VecDeque<String>,
+    size: usize,
+    cur: Option<(String, String, String)>,
+}
+
+impl Digest {
+    fn flush(&mut self) {
+        if let Some((asked, tools, answer)) = self.cur.take() {
+            let mut t = format!("Asked: {asked}");
             if !tools.is_empty() {
-                t.push_str(&format!("\nDid: {}", clip(&tools.join("; "), 800)));
+                t.push_str(&format!("\nDid: {tools}"));
             }
-            if !answer.trim().is_empty() {
-                t.push_str(&format!("\nAnswer: {}", clip(answer.trim(), 2500)));
+            if !answer.is_empty() {
+                t.push_str(&format!("\nAnswer: {answer}"));
             }
-            turns.push(t);
+            self.turns += 1;
+            self.size += t.len();
+            self.kept.push_back(t);
+            while self.size > DIGEST_CHARS && self.kept.len() > 1 {
+                self.size -= self.kept.pop_front().unwrap().len();
+            }
         }
-    };
-    for e in &events {
+    }
+
+    fn feed(&mut self, e: SessionEvent) {
+        use c6_proto::content_block::Block;
         match &e.kind {
             Some(session_event::Kind::User(u)) if u.command != "task-notification" => {
-                flush(&mut cur, &mut turns);
+                self.flush();
                 // Another session's agent asked, not the user.
                 let asked = if u.from_session_id.is_empty() {
                     u.text.clone()
                 } else {
                     format!("(a message from session \"{}\") {}", u.from_title, u.text)
                 };
-                cur = Some((asked, Vec::new(), String::new()));
+                self.cur = Some((clip(&asked, 1500), String::new(), String::new()));
             }
             Some(session_event::Kind::Assistant(m)) => {
-                if let Some((_, tools, answer)) = cur.as_mut() {
+                if let Some((_, tools, answer)) = self.cur.as_mut() {
                     let text: String =
                         m.blocks.iter().filter_map(|b| if let Some(Block::Text(t)) = &b.block { Some(t.as_str()) } else { None }).collect();
                     if !text.trim().is_empty() {
-                        *answer = text;
+                        *answer = clip(text.trim(), 2500);
                     }
                     for b in &m.blocks {
-                        if let Some(Block::ToolUse(u)) = &b.block {
-                            tools.push(tool_line(&u.name, &u.input_json));
+                        if let Some(Block::ToolUse(u)) = &b.block
+                            && tools.chars().count() <= 800
+                        {
+                            if !tools.is_empty() {
+                                tools.push_str("; ");
+                            }
+                            tools.push_str(&tool_line(&u.name, &u.input_json));
+                            *tools = clip(tools, 800);
                         }
                     }
                 }
@@ -705,26 +720,20 @@ async fn digest(st: &HeadState, session: &SessionRow, labels: Vec<String>) -> an
             _ => {}
         }
     }
-    flush(&mut cur, &mut turns);
-    if turns.is_empty() {
+}
+
+/// Keep the open turn separate: a later answer may replace it, not append.
+async fn digest(st: &HeadState, session: &SessionRow, labels: Vec<String>) -> anyhow::Result<Option<api::MemexItemIn>> {
+    let (_, mut d) = st.store.checkpoint(&session.id, "digest:1", true, Digest::feed).await?;
+    d.flush();
+    if d.turns == 0 {
         return Ok(None);
     }
-    // The latest turns first in what is kept, then put back in order.
-    let mut kept = Vec::new();
-    let mut size = 0;
-    for t in turns.iter().rev() {
-        if size + t.len() > DIGEST_CHARS && !kept.is_empty() {
-            break;
-        }
-        size += t.len();
-        kept.push(t.clone());
-    }
-    kept.reverse();
     let mut text = String::new();
-    if kept.len() < turns.len() {
-        text.push_str(&format!("({} earlier turns not shown)\n\n", turns.len() - kept.len()));
+    if d.kept.len() < d.turns {
+        text.push_str(&format!("({} earlier turns not shown)\n\n", d.turns - d.kept.len()));
     }
-    text.push_str(&kept.join("\n\n"));
+    text.push_str(&d.kept.make_contiguous().join("\n\n"));
     Ok(Some(api::MemexItemIn {
         kind: "session".into(),
         source: "carbon6".into(),
@@ -733,7 +742,7 @@ async fn digest(st: &HeadState, session: &SessionRow, labels: Vec<String>) -> an
         text,
         created_at: Some(session.created_at),
         labels,
-        meta: json!({"session_id": session.id, "turns": turns.len(), "model": session.model, "worker": session.worker_name}),
+        meta: json!({"session_id": session.id, "turns": d.turns, "model": session.model, "worker": session.worker_name}),
         ..Default::default()
     }))
 }
@@ -855,6 +864,22 @@ mod tests {
         assert_eq!(queued[1].0, "memex.delete");
         let delete: Value = serde_json::from_str(&queued[1].1).unwrap();
         assert_eq!(delete, json!({"source": "carbon6", "external_id": "session", "realm": crate::realms::HOME}));
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_digest_resumes_an_open_turn() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let session = st.store.session("session").await.unwrap().unwrap();
+        let events = crate::store::tests::rewind_history();
+        crate::store::tests::insert_events(&st.store, "session", &events[..3]).await;
+        let first = digest(st, &session, vec![]).await.unwrap().unwrap();
+        crate::store::tests::insert_events(&st.store, "session", &events[3..5]).await;
+        crate::history_fold::guard_prefix(&st.store, 3).await;
+        let next = digest(st, &session, vec![]).await.unwrap().unwrap();
+        assert_eq!(next.text, format!("{}\nAnswer: KEEP_ANSWER", first.text));
+        assert_eq!(next.meta["turns"], 1);
         head.shutdown().await.unwrap();
     }
 

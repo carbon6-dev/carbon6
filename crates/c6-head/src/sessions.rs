@@ -2752,7 +2752,7 @@ pub(crate) enum PlacementRequest {
     },
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Placement {
     seq: u64,
     worker_id: String,
@@ -2766,47 +2766,56 @@ pub(crate) struct Placement {
 /// Current and previous places, newest first. This reads raw events because
 /// conversation rewind must neither undo placement nor erase its history.
 pub(crate) async fn placements(st: &HeadState, session_id: &str) -> anyhow::Result<Vec<Placement>> {
-    let events = st.store.events_after(session_id, 0, i64::MAX).await?;
-    let session = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
-    let mut worker = events
-        .iter()
-        .find_map(|event| match &event.kind {
-            Some(session_event::Kind::PlaceChanged(p)) => p.from.as_ref().filter(|s| !s.worker_id.is_empty()).map(|s| s.worker_id.clone()),
-            _ => None,
-        })
-        .unwrap_or(session.worker_id);
-    Ok(events
-        .into_iter()
-        .filter_map(|event| match event.kind {
-            Some(session_event::Kind::Started(s)) => Some(Placement {
-                seq: event.seq,
-                worker_id: worker.clone(),
-                cwd: s.cwd,
-                worktree_branch: s.worktree_branch,
-                repo_root: s.repo_root,
-                copied_paths: Vec::new(),
-                uncommitted_files: 0,
-            }),
-            Some(session_event::Kind::PlaceChanged(p)) => p.to.map(|s| {
-                if !s.worker_id.is_empty() {
-                    worker.clone_from(&s.worker_id);
-                }
-                Placement {
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    struct Places {
+        first: Option<String>,
+        rows: Vec<Placement>,
+    }
+    let (_, mut places) = st
+        .store
+        .checkpoint(session_id, "places:1", false, |places: &mut Places, event| {
+            let row = match event.kind {
+                Some(session_event::Kind::Started(s)) => Some(Placement {
                     seq: event.seq,
-                    worker_id: worker.clone(),
+                    worker_id: String::new(),
                     cwd: s.cwd,
                     worktree_branch: s.worktree_branch,
                     repo_root: s.repo_root,
-                    copied_paths: p.copied_paths,
-                    uncommitted_files: p.uncommitted_files,
+                    copied_paths: Vec::new(),
+                    uncommitted_files: 0,
+                }),
+                Some(session_event::Kind::PlaceChanged(p)) => {
+                    if places.first.is_none() {
+                        places.first = p.from.map(|s| s.worker_id).filter(|id| !id.is_empty());
+                    }
+                    p.to.map(|s| Placement {
+                        seq: event.seq,
+                        worker_id: s.worker_id,
+                        cwd: s.cwd,
+                        worktree_branch: s.worktree_branch,
+                        repo_root: s.repo_root,
+                        copied_paths: p.copied_paths,
+                        uncommitted_files: p.uncommitted_files,
+                    })
                 }
-            }),
-            _ => None,
+                _ => None,
+            };
+            if let Some(row) = row {
+                places.rows.push(row);
+            }
         })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect())
+        .await?;
+    let session = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
+    let mut worker = places.first.unwrap_or(session.worker_id);
+    for row in &mut places.rows {
+        if row.worker_id.is_empty() {
+            row.worker_id.clone_from(&worker);
+        } else {
+            worker.clone_from(&row.worker_id);
+        }
+    }
+    places.rows.reverse();
+    Ok(places.rows)
 }
 
 /// Queues a user-authorized same-worker change. `session` must already have

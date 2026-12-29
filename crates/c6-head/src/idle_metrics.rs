@@ -28,27 +28,27 @@ async fn blockers(db: &mut SqliteConnection, id: &str) -> anyhow::Result<(bool, 
     Ok(sqlx::query_as(BLOCKERS_SQL).bind(id).fetch_one(db).await?)
 }
 
-fn subscribed(events: &[SessionEvent]) -> bool {
+fn subscription(wait: &mut Option<String>, event: SessionEvent) {
     use c6_tools::subscriptions::{WAIT_ACCEPTED, WAIT_ALREADY};
-    let Some((i, result)) = events.iter().enumerate().rev().find_map(|(i, event)| match &event.kind {
+    match &event.kind {
         Some(Kind::ToolResult(r))
             if matches!(r.tool.as_str(), "wait_for" | "mcp__carbon6__wait_for")
                 && !r.is_error
                 && r.output.contains(WAIT_ACCEPTED)
                 && !r.output.contains(WAIT_ALREADY) =>
         {
-            Some((i, r))
+            *wait = Some(format!("subscription:{}", r.call_id));
         }
-        _ => None,
-    }) else {
-        return false;
-    };
-    let id = format!("subscription:{}", result.call_id);
-    !events[i + 1..].iter().any(|event| match &event.kind {
-        Some(Kind::NoticeQueued(n)) => n.command_id == id || n.task_notice.as_ref().is_some_and(|notice| notice.wait_command_id == id),
-        Some(Kind::User(u)) => u.command_id == id,
-        _ => false,
-    })
+        Some(Kind::NoticeQueued(n))
+            if wait
+                .as_ref()
+                .is_some_and(|id| &n.command_id == id || n.task_notice.as_ref().is_some_and(|notice| &notice.wait_command_id == id)) =>
+        {
+            *wait = None
+        }
+        Some(Kind::User(u)) if wait.as_ref() == Some(&u.command_id) => *wait = None,
+        _ => {}
+    }
 }
 
 async fn interval(db: &mut SqliteConnection, id: &str, reason: Option<&str>, now: i64) -> anyhow::Result<()> {
@@ -71,7 +71,7 @@ async fn interval(db: &mut SqliteConnection, id: &str, reason: Option<&str>, now
     Ok(())
 }
 
-async fn reason(db: &mut SqliteConnection, s: &SessionRow, events: &[SessionEvent]) -> anyhow::Result<Option<&'static str>> {
+async fn reason(db: &mut SqliteConnection, s: &SessionRow, subscribed: bool) -> anyhow::Result<Option<&'static str>> {
     let idle: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ? AND s.last_seq = ? AND s.status = 'idle' \
          AND s.end_reason = 'completed' AND s.archived = 0 AND EXISTS (SELECT 1 FROM records r \
@@ -86,7 +86,7 @@ async fn reason(db: &mut SqliteConnection, s: &SessionRow, events: &[SessionEven
         return Ok(None);
     }
     let (work, decision) = blockers(db, &s.id).await?;
-    Ok(Some(if work || subscribed(events) {
+    Ok(Some(if work || subscribed {
         "waiting_work"
     } else if decision {
         "waiting_person"
@@ -95,14 +95,14 @@ async fn reason(db: &mut SqliteConnection, s: &SessionRow, events: &[SessionEven
     }))
 }
 
-async fn snapshot(st: &HeadState, id: &str) -> anyhow::Result<Option<(SessionRow, Vec<SessionEvent>)>> {
+async fn snapshot(st: &HeadState, id: &str) -> anyhow::Result<Option<(SessionRow, bool)>> {
     let Some(s) = st.store.session(id).await?.filter(eligible) else { return Ok(None) };
     if s.status != "idle" || s.end_reason != "completed" || crate::work::holding(st, &format!("session:{id}")).await?.is_empty() {
         return Ok(None);
     }
     // Legacy workers only recorded subscription admission in the journal.
-    let events = st.store.effective_events(id).await?;
-    Ok(Some((s, events)))
+    let (_, wait) = st.store.checkpoint(id, "subscription:1", true, subscription).await?;
+    Ok(Some((s, wait.is_some())))
 }
 
 async fn register(db: &mut SqliteConnection, id: &str) -> anyhow::Result<()> {
@@ -114,8 +114,8 @@ pub(crate) async fn enqueue_user(st: &HeadState, c: &NewCommand<'_>) -> anyhow::
     let sample = snapshot(st, c.session_id).await?;
     let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
     crate::agent_ops::cancel_placement(&mut tx, c.session_id, "Superseded by new user input.").await?;
-    if let Some((s, events)) = sample {
-        if reason(&mut tx, &s, &events).await? == Some("no_work_in_flight") {
+    if let Some((s, subscribed)) = sample {
+        if reason(&mut tx, &s, subscribed).await? == Some("no_work_in_flight") {
             register(&mut tx, &s.id).await?;
             sqlx::query("UPDATE liveness_misses SET misses = misses + 1 WHERE session_id = ?").bind(&s.id).execute(&mut *tx).await?;
         }
@@ -129,7 +129,7 @@ pub(crate) async fn enqueue_user(st: &HeadState, c: &NewCommand<'_>) -> anyhow::
 async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
     let sample = snapshot(st, id).await?;
     let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    let state = if let Some((s, events)) = sample { reason(&mut tx, &s, &events).await? } else { None };
+    let state = if let Some((s, subscribed)) = sample { reason(&mut tx, &s, subscribed).await? } else { None };
     if state.is_some() {
         register(&mut tx, id).await?;
     }
@@ -201,6 +201,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn bounded_subscription_follows_receipts() {
+        let (_dir, head, _, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        sqlx::query("UPDATE sessions SET end_reason='completed' WHERE id='session'").execute(&st.store.pool).await.unwrap();
+        let wait = c6_proto::ToolResult {
+            tool: "wait_for".into(),
+            call_id: "a".into(),
+            output: c6_tools::subscriptions::WAIT_ACCEPTED.into(),
+            ..Default::default()
+        };
+        crate::store::tests::insert_events(
+            &st.store,
+            "session",
+            &[SessionEvent { seq: 1, kind: Some(Kind::ToolResult(wait)), ..Default::default() }],
+        )
+        .await;
+        assert!(snapshot(st, "session").await.unwrap().unwrap().1);
+        let receipt = c6_proto::UserMessage { command_id: "subscription:a".into(), ..Default::default() };
+        crate::store::tests::insert_events(
+            &st.store,
+            "session",
+            &[SessionEvent { seq: 2, kind: Some(Kind::User(receipt)), ..Default::default() }],
+        )
+        .await;
+        crate::history_fold::guard_prefix(&st.store, 1).await;
+        assert!(!snapshot(st, "session").await.unwrap().unwrap().1);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn compatibility_wait_reader_keeps_legacy_queue_semantics_without_replacing_activity_checks() {
         let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
         let st = &head.state;
@@ -226,6 +256,13 @@ mod tests {
 
     #[test]
     fn process_receipt_settles_only_its_own_subscription() {
+        fn subscribed(events: &[SessionEvent]) -> bool {
+            let mut wait = None;
+            for e in events {
+                subscription(&mut wait, e.clone());
+            }
+            wait.is_some()
+        }
         let mut events = vec![SessionEvent {
             kind: Some(Kind::ToolResult(c6_proto::ToolResult {
                 tool: "wait_for".into(),

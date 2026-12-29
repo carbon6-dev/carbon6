@@ -73,6 +73,14 @@ impl Live {
         self.0.lock().unwrap().values().map(|entry| entry.row.clone()).collect()
     }
 
+    pub(crate) fn visit(&self, id: &str, after: u64, through: u64, limit: usize, mut feed: impl FnMut(SessionEvent)) {
+        if let Some(entry) = self.0.lock().unwrap().get(id) {
+            for event in entry.events.iter().filter(|e| e.seq > after && e.seq <= through).take(limit) {
+                feed(event.clone());
+            }
+        }
+    }
+
     pub(crate) fn events(&self, id: &str, after: u64, limit: usize) -> Option<Vec<SessionEvent>> {
         let entries = self.0.lock().unwrap();
         Some(entries.get(id)?.events.iter().filter(|ev| ev.seq > after).take(limit).cloned().collect())
