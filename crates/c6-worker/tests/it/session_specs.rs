@@ -321,21 +321,23 @@ async fn an_idle_journal_gets_current_settings_before_its_next_turn_without_recr
     let requests = env.mock.requests();
     let req = &requests[1];
     assert_eq!(req["model"], "original-model");
-    assert!(system(req).contains("SPEC-NEW") && !system(req).contains("SPEC-OLD"));
-    assert!(system(req).contains("SPEC-FRESH-SKILL"));
+    assert_eq!(system(req), system(&requests[0]));
+    let input = req["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(input.contains("<c6-instructions-changed>") && input.contains("SPEC-NEW") && input.contains("SPEC-FRESH-SKILL"));
     assert!(tools(req).contains(&"load_skill"));
     assert!(req["messages"].to_string().contains("SPEC-REMEMBER"), "the old assistant reply remains in context");
     assert!(req["messages"].to_string().contains("SPEC-FIRST"));
     assert_eq!(refreshes(&journal(&running, &s.id).await.1).len(), 1, "unchanged next-turn snapshot is a no-op");
     running.stop().await;
 
-    // Replaying SpecRefreshed must not resurrect SessionStarted's old prompt
-    // or append another user-visible configuration line on the next attach.
+    // Replaying SpecRefreshed preserves the pin and the input offset.
     let running = env.worker().await;
     env.mock.push(Reply::Text("Still current.".into()));
     env.say(&s.id, "SPEC-THIRD: check after another restart").await;
     env.ended(&s.id, 3).await;
-    assert!(system(&env.mock.requests()[2]).contains("SPEC-NEW"));
+    let requests = env.mock.requests();
+    assert_eq!(system(&requests[2]), system(&requests[0]));
+    assert_eq!(requests[2]["messages"].to_string().matches("<c6-instructions-changed>").count(), 1);
     let (_, events) = journal(&running, &s.id).await;
     assert_eq!(refreshes(&events).len(), 1);
     assert_eq!(refresh_notices(&events), 1, "unchanged attaches and inputs must not duplicate the timeline line");
@@ -389,7 +391,9 @@ async fn settings_edits_take_effect_on_the_next_turn_not_a_tool_continuation() {
     env.mock.push(Reply::Text("The new turn uses the new settings.".into()));
     env.say(&s.id, "SPEC-NEXT: now use the new settings").await;
     env.ended(&s.id, 2).await;
-    assert!(system(&env.mock.requests()[2]).contains("SPEC-AFTER"));
+    let requests = env.mock.requests();
+    assert_eq!(system(&requests[2]), system(&requests[0]));
+    assert!(requests[2]["messages"].to_string().contains("SPEC-AFTER"));
     let (_, events) = journal(&running, &s.id).await;
     let first_end = events.iter().find(|e| matches!(&e.kind, Some(session_event::Kind::TurnEnded(_)))).unwrap().seq;
     let changes = refreshes(&events);
@@ -428,7 +432,8 @@ async fn revoking_catalog_entries_removes_both_their_advertisement_and_execution
     let requests = env.mock.requests();
     assert_eq!(requests.len(), 3, "no revoked agent was allowed to call a model");
     let next = &requests[1];
-    assert!(!system(next).contains("SPEC-REVOKED-SKILL"));
+    assert_eq!(system(next), system(first));
+    assert!(next["messages"].to_string().contains("<c6-instructions-changed>"));
     assert!(!next["tools"].to_string().contains("SPEC-REVOKED-AGENT"));
     assert!(!tools(next).contains(&"load_skill"));
     let results: Vec<&Value> = requests[2]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").collect();

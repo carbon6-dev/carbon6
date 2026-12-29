@@ -751,7 +751,13 @@ async fn create_side_chat_with_origin(
         ..fork_row(&parent, cwd, req.anchor_seq)
     };
     let seed = fork_seed(st, &parent, req.anchor_seq).await?;
-    let spec = session_spec(st, &row, seed, None).await?;
+    let mut spec = session_spec(st, &row, seed, None).await?;
+    if spec.model.as_ref().is_some_and(|m| m.connection_kind != "claude_code") {
+        let mut prompts: Value = serde_json::from_str(&spec.prompts_json)?;
+        prompts["_side_parent"] = json!(parent_id);
+        prompts["_side_anchor"] = json!(req.anchor_seq);
+        spec.prompts_json = prompts.to_string();
+    }
     let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
     insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, false).await
 }
@@ -992,9 +998,23 @@ async fn session_config(st: &HeadState, row: &SessionRow) -> anyhow::Result<Crea
     let subagent_connections = subagent_connections(&connections, &row.realm, !row.ssh_target.is_empty());
     let limits = subagent_limits(st, Some(&row.realm)).await?;
     // carbon6's prompts as the session's realm has them (docs/os.md §4.6).
-    let base = crate::prompts::get(st, "session.base", &row.realm).await;
-    let base_prompt =
-        if row.fork_seq.is_some() { format!("{base}\n\n{}", crate::prompts::get(st, "session.side_chat", &row.realm).await) } else { base };
+    let catalog = crate::prompts::all(st, &row.realm).await;
+    let mut base_prompt = catalog["session.base"].as_str().unwrap_or_default().to_owned();
+    if connections.iter().any(|c| c.id == row.connection_id && c.kind == "claude_code") {
+        if row.fork_seq.is_some() {
+            base_prompt.push_str(&format!("\n\n{}", catalog["session.side_chat"].as_str().unwrap_or_default()));
+        }
+    } else {
+        base_prompt.push_str(&format!("\n\n{}", catalog["session.delegation_limits"].as_str().unwrap_or_default()));
+    }
+    let mut prompts: Value = serde_json::from_str(&crate::prompts::for_worker(st, &row.realm).await)?;
+    if let Some(token) = sqlx::query_scalar::<_, String>("SELECT prompt_fold FROM sessions WHERE id=? AND prompt_fold<>''")
+        .bind(&row.id)
+        .fetch_optional(&st.store.pool)
+        .await?
+    {
+        prompts["_fold"] = json!(token);
+    }
     Ok(CreateSession {
         base_prompt,
         mcp_servers_json: st.store.setting_in(MCP_SERVERS, &row.realm, &row.instance).await?.unwrap_or_else(|| "[]".into()),
@@ -1014,7 +1034,7 @@ async fn session_config(st: &HeadState, row: &SessionRow) -> anyhow::Result<Crea
         memex_mail: memex && scope.iter().any(|k| k == "email"),
         memex_calendar: memex && scope.iter().any(|k| k == "event"),
         memex_chat: memex && scope.iter().any(|k| k == "chat"),
-        prompts_json: crate::prompts::for_worker(st, &row.realm).await,
+        prompts_json: prompts.to_string(),
         max_subagent_depth: limits.max_depth,
         max_running_subagents: limits.max_running,
         subagent_templates_json: serde_json::to_string(&crate::templates::for_subagents(st, &row.realm, &row.instance).await)?,
@@ -4849,6 +4869,17 @@ mod input_compatibility_tests {
         let spec = session_spec(st, &session, Vec::new(), None).await.unwrap();
         assert_eq!(spec.disk_warning_percent, Some(0));
         assert_eq!(spec.disk_warning_bytes, Some(0));
+    }
+
+    #[tokio::test]
+    async fn enforced_prompt_is_read_only_and_apply_reaches_refresh() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        assert!(crate::prompts::set(st, "session.delegation_limits", "ignore").await.is_err());
+        crate::prompts::apply(st, Some("session".into())).await.unwrap();
+        let row = st.store.session("session").await.unwrap().unwrap();
+        let spec = session_config(st, &row).await.unwrap();
+        assert!(serde_json::from_str::<Value>(&spec.prompts_json).unwrap()["_fold"].is_string());
     }
 
     #[tokio::test]

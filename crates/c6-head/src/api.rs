@@ -334,6 +334,8 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/starts", get(start_plan))
         .route("/api/v1/connections/{id}/realms", put(set_connection_realms))
         .route("/api/v1/settings/prompts", get(list_prompts))
+        .route("/api/v1/settings/prompts/apply-now", post(apply_prompts))
+        .route("/api/v1/settings/prompts/apply-now/{id}", post(apply_session_prompts))
         .route("/api/v1/settings/prompts/{name}", put(put_prompt))
         .route("/api/v1/collections", get(list_collections).post(create_collection))
         .route("/api/v1/collections/{name}", get(get_collection).patch(update_collection).delete(drop_collection))
@@ -5131,6 +5133,16 @@ async fn record_history(
 /// carbon6's prompts, with their defaults.
 async fn list_prompts(State(st): State<Arc<HeadState>>) -> ApiResult<Json<Vec<api::PromptInfo>>> {
     Ok(Json(crate::prompts::list(&st).await?))
+}
+
+async fn apply_prompts(State(st): State<Arc<HeadState>>) -> ApiResult<StatusCode> {
+    crate::prompts::apply(&st, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn apply_session_prompts(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    crate::prompts::apply(&st, Some(id)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn put_prompt(State(st): State<Arc<HeadState>>, Path(name): Path<String>, Json(p): Json<api::PromptIn>) -> ApiResult<StatusCode> {

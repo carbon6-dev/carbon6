@@ -826,6 +826,15 @@ impl LinkedClient {
 #[async_trait::async_trait]
 impl c6_llm::ModelClient for LinkedClient {
     async fn stream(&self, req: &c6_llm::ModelRequest) -> Result<c6_llm::EventStream, c6_llm::LlmError> {
+        self.send_request(req, false).await
+    }
+    async fn stream_summary(&self, req: &c6_llm::ModelRequest) -> Result<c6_llm::EventStream, c6_llm::LlmError> {
+        self.send_request(req, true).await
+    }
+}
+
+impl LinkedClient {
+    async fn send_request(&self, req: &c6_llm::ModelRequest, summary: bool) -> Result<c6_llm::EventStream, c6_llm::LlmError> {
         if let Some(writer) = &self.activity {
             writer.set_activity(c6_proto::SessionActivityKind::Model);
             writer
@@ -836,6 +845,17 @@ impl c6_llm::ModelClient for LinkedClient {
         }
         let unreachable = |e: anyhow::Error| c6_llm::LlmError::Network(format!("credentials from the head: {e:#}"));
         let g = self.link.model_credential(&self.session_id, &self.connection_id).await.map_err(unreachable)?;
+        let adjusted;
+        let req = if !summary && let Some(writer) = &self.activity {
+            adjusted = writer
+                .journal
+                .pinned_request(&writer.session_id, writer.ownership_epoch, req, &g.kind, writer.now_ms())
+                .await
+                .map_err(|e| c6_llm::LlmError::Config(format!("preparing instructions: {e:#}")))?;
+            &adjusted
+        } else {
+            req
+        };
         match self.stream_with_grant(req, &g).await {
             Err(c6_llm::LlmError::Http { status: 401, body, .. }) => {
                 tracing::warn!(connection = %self.connection_id, "the provider refused the credentials; asking the head for new ones: {body}");

@@ -1373,6 +1373,7 @@ fn Grants() -> impl IntoView {
 /// carbon6's prompts (docs/os.md §4.6): each editable, with its default.
 #[component]
 fn Prompts() -> impl IntoView {
+    let applied = RwSignal::new(String::new());
     let tick = RwSignal::new(0u32);
     let list = LocalResource::new(move || {
         tick.track();
@@ -1382,12 +1383,16 @@ fn Prompts() -> impl IntoView {
     let in_realm = crate::place::realm().is_some();
     view! {
         <section class="space-y-3">
-            <p class="text-sm text-muted">"Everything carbon6 tells a model is here: what agent sessions start with, how conversations are compacted, what subagents and the assistant are told, how action items are worked on, and how the memex reads your records. Change any of them; {{placeholders}} are filled in. A prompt you have not changed follows carbon6's default when a new version improves it."</p>
+            <p class="text-sm text-muted">"Open sessions receive changed instructions with their next input. Apply now replaces the system prompt for all open sessions and may cost a cache miss. Enforced text follows its setting."</p>
+            <button class=BUTTON on:click=move |_| spawn_local(async move {
+                applied.set(crate::api::apply_prompts(None).await.map(|_|"Queued for open sessions.".to_owned()).unwrap_or_else(|e|e));
+            })>"Apply now"</button> {move || applied.get()}
             {in_realm.then(|| view! { <p class="text-sm text-muted">"This realm uses root's text (set in the console) unless it sets its own here."</p> })}
             {move || list.get().map(|r| match r {
                 Err(e) => view! { <ErrorBox message=e /> }.into_any(),
                 Ok(ps) => ps.into_iter().map(|p| {
                     let body = RwSignal::new(p.body.clone());
+                    let locked=p.kind=="Enforced";
                     let error = RwSignal::new(None::<String>);
                     let name = StoredValue::new(p.name.clone());
                     let save = move |text: String| {
@@ -1402,16 +1407,17 @@ fn Prompts() -> impl IntoView {
                         <details class="rounded-md border border-zinc-200 px-3 py-2 dark:border-zinc-800">
                             <summary class="cursor-pointer select-none text-sm">
                                 <span class="font-mono font-medium">{p.name.clone()}</span>
+                                <span class="ml-2 text-xs">{p.kind.clone()}</span>
                                 {p.edited.then(|| view! { <span class="ml-2 rounded bg-amber-100 px-1 text-xs text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">{if in_realm { "set here" } else { "edited" }}</span> })}
                                 <span class="ml-2 text-muted">{p.description.clone()}</span>
                             </summary>
                             <div class="mt-2 space-y-2">
                                 <crate::components::CopyButton text=Signal::derive(move || body.get()) label="Copy prompt" />
-                                <textarea class=format!("{INPUT} h-48 font-mono text-xs") prop:value=move || body.get() on:input=move |ev| body.set(event_target_value(&ev))></textarea>
+                                <textarea readonly=locked class=format!("{INPUT} h-48 font-mono text-xs") prop:value=move || body.get() on:input=move |ev| body.set(event_target_value(&ev))></textarea>
                                 {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
                                 <div class="flex gap-2">
-                                    <button class=BUTTON on:click=move |_| save(body.get_untracked())>"Save"</button>
-                                    {p.edited.then(|| view! { <button class=BUTTON_QUIET on:click=move |_| save(String::new())>{if in_realm { "Use root's" } else { "Back to the default" }}</button> })}
+                                    <button disabled=locked class=BUTTON on:click=move |_| save(body.get_untracked())>"Save"</button>
+                                    {(p.edited && !locked).then(|| view! { <button class=BUTTON_QUIET on:click=move |_| save(String::new())>{if in_realm { "Use root's" } else { "Back to the default" }}</button> })}
                                 </div>
                             </div>
                         </details>

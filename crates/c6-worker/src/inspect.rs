@@ -3,7 +3,7 @@ use super::{Journal, SqlitePool};
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 
-fn hash(bytes: &[u8]) -> String {
+pub(super) fn hash(bytes: &[u8]) -> String {
     digest(&SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
