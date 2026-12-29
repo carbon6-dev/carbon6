@@ -1,6 +1,6 @@
 # Apps: instances, owned data and open reading — Design
 
-Status: being built (2026-10-16); §18 records what is built and where it differs. It changes what docs/os.md §5 and docs/packages.md describe; §13 lists what it replaces. Where knowledge is kept, and what becomes of the memex, is in docs/knowledge.md.
+Status: see [ledger](ledger.md) APPS — Built
 
 ## 1. The problem
 

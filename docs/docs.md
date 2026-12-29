@@ -1,6 +1,6 @@
 # Docs and decks: living documents people and agents write together — Design
 
-Status: proposed (2026-10-30). Decided with you:
+Status: see [ledger](ledger.md) DOCS — Built
 - docs and decks are **first class** in carbon6: head objects of each realm, like sessions and work. Decks stop being an app you install (docs/decks.md is replaced by §5 here);
 - **people and agents both write them**, and keep changing them over time;
 - the model is Claude's docs: tabs of blocks with stable ids, edits as small guarded operations, pending sections an agent fills while you watch, comments that can be sent to an agent;

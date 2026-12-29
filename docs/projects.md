@@ -1,6 +1,6 @@
 # Projects: long-running efforts made of work — Design
 
-Status: proposed (2026-10-30). Decided with you:
+Status: see [ledger](ledger.md) PROJECTS — Built
 - a **project** is a long-running effort (an epic) made of work items that each finish quickly, plus what outlives them: docs, decks, a plan, phases;
 - **phases are optional**: a project can be just its work and its docs;
 - **sessions belong to a project through work**, planning included ("Plan phase 2"), **or directly as quick sessions** (§3.1, decided 2026-11-01): a task that won't outlive its session, such as drafting a doc, needs no work item. An ended quick session needs you until you archive it or keep it as work;
