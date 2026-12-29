@@ -51,6 +51,7 @@ impl Default for Harness {
 impl Harness {
     fn launch(&mut self, owner: &str, pid: i32, command: &str) {
         self.targets.push(ProcessTarget {
+            progress_generation: 0,
             owner: owner.into(),
             id: TASK.into(),
             command: command.into(),
@@ -151,6 +152,19 @@ fn lock_cycle_reports_each_owning_session_and_keeps_episode_identity() {
     h.sampler.0.deadlocked_tasks.clear();
     h.sampler.0.blockers.clear();
     assert!(h.tick(3 * SAMPLE_MS).is_empty(), "a confirmed healthy observation resolves the episode");
+}
+
+#[test]
+fn progress_breaks_structural_hang_confirmation() {
+    let mut h = Harness::default();
+    h.launch(ALPHA, 101, "build");
+    h.tree(ALPHA, vec![ProcessFact { dead_pipe: Some(417), ..process(101, 1, 'S', "pipe_read", "reader") }]);
+    h.wait(ALPHA, "wait", 0);
+    assert!(h.tick(0).is_empty());
+    h.targets[0].progress_generation += 1;
+    assert!(h.tick(SAMPLE_MS).is_empty());
+    assert!(h.tick(2 * SAMPLE_MS).is_empty());
+    one_report(&h.tick(3 * SAMPLE_MS), ALPHA, "hung");
 }
 
 #[test]

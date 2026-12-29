@@ -115,6 +115,8 @@ pub trait ShellOwner: Send + Sync {
 /// Read-only inspection of a background task; matches the API DTO.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<crate::subscriptions::Progress>,
     pub task_id: String,
     pub kind: String,
     pub command: String,
@@ -169,6 +171,7 @@ fn duration_ms(duration: Duration) -> u64 {
 }
 
 pub struct BackgroundProc {
+    spool: Mutex<Option<std::fs::File>>,
     restored_agent: bool,
     expected_seconds: Option<u64>,
     pub command: String,
@@ -229,6 +232,7 @@ impl Buf {
 impl BackgroundProc {
     fn new(command: &str, kind: TaskKind, notify: bool, pgid: Option<Pid>, cancel: Option<CancellationToken>) -> Self {
         Self {
+            spool: Mutex::default(),
             restored_agent: false,
             expected_seconds: None,
             command: command.to_owned(),
@@ -257,6 +261,12 @@ impl BackgroundProc {
     }
 
     fn push_output(&self, bytes: &[u8], stderr: bool) {
+        use std::io::Write;
+        if let Some(file) = self.spool.lock().unwrap().as_mut()
+            && file.write_all(bytes).is_err()
+        {
+            self.output_incomplete.store(true, Ordering::Release);
+        }
         let mut out = self.out.lock().unwrap();
         out.combined.push(bytes);
         if stderr {
@@ -438,6 +448,7 @@ async fn finish_shell(
     completed_elapsed: Option<Duration>,
 ) {
     proc.wait_for_readers().await;
+    proc.spool.lock().unwrap().take();
     if proc.output_incomplete.load(Ordering::Acquire) {
         // Put the warning last, after *both* readers, so it survives tail
         // clipping and is also visible to read_new and inspection clients.
@@ -516,7 +527,9 @@ fn proc_event(secrets: &crate::Secrets, id: &str, p: &BackgroundProc, state: Tas
 
 impl Background {
     pub fn with_secrets(secrets: crate::Secrets, ssh: Option<Arc<crate::remote::SshHost>>) -> Self {
-        Self { secrets, ssh, ..Default::default() }
+        let mut bg = Self { secrets, ssh, ..Default::default() };
+        Arc::get_mut(&mut bg.sink).unwrap().secrets = bg.secrets.clone();
+        bg
     }
 
     pub(crate) fn set_command_env(&self, env: Vec<(String, String)>) {
@@ -971,6 +984,7 @@ impl Background {
         let native = self.native.lock().unwrap();
         let task = native.tasks.get(id)?;
         Some(TaskSnapshot {
+            progress: self.sink.progress(id).1,
             task_id: id.to_owned(),
             kind: TaskKind::ClaudeCode.as_str().to_owned(),
             command: self.secrets.redact(&task.description),
@@ -1011,6 +1025,64 @@ impl Background {
     pub fn process_marker_owner(marker: &str) -> Option<String> {
         let (owner, _) = marker.strip_prefix("v1:")?.split_once(':')?;
         String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(owner).ok()?).ok()
+    }
+
+    /// Transfer ownership without closing, replacing or re-reading the combined pipe.
+    pub(crate) async fn promote(
+        &self,
+        command: &str,
+        cwd: std::path::PathBuf,
+        started: Instant,
+        mut child: tokio::process::Child,
+        reader: tokio::io::unix::AsyncFd<std::io::PipeReader>,
+        captured: &[u8],
+        marker: Option<String>,
+        cwd_file: Option<std::path::PathBuf>,
+        remote: Option<(Arc<crate::remote::SshHost>, String)>,
+        expected: Option<u64>,
+    ) -> std::io::Result<crate::ToolOutput> {
+        let id = self.new_id();
+        let pgid = child.id().map(|pid| Pid::from_raw(pid as i32));
+        let owner = self.shell_owner.lock().unwrap().clone();
+        if let Some(owner) = owner {
+            let token = owner.reserve(&id).await?;
+            owner.launched(&token, if remote.is_some() { None } else { pgid.map(Pid::as_raw) }).await?;
+        }
+        let mut proc = BackgroundProc::new(command, TaskKind::Shell, true, pgid, None);
+        proc.started = started;
+        proc.expected_seconds = expected;
+        proc.cwd = Some(cwd);
+        proc.remote = remote;
+        proc.inspection_marker = marker;
+        // A pipe-backed launch has no detached exit wrapper: retain the worker
+        // output file, but never advertise it as restart-adoptable via meta.json.
+        if let Some(dir) = self.held.lock().unwrap().as_ref().map(|root| root.join(&id)) {
+            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::create(dir.join("out"))) {
+                Ok(file) => *proc.spool.lock().unwrap() = Some(file),
+                Err(_) => proc.output_incomplete.store(true, Ordering::Release),
+            }
+        }
+        proc.push_output(captured, false);
+        proc.reader_finished(); // stdout and stderr share one reader
+        let tail = proc.tail(&self.secrets);
+        let proc = Arc::new(proc);
+        self.procs.lock().unwrap().insert(id.clone(), proc.clone());
+        emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
+        let exited = CancellationToken::new();
+        tokio::spawn(capture_pipe(reader, proc.clone(), false, exited.clone()));
+        let (sink, secrets, task_id) = (self.sink.clone(), self.secrets.clone(), id.clone());
+        tokio::spawn(async move {
+            let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+            if let Some(pg) = pgid {
+                let _ = killpg(pg, Signal::SIGKILL);
+            }
+            exited.cancel();
+            if let Some(path) = cwd_file {
+                let _ = std::fs::remove_file(path);
+            }
+            finish_shell(&proc, code, &sink, &secrets, &task_id, None).await;
+        });
+        Ok(crate::ToolOutput::ok(format!("Continuing in the background as {id}. Completion arrives as a notice.\n{tail}")))
     }
 
     /// Starts a shell command in the background; `notify`: tell the agent
@@ -1067,22 +1139,16 @@ impl Background {
             }
             None => {
                 let shell = if std::path::Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
-                crate::process::session_command(shell)
+                crate::process::shell(shell, self.command_env())
                     .arg("-c")
                     // Darwin can hide a restricted shell's environment in
                     // KERN_PROCARGS2. A non-executing comment also carries
                     // launch evidence there; inspection strips it for display.
                     .arg(format!("# C6_TASK_INSPECTION={inspection_marker}\n{command}"))
                     .current_dir(cwd)
-                    .env("PAGER", "cat")
-                    .env("GIT_PAGER", "cat")
-                    .env("NO_COLOR", "1")
-                    .envs(self.command_env())
                     .env("C6_TASK_INSPECTION", &inspection_marker)
-                    .stdin(Stdio::null())
                     .stdout(Stdio::from(stdout_writer))
                     .stderr(Stdio::from(stderr_writer))
-                    .process_group(0)
                     .kill_on_drop(true)
                     .spawn()
                     .map(|child| (child, None))
@@ -1119,11 +1185,11 @@ impl Background {
         // Keep the combined incremental view in pipe-read order, while also
         // retaining each stream independently for non-destructive inspection.
         let exited = CancellationToken::new();
+        self.procs.lock().unwrap().insert(id.clone(), proc.clone());
+        emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
         for (reader, is_stderr) in [(stdout, false), (stderr, true)] {
             tokio::spawn(capture_pipe(reader, proc.clone(), is_stderr, exited.clone()));
         }
-        self.procs.lock().unwrap().insert(id.clone(), proc.clone());
-        emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
         let (sink, secrets, task_id) = (self.sink.clone(), self.secrets.clone(), id.clone());
         tokio::spawn(async move {
             let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
@@ -1174,7 +1240,7 @@ impl Background {
         // Publish a complete exit marker atomically: adoption must not kill
         // this wrapper between creating an empty marker and writing its code.
         let (started, started_wall) = (Instant::now(), SystemTime::now());
-        let spawned = crate::process::session_command("/bin/sh")
+        let spawned = crate::process::shell("/bin/sh", self.command_env())
             .arg("-c")
             .arg(format!(
                 "# C6_TASK_INSPECTION={inspection_marker}\n{}",
@@ -1184,15 +1250,9 @@ impl Background {
             .arg(command)
             .arg(&code)
             .current_dir(cwd)
-            .env("PAGER", "cat")
-            .env("GIT_PAGER", "cat")
-            .env("NO_COLOR", "1")
-            .envs(self.command_env())
             .env("C6_TASK_INSPECTION", &inspection_marker)
-            .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
-            .process_group(0)
             .spawn();
         let mut child = match spawned {
             Ok(child) => child,
@@ -1226,10 +1286,10 @@ impl Background {
         proc.cwd = Some(cwd.to_owned());
         proc.inspection_marker = Some(inspection_marker);
         let proc = Arc::new(proc);
-        follow(out, code.clone(), pgid, proc.clone(), false);
-        follow(err, code.clone(), pgid, proc.clone(), true);
         self.procs.lock().unwrap().insert(id.clone(), proc.clone());
         emit(&self.sink, &self.secrets, &id, &proc, TaskState::Started);
+        follow(out, code.clone(), pgid, proc.clone(), false);
+        follow(err, code.clone(), pgid, proc.clone(), true);
         let (sink, secrets, task_id) = (self.sink.clone(), self.secrets.clone(), id.clone());
         tokio::spawn(async move {
             // Its exit code is in the file; none: it was stopped.
@@ -1334,6 +1394,7 @@ impl Background {
             TaskKind::ClaudeCode => unreachable!("observed tasks are stored separately"),
         };
         Some(TaskSnapshot {
+            progress: self.sink.progress(id).1,
             task_id: id.to_owned(),
             kind: p.kind.as_str().to_owned(),
             command: self.secrets.redact(&p.command),
@@ -1465,6 +1526,7 @@ impl Background {
                     return None;
                 }
                 Some(progress::ProcessTarget {
+                    progress_generation: self.sink.progress(id).0,
                     owner: owner.into(),
                     id: id.clone(),
                     command: self.secrets.redact(&p.command),

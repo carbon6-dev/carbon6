@@ -2,6 +2,40 @@
 
 use std::ffi::OsStr;
 
+/// Start a new session (and process group) without a controlling terminal.
+pub(crate) fn shell(program: &str, env: Vec<(String, String)>) -> tokio::process::Command {
+    let mut cmd = session_command(program);
+    cmd.envs(env)
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_ASKPASS")
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null());
+    // SAFETY: setsid is async-signal-safe; do not also setpgid before it.
+    unsafe {
+        cmd.pre_exec(|| {
+            if nix::libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd
+}
+
+#[tokio::test]
+async fn shell_overrides_interactive_defaults() {
+    let env = ["PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS"].map(|k| (k.into(), "interactive".into()));
+    let result = shell("/bin/sh", env.into())
+        .arg("-c")
+        .arg(r#"test ! -t 0 && ! read x && printf '%s' "$PAGER:$GIT_PAGER:$GIT_TERMINAL_PROMPT:${GIT_ASKPASS-unset}""#)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(result.stdout, b"cat:cat:0:unset");
+}
+
 /// Use for session subprocesses, including wrappers and keepers. This resets
 /// only the child's negative adjustment, not a hosting environment's positive
 /// adjustment. A daemon re-exec must retain its own score instead.

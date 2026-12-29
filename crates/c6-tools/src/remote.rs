@@ -106,7 +106,7 @@ impl SshHost {
         for (k, v) in env {
             s.push_str(&format!("export {k}={}\n", quote(v)));
         }
-        s.push_str("export PAGER=cat GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 NO_COLOR=1 DEBIAN_FRONTEND=noninteractive\n");
+        s.push_str("unset GIT_ASKPASS\nexport PAGER=cat GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 NO_COLOR=1 DEBIAN_FRONTEND=noninteractive\n");
         s.push_str(&format!("cd {} 2>/dev/null || cd\n", quote(&cwd.display().to_string())));
         if track_cwd {
             s.push_str(&format!("trap 'printf \"\\n{CWD_MARK}%s\\n\" \"$(pwd -P)\"; rm -f {pf}' EXIT\n", pf = pf.replace('\'', "'\\''")));

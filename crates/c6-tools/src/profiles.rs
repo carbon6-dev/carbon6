@@ -206,7 +206,8 @@ impl Tool for Shell {
             parameters: json!({"type": "object", "properties": {
                 "command": {"type": "array", "items": {"type": "string"}, "description": "The command to execute"},
                 "workdir": {"type": "string", "description": "The working directory to execute the command in"},
-                "timeout_ms": {"type": "number", "description": "The timeout for the command in milliseconds"},
+                "timeout_ms": {"type": "number", "description": "Earlier deadline to continue in the background, not a kill timeout"},
+                "server": {"type":"boolean", "description":"Start a persistent background service without notices"},
                 "run_in_background": {"type": "boolean", "description": "Start in the background and return an id for bash_output / kill_shell. Completion is pushed automatically by default; do not poll just to wait."},
                 "expected_seconds": {"type":"integer", "minimum":1, "description":"With run_in_background: expected seconds for a CI watch or long build. Raises the local wait budget, not the timeout."},
                 "notify": {"type": "boolean", "description": "With run_in_background: push completion automatically (default true). Set false for servers and watchers meant to keep running."}
@@ -240,7 +241,7 @@ impl Tool for Shell {
         if let Some(t) = input["timeout_ms"].as_u64() {
             bash_input["timeout_ms"] = t.into();
         }
-        for key in ["run_in_background", "notify", "expected_seconds"] {
+        for key in ["run_in_background", "server", "notify", "expected_seconds"] {
             if let Some(value) = input.get(key) {
                 bash_input[key] = value.clone();
             }

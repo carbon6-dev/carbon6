@@ -13,6 +13,7 @@ use super::{Background, InspectOptions, TaskKind};
 /// Source metadata from a trusted local launch, not an arbitrary PID request.
 #[derive(Clone)]
 pub struct ProcessTarget {
+    pub progress_generation: u64,
     pub owner: String,
     pub id: String,
     pub command: String,

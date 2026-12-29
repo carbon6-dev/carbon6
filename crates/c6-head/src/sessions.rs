@@ -3386,6 +3386,7 @@ pub(crate) async fn task_snapshot_with_options(
         ..Default::default()
     };
     Ok(api::TaskSnapshot {
+        progress: None,
         task_id: task.task_id.clone(),
         kind: task.kind.clone(),
         command: task.description.clone(),
