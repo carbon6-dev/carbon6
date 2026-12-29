@@ -239,7 +239,11 @@ async fn side_chats_branch_continue_nest_and_restore() {
     }
     assert!(!msgs.contains("second question") && !msgs.contains("main answer two"), "{msgs}");
     assert!(!req["messages"][0].to_string().contains("This is a side chat"));
-    assert!(req["messages"].as_array().unwrap().last().unwrap().to_string().contains("This is a side chat"));
+    assert!(
+        req["messages"].as_array().unwrap().last().unwrap().to_string().contains("This is a side chat"),
+        "{}",
+        serde_json::to_string_pretty(&req["messages"]).unwrap()
+    );
 
     // It takes follow-ups.
     mock.push(Reply::Text("side answer two".into()));

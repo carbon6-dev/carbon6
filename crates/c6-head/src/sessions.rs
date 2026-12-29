@@ -751,13 +751,7 @@ async fn create_side_chat_with_origin(
         ..fork_row(&parent, cwd, req.anchor_seq)
     };
     let seed = fork_seed(st, &parent, req.anchor_seq).await?;
-    let mut spec = session_spec(st, &row, seed, None).await?;
-    if spec.model.as_ref().is_some_and(|m| m.connection_kind != "claude_code") {
-        let mut prompts: Value = serde_json::from_str(&spec.prompts_json)?;
-        prompts["_side_parent"] = json!(parent_id);
-        prompts["_side_anchor"] = json!(req.anchor_seq);
-        spec.prompts_json = prompts.to_string();
-    }
+    let spec = session_spec(st, &row, seed, None).await?;
     let first = UserInput { text: prompt.to_owned(), api_origin, human_origin, ..Default::default() };
     insert(st, row, spec, Some(first), Uuid::now_v7().to_string(), None, false).await
 }
@@ -1008,6 +1002,14 @@ async fn session_config(st: &HeadState, row: &SessionRow) -> anyhow::Result<Crea
         base_prompt.push_str(&format!("\n\n{}", catalog["session.delegation_limits"].as_str().unwrap_or_default()));
     }
     let mut prompts: Value = serde_json::from_str(&crate::prompts::for_worker(st, &row.realm).await)?;
+    // A side chat borrows its parent's measured request. Derived from the row,
+    // so the spec rebuilt at delivery keeps it.
+    if let (Some(parent), Some(anchor), None) = (&row.parent_id, row.fork_seq, &row.parent_call_id)
+        && !connections.iter().any(|c| c.id == row.connection_id && c.kind == "claude_code")
+    {
+        prompts["_side_parent"] = json!(parent);
+        prompts["_side_anchor"] = json!(anchor);
+    }
     if let Some(token) = sqlx::query_scalar::<_, String>("SELECT prompt_fold FROM sessions WHERE id=? AND prompt_fold<>''")
         .bind(&row.id)
         .fetch_optional(&st.store.pool)
