@@ -96,7 +96,7 @@ pub const DEFAULTS: &[Prompt] = &[
     Prompt {
         name: "session.delegation_limits",
         description: "Generated from the subagent limits in Settings.",
-        default: "Subagent limits: maximum depth {{depth}}, maximum running {{running}}.",
+        default: "Subagent limits: maximum depth {{depth}}, maximum running {{running}}, at most {{live}} live and {{starts}} started per hour under the top-level session.",
     },
     Prompt {
         name: "session.resume_after_cli_rebuild",
@@ -650,9 +650,18 @@ fn kind(name: &str) -> &'static str {
 
 async fn enforced(st: &HeadState, realm: &str) -> String {
     let limits = crate::sessions::subagent_limits(st, Some(realm)).await.unwrap_or_default();
+    delegation_limits(&limits)
+}
+
+/// Zero running means no count cap (c6_api::SubagentLimits): say so, or
+/// models read "maximum running 0" as "no subagents".
+fn delegation_limits(limits: &c6_api::SubagentLimits) -> String {
+    let running = if limits.max_running == 0 { "no limit".to_owned() } else { limits.max_running.to_string() };
     default_of("session.delegation_limits")
         .replace("{{depth}}", &limits.max_depth.to_string())
-        .replace("{{running}}", &limits.max_running.to_string())
+        .replace("{{running}}", &running)
+        .replace("{{live}}", &limits.max_live_descendants.to_string())
+        .replace("{{starts}}", &limits.max_starts_per_hour.to_string())
 }
 
 fn default_of(name: &str) -> &'static str {
@@ -922,4 +931,17 @@ pub async fn set(st: &HeadState, name: &str, body: &str) -> anyhow::Result<()> {
     tx.commit().await?;
     crate::memex::reload(st).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn zero_running_reads_as_no_limit() {
+        let mut limits = c6_api::SubagentLimits { max_running: 0, ..Default::default() };
+        let text = super::delegation_limits(&limits);
+        assert!(text.contains("maximum running no limit") && !text.contains("running 0"), "{text}");
+        assert!(!text.contains("{{"), "{text}");
+        limits.max_running = 2;
+        assert!(super::delegation_limits(&limits).contains("maximum running 2"));
+    }
 }
